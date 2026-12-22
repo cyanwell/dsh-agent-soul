@@ -11,7 +11,14 @@ struct EngineError: Error, LocalizedError, Equatable {
     var code: String? = nil
     /// Invalid 才有：哪个字段不合规（点分字段名，如 tts.api.baseUrl、done.text、images）。
     var field: String? = nil
+    /// 引擎异常的原样分类（远程灵魂按它说人话，§1.18 G）；不是引擎抛的错误时为 nil。
+    var remote: RemoteFailure? = nil
     var errorDescription: String? { message }
+
+    /// 引擎没有检查点时间旅行（FFI 19）。
+    static let unsupportedTimeTravel = EngineError(message: "这个引擎不支持检查点时间轴", code: "UNSUPPORTED")
+    /// 引擎没有 FFI 20 的写操作（假引擎）。
+    static let unsupportedFfi20 = EngineError(message: "这个引擎不支持这项操作", code: "UNSUPPORTED")
 }
 
 /// 把任意错误翻成一句话：引擎错误直接用它的话，其余加「出错了：」。
@@ -119,6 +126,10 @@ struct FrameItem: Identifiable, Equatable {
     var images: UInt32 = 0
     /// assistant 帧里存的思考内容（FFI 17）；没有是 nil。最多 16000 字，超出截断并以「…」结尾。历史帧的思考默认折叠。
     var reasoning: String? = nil
+    /// 被回溯跳过了（FFI 19 §1.19 A）：照常显示、画灰。
+    var rewoundAway: Bool = false
+    /// kind = "rewind" 的回溯控制帧才有：对话里画分隔线。
+    var rewind: RewindNote? = nil
     var id: UInt64 { seq }
 }
 
@@ -201,6 +212,8 @@ struct ApprovalPrompt: Identifiable, Equatable {
     var id: String
     var tool: String
     var level: String
+    /// 审批原因（FFI 21 §1.21 C）：内核写好的中文说明，原样显示在标题下面；没有是 nil。
+    var reason: String? = nil
     var argsPreview: String
     var expiresInSec: UInt32
 }
@@ -324,12 +337,66 @@ protocol EngineApi: AnyObject {
 
     /// 会话的上下文水位，按当前选中的模型算。
     func contextVitals(sessionId: String) async throws -> ContextUsage
+    /// 上一轮请求的上下文统计（六槽、缓存）；拿不到时 nil，不抛。
+    func contextStats(sessionId: String) async -> ContextSlots?
     /// 手动换气。useModel = false 是纯规则版（毫秒级、不联网），true 是两段式（用当前模型，最多 25 秒）。
     func compactSession(sessionId: String, useModel: Bool) async throws -> CompactResult
     /// 换气设置（FFI 17 起含步数上限、停滞检测、主动想起），整包读。
     func huanqiSettings() async -> HuanqiPrefs
     /// 整包写入换气设置，返回规整后的值（下一个回合生效）。有一项越界报 Invalid，EngineError.field 是字段名（如 maxSteps），一项都不改。
     func setHuanqiSettings(_ prefs: HuanqiPrefs) async throws -> HuanqiPrefs
+
+    // —— 检查点时间旅行（FFI 19，§1.19 A）——
+    // 书签、回溯都只追加控制帧，原话不删。有回合在跑或正在换气报 Busy(TURN_ACTIVE)；只读时打书签、回溯报 ReadOnly。
+
+    /// 时间轴，按时间升序。
+    func checkpoints(sessionId: String) async throws -> [CheckpointEntry]
+    /// 在当前活跃头打一个书签；label 为 nil 不带说明。
+    func createCheckpoint(sessionId: String, label: String?) async throws -> CheckpointEntry
+    /// 对比两个检查点；toId = "current" 是和当前比。
+    func checkpointDiff(sessionId: String, fromId: String, toId: String) async throws -> CheckpointCompare
+    /// 回溯第一步：会跳过多少帧，拿确认令牌。
+    func rewindPreview(sessionId: String, checkpointId: String) async throws -> RewindTicket
+    /// 回溯第二步。令牌作废报 Gate(REWIND_STALE) 或 Invalid(REWIND_TOKEN_INVALID)，要重新预览。
+    func rewindToCheckpoint(sessionId: String, checkpointId: String, confirmToken: String) async throws -> RewindOutcome
+
+    // —— FFI 20（§1.20）：聚焦态置顶、盲区、编译清单、远程定时同步 ——
+
+    /// 聚焦态；没有 focus.json 给空的。
+    func focusState(sessionId: String) async throws -> FocusInfo
+    /// 置顶一项，从下一步起生效。便签满了报 Invalid(FOCUS_PIN_LIMIT)，置顶合计超 600 token 报 Invalid(FOCUS_PIN_BUDGET)。
+    func focusPin(sessionId: String, _ request: FocusPinRequest) async throws -> FocusInfo
+    /// 取消置顶（便签是删除）；pinId 原样用条目给的。
+    func focusUnpin(sessionId: String, pinId: String) async throws -> FocusInfo
+    /// 盲区总览（limit 1..200）。
+    func blindspots(limit: UInt32) async -> BlindspotSummary?
+    /// 人工解盲；sourcePtr 记进 resolvedByPtr。找不到返回 nil。
+    func resolveBlindspot(topic: String, sourcePtr: String?) async throws -> BlindspotItem?
+    /// 编译清单，最新的在前。
+    func compileManifests(sessionId: String, limit: UInt32) async throws -> [CompileStep]
+    /// 远程定时同步间隔（秒，0 = 关）。
+    func remoteSyncInterval() async -> UInt32
+    /// 设定时同步间隔：0 或 10..3600，其余报 Invalid(field = secs)。
+    func setRemoteSyncInterval(_ secs: UInt32) async throws
+
+    // —— FFI 21（§1.21）：可逆自净、情绪 ——
+
+    /// 只读扫描一页（三类：系统注入、二手转录、账本重复的旧副本）。
+    func hygieneScan(limit: UInt32) async -> HygieneScanInfo?
+    /// 把扫出来的记进隔离（零删除），返回实际新隔离的条数。
+    func hygienePurify(limit: UInt32) async throws -> UInt32
+    /// 当前隔离的条目，新的在前。
+    func hygieneQuarantined(limit: UInt32) async -> [HygieneEntryItem]
+    /// 手动隔离（手机独有）：只收会话帧和账本门牌。返回实际新隔离的条数。
+    func hygieneQuarantine(pointers: [String]) async throws -> UInt32
+    /// 按门牌或全量恢复，返回恢复了几条。
+    func hygieneRestore(pointers: [String], all: Bool) async throws -> UInt32
+    /// 当前情绪；拿不到 nil。
+    func emotionState() async -> EmotionInfo?
+    /// 五档气质预设。
+    func emotionPresets() async -> [EmotionPresetItem]
+    /// 换气质预设，立即生效。
+    func setEmotionPreset(_ code: String) async throws
 
     // —— 账本（§1.6、§1.17 F）——
 
@@ -455,9 +522,78 @@ protocol EngineApi: AnyObject {
     func events() -> AsyncStream<EngineSignal>
 
     func about() async -> AboutInfo
+
+    // —— 远程灵魂（FFI 18，§1.18 A–D）——
+    // 和本机灵魂分开：remote* 不写手机的账本和会话；没连上报 Gate(ACP_CLOSED)，绝不落回本机灵魂（H 节）。
+    // 假引擎用下面协议扩展里的默认实现（连接报「演示模式不支持远程灵魂」，其余返回空）。
+
+    /// 连上并握手（A 节）。url 是 ws://局域网IP:端口/api/acp/ws 或 wss://主机名/api/acp/ws；pin 只给 wss；auth 为 nil 用默认。
+    /// 已连着或正在连的先断开旧的，旧的 handler 之后不再收到信号。成功后引擎负责断线重连（F 节）。
+    func remoteConnect(url: String, pin: String?, auth: RemoteAuthSpec?, onSignal: @escaping RemoteSignalHandler) async throws -> RemoteAgentInfo
+    /// 断开，并停掉自动重连。幂等。
+    func remoteDisconnect() async
+    /// 当前连接状态，不联网。
+    func remoteStatus() async -> RemoteLinkStatus
+    /// 忘掉记下的远程地址（地址、pin、auth 三项），连着的先断开。幂等，不抛错；不动配对和 remoteSetToken 存的凭证。
+    func remoteForget() async
+    /// 存一个 ACP 专用凭证（auth.source = acp-token 用）；nil 清掉。整体只读时报 ReadOnly。
+    func remoteSetToken(_ token: String?) async throws
+    /// 电脑上的会话（B 节）；对方没声明 list 时报 Gate(ACP_UNSUPPORTED)。
+    func remoteSessions(cursor: String?) async throws -> RemoteSessionList
+    /// 开新会话，它成为「当前会话」。cwd 为 nil 用对方声明的默认目录，没有就报 Invalid(REMOTE_CWD_REQUIRED)。
+    func remoteNewSession(cwd: String?) async throws -> RemoteSessionEntry
+    /// 载入历史，它成为「当前会话」。回放先经信号到达，全部到齐后才返回。
+    func remoteLoad(sessionId: String, afterSeq: UInt64?) async throws -> RemoteLoadOutcome
+    /// 发一轮（C 节），发出即返回；过程和结果都走信号，最后以 turnEnded 收尾。这一期只发文字。
+    /// requestId 由 App 生成（1..=64 个字母、数字、-、_）；手动重发用同一个。结果不明时绝不自动重发。
+    func remotePrompt(sessionId: String, text: String, requestId: String) async throws
+    /// 停下这个会话的回合，挂着的审批、提问一并按「取消」答掉。
+    func remoteCancel(sessionId: String) async throws
+    /// 答审批：true = 允许一次，false = 拒绝一次（对方没给拒绝一次时走「停下这一轮」）。返回 false 表示没送出去。
+    func remoteAnswerPermission(requestKey: String, allow: Bool) async -> Bool
+    /// 答提问。表单模式 accept 时带 contentJson；不合规报 Invalid(REMOTE_FORM_INVALID)，什么都不发。返回 false 表示没送出去。
+    func remoteAnswerElicitation(requestKey: String, action: RemoteElicitReply, contentJson: String?) async throws -> Bool
+    /// 这个会话最新的配置项（D 节）；还不知道时为 nil。
+    func remoteConfig(sessionId: String) async -> RemoteSessionConfig?
+    /// 设一个配置项，返回设完以后的整份配置。值不在 choices 里报 Invalid(ACP_INVALID)，什么都不发。
+    func remoteSetConfig(sessionId: String, configId: String, value: String) async throws -> RemoteSessionConfig
 }
 
 extension EngineApi {
+    /// 假引擎等不提供上下文统计的实现：一律没有。
+    func contextStats(sessionId: String) async -> ContextSlots? { nil }
+
+    // 检查点时间旅行：没有实现的引擎（预览用的假引擎）一律报「不支持」；时间轴弹层把它当普通错误显示。
+    func checkpoints(sessionId: String) async throws -> [CheckpointEntry] { throw EngineError.unsupportedTimeTravel }
+    func createCheckpoint(sessionId: String, label: String?) async throws -> CheckpointEntry { throw EngineError.unsupportedTimeTravel }
+    func checkpointDiff(sessionId: String, fromId: String, toId: String) async throws -> CheckpointCompare { throw EngineError.unsupportedTimeTravel }
+    func rewindPreview(sessionId: String, checkpointId: String) async throws -> RewindTicket { throw EngineError.unsupportedTimeTravel }
+    func rewindToCheckpoint(sessionId: String, checkpointId: String, confirmToken: String) async throws -> RewindOutcome {
+        throw EngineError.unsupportedTimeTravel
+    }
+
+    // FFI 20：没有实现的引擎（假引擎）读的给空、写的报「不支持」
+    func focusState(sessionId: String) async throws -> FocusInfo {
+        FocusInfo(goal: nil, constraints: [], activeFiles: [], currentStep: nil, notes: [], updatedAt: nil, renderTokens: 0, truncated: false)
+    }
+    func focusPin(sessionId: String, _ request: FocusPinRequest) async throws -> FocusInfo { throw EngineError.unsupportedFfi20 }
+    func focusUnpin(sessionId: String, pinId: String) async throws -> FocusInfo { throw EngineError.unsupportedFfi20 }
+    func blindspots(limit: UInt32) async -> BlindspotSummary? { nil }
+    func resolveBlindspot(topic: String, sourcePtr: String?) async throws -> BlindspotItem? { throw EngineError.unsupportedFfi20 }
+    func compileManifests(sessionId: String, limit: UInt32) async throws -> [CompileStep] { [] }
+    func remoteSyncInterval() async -> UInt32 { 60 }
+    func setRemoteSyncInterval(_ secs: UInt32) async throws { throw EngineError.unsupportedFfi20 }
+
+    // FFI 21：假引擎读的给空、写的报「不支持」
+    func hygieneScan(limit: UInt32) async -> HygieneScanInfo? { nil }
+    func hygienePurify(limit: UInt32) async throws -> UInt32 { throw EngineError.unsupportedFfi20 }
+    func hygieneQuarantined(limit: UInt32) async -> [HygieneEntryItem] { [] }
+    func hygieneQuarantine(pointers: [String]) async throws -> UInt32 { throw EngineError.unsupportedFfi20 }
+    func hygieneRestore(pointers: [String], all: Bool) async throws -> UInt32 { throw EngineError.unsupportedFfi20 }
+    func emotionState() async -> EmotionInfo? { nil }
+    func emotionPresets() async -> [EmotionPresetItem] { [] }
+    func setEmotionPreset(_ code: String) async throws { throw EngineError.unsupportedFfi20 }
+
     /// 不带思考挡位地选模型（不发思考参数）。
     func selectModel(provider: String, model: String) async throws -> Readiness {
         try await selectModel(provider: provider, model: model, reasoningEffort: nil)
@@ -486,5 +622,62 @@ extension EngineApi {
     /// 不带标签导出。
     func exportBundle() async throws -> ExportResult {
         try await exportBundle(label: nil)
+    }
+}
+
+// —— 远程灵魂的默认实现（假引擎用）：连接报「演示模式不支持远程灵魂」，其余返回空 ——
+
+/// 假引擎（演示模式、UI 测试）不支持远程灵魂时报的错。
+private func remoteDemoError() -> EngineError {
+    EngineError(message: "演示模式不支持远程灵魂")
+}
+
+extension EngineApi {
+    func remoteConnect(url: String, pin: String?, auth: RemoteAuthSpec?, onSignal: @escaping RemoteSignalHandler) async throws -> RemoteAgentInfo {
+        throw remoteDemoError()
+    }
+
+    func remoteDisconnect() async {}
+
+    func remoteStatus() async -> RemoteLinkStatus {
+        RemoteLinkStatus(state: .disconnected)
+    }
+
+    func remoteForget() async {}
+
+    func remoteSetToken(_ token: String?) async throws {}
+
+    func remoteSessions(cursor: String?) async throws -> RemoteSessionList {
+        RemoteSessionList(items: [], nextCursor: nil)
+    }
+
+    func remoteNewSession(cwd: String?) async throws -> RemoteSessionEntry {
+        throw remoteDemoError()
+    }
+
+    func remoteLoad(sessionId: String, afterSeq: UInt64?) async throws -> RemoteLoadOutcome {
+        RemoteLoadOutcome(reset: false, items: 0)
+    }
+
+    func remotePrompt(sessionId: String, text: String, requestId: String) async throws {
+        throw remoteDemoError()
+    }
+
+    func remoteCancel(sessionId: String) async throws {}
+
+    func remoteAnswerPermission(requestKey: String, allow: Bool) async -> Bool {
+        false
+    }
+
+    func remoteAnswerElicitation(requestKey: String, action: RemoteElicitReply, contentJson: String?) async throws -> Bool {
+        false
+    }
+
+    func remoteConfig(sessionId: String) async -> RemoteSessionConfig? {
+        nil
+    }
+
+    func remoteSetConfig(sessionId: String, configId: String, value: String) async throws -> RemoteSessionConfig {
+        throw remoteDemoError()
     }
 }

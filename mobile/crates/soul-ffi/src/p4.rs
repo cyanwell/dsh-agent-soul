@@ -328,6 +328,8 @@ impl SoulEngine {
         if self.inner.is_closed() {
             return HeartbeatOutcome { run_id: None, ran: false, skipped: Some("引擎已经关闭，不跑心跳".into()), resumed: false, steps: vec![], autonomy: None };
         }
+        // 情绪的后台余韵（Echo Tick，MORPH Affect V4）：挂在心跳上，长时间没交互时把余热自然平复
+        self.inner.agent.emotion_echo_tick();
         let inner = self.inner.clone();
         match self.inner.rt().spawn(run_heartbeat(inner, trigger, deadline_ms)).await {
             Ok(o) => o,

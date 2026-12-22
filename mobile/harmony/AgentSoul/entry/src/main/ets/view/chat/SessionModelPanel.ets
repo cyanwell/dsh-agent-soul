@@ -32,6 +32,7 @@ function usableProvider(pv: ProviderItem): boolean {
 @Component
 export struct SessionModelPanel {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   sessionId: string = '';
   /** 这个会话现在单独用的；curProvider 为空 = 跟随全局。curEffort 为空 = 不发思考参数。 */
   curProvider: string = '';
@@ -65,7 +66,7 @@ export struct SessionModelPanel {
   private profileSeq: number = 0;
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {

@@ -208,6 +208,7 @@ fun InspectorContent(
                         )
                     }
                 }
+                stats?.let { s -> SixSlotCard(s) }
                 SoulCard {
                     CardTitle("最近一轮用量")
                     if (usage == null) {
@@ -219,6 +220,70 @@ fun InspectorContent(
             }
         }
     }
+}
+
+/**
+ * 上下文六槽透视（U-23，电脑端 4.2.0 右翼检查器的「六槽 / dSB / Watchdog 实时透视条」，workspace/mod.rs:171、right_inspector.rs:1958）。
+ * 手机先用 FFI 17 ContextStats 已有的：六槽 token、缓存读 / 写、前缀缓存断开的原因；dSB 选择和 Watchdog 状态等内核接口。
+ */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun SixSlotCard(s: ContextStats) {
+    val p = Soul.palette
+    val slots = listOf(
+        Triple("人格", s.personaTokens, p.accentSecondary),
+        Triple("手册", s.manualTokens, p.info),
+        Triple("索引", s.indexTokens, p.accentHighlight),
+        Triple("工具", s.toolsTokens, p.warn),
+        Triple("正文", s.bodyTokens, p.accentPrimary),
+        Triple("包尾", s.tailTokens, p.ok),
+    )
+    val known = slots.filter { (it.second ?: 0uL) > 0uL }
+    val total = known.sumOf { (it.second ?: 0uL).toLong() }
+    SoulCard(Modifier.testTag("six_slots")) {
+        CardTitle("上下文六槽")
+        if (total <= 0L) {
+            Text("这一轮还没有六槽数据（老版本内核，或者还没跑过一轮）。", style = Soul.type.caption)
+            return@SoulCard
+        }
+        // 一条按 token 比例分段的条
+        Row(Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)).background(p.surface3)) {
+            known.forEach { (_, n, c) -> Box(Modifier.weight((n ?: 0uL).toFloat()).height(8.dp).background(c)) }
+        }
+        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            slots.forEach { (name, n, c) ->
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Box(Modifier.size(8.dp).clip(RoundedCornerShape(2.dp)).background(c))
+                    Text("$name ${n?.let { dev.agentsoul.mobile.ui.harness.compactTokens(it) } ?: "-"}", style = Soul.type.micro.copy(fontFamily = FontFamily.Monospace))
+                }
+            }
+        }
+        val cache = listOfNotNull(
+            s.cacheReadTokens?.let { "缓存读 ${dev.agentsoul.mobile.ui.harness.compactTokens(it)}" },
+            s.cacheWriteTokens?.let { "缓存写 ${dev.agentsoul.mobile.ui.harness.compactTokens(it)}" },
+        )
+        if (cache.isNotEmpty()) Text(cache.joinToString(" · "), style = Soul.type.caption)
+        Text(
+            s.breakReason?.let { "前缀缓存这一轮断开了：${cacheBreakLabel(it)}" } ?: "前缀缓存没有断开",
+            style = Soul.type.caption.copy(color = if (s.breakReason != null) p.warn else p.textSecondary),
+            modifier = Modifier.testTag("six_slots_break"),
+        )
+        Text("dSB 选择和 Watchdog 状态等内核接口，接上后显示在这里。", style = Soul.type.micro)
+    }
+}
+
+/** 前缀缓存断开的原因（UI-CONTRACT §1.17 C ContextStats.breakReason）。认不出的原样显示。 */
+internal fun cacheBreakLabel(code: String): String = when (code) {
+    "model-switch" -> "换了模型"
+    "tools-changed" -> "工具列表变了"
+    "compact" -> "刚换过气"
+    "persona-changed" -> "人格变了"
+    "manual-changed" -> "手册变了"
+    "index-changed" -> "索引变了"
+    "window-slide" -> "窗口往前滑了"
+    "trimmed" -> "裁掉了旧材料"
+    "turn-fold" -> "旧回合折叠了"
+    else -> code
 }
 
 @Composable
@@ -246,37 +311,6 @@ private val QUICK_STARTS = listOf(
 @Composable
 fun EmptyHero(themeName: String, ready: Boolean, onQuick: (String) -> Unit) {
     val p = Soul.palette
-    if (p.id == dev.agentsoul.mobile.ui.theme.SoulThemeId.IonTide) {
-        Column(
-            Modifier.fillMaxWidth().padding(horizontal = 17.dp, vertical = 18.dp).testTag("empty_hero"),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                    Text(themeName, style = Soul.type.caption.copy(color = p.accentPrimary))
-                    Text("想从哪里接着聊？", style = Soul.type.hero)
-                }
-                dev.agentsoul.mobile.ui.theme.IonOrbit(Modifier.width(106.dp).height(78.dp))
-            }
-            Text(if (ready) "点一张卡片发出提问，也可以在下方输入。" else "先到「设置 → 模型与供应商」把模型配好。", style = Soul.type.caption)
-            QUICK_STARTS.forEachIndexed { i, (title, sub, prompt) ->
-                val accent = when (i) { 0 -> p.accentPrimary; 1 -> p.accentWarm; else -> p.accentSecondary }
-                SoulCard(
-                    Modifier.fillMaxWidth().testTag("quick_start_$i"), accentBar = accent, padding = 14.dp,
-                    onClick = if (ready) { { onQuick(prompt) } } else null,
-                ) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text(title, style = Soul.type.subtitle)
-                            Text(sub, style = Soul.type.caption)
-                        }
-                        if (ready) Text("↗", style = Soul.type.subtitle.copy(color = accent))
-                    }
-                }
-            }
-        }
-        return
-    }
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 28.dp).testTag("empty_hero"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         SemanticBadge(themeName, p.accentPrimary)
         Text("随时展开一段深度对话", style = Soul.type.hero)

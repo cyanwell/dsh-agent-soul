@@ -68,6 +68,20 @@ pub const RULES: &[Rule] = &[
     // 会话级模型（FFI 17 `setSessionModel`）：跟着会话目录归档、删除
     r("sessions/*/model.json", Authority, Some(Echo)),
     r("sessions-archive/*/model.json", Authority, Some(Echo)),
+    // 最近一次检查点回溯（FFI 19 时间旅行）：回溯事件帧的缓存，但读上下文只认它，所以按权威登记
+    r("sessions/*/rewind.json", Authority, Some(Echo)),
+    r("sessions-archive/*/rewind.json", Authority, Some(Echo)),
+    // 会话权限档（FFI 19 H-02）：跟着会话目录归档、删除
+    r("sessions/*/permission.json", Authority, Some(Echo)),
+    r("sessions-archive/*/permission.json", Authority, Some(Echo)),
+    // FocusState 当前任务聚焦态（K-04）：约束和活跃文件跨换气累积，只有这一份，跟着会话目录归档、删除
+    r("sessions/*/focus.json", Authority, Some(Echo)),
+    r("sessions-archive/*/focus.json", Authority, Some(Echo)),
+    // 上下文编译清单（K-05）：零正文的诊断遥测，满 2 MB 滚动保留一份 .1；丢了不影响任何东西
+    r("sessions/*/compile-manifests.jsonl", Runtime, None),
+    r("sessions/*/compile-manifests.jsonl.1", Runtime, None),
+    r("sessions-archive/*/compile-manifests.jsonl", Runtime, None),
+    r("sessions-archive/*/compile-manifests.jsonl.1", Runtime, None),
     r("sessions-archive/*/index.jsonl", Derived, Some(Echo)),
     r("sessions/_meta.jsonl", Derived, Some(Echo)),
     r("sessions-trash/**", Runtime, None),
@@ -76,6 +90,12 @@ pub const RULES: &[Rule] = &[
     r("hub/MEMORY.md", Authority, Some(Echo)),
     r("hub/SELF.md", Derived, Some(Echo)),
     r("hub/index/**", Derived, Some(Echo)),
+    // 可逆自净（K-15）的隔离 / 恢复日志：只追加，当前隔离集合由它重放
+    r("hub/echo-hygiene.jsonl", Chronicle, Some(Echo)),
+    // 情绪状态（K-21）：V/A、气质预设、时间线，只有这一份
+    r("hub/emotion-state.json", Authority, Some(Echo)),
+    // 元认知盲区地图（K-14）：弃权登记、解盲，只有这一份
+    r("hub/echo-blindspots.json", Authority, Some(Echo)),
     // 索引的两阶段回执（只追加）
     r("hub/index-receipts.jsonl", Chronicle, Some(Echo)),
     r("hub/continuity/arm.json", Authority, Some(Echo)),

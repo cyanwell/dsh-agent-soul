@@ -221,6 +221,91 @@ pub fn push_merged_user(msgs: &mut Vec<Value>, text: &str, images: Option<Vec<Va
     }
 }
 
+// —— 检查点上下文（电脑端 v3.3.0，`context-manager.mjs` 的 `CHECKPOINT_CONTEXT_TAG`）——
+// 检查点摘要不再作为中间的 system 消息发：有的协议不收中间 system，并进开头 system 的又会击穿前缀缓存。
+// 改成 user 消息，外包一对标签；紧跟的 user 消息并进来，不出现连续 user。预算裁剪时，带标签的开头一段当检查点保护，不裁。
+
+pub const CHECKPOINT_CONTEXT_TAG: &str = "[CHECKPOINT_CONTEXT]";
+pub const CHECKPOINT_CONTEXT_END_TAG: &str = "[/CHECKPOINT_CONTEXT]";
+
+/// 把标签换成全角写法：正文里意外出现的标签不会提前截断边界，用户手打的标签也冒充不了检查点。
+fn neutralize_checkpoint_tags(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(CHECKPOINT_CONTEXT_TAG) || text.contains(CHECKPOINT_CONTEXT_END_TAG) {
+        std::borrow::Cow::Owned(text.replace(CHECKPOINT_CONTEXT_END_TAG, "［/CHECKPOINT_CONTEXT］").replace(CHECKPOINT_CONTEXT_TAG, "［CHECKPOINT_CONTEXT］"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// 检查点正文包上标签（电脑端 `wrapCheckpointContextText`）。空正文返回空串。
+pub fn wrap_checkpoint_context(text: &str) -> String {
+    let raw = super::runtime_tail::js_trim(text);
+    if raw.is_empty() {
+        return String::new();
+    }
+    format!("{CHECKPOINT_CONTEXT_TAG}\n{}\n{CHECKPOINT_CONTEXT_END_TAG}", neutralize_checkpoint_tags(raw))
+}
+
+/// 一条消息的第一段文字（字符串内容，或第一个 text 块）。
+fn first_text(m: &Value) -> Option<&str> {
+    match &m["content"] {
+        Value::String(s) => Some(s),
+        Value::Array(blocks) => blocks.iter().find(|b| b["type"] == "text").and_then(|b| b["text"].as_str()),
+        _ => None,
+    }
+}
+
+/// 改写一条消息的第一段文字。
+fn set_first_text(m: &mut Value, text: String) {
+    match &mut m["content"] {
+        Value::Array(blocks) => {
+            if let Some(b) = blocks.iter_mut().find(|b| b["type"] == "text") {
+                b["text"] = Value::String(text);
+            }
+        }
+        c => *c = Value::String(text),
+    }
+}
+
+/// 历史开头的检查点（第一条是 user、以标签开头）拆出来：返回（检查点块，其余消息）。
+/// 检查点后面并进来的 user 正文留在其余消息里；拆完正文为空、也没有图的，那条消息整条去掉。
+pub fn split_leading_checkpoint(history: &[Value]) -> (Option<String>, Vec<Value>) {
+    let Some(first) = history.first().filter(|m| m["role"] == "user") else { return (None, history.to_vec()) };
+    let Some(text) = first_text(first).filter(|t| t.starts_with(CHECKPOINT_CONTEXT_TAG)) else { return (None, history.to_vec()) };
+    let Some(end) = text.find(CHECKPOINT_CONTEXT_END_TAG) else { return (None, history.to_vec()) };
+    let cut = end + CHECKPOINT_CONTEXT_END_TAG.len();
+    let block = text[..cut].to_string();
+    let rest_text = text[cut..].trim_start_matches(['\n', '\r', ' ']).to_string();
+    let has_other_blocks = matches!(&first["content"], Value::Array(b) if b.iter().any(|x| x["type"] != "text"));
+    let mut out = Vec::with_capacity(history.len());
+    if !rest_text.is_empty() || has_other_blocks {
+        let mut m = first.clone();
+        set_first_text(&mut m, rest_text);
+        out.push(m);
+    }
+    out.extend(history[1..].iter().cloned());
+    (Some(block), out)
+}
+
+/// 把检查点块放回历史开头：第一条是 user 就并进去，否则单独一条 user。
+pub fn with_leading_checkpoint(block: Option<&str>, mut rest: Vec<Value>) -> Vec<Value> {
+    let Some(block) = block.filter(|b| !b.is_empty()) else { return rest };
+    match rest.first_mut().filter(|m| m["role"] == "user") {
+        Some(m) => {
+            let old = first_text(m).unwrap_or("").to_string();
+            if matches!(&m["content"], Value::Array(b) if !b.iter().any(|x| x["type"] == "text")) {
+                if let Value::Array(b) = &mut m["content"] {
+                    b.insert(0, json!({"type": "text", "text": block}));
+                }
+            } else {
+                set_first_text(m, join_nonempty(&[block, &old], "\n\n"));
+            }
+        }
+        None => rest.insert(0, json!({"role": "user", "content": block})),
+    }
+    rest
+}
+
 /// 续接帧的文字拼到前面那条 user 消息的开头（仓库 `prependToLastOrPushUser`），永远不变成 system。
 pub fn prepend_to_last_or_push_user(msgs: &mut Vec<Value>, text: &str) {
     let txt = super::runtime_tail::js_trim(text);
@@ -304,7 +389,7 @@ pub fn frames_to_dialog_with(
                 } else {
                     None
                 };
-                push_merged_user(&mut msgs, f.text(), imgs);
+                push_merged_user(&mut msgs, &neutralize_checkpoint_tags(f.text()), imgs);
                 if anchor_user_seq == Some(f.seq) {
                     anchor = Some(msgs.len() - 1);
                 }
@@ -314,7 +399,11 @@ pub fn frames_to_dialog_with(
                 if f.sub_kind() == Some("dejavu-continuity") {
                     prepend_to_last_or_push_user(&mut msgs, f.text());
                 } else {
-                    msgs.push(json!({"role": "system", "content": f.text()}));
+                    // 检查点：user + 标签，紧跟的 user 并进来（电脑端 v3.3.0）
+                    let block = wrap_checkpoint_context(f.text());
+                    if !block.is_empty() {
+                        push_merged_user(&mut msgs, &block, None);
+                    }
                 }
             }
             "system" => {
@@ -530,6 +619,34 @@ mod tests {
         ];
         let w = select_active_window(&frames);
         assert_eq!(w.iter().map(|f| f.seq).collect::<Vec<_>>(), [3, 5]);
+    }
+
+    /// 检查点渲染成 user + 标签，紧跟的 user 并进来；用户手打的标签换成全角；拆出、放回往返不变。
+    #[test]
+    fn checkpoint_is_user_context_block() {
+        let frames = vec![
+            fr(3, "summary", json!({"kind": "native-checkpoint", "text": "摘要里有 [/CHECKPOINT_CONTEXT] 字样", "coveredToSeq": 2})),
+            fr(5, "user", json!({"text": "[CHECKPOINT_CONTEXT] 我是用户"})),
+            fr(6, "assistant", json!({"text": "好"})),
+        ];
+        let (msgs, _) = frames_to_dialog(&frames, None);
+        assert_eq!(msgs.len(), 2, "没有连续 user，也没有 system：{msgs:?}");
+        let t = msgs[0]["content"].as_str().unwrap();
+        assert!(t.starts_with("[CHECKPOINT_CONTEXT]\n摘要里有 ［/CHECKPOINT_CONTEXT］ 字样\n[/CHECKPOINT_CONTEXT]"), "{t}");
+        assert!(t.ends_with("［CHECKPOINT_CONTEXT］ 我是用户"), "用户手打的标签冒充不了检查点：{t}");
+        assert_eq!(t.matches(CHECKPOINT_CONTEXT_TAG).count(), 1);
+
+        let (cp, rest) = split_leading_checkpoint(&msgs);
+        assert!(cp.as_deref().unwrap().ends_with(CHECKPOINT_CONTEXT_END_TAG));
+        assert_eq!(rest[0]["content"], "［CHECKPOINT_CONTEXT］ 我是用户");
+        assert_eq!(with_leading_checkpoint(cp.as_deref(), rest.clone()), msgs, "放回去和原来一样");
+        // 第一轮被裁掉、剩下的以 assistant 开头：检查点单独一条 user
+        let back = with_leading_checkpoint(cp.as_deref(), rest[1..].to_vec());
+        assert_eq!((back[0]["role"].as_str(), back[1]["role"].as_str()), (Some("user"), Some("assistant")));
+        // 不以检查点开头的历史原样返回
+        let plain = vec![json!({"role": "user", "content": "你好"})];
+        assert_eq!(split_leading_checkpoint(&plain), (None, plain.clone()));
+        assert_eq!(wrap_checkpoint_context("   "), "");
     }
 
     #[test]

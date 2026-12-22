@@ -12,7 +12,7 @@ import { createSseClient } from './sse-client.mjs';
 import { createStateMachineView } from './state-machine-svg.mjs';
 import { createSessionsView } from './sessions-view.mjs';
 import { createDagView } from './dag-view.mjs';
-import { createPanelsView, createDrawer, renderSessionDetail, renderDagNodeDetail } from './panels-view.mjs';
+import { createPanelsView, createDrawer, renderSessionDetail, renderDagNodeDetail, renderExpertReportDetail } from './panels-view.mjs';
 
 const OVERVIEW_URL = '/api/p/agent-committee/overview';
 const PHASE_TONE = {
@@ -431,6 +431,8 @@ export function mountCommitteeMonitor(rootEl) {
     dagView.setFocus(focus);
   });
 
+  let reportFetchSeq = 0;
+
   bus.on('open', (payload) => {
     if (!payload) return;
     if (payload.kind === 'session' && payload.session) {
@@ -448,6 +450,40 @@ export function mountCommitteeMonitor(rootEl) {
         subtitle: `只读 · DAG 节点 ${payload.node.id || ''}`,
         bodyHtml: renderDagNodeDetail(payload.node, payload.dag || (graph && graph.dag) || null),
       });
+      return;
+    }
+    if (payload.kind === 'expert-report' && payload.report) {
+      const rep = payload.report;
+      const cid = payload.committeeId || (graph && graph.committee && graph.committee.committeeId) || '';
+      const mid = payload.memberId || rep.memberId || '';
+      const title = `${rep.expertName || rep.role || mid || 'AI 专家'} · 评审报告`;
+      const subtitle = `只读 · ${mid}${rep.vote ? ` · ${rep.vote}` : ''}`;
+      const needFetch = Boolean(cid && mid && (Number(rep.reportBodyChars) || 0) > 0);
+      drawer.open({
+        title,
+        subtitle,
+        bodyHtml: renderExpertReportDetail(rep, { loading: needFetch }),
+      });
+      if (needFetch) {
+        const mySeq = ++reportFetchSeq;
+        const url = `/api/p/agent-committee/committees/${encodeURIComponent(cid)}/reports/${encodeURIComponent(mid)}`;
+        fetchJson(url).then((data) => {
+          if (destroyed || mySeq !== reportFetchSeq || !drawer.isOpen()) return;
+          const loaded = (data && data.report) || rep;
+          drawer.open({
+            title,
+            subtitle,
+            bodyHtml: renderExpertReportDetail({ ...rep, ...loaded }, { fullBody: loaded.reportBody || '' }),
+          });
+        }).catch((err) => {
+          if (destroyed || mySeq !== reportFetchSeq || !drawer.isOpen()) return;
+          drawer.open({
+            title,
+            subtitle,
+            bodyHtml: renderExpertReportDetail(rep, { error: err && err.message ? err.message : '请求失败' }),
+          });
+        });
+      }
     }
   });
 

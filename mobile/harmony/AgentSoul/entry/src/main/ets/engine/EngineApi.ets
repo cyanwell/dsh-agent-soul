@@ -198,6 +198,340 @@ export enum ContextLevelKind {
   Emergency = 4
 }
 
+/**
+ * 上一轮请求的上下文统计（FFI 17 ContextStats 里界面要用的部分）：六槽 token、缓存、前缀缓存断开的原因。
+ * 三段式肺活量（U-01）和六槽透视（U-23）用；拿不到的项是 undefined。
+ */
+export interface ContextSlotsInfo {
+  persona?: number;
+  manual?: number;
+  index?: number;
+  tools?: number;
+  body?: number;
+  tail?: number;
+  cacheHitRatio?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  /** model-switch / tools-changed / compact / …；undefined 表示没断开。 */
+  breakReason?: string;
+  /** FFI 19（§1.19 C）：前缀缓存锁死到第几条消息；步级遮蔽；行为监督。 */
+  prefixCacheBoundary?: number;
+  stepMaskedResults?: number;
+  stepMaskSavedTokens?: number;
+  watchdog?: WatchdogInfo;
+}
+
+/** 还没有统计时的占位（六槽都没有数）。 */
+export const EMPTY_SLOTS: ContextSlotsInfo = {};
+
+/** 固定前缀：人格 + 手册 + 索引 + 工具（能吃到前缀缓存的部分）。 */
+export function slotsPrefix(s: ContextSlotsInfo): number {
+  return (s.persona ?? 0) + (s.manual ?? 0) + (s.index ?? 0) + (s.tools ?? 0);
+}
+
+/** 六槽里至少有一项有数。 */
+export function slotsTotal(s: ContextSlotsInfo): number {
+  return slotsPrefix(s) + (s.body ?? 0) + (s.tail ?? 0);
+}
+
+// —— FFI 21（契约 §1.21）：可逆自净（A）、情绪状态（B）。C（审批原因）是 ApprovalPrompt.reason ——
+
+/** 各类条数（对应 HygieneCounts）。 */
+export interface HygieneTally {
+  injection: number;
+  secondhandTranscript: number;
+  duplicateLedger: number;
+  /** 手动隔离的（手机独有）。 */
+  manual: number;
+}
+
+/** 扫描样例（对应 HygieneSample）。 */
+export interface HygieneSampleItem {
+  pointer: string;
+  /** injection / secondhand_transcript / duplicate_ledger。 */
+  kind: string;
+  /** 中文说明，原样显示。 */
+  reason: string;
+  /** 已脱敏，≤ 120 字。 */
+  preview: string;
+}
+
+/** 一页扫描（对应 HygieneScan）。 */
+export interface HygieneScanInfo {
+  scannedUnits: number;
+  findings: HygieneTally;
+  quarantined: HygieneTally;
+  samples: HygieneSampleItem[];
+  /** 没有表示扫完了。 */
+  nextCursor?: string;
+}
+
+/** 已隔离的一条（对应 HygieneEntry）。 */
+export interface HygieneEntryItem {
+  pointer: string;
+  /** 另有 manual。 */
+  kind: string;
+  reason: string;
+  quarantinedAt: string;
+}
+
+/** 当前情绪（对应 EmotionStateView），读的时候按时间衰减过。 */
+export interface EmotionInfo {
+  /** -1..1 */
+  valence: number;
+  /** 0..1 */
+  arousal: number;
+  intensity: number;
+  /** neutral / happy / tease / warm / think / curious / shock / shy / pout / sleepy */
+  dominant: string;
+  /** 中文，比如「温柔关切」。 */
+  dominantLabel: string;
+  preset: string;
+}
+
+/** 气质预设（对应 EmotionPresetInfo），文字由内核给。 */
+export interface EmotionPresetItem {
+  /** balanced / lively / gentle / tsundere / calm */
+  code: string;
+  label: string;
+  description: string;
+  current: boolean;
+}
+
+/** 扫描出来的三类合计（手动隔离不在扫描结果里）。 */
+export function hygieneScanned(c: HygieneTally): number {
+  return c.injection + c.secondhandTranscript + c.duplicateLedger;
+}
+
+// —— FFI 20（契约 §1.20）：聚焦态置顶（A）、盲区（B）、编译清单（D） ——
+
+export interface FocusGoalItem {
+  /** 恒为 goal，原样传回 focusUnpin。 */
+  pinId: string;
+  text: string;
+  /** auto / manual。 */
+  source: string;
+  pinned: boolean;
+}
+
+export interface FocusConstraintItem {
+  pinId: string;
+  text: string;
+  /** hard_constraint / high_surprise / manual。 */
+  source: string;
+  reference?: string;
+  pinned: boolean;
+}
+
+export interface FocusFileItem {
+  /** file:<path>。 */
+  pinId: string;
+  path: string;
+  /** read / write。 */
+  op: string;
+  pinned: boolean;
+  touchedAt: number;
+}
+
+export interface FocusStepItem {
+  title: string;
+  /** pending / running / done。 */
+  status: string;
+  completed: number;
+  total: number;
+}
+
+export interface FocusNoteItem {
+  pinId: string;
+  text: string;
+}
+
+/** 聚焦态（对应 FocusStateView）。 */
+export interface FocusInfo {
+  goal?: FocusGoalItem;
+  constraints: FocusConstraintItem[];
+  activeFiles: FocusFileItem[];
+  currentStep?: FocusStepItem;
+  notes: FocusNoteItem[];
+  updatedAt?: string;
+  renderTokens: number;
+  truncated: boolean;
+}
+
+/** 置顶的种类（对应 FocusPinKind）。 */
+export enum FocusPinWhat {
+  Goal = 1,
+  Constraint = 2,
+  File = 3,
+  Note = 4
+}
+
+/** 置顶一项（对应 FocusPinInput）。 */
+export interface FocusPinRequest {
+  kind: FocusPinWhat;
+  id?: string;
+  text?: string;
+  path?: string;
+}
+
+/** 一个盲区话题（对应 BlindspotView）。 */
+export interface BlindspotItem {
+  topic: string;
+  /** open / resolved。 */
+  status: string;
+  abstainCount: number;
+  /** 内核给的中文句子，原样显示。 */
+  lastReason: string;
+  firstSeenAt: string;
+  lastAbstainAt: string;
+  resolvedAt?: string;
+  resolvedByPtr?: string;
+  samples: string[];
+}
+
+/** 盲区总览（对应 BlindspotOverview）。 */
+export interface BlindspotSummary {
+  openCount: number;
+  resolvedCount: number;
+  totalCount: number;
+  items: BlindspotItem[];
+}
+
+/** 一步的编译清单（对应 CompileManifestView），零正文。 */
+export interface CompileStep {
+  manifestId: string;
+  step: number;
+  anchorSeq?: number;
+  at: string;
+  model: string;
+  staticCore: number;
+  focusState: number;
+  compiledMemory: number;
+  hotDialog: number;
+  currentInput: number;
+  total: number;
+  budget: number;
+  prefixStable: boolean;
+  prefixMatchRatio: number;
+  breakReason?: string;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  trimmedRounds: number;
+  trimmedMaterials: number;
+  stepMaskedResults: number;
+  stepMaskSavedTokens: number;
+}
+
+// —— FFI 19（契约 §1.19）：检查点时间旅行（A）、检索白盒归因（B）、行为监督体征（C） ——
+
+/** 最近一个回合的行为监督（对应 WatchdogVitals）。 */
+export interface WatchdogInfo {
+  enabled: boolean;
+  nudgeCount: number;
+  maxNudges: number;
+  noProgressSteps: number;
+  /** error_loop / no_progress。 */
+  lastSignal?: string;
+  lastSummary?: string;
+}
+
+/** 时间轴上的一个检查点（对应 CheckpointInfo）。 */
+export interface CheckpointItem {
+  /** cp_… 是书签；compact:<seq> 是换气压出来的；base 是会话开头。 */
+  checkpointId: string;
+  seq: number;
+  /** ISO 8601（本地时区）；会话开头为空串。 */
+  createdAt: string;
+  /** bookmark / safety / compaction / base。 */
+  kind: string;
+  /** manual / pre-rewind-safety / watermark … */
+  reason: string;
+  /** 最多 180 字，已脱敏。 */
+  label: string;
+  frameCount: number;
+  estimatedTokens: number;
+  /** 当前活跃视图所在分支上最近的检查点（整条时间轴恰好一个）。 */
+  current: boolean;
+}
+
+/** 对比里一条新增内容的预览（对应 DiffPreview）。 */
+export interface CheckpointPreviewItem {
+  seq: number;
+  kind: string;
+  preview: string;
+}
+
+/** 帧类型和次数。 */
+export interface KindCount {
+  kind: string;
+  count: number;
+}
+
+/** 两个检查点的对比（对应 CheckpointDiff）。toId = current 是和当前比。 */
+export interface CheckpointCompareInfo {
+  fromId: string;
+  toId: string;
+  fromFrames: number;
+  fromTokens: number;
+  toFrames: number;
+  toTokens: number;
+  deltaFrames: number;
+  deltaTokens: number;
+  addedKinds: KindCount[];
+  removedKinds: KindCount[];
+  /** 最多 20 条，每条最多 160 字，已脱敏。 */
+  addedPreviews: CheckpointPreviewItem[];
+}
+
+/** 回溯第一步（对应 RewindPreview）：令牌 120 秒有效、只能用一次。 */
+export interface RewindTicketInfo {
+  checkpointId: string;
+  targetSeq: number;
+  hiddenFrames: number;
+  hiddenTokens: number;
+  confirmToken: string;
+  expiresInSec: number;
+}
+
+/** 回溯第二步（对应 RewindResult）。撤销 = 对 safetyCheckpointId 再回溯一次。 */
+export interface RewindOutcomeInfo {
+  safetyCheckpointId: string;
+  activeFrameCount: number;
+}
+
+/** 回溯控制帧的说明（对应 RewindMark）。 */
+export interface RewindNoteInfo {
+  targetCheckpointId: string;
+  label: string;
+  hiddenFrames: number;
+  safetyCheckpointId: string;
+}
+
+/** 一条命中的白盒归因（对应 EchoExplain）。最终分 = lexicalScore + temporalBoost。 */
+export interface EchoWhyInfo {
+  /** phrase（整串命中）/ terms（按词命中）。 */
+  matchKind: string;
+  matchedTerms: number;
+  totalTerms: number;
+  /** 内核切出来、命中了的词；高亮和「命中 / 没中」都用它。 */
+  matchedTermList: string[];
+  lexicalScore: number;
+  temporalBoost: number;
+  /** in_window / outside_window / no_time；undefined = 查询没有时间意图。 */
+  temporalReason?: string;
+  rank: number;
+  /** 这一版恒为 [ngram]，加上时间加分时多一个 temporal。 */
+  channels: string[];
+}
+
+/** 查询里解析出的时间窗（对应 EchoTemporal）。 */
+export interface EchoWindowInfo {
+  startMs?: number;
+  endMs?: number;
+  direction?: string;
+  phrases: string[];
+}
+
 /** 会话的上下文水位（对应 ContextVitals）。按当前选中的模型算。 */
 export interface ContextVitalsInfo {
   sessionId: string;
@@ -308,6 +642,8 @@ export interface HuanqiConfig {
   recallDwellTurns: number;
   /** 同一条放过以后几轮内不再放（4；0..50）。FFI 17。 */
   recallCooldownTurns: number;
+  /** 行为监督（true）：反复出错或没有进展时提醒模型换做法；阈值用内核默认。FFI 19（§1.19 C）。 */
+  watchdogEnabled: boolean;
 }
 
 /** 默认的换气设置（同内核 LoopConfig::default）。 */
@@ -335,7 +671,8 @@ export function defaultHuanqiConfig(): HuanqiConfig {
     recallEnabled: true,
     recallMinScore: 0.6,
     recallDwellTurns: 2,
-    recallCooldownTurns: 4
+    recallCooldownTurns: 4,
+    watchdogEnabled: true
   };
   return c;
 }
@@ -365,7 +702,8 @@ export function copyHuanqiConfig(s: HuanqiConfig): HuanqiConfig {
     recallEnabled: s.recallEnabled,
     recallMinScore: s.recallMinScore,
     recallDwellTurns: s.recallDwellTurns,
-    recallCooldownTurns: s.recallCooldownTurns
+    recallCooldownTurns: s.recallCooldownTurns,
+    watchdogEnabled: s.watchdogEnabled
   };
   return c;
 }
@@ -561,6 +899,12 @@ export interface EchoQueryInput {
   limit?: number;
   /** 也查还没进索引的最新几帧，默认 true。 */
   fresh?: boolean;
+  /** 每条命中带上白盒归因（FFI 19 §1.19 B），默认 false。 */
+  explain?: boolean;
+  /** 也查注入面（续接、继续执行、自主唤醒、系统注入块），FFI 20 §1.20 C，默认 false。 */
+  includeInjected?: boolean;
+  /** 也查二手转录（跨会话群聊、私聊的合帧转录），默认 false。 */
+  includeTranscripts?: boolean;
 }
 
 /** 一条检索命中（对应 EchoHit）。 */
@@ -585,6 +929,10 @@ export interface EchoHitItem {
   archived: boolean;
   /** 记忆同步进来的账本行：「来自 <电脑名>」。 */
   origin?: string;
+  /** 白盒归因（FFI 19，查询带 explain 时才有）。 */
+  explain?: EchoWhyInfo;
+  /** 内容面（FFI 20）：dialogue / injection / secondhand_transcript；假引擎不填。 */
+  contentClass?: string;
 }
 
 /** 检索结果（对应 EchoResult），分数降序、时间升序。 */
@@ -594,6 +942,11 @@ export interface EchoResultInfo {
   indexedUnits: number;
   /** 索引最后一次提交的时间；还没建过索引是 undefined。 */
   indexUpdatedAt?: string;
+  /** 查询里解析出的时间窗（FFI 19）。 */
+  temporal?: EchoWindowInfo;
+  /** CRAG 裁决（correct / ambiguous / incorrect）和原因；这一版内核恒为 undefined。 */
+  verdict?: string;
+  verdictReason?: string;
 }
 
 /** 门牌打开的是什么（对应 EchoOpenKind）。 */
@@ -670,6 +1023,10 @@ export interface FrameItem {
   images: number;
   /** assistant 帧里存的思考内容（FFI 17）；没有是 undefined。最多 16000 字，超出截断并以「…」结尾。 */
   reasoning?: string;
+  /** 被回溯跳过了（FFI 19 §1.19 A）：照常显示、画灰。 */
+  rewoundAway?: boolean;
+  /** kind = rewind 的回溯控制帧才有：对话里画分隔线。 */
+  rewind?: RewindNoteInfo;
 }
 
 /** 一页帧，按 seq 升序。hasMore：这一页前面还有更早的帧（用最前一帧的 seq 调 framesBefore 往前翻）。 */
@@ -1322,6 +1679,8 @@ export interface ApprovalPrompt {
   level: string;
   argsPreview: string;
   expiresInSec: number;
+  /** 为什么要批准（FFI 21 §1.21 C）：内核按风险说一句中文；旧内核没有。 */
+  reason?: string;
 }
 
 export enum EndKind {
@@ -1686,6 +2045,277 @@ export interface ReopenInfo {
   forced: boolean;
 }
 
+// —— 远程灵魂（FFI 18，契约 §1.18）：App 作 ACP 客户端连电脑上的 soul，手机只当界面 ——
+// 类型名都避开绑定里的 Remote*（RemoteInfo、RemoteStatus……），界面文件只认这里的。
+
+/** 鉴权（§1.18 A 的 RemoteAuth）：凭证只放在 WebSocket 升级请求的这个头里，不含凭证本身。 */
+export interface RemoteAuthInput {
+  /** 头名，默认 Authorization。 */
+  header: string;
+  /** 放在凭证前面的前缀，默认「Bearer 」（末尾空格是有意的）。 */
+  prefix: string;
+  /** device-token / acp-token / none（none 只给 debug 构建）。 */
+  source: string;
+}
+
+/** 对方在 agentCapabilities._meta["dev.agentsoul/ext"] 里声明的自家扩展。 */
+export interface RemoteExtInfo {
+  version: number;
+  methods: string[];
+  notifications: string[];
+}
+
+/** 握手结果（RemoteInfo）。 */
+export interface RemoteHello {
+  agentName: string;
+  agentTitle?: string;
+  agentVersion: string;
+  protocolVersion: number;
+  loadSession: boolean;
+  listSessions: boolean;
+  resume: boolean;
+  images: boolean;
+  /** 为空：第三方 agent 或旧版电脑端。 */
+  ext?: RemoteExtInfo;
+}
+
+/** 连接状态（RemoteState，同绑定从 1 起）。 */
+export enum RemoteLinkState {
+  Disconnected = 1,
+  Connecting = 2,
+  Connected = 3,
+  Reconnecting = 4,
+  /** 切到后台断开了，回前台会自动重连。 */
+  Paused = 5
+}
+
+/** 保护等级（RemoteProtection）：界面常驻显示。 */
+export enum RemoteProtectionKind {
+  /** ws：只限局域网，明文。 */
+  Plaintext = 1,
+  /** wss，公共证书。 */
+  PublicCa = 2,
+  /** wss，已钉证书。 */
+  Pinned = 3
+}
+
+/** 当前连接状态（RemoteStatus）。 */
+export interface RemoteLinkStatus {
+  state: RemoteLinkState;
+  /** 最近一次成功连上的地址。 */
+  url?: string;
+  plaintext: boolean;
+  protection?: RemoteProtectionKind;
+  agentName?: string;
+  agentVersion?: string;
+  lastOkAt?: string;
+  /** 最近一次断开或失败的原因（§1.18 G 的码），连上后清空。 */
+  errorCode?: string;
+  errorDetail?: string;
+  /** Reconnecting 时下一次重试还要等多少毫秒。 */
+  retryInMs?: number;
+  /** 「当前会话」：重连后引擎恢复的就是它。 */
+  currentSessionId?: string;
+}
+
+/** 电脑上的一个会话（RemoteSessionInfo）。 */
+export interface RemoteSessionItem {
+  sessionId: string;
+  cwd: string;
+  title?: string;
+  /** 电脑端给的 ISO 8601 原文。 */
+  updatedAt?: string;
+}
+
+/** 会话列表的一页（RemoteSessionPage）。 */
+export interface RemoteSessionBatch {
+  items: RemoteSessionItem[];
+  nextCursor?: string;
+}
+
+/** remoteLoad 的结果（RemoteLoadResult）。 */
+export interface RemoteLoadInfo {
+  /** 这次发过 onReset。 */
+  reset: boolean;
+  /** 这次回放触到的时间线项数。 */
+  items: number;
+}
+
+/** 时间线项的种类（RemoteItemKind，同绑定从 1 起）。 */
+export enum RemoteItemType {
+  User = 1,
+  Agent = 2,
+  Thought = 3,
+  Tool = 4
+}
+
+/** 时间线的一项（RemoteItem）。界面按 key upsert。 */
+export interface RemoteTimelineEntry {
+  /** 在一个会话里唯一，界面不要解析。 */
+  key: string;
+  kind: RemoteItemType;
+  text: string;
+  /** 电脑端会话里的帧号（实时到达的没有）。 */
+  seq?: number;
+  attachments: number;
+  pointers: string[];
+  toolTitle?: string;
+  toolKind?: string;
+  /** pending / in_progress / completed / failed。 */
+  toolStatus?: string;
+}
+
+/** 计划的一条（RemotePlanEntry）。 */
+export interface RemotePlanStep {
+  content: string;
+  priority: string;
+  status: string;
+}
+
+/** 上下文用量（RemoteUsage）。 */
+export interface RemoteUsageInfo {
+  used: number;
+  size: number;
+  costAmount?: number;
+  costCurrency?: string;
+}
+
+/** 配置项的一个可选值（RemoteChoice）。 */
+export interface RemoteChoiceInfo {
+  value: string;
+  name: string;
+  description?: string;
+  group?: string;
+}
+
+/** 一个配置项（RemoteConfigOption）。kind 取 select / boolean。 */
+export interface RemoteOptionInfo {
+  id: string;
+  name: string;
+  description?: string;
+  category?: string;
+  kind: string;
+  current: string;
+  choices: RemoteChoiceInfo[];
+}
+
+/** 会话的配置项（RemoteConfig）。 */
+export interface RemoteConfigInfo {
+  options: RemoteOptionInfo[];
+  modelOptionId?: string;
+  thoughtLevelOptionId?: string;
+  /** 电脑端会话的当前模式（只显示）。 */
+  mode?: string;
+}
+
+/** 审批卡（RemotePermission）。 */
+export interface RemotePermissionInfo {
+  /** 原样带回，不要解析。 */
+  requestKey: string;
+  title: string;
+  toolKind?: string;
+  toolKey?: string;
+  /** L1 / L2 / L3；第三方 agent 不给。 */
+  level?: string;
+  canAllow: boolean;
+  canReject: boolean;
+}
+
+/** 提问卡（RemoteElicitation）。mode 取 form / url。 */
+export interface RemoteElicitationInfo {
+  requestKey: string;
+  message: string;
+  mode: string;
+  schemaJson?: string;
+  url?: string;
+  toolKey?: string;
+}
+
+/** 回调里的错误（ErrorView）。 */
+export interface RemoteErrorInfo {
+  code: string;
+  detail: string;
+}
+
+/** 这台手机发起的回合收尾（RemoteTurnEnd）。 */
+export interface RemoteTurnEndInfo {
+  sessionId: string;
+  requestId: string;
+  stopReason?: string;
+  error?: RemoteErrorInfo;
+  /** 请求已经发出，但连接断了或超时：结果不明，不要自动重发。 */
+  unconfirmed: boolean;
+}
+
+/** 答提问（ElicitationAction）。 */
+export enum ElicitReply {
+  Accept = 1,
+  Decline = 2,
+  Cancel = 3
+}
+
+/**
+ * 远程事件的监听者：和 RemoteObserver 的 11 个回调（RemoteEvent 的 11 个变体）一一对应。
+ * 真引擎在拉取循环里（JS 线程上）调；回调里不要阻塞。
+ */
+export interface RemoteListener {
+  onRemoteConnection(status: RemoteLinkStatus): void;
+  onRemoteItem(sessionId: string, item: RemoteTimelineEntry, inserted: boolean): void;
+  onRemoteReset(sessionId: string): void;
+  onRemotePlan(sessionId: string, entries: RemotePlanStep[]): void;
+  onRemoteUsage(sessionId: string, usage: RemoteUsageInfo): void;
+  onRemoteConfig(sessionId: string, config: RemoteConfigInfo): void;
+  onRemotePermission(sessionId: string, request: RemotePermissionInfo): void;
+  onRemoteElicitation(sessionId: string | null, request: RemoteElicitationInfo): void;
+  onRemoteWithdrawn(sessionId: string | null, requestKey: string): void;
+  onRemoteTurnEnded(end: RemoteTurnEndInfo): void;
+  onRemoteExt(method: string, paramsJson: string): void;
+}
+
+/** 远程方法抛的错误属于哪一类（SoulError 的变体）。界面据此翻人话（RemoteSoulStore.remoteErrorText）。 */
+export enum RemoteFailKind {
+  Invalid = 1,
+  Gate = 2,
+  NotConfigured = 3,
+  Busy = 4,
+  ReadOnly = 5,
+  NotFound = 6,
+  /** 请求没发出去就失败了（连不上）。 */
+  NetworkBeforeSend = 7,
+  /** 请求发出后断线或超时：结果不明。 */
+  NetworkAfterSend = 8,
+  Http = 9,
+  Tls = 10,
+  Cancelled = 11,
+  Other = 12
+}
+
+/**
+ * 远程方法（remote*）抛的错误：在 EngineError 之外带上异常类别和原始字段，
+ * 界面按 §1.18 G 的码翻成人话。message 仍是一句通用说明。
+ */
+export class RemoteError extends EngineError {
+  kind: RemoteFailKind;
+  detail: string;
+  /** Http 的状态码；别的类别为 0。 */
+  status: number;
+  /** NotFound 的对象；别的类别为空串。 */
+  what: string;
+
+  constructor(message: string, kind: RemoteFailKind, code: string, field: string, detail: string, status: number,
+    what: string) {
+    super(message, code, field);
+    this.name = 'RemoteError';
+    this.kind = kind;
+    this.detail = detail;
+    this.status = status;
+    this.what = what;
+  }
+}
+
+/** 演示模式（假引擎）连远程灵魂时的说明。 */
+export const FAKE_REMOTE_TEXT: string = '演示模式不支持远程灵魂';
+
 /** 界面用到的全部引擎能力。 */
 export interface EngineApi {
   /** live 或 fake。 */
@@ -1766,6 +2396,8 @@ export interface EngineApi {
 
   /** 会话的上下文水位。刷新时机：回合结束后、选模型后、切换会话时、回合中收到 Usage 更新时；不要轮询。 */
   contextVitals(sessionId: string): Promise<ContextVitalsInfo>;
+  /** 上一轮请求的上下文统计（六槽、缓存）；拿不到时是 null，不抛。 */
+  contextStats(sessionId: string): Promise<ContextSlotsInfo | null>;
   /** 手动换气。useModel = false 是纯规则版（毫秒级）；true 用当前模型填写（最长约 25 秒，失败退回规则版）。 */
   compactSession(sessionId: string, useModel: boolean): Promise<CompactResult>;
   /** 当前换气设置（FFI 11 起；FFI 17 多了步数、停滞检测、主动想起等字段）。 */
@@ -1776,6 +2408,57 @@ export interface EngineApi {
    */
   setHuanqiSettings(settings: HuanqiConfig): Promise<HuanqiConfig>;
 
+  // —— 检查点时间旅行（FFI 19，§1.19 A） ——
+  // 书签、回溯都只追加控制帧，原话不删。有回合在跑或正在换气抛 EngineError(code = TURN_ACTIVE)；只读时打书签、回溯被拒。
+
+  /** 时间轴，按时间升序。 */
+  checkpoints(sessionId: string): Promise<CheckpointItem[]>;
+  /** 在当前活跃头打一个书签；label 不填不带说明。 */
+  createCheckpoint(sessionId: string, label?: string): Promise<CheckpointItem>;
+  /** 对比两个检查点；toId = 'current' 是和当前比。 */
+  checkpointDiff(sessionId: string, fromId: string, toId: string): Promise<CheckpointCompareInfo>;
+  /** 回溯第一步：会跳过多少帧，拿确认令牌。 */
+  rewindPreview(sessionId: string, checkpointId: string): Promise<RewindTicketInfo>;
+  /** 回溯第二步。令牌作废抛 EngineError(code = REWIND_STALE 或 REWIND_TOKEN_INVALID)，要重新预览。 */
+  rewindToCheckpoint(sessionId: string, checkpointId: string, confirmToken: string): Promise<RewindOutcomeInfo>;
+
+  // —— FFI 20（§1.20）：聚焦态置顶、盲区、编译清单、远程定时同步 ——
+
+  /** 聚焦态；没有 focus.json 给空的。 */
+  focusState(sessionId: string): Promise<FocusInfo>;
+  /** 置顶一项，从下一步起生效。便签满了 FOCUS_PIN_LIMIT，置顶合计超 600 token FOCUS_PIN_BUDGET。 */
+  focusPin(sessionId: string, request: FocusPinRequest): Promise<FocusInfo>;
+  /** 取消置顶（便签是删除）；pinId 原样用条目给的。 */
+  focusUnpin(sessionId: string, pinId: string): Promise<FocusInfo>;
+  /** 盲区总览（limit 1..200）。 */
+  blindspots(limit: number): Promise<BlindspotSummary | null>;
+  /** 人工解盲；sourcePtr 记进 resolvedByPtr。找不到返回 null。 */
+  resolveBlindspot(topic: string, sourcePtr?: string): Promise<BlindspotItem | null>;
+  /** 编译清单，最新的在前。 */
+  compileManifests(sessionId: string, limit: number): Promise<CompileStep[]>;
+  /** 远程定时同步间隔（秒，0 = 关）。 */
+  remoteSyncInterval(): Promise<number>;
+  /** 设定时同步间隔：0 或 10..3600，其余报 field = secs。 */
+  setRemoteSyncInterval(secs: number): Promise<void>;
+
+  // —— FFI 21（§1.21）：可逆自净、情绪状态 ——
+
+  /** 只读扫描一页；引擎关着或出错给 null。 */
+  hygieneScan(limit: number): Promise<HygieneScanInfo | null>;
+  /** 把扫出来的记进隔离（零删除、可恢复），返回这次实际新隔离的条数。 */
+  hygienePurify(limit: number): Promise<number>;
+  /** 已隔离的条目，新的在前；出错给空的。 */
+  hygieneQuarantined(limit: number): Promise<HygieneEntryItem[]>;
+  /** 手动隔离（检索结果的「别再用这条」）；只收会话帧和账本的门牌，返回新隔离的条数。 */
+  hygieneQuarantine(pointers: string[]): Promise<number>;
+  /** 恢复：all = true 时忽略 pointers 全部恢复。返回恢复的条数。 */
+  hygieneRestore(pointers: string[], all: boolean): Promise<number>;
+  /** 当前情绪；出错给 null。 */
+  emotionState(): Promise<EmotionInfo | null>;
+  /** 五档气质预设；出错给空的。 */
+  emotionPresets(): Promise<EmotionPresetItem[]>;
+  /** 换气质预设，下一轮提示词就跟着变。 */
+  setEmotionPreset(code: string): Promise<void>;
   // —— 会话级模型（FFI 17） ——
 
   /**
@@ -1940,6 +2623,44 @@ export interface EngineApi {
   reopen(timeoutMs: number): Promise<ReopenInfo>;
   /** 最近一次打开引擎（冷启动或 reopen）时的换根说明；没有是 null。 */
   lastRestoreNote(): string | null;
+
+  // —— 远程灵魂（FFI 18，契约 §1.18；界面只经 view/remote/RemoteSoulStore 调） ——
+  // 抛的错误一律是 RemoteError（演示模式是普通 EngineError）。远程模式不写手机的账本和会话（§1.18 H）。
+
+  /**
+   * 连上电脑上的 soul 并握手（§1.18 A）。url 写 ws://局域网IP:端口/api/acp/ws 或 wss://主机名/api/acp/ws；
+   * pin 是 wss 时可选的证书钉（ws 时必须为 null）。已连着或正在连的先断开旧的。成功后引擎负责断线重连，
+   * 状态和时间线经 onRemoteEvent 登记的监听者送到。
+   */
+  remoteConnect(url: string, pin: string | null, auth: RemoteAuthInput): Promise<RemoteHello>;
+  /** 断开并停掉自动重连。幂等，不抛。 */
+  remoteDisconnect(): void;
+  /** 当前连接状态，不联网。 */
+  remoteStatus(): RemoteLinkStatus;
+  /** 存 ACP 专用凭证（auth.source = acp-token 用）；传 null 清掉。整体只读时抛。 */
+  remoteSetToken(token: string | null): void;
+  /** 忘掉引擎记下的远程地址（link.json 里的地址、pin、auth）。连着的先断开。幂等，不抛。 */
+  remoteForget(): void;
+  /** 电脑上的会话（session/list）；cursor 为 null 取第一页。 */
+  remoteSessions(cursor: string | null): Promise<RemoteSessionBatch>;
+  /** 开新会话，它成为「当前会话」。cwd 为 null 用电脑端给的默认目录，没有时抛 REMOTE_CWD_REQUIRED。 */
+  remoteNewSession(cwd: string | null): Promise<RemoteSessionItem>;
+  /** 载入历史，它成为「当前会话」。回放先经监听者到达，全部到齐后才返回。afterSeq 为 null 时整份重放（先 onReset）。 */
+  remoteLoad(sessionId: string, afterSeq: number | null): Promise<RemoteLoadInfo>;
+  /** 发一轮（只发文字），发出即返回；过程和结果走监听者，以 onRemoteTurnEnded 收尾。结果不明时绝不自动重发。 */
+  remotePrompt(sessionId: string, text: string, requestId: string): Promise<void>;
+  /** 停下这个会话的回合；挂着的审批、提问由引擎一并按取消答掉。 */
+  remoteCancel(sessionId: string): Promise<void>;
+  /** 答审批：true = 允许一次，false = 拒绝（对方没给「拒绝一次」时引擎改走停下这一轮）。false 返回值表示没送出去。不抛。 */
+  remoteAnswerPermission(requestKey: string, allow: boolean): boolean;
+  /** 答提问。表单模式 Accept 时带 contentJson；不合规抛 REMOTE_FORM_INVALID，什么都不发。 */
+  remoteAnswerElicitation(requestKey: string, action: ElicitReply, contentJson: string | null): boolean;
+  /** 这个会话最新的配置项；还不知道时为 null。不抛。 */
+  remoteConfig(sessionId: string): RemoteConfigInfo | null;
+  /** 设一个配置项（值只能从 choices 里选），返回设完以后的整份配置。 */
+  remoteSetConfig(sessionId: string, configId: string, value: string): Promise<RemoteConfigInfo>;
+  /** 登记远程事件的监听者，返回注销函数。引擎重启后照样有效。 */
+  onRemoteEvent(listener: RemoteListener): () => void;
 
   about(): Promise<AboutInfo>;
 }

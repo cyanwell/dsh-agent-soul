@@ -178,6 +178,7 @@ export function renderSessionDetail(session, graph) {
   parts.push(kv('key', session.key || '—', 'is-mono'));
   if (session.name) parts.push(kv('name', session.name, 'is-mono'));
   if (session.alias) parts.push(kv('alias', session.alias));
+  if (session.expertName || session.expertId) parts.push(kv('AI 专家', `${session.expertName || ''}${session.expertId ? ` (${session.expertId})` : ''}`.trim()));
   parts.push(kv('role', session.role || '—'));
   parts.push(kv('tier', session.tier == null ? '—' : `Tier ${session.tier}`));
   parts.push(kv('status', session.status || '—', ['working'].includes(session.status) ? 'is-ok' : session.status === 'waiting' ? 'is-warn' : session.killed ? 'is-bad' : ''));
@@ -272,6 +273,90 @@ export function renderDagNodeDetail(node, dag) {
 
   parts.push('<div class="as-section-title">原始投影（服务端已脱敏）</div>');
   parts.push(`<pre class="as-pre">${esc(JSON.stringify(node, null, 2))}</pre>`);
+  return parts.join('');
+}
+
+const SEV_TONE = {
+  critical: 'is-bad',
+  high: 'is-bad',
+  medium: 'is-warn',
+  low: 'is-ice',
+  info: '',
+};
+
+export function renderExpertReportDetail(report, { fullBody = null, loading = false, error = '' } = {}) {
+  if (!report) return '<div class="cm-empty">报告不存在</div>';
+  const parts = [];
+  parts.push('<div class="as-section-title">AI 专家评审概览（只读）</div>');
+  if (report.memberId) parts.push(kv('委员 ID', report.memberId, 'is-mono'));
+  if (report.alias) parts.push(kv('匿名代号', report.alias));
+  if (report.expertName || report.expertId) {
+    parts.push(kv('AI 专家', `${report.expertName || ''}${report.expertId ? ` (${report.expertId})` : ''}`.trim()));
+  }
+  if (report.role) parts.push(kv('职责角色', report.role));
+  if (report.model) parts.push(kv('模型', `${report.host ? `${report.host} / ` : ''}${report.model}`, 'is-mono'));
+  if (Array.isArray(report.resolvedSkillNames) && report.resolvedSkillNames.length) {
+    parts.push(kv('已装载技能', report.resolvedSkillNames.join(' , '), 'is-mono'));
+  }
+  parts.push(kv('投票 / 置信度', `${report.vote || '—'} · ${report.confidence || '—'}`));
+  parts.push(kv('核心意见', report.opinion || '—'));
+
+  const conditions = asArray(report.conditions);
+  if (conditions.length) {
+    parts.push('<div class="as-section-title">修正条件</div>');
+    parts.push(`<ul class="pn-list">${conditions.map((c) => `<li class="pn-li is-warn"><span class="pn-li-i">·</span><span class="pn-li-t">${esc(c)}</span></li>`).join('')}</ul>`);
+  }
+
+  const blockers = asArray(report.blockers);
+  if (blockers.length) {
+    parts.push('<div class="as-section-title">阻断项</div>');
+    parts.push(`<ul class="pn-list">${blockers.map((b) => `<li class="pn-li is-bad"><span class="pn-li-i">✕</span><span class="pn-li-t">${esc(b)}</span></li>`).join('')}</ul>`);
+  }
+
+  const findings = asArray(report.findings);
+  if (findings.length) {
+    parts.push(`<div class="as-section-title">结构化专家发现（${findings.length} 条）</div>`);
+    parts.push(`<ul class="pn-list">${findings.map((f) => {
+      const sev = String((f && f.severity) || 'medium').toLowerCase();
+      const tone = SEV_TONE[sev] || '';
+      const head = [
+        f && f.id ? `${f.id}` : '',
+        f && f.category && f.category !== 'general' ? `[${f.category}]` : '',
+        f && f.title ? f.title : '',
+        f && f.location ? `@ ${f.location}` : '',
+      ].filter(Boolean).join(' ');
+      const bodyLines = [];
+      if (f && f.detail && f.detail !== f.title) bodyLines.push(f.detail);
+      if (f && f.evidence) bodyLines.push(`证据：${f.evidence}`);
+      if (f && f.suggestion) bodyLines.push(`建议：${f.suggestion}`);
+      return `<li class="pn-li ${tone}">
+        <span class="pn-li-i">${esc(sev.toUpperCase())}</span>
+        <span class="pn-li-t"><strong>${esc(head || '发现')}</strong>${bodyLines.length ? `<br>${esc(bodyLines.join(' | '))}` : ''}</span>
+      </li>`;
+    }).join('')}</ul>`);
+  }
+
+  const artifacts = asArray(report.artifacts);
+  if (artifacts.length) {
+    parts.push('<div class="as-section-title">关联产物路径</div>');
+    parts.push(`<pre class="as-pre">${esc(artifacts.join('\n'))}</pre>`);
+  }
+
+  const bodyText = typeof fullBody === 'string' && fullBody.length
+    ? fullBody
+    : (typeof report.reportBody === 'string' && report.reportBody.length ? report.reportBody : report.reportBodyPreview || '');
+  if (loading || error || bodyText || (Number(report.reportBodyChars) || 0) > 0) {
+    const chars = Number(report.reportBodyChars) || bodyText.length;
+    parts.push(`<div class="as-section-title">完整专家评审报告${chars ? `（${chars} 字）` : ''}</div>`);
+    if (error) {
+      parts.push(`<div class="pn-warn">⚠ 拉取全文失败（展示已缓存预览）：${esc(error)}</div>`);
+    } else if (loading) {
+      parts.push('<div class="pn-empty">正在加载完整专家报告…</div>');
+    }
+    if (bodyText) {
+      parts.push(`<pre class="as-pre">${esc(bodyText)}</pre>`);
+    }
+  }
   return parts.join('');
 }
 
@@ -526,6 +611,56 @@ function boardSection(graph, selectedChannel, onSelectChannel) {
   `);
 }
 
+function expertReportsSection(graph) {
+  const committee = graph && graph.committee;
+  if (!committee || !committee.identityRevealed) return '';
+  const members = asArray(committee.members);
+  const memberById = new Map(members.filter((m) => m && m.id).map((m) => [String(m.id), m]));
+  const del = graph.deliberation || null;
+  const rawReports = (del && del.finalReports && Object.keys(del.finalReports).length)
+    ? del.finalReports
+    : ((del && del.reports) || {});
+  const entries = Object.entries(rawReports || {});
+  const hasExpertMembers = members.some((m) => m && (m.expertId || m.expertName || (Array.isArray(m.resolvedSkillNames) && m.resolvedSkillNames.length)));
+  const hasRichReports = entries.some(([, rep]) => rep && (
+    (Array.isArray(rep.findings) && rep.findings.length > 0)
+    || (Number(rep.reportBodyChars) || 0) > 0
+    || rep.expertId
+    || rep.expertName
+  ));
+  if (!entries.length && !hasExpertMembers) return '';
+  if (!hasExpertMembers && !hasRichReports) return '';
+
+  const rows = (entries.length ? entries : members.map((m) => [m.id, null])).map(([mid, rep]) => {
+    const m = memberById.get(String(mid)) || {};
+    const expertLabel = (rep && rep.expertName) || m.expertName || m.role || '通用委员';
+    const skills = asArray(m.resolvedSkillNames);
+    const fs = (rep && rep.findingsSummary) || { total: asArray(rep && rep.findings).length, critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+    const badges = [];
+    if (fs.critical) badges.push(`<span class="cm-pill is-bad">C:${esc(fs.critical)}</span>`);
+    if (fs.high) badges.push(`<span class="cm-pill is-bad">H:${esc(fs.high)}</span>`);
+    if (fs.medium) badges.push(`<span class="cm-pill is-warn">M:${esc(fs.medium)}</span>`);
+    if (fs.low || fs.info) badges.push(`<span class="cm-pill is-ice">L:${esc((fs.low || 0) + (fs.info || 0))}</span>`);
+    const chars = Number(rep && rep.reportBodyChars) || 0;
+    const actionBtn = rep
+      ? `<button type="button" class="pn-filter" data-expert-report="${esc(mid)}">查看报告${chars ? ` (${esc(chars)}字)` : ''}</button>`
+      : '<span class="pn-empty">—</span>';
+    return `<tr>
+      <td><div class="is-mono">${esc(truncate(mid, 18))}</div><div class="pn-k">${esc(truncate(expertLabel, 22))}${skills.length ? ` · ${esc(truncate(skills.join(','), 20))}` : ''}</div></td>
+      <td>${rep ? `<span class="cm-pill">${esc(rep.vote || '—')}</span>` : '—'}</td>
+      <td>${badges.length ? badges.join(' ') : `<span class="pn-k">${fs.total ? `${fs.total} 条` : '0 条'}</span>`}</td>
+      <td>${actionBtn}</td>
+    </tr>`;
+  }).join('');
+
+  return section('AI 专家评审与结构化发现', `${entries.length || members.length} 位`, `
+    <table class="pn-table">
+      <thead><tr><th>委员 / 专家视角</th><th style="width:16%">票型</th><th style="width:24%">findings</th><th style="width:22%">详情</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+  `);
+}
+
 export function createPanelsView(options = {}) {
   const bus = options.bus || { emit() {} };
   const root = document.createElement('div');
@@ -560,6 +695,8 @@ export function createPanelsView(options = {}) {
     const sections = [summary];
     const sealedMarkup = sealedSection(graph);
     if (sealedMarkup) sections.push(sealedMarkup);
+    const expertMarkup = expertReportsSection(graph);
+    if (expertMarkup) sections.push(expertMarkup);
     const claimsMarkup = claimsSection(graph);
     if (claimsMarkup) sections.push(claimsMarkup);
     const faMarkup = finalAnalysisSection(graph);
@@ -577,6 +714,31 @@ export function createPanelsView(options = {}) {
   }
 
   function handleClick(event) {
+    const reportBtn = event.target && event.target.closest ? event.target.closest('[data-expert-report]') : null;
+    if (reportBtn && lastGraph && lastGraph.committee) {
+      const memberId = reportBtn.getAttribute('data-expert-report') || '';
+      const del = lastGraph.deliberation || {};
+      const pool = (del.finalReports && Object.keys(del.finalReports).length) ? del.finalReports : (del.reports || {});
+      const rep = pool[memberId] || null;
+      const member = asArray(lastGraph.committee.members).find((m) => String(m.id) === String(memberId)) || {};
+      if (rep) {
+        bus.emit('open', {
+          kind: 'expert-report',
+          committeeId: lastGraph.committee.committeeId,
+          memberId,
+          report: {
+            ...rep,
+            memberId,
+            alias: member.alias || rep.alias || null,
+            role: member.role || null,
+            host: member.reviewHost || member.host || null,
+            model: member.reviewModel || member.model || null,
+            resolvedSkillNames: member.resolvedSkillNames || [],
+          },
+        });
+      }
+      return;
+    }
     const target = event.target && event.target.closest ? event.target.closest('[data-board-channel]') : null;
     if (!target) return;
     selectedChannel = target.getAttribute('data-board-channel') || 'all';

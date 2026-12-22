@@ -17,19 +17,24 @@
 pub mod backend;
 pub mod budget;
 pub mod context;
+pub mod exec_journal;
 pub mod fold;
 pub mod guard;
 pub mod io;
+pub mod focus;
+pub mod manifest;
 pub mod recall;
 pub mod run;
 pub mod runtime_tail;
 pub mod stall;
 pub mod tail;
 pub mod turn;
+pub mod watchdog;
 pub mod window;
 
 pub use backend::{LlmBackend, LlmDelta, LlmFailure, LlmReply, LlmRequest, LlmUsage, Script, ScriptedLlm, StepProfile, ToolCallReq};
-pub use io::{ApprovalAsk, ApprovalReply, AskReply, AskRequest, NullIo, Phase, RecallNote, ToolNote, ToolPhase, TurnIo};
-pub use recall::{FederatedHit, RemoteRecallConfig, RemoteRecallProvider};
+pub use io::{
+    ApprovalAsk, ApprovalReply, AskReply, AskRequest, NullIo, Phase, REASON_EXEC_DUPLICATE_SUSPECT, REASON_EXEC_DUPLICATE_SUSPECT_TEXT, RecallNote, ToolNote, ToolPhase, TurnIo,
+};
 pub use run::{AgentLoop, ContextSample, LoopConfig, LoopStats, Outcome, RecallConfig, StallConfig, SystemPrompt, TurnInput, TurnResult};
 pub use turn::{Pending, PendingKind, Resolution};

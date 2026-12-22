@@ -28,6 +28,7 @@ export function mixColor(a: string, b: string, t: number): string {
 @Component
 export struct ReadOnlyBanner {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** EngineBus.BUS_READ_ONLY_LEVEL_KEY（装饰器里写字面值，免得编译器不认常量）。 */
   @StorageProp('busReadOnlyLevel') level: number = 0;
   /** EngineBus.BUS_READ_ONLY_TEXT_KEY。 */
@@ -39,7 +40,7 @@ export struct ReadOnlyBanner {
   onCheck: () => void = () => {};
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   whole(): boolean {
@@ -139,11 +140,12 @@ export struct ReadOnlyBanner {
 @Component
 export struct ErrorLine {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   @Prop text: string = '';
   onDismiss: () => void = () => {};
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   build() {
@@ -176,12 +178,13 @@ export struct ErrorLine {
 @Component
 export struct Collapsible {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   @Prop title: string = '';
   @Prop body: string = '';
   @State expanded: boolean = false;
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   build() {
@@ -218,11 +221,12 @@ export struct Collapsible {
 @Component
 export struct ToolGroup {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   @Prop calls: ToolRun[] = [];
   @State expanded: boolean = false;
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   statusColor(s: ToolRunStatus): string {

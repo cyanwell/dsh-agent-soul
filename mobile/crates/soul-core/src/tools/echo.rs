@@ -14,8 +14,7 @@
 //! - 账本命中的是导入行时带 `imported: true`；是记忆同步进来的（FFI 15），再带 `origin`（「来自 <电脑名>」）
 //!   和原始门牌 `originPtr`（`墨@<电脑名>:<对端行号>`），不会被当成本机自己写的。
 
-use std::collections::{BTreeMap, HashSet};
-use std::time::Duration;
+use std::collections::BTreeMap;
 
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -150,34 +149,7 @@ impl Tool for SoulEchoSearch {
                 }
                 ToolOutput::ok(serde_json::to_string_pretty(&b).unwrap_or_default())
             };
-            let want_remote = session_filter.is_none()
-                && since.is_none()
-                && until.is_none()
-                && ctx.env.remote_recall.as_ref().is_some_and(|r| r.is_enabled());
-            let remote_fut = async {
-                if !want_remote {
-                    return Vec::new();
-                }
-                let Some(provider) = ctx.env.remote_recall.as_ref() else {
-                    return Vec::new();
-                };
-                let remote_cancel = ctx.cancel.child_token();
-                match tokio::time::timeout(Duration::from_millis(1500), provider.recall(query, limit, &remote_cancel)).await {
-                    Ok(items) => items,
-                    Err(_) => {
-                        remote_cancel.cancel();
-                        Vec::new()
-                    }
-                }
-            };
-            let local_fut = async {
-                if units == 0 || tokens.is_empty() {
-                    return Ok(Vec::new());
-                }
-                ngram::search(paths, query, usize::MAX)
-            };
-            let (local_res, remote_hits) = tokio::join!(local_fut, remote_fut);
-            if units == 0 && remote_hits.is_empty() {
+            if units == 0 {
                 return with(json!({
                     "indexReady": false,
                     "total": 0,
@@ -185,7 +157,7 @@ impl Tool for SoulEchoSearch {
                     "note": "回声索引还没建好或是空的（由心跳增量更新：刚装好、刚导入或还没有对话时会这样）。这不是错误；稍后再查，或先用 tool_log_read 按门牌直接读帧。"
                 }));
             }
-            if tokens.is_empty() && remote_hits.is_empty() {
+            if tokens.is_empty() {
                 return with(json!({
                     "indexReady": true,
                     "total": 0,
@@ -193,7 +165,7 @@ impl Tool for SoulEchoSearch {
                     "note": "查询里没有可检索的词：需要汉字，或至少 2 个字符的英文 / 数字。"
                 }));
             }
-            let hits = match local_res {
+            let hits = match ngram::search(paths, query, usize::MAX) {
                 Ok(h) => h,
                 Err(e) => return ToolOutput::fail(format!("读不了回声索引：{e}")),
             };
@@ -204,122 +176,78 @@ impl Tool for SoulEchoSearch {
                 .filter(|h| want_source.as_ref().is_none_or(|w| &h.source == w))
                 .filter(|h| since.is_none_or(|s| h.t >= s) && until.is_none_or(|u| h.t <= u))
                 .collect();
+            let total = filtered.len();
+            // CRAG 弃权门控（K-13）：证据不够时宁缺毋滥，不把噪音推给模型（同电脑端 echo-hybrid-search 弃权时 results 为空）
+            let gate = ngram::gate(query, &filtered, None);
+            // 元认知盲区（K-14）：弃权就登记，同一主题再弃权给一句「别编」；高置信命中解盲
+            let advisory = crate::echo::blindspot::observe(paths, !ctx.env.whole_read_only, query, &gate, filtered.first().map(|h| h.ptr.as_str()));
+            if total > 0 && gate.verdict == crate::echo::crag::Verdict::Abstain {
+                return with(json!({
+                    "blindspot": advisory,
+                    "indexReady": true,
+                    "total": 0,
+                    "suppressed": total,
+                    "results": [],
+                    "verdict": "abstain",
+                    "verdictReason": gate.reason,
+                    "note": "没有足够可靠的命中，已弃权（不是没搜，是搜到的都对不上）。换更精确的关键词、专有名词或门牌再查；确实没有就照实说不记得，不要编。"
+                }));
+            }
             let needle = query.to_lowercase();
             let mut titles: BTreeMap<String, Option<String>> = BTreeMap::new();
             let sync_state = crate::memsync::load_state(paths);
-            let mut combined: Vec<(f64, String, Value, Option<Value>)> = Vec::with_capacity(filtered.len() + remote_hits.len());
-            for h in filtered {
-                let score = (h.score * 100.0).round() / 100.0;
-                let mut r = json!({
-                    "ptr": h.ptr,
-                    "surface": surface_of(&h.source),
-                    "kind": h.kind,
-                    "score": score,
-                    "snippet": snippet(&h.text, &needle, &tokens),
-                });
-                if let Some(t) = iso(h.t) {
-                    r["time"] = json!(t);
-                }
-                if let Some((sid, seq)) = h.ptr.strip_prefix("v4log:").and_then(|x| x.split_once("#seq=")) {
-                    r["sessionId"] = json!(sid);
-                    r["seq"] = json!(seq.parse::<u64>().ok());
-                    let title = titles.entry(sid.to_string()).or_insert_with(|| ctx.env.sessions.meta(sid).ok().and_then(|m| m.title)).clone();
-                    if let Some(t) = title {
-                        r["sessionTitle"] = json!(t);
+            let results: Vec<Value> = filtered
+                .into_iter()
+                .take(limit)
+                .map(|h| {
+                    let mut r = json!({
+                        "ptr": h.ptr,
+                        "surface": surface_of(&h.source),
+                        "kind": h.kind,
+                        "score": (h.score * 100.0).round() / 100.0,
+                        "snippet": snippet(&h.text, &needle, &tokens),
+                    });
+                    if let Some(t) = iso(h.t) {
+                        r["time"] = json!(t);
                     }
-                }
-                if let Some(n) = h.ptr.strip_prefix("墨:").and_then(|n| n.parse::<u64>().ok()) {
-                    let ledger = ctx.env.ledger();
-                    if let Some(e) = ledger.get(n).filter(|e| !e.is_local()) {
-                        r["imported"] = json!(true);
-                        if let (Some(src), Some(line)) = (ledger.sync_source(e), e.legacy_line) {
-                            let name = sync_state.peer_name(src);
-                            r["origin"] = json!(crate::memsync::origin_text(&name));
-                            r["originPtr"] = json!(crate::memsync::origin_ptr(&name, line));
+                    if let Some((sid, seq)) = h.ptr.strip_prefix("v4log:").and_then(|x| x.split_once("#seq=")) {
+                        r["sessionId"] = json!(sid);
+                        r["seq"] = json!(seq.parse::<u64>().ok());
+                        let title = titles.entry(sid.to_string()).or_insert_with(|| ctx.env.sessions.meta(sid).ok().and_then(|m| m.title)).clone();
+                        if let Some(t) = title {
+                            r["sessionTitle"] = json!(t);
                         }
                     }
-                }
-                combined.push((h.score, h.ptr, r, None));
-            }
-            for rh in remote_hits {
-                let r_surface = if rh.ptr.starts_with("墨:") || rh.source == "ledger" {
-                    "ledger"
-                } else if rh.ptr.starts_with("file:") || rh.source == "docs" {
-                    "docs"
-                } else {
-                    "sessions"
-                };
-                if surface != "all" && r_surface != surface {
-                    continue;
-                }
-                let eff_score = rh.effective_score();
-                let score = (eff_score * 100.0).round() / 100.0;
-                let origin_tag = if rh.origin.is_empty() { "pc" } else { rh.origin.as_str() };
-                // 当轮模型临时可见版（含远端 snippet）
-                let mut model_item = json!({
-                    "ptr": rh.ptr,
-                    "surface": r_surface,
-                    "kind": "remote",
-                    "score": score,
-                    "snippet": rh.snippet,
-                    "origin": origin_tag,
-                    "authority": "pc",
-                    "readonlyRef": true,
-                    "channels": rh.channels,
-                });
-                // P0-22：可落盘净化版——严禁包含远端原文 snippet，仅保留来源限定门牌 ptr、origin 与脱敏最小元信息
-                let mut persisted_item = json!({
-                    "ptr": rh.ptr,
-                    "surface": r_surface,
-                    "kind": "remote",
-                    "score": score,
-                    "origin": origin_tag,
-                    "authority": "pc",
-                    "readonlyRef": true,
-                    "ephemeral": true,
-                    "channels": rh.channels,
-                });
-                if let Some(t) = rh.t {
-                    model_item["time"] = json!(t);
-                    persisted_item["time"] = json!(t);
-                }
-                combined.push((eff_score, rh.ptr, model_item, Some(persisted_item)));
-            }
-            combined.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let mut seen_ptrs = HashSet::new();
-            combined.retain(|(_, ptr, _, _)| seen_ptrs.insert(ptr.clone()));
-            let total = combined.len();
-            let selected: Vec<(Value, Option<Value>)> = combined.into_iter().take(limit).map(|(_, _, m, p)| (m, p)).collect();
-            let has_remote_ephemeral = selected.iter().any(|(_, p)| p.is_some());
+                    if let Some(n) = h.ptr.strip_prefix("墨:").and_then(|n| n.parse::<u64>().ok()) {
+                        let ledger = ctx.env.ledger();
+                        if let Some(e) = ledger.get(n).filter(|e| !e.is_local()) {
+                            r["imported"] = json!(true);
+                            if let (Some(src), Some(line)) = (ledger.sync_source(e), e.legacy_line) {
+                                let name = sync_state.peer_name(src);
+                                r["origin"] = json!(crate::memsync::origin_text(&name));
+                                r["originPtr"] = json!(crate::memsync::origin_ptr(&name, line));
+                            }
+                        }
+                    }
+                    r
+                })
+                .collect();
             let exhausted = total <= limit;
             let note = if total == 0 {
-                "没有命中（索引由心跳增量更新，最新几句可能还没进索引）。".to_string()
+                match &advisory {
+                    Some(a) => format!("没有命中（索引由心跳增量更新，最新几句可能还没进索引）。{a}"),
+                    None => "没有命中（索引由心跳增量更新，最新几句可能还没进索引）。".to_string(),
+                }
             } else if exhausted {
                 "全部命中都在这里了（就这份索引而言）。会话帧原文用 tool_log_read 读门牌。".to_string()
             } else {
                 format!("还有 {} 条没列出：放大 limit（上限 {ECHO_MAX_LIMIT}），或用 surface / sessionId / since / until 缩小范围。", total - limit)
             };
-            if !has_remote_ephemeral {
-                let results: Vec<Value> = selected.into_iter().map(|(m, _)| m).collect();
-                return with(json!({"indexReady": units > 0 || total > 0, "total": total, "exhausted": exhausted, "results": results, "note": note}));
+            let mut out = json!({"indexReady": true, "total": total, "exhausted": exhausted, "results": results, "note": note, "verdict": gate.verdict.as_str()});
+            if let Some(r) = gate.reason {
+                out["verdictReason"] = json!(r);
             }
-            let mut model_results = Vec::with_capacity(selected.len());
-            let mut persisted_results = Vec::with_capacity(selected.len());
-            for (m, p) in selected {
-                persisted_results.push(p.unwrap_or_else(|| m.clone()));
-                model_results.push(m);
-            }
-            let make_json = |results: Vec<Value>| {
-                let mut b = base.clone();
-                if let (Some(o), Value::Object(e)) = (
-                    b.as_object_mut(),
-                    json!({"indexReady": units > 0 || total > 0, "total": total, "exhausted": exhausted, "results": results, "note": note}),
-                ) {
-                    o.extend(e);
-                }
-                serde_json::to_string_pretty(&b).unwrap_or_default()
-            };
-            ToolOutput::ok_ephemeral(make_json(model_results), make_json(persisted_results))
+            with(out)
         })
     }
 }

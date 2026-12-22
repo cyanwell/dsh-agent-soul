@@ -138,6 +138,7 @@ fn world(handler: impl Fn(&Captured, usize) -> Reply + Send + Sync + 'static) ->
             api_key: None,
             temperature: None,
             auth_style: None,
+            context_window: None,
         })
         .unwrap();
     let r = engine.select_model(ModelSelection { provider: "mock-local".into(), model: "mock-model".into(), reasoning_effort: None }).unwrap();
@@ -182,9 +183,96 @@ fn mock_llm_turn_offline() {
     let stats = w.engine.context_stats(w.sid.clone());
     assert!(stats.body_tokens.is_some() && stats.tail_tokens.is_some());
     assert_eq!(stats.prefix_ratio, None, "第一次请求没有前缀可比");
+    // FFI 19：前缀锁死区只有开头的 system（还没有检查点）；没过压力线，没有步级遮蔽；监督开着、这一回合没出事
+    assert_eq!((stats.prefix_cache_boundary, stats.step_masked_results, stats.step_mask_saved_tokens), (Some(1), 0, 0));
+    let wd = stats.watchdog.expect("跑过回合就有监督的数字");
+    assert!(wd.enabled && wd.nudge_count == 0 && wd.last_signal.is_none(), "{wd:?}");
     assert_eq!(w.engine.context_stats("s_ffffffffffffffff".into()), ContextStats::default(), "没采样的会话全是 None");
     let st = w.engine.status();
     assert_eq!((st.active_turns, st.pending_resolutions), (0, 0));
+}
+
+/// FFI 21 B 节（K-21 情绪）：用户回合结束时 TurnSummary 带上演化后的情绪；emotionState 读得出来；5 档气质、切换和越界。
+#[test]
+fn emotion_state_and_presets() {
+    let w = world(|_, _| mock::sse_text(&["好"]));
+    let e = &w.engine;
+    let st = e.emotion_state();
+    assert_eq!((st.dominant.as_str(), st.preset.as_str(), st.updated_at.is_none()), ("neutral", "balanced", true));
+    let (rec, o) = obs();
+    e.start_turn(w.sid.clone(), input("哈哈太好了，终于搞定了"), o).unwrap();
+    let summary = rec.finished();
+    let em = summary.emotion.expect("用户回合带情绪");
+    assert_eq!((em.dominant.as_str(), em.dominant_label.as_str()), ("happy", "开心"));
+    assert!(em.valence > 0.3 && em.timeline.len() == 1 && em.updated_at.is_some(), "{em:?}");
+    let presets = e.emotion_presets();
+    assert_eq!(presets.iter().map(|p| p.code.as_str()).collect::<Vec<_>>(), ["balanced", "lively", "gentle", "tsundere", "calm"]);
+    assert_eq!(presets.iter().filter(|p| p.current).count(), 1);
+    e.set_emotion_preset("gentle".into()).unwrap();
+    assert_eq!(e.emotion_state().preset, "gentle");
+    assert!(matches!(e.set_emotion_preset("nope".into()), Err(SoulError::Invalid { field, .. }) if field == "code"));
+    // 情绪进提示词：默认开，这一轮的请求包尾里有情绪段；关掉以后下一轮没有
+    assert!(e.emotion_state().inject_enabled);
+    assert!(w.mock.bodies()[0].to_string().contains("情绪姿态"));
+    e.set_emotion_inject(false).unwrap();
+    assert!(!e.emotion_state().inject_enabled);
+    let (rec, o) = obs();
+    e.start_turn(w.sid.clone(), input("再聊一句"), o).unwrap();
+    rec.finished();
+    assert!(!w.mock.bodies().last().unwrap().to_string().contains("情绪姿态"));
+}
+
+/// FFI 20 A 节：置顶目标、约束、文件、便签以后，下一回合的包尾里有置顶行；pinId 原样传回去取消置顶；越界报错不写入。
+#[test]
+fn focus_pin_enters_next_turn() {
+    let w = world(|_, _| mock::sse_text(&["好"]));
+    let e = &w.engine;
+    let empty = e.focus_state(w.sid.clone()).unwrap();
+    assert!(empty.goal.is_none() && empty.notes.is_empty() && empty.render_tokens == 0);
+    let pin = |kind, text: Option<&str>, path: Option<&str>| FocusPinInput { kind, id: None, text: text.map(str::to_string), path: path.map(str::to_string) };
+    e.focus_pin(w.sid.clone(), pin(FocusPinKind::Goal, Some("整理花园笔记"), None)).unwrap();
+    e.focus_pin(w.sid.clone(), pin(FocusPinKind::Constraint, Some("不要删除原始笔记"), None)).unwrap();
+    e.focus_pin(w.sid.clone(), pin(FocusPinKind::File, None, Some("notes/a.md"))).unwrap();
+    let v = e.focus_pin(w.sid.clone(), pin(FocusPinKind::Note, Some("周五前交初稿"), None)).unwrap();
+    assert_eq!(v.goal.as_ref().map(|g| (g.pin_id.as_str(), g.source.as_str(), g.pinned)), Some(("goal", "manual", true)));
+    assert_eq!((v.constraints.len(), v.active_files[0].pin_id.as_str(), v.notes.len()), (1, "file:notes/a.md", 1));
+    assert!(v.render_tokens > 0 && !v.truncated);
+    assert!(matches!(e.focus_pin(w.sid.clone(), pin(FocusPinKind::Note, Some(&"长".repeat(201)), None)), Err(SoulError::Invalid { code, .. }) if code == "FOCUS_PIN_LIMIT"));
+    assert!(matches!(e.focus_pin(w.sid.clone(), pin(FocusPinKind::File, None, Some("../etc"))), Err(SoulError::Invalid { field, .. }) if field == "path"));
+    assert!(matches!(e.focus_state("s_0123456789abcdef".into()), Err(SoulError::NotFound { .. })));
+    // 下一回合的包尾里有置顶行
+    let (rec, o) = obs();
+    e.start_turn(w.sid.clone(), input("开始吧"), o).unwrap();
+    rec.finished();
+    let body = w.mock.bodies().last().unwrap().to_string();
+    assert!(body.contains("目标[置顶]：整理花园笔记") && body.contains("约束[置顶]：不要删除原始笔记") && body.contains("置顶锚点["), "{body}");
+    // 取消置顶：用给的 pinId
+    let note = e.focus_state(w.sid.clone()).unwrap().notes[0].pin_id.clone();
+    let v = e.focus_unpin(w.sid.clone(), note).unwrap();
+    let v2 = e.focus_unpin(w.sid.clone(), "goal".into()).unwrap();
+    assert!(v.notes.is_empty() && !v2.goal.unwrap().pinned);
+}
+
+/// FFI 20 D 节：回合跑完，编译清单读得出来，最新的在前，带回合锚点；limit 夹值；会话不存在报 NotFound。
+#[test]
+fn compile_manifests_after_turn() {
+    let w = world(|_, _| mock::sse_text(&["好"]));
+    assert!(w.engine.compile_manifests(w.sid.clone(), 20).unwrap().is_empty(), "还没跑过回合");
+    let (rec, o) = obs();
+    w.engine.start_turn(w.sid.clone(), input("在吗"), o).unwrap();
+    rec.finished();
+    let (rec, o) = obs();
+    w.engine.start_turn(w.sid.clone(), input("还在吗"), o).unwrap();
+    rec.finished();
+    let ms = w.engine.compile_manifests(w.sid.clone(), 20).unwrap();
+    assert_eq!(ms.len(), 2, "{ms:?}");
+    let user_seqs: Vec<u64> = w.engine.frames(w.sid.clone(), None, 50).unwrap().frames.iter().filter(|f| f.kind == "user").map(|f| f.seq).collect();
+    assert_eq!(ms.iter().map(|m| m.anchor_seq).collect::<Vec<_>>(), [Some(user_seqs[1]), Some(user_seqs[0])], "最新的在前，按回合锚点");
+    let m = &ms[0];
+    assert_eq!((m.step, m.status.as_str(), m.provider.as_str(), m.model.as_str()), (1, "ok", "mock-local", "mock-model"));
+    assert!(m.total > 0 && m.hot_dialog > 0 && m.budget > 0 && m.system_prefix_hash.len() == 16, "{m:?}");
+    assert_eq!(w.engine.compile_manifests(w.sid.clone(), 0).unwrap().len(), 1, "limit 至少 1");
+    assert!(matches!(w.engine.compile_manifests("s_0123456789abcdef".into(), 20), Err(SoulError::NotFound { .. })));
 }
 
 /// 审批往返：L3 的调用弹审批 → 用户批准（引擎签票）→ 循环核销 → 工具真的执行；拒绝则不执行。
@@ -200,6 +288,10 @@ fn approval_roundtrip() {
     assert_eq!((req.tool.as_str(), req.level, req.expires_in_sec), ("soul_ledger_append", CapabilityLevel::L3, 60));
     assert!(matches!(h.state(), TurnState::WaitingApproval { .. }));
     assert!(matches!(h.approve("apr_wrong".into(), ApprovalDecision::Approve), Err(SoulError::NotFound { .. })));
+    // FFI 19 E：L3 不给「本会话允许同类」，报错后审批还挂着，照常能批
+    assert_eq!((req.session_grantable, req.category.as_deref()), (false, Some("execute")));
+    assert!(matches!(h.approve_for_session(req.request_id.clone()), Err(SoulError::Invalid { code, .. }) if code == "APPROVAL_NOT_GRANTABLE"));
+    assert!(matches!(h.state(), TurnState::WaitingApproval { .. }));
     h.approve(req.request_id.clone(), ApprovalDecision::Approve).unwrap();
     assert!(matches!(h.approve(req.request_id.clone(), ApprovalDecision::Approve), Err(SoulError::NotFound { .. })), "一次性");
     assert_eq!(rec.finished().outcome, TurnOutcome::Completed);
@@ -216,6 +308,58 @@ fn approval_roundtrip() {
     assert!(tool_results(&w)[1].contains("CAPABILITY_APPROVAL_DENIED"));
     let denied = rec.all().into_iter().filter_map(|e| if let Ev::Tool(t) = e { Some(t) } else { None }).find(|t| t.phase == ToolPhase::Denied);
     assert!(denied.is_some(), "工具卡片显示「被拒」");
+}
+
+/// FFI 19 E 会话权限档：默认档 AcceptEdits 不问改动；会话切到 Default 后 L2 要批，选「本会话允许同类」后同会话不再问；
+/// 档位落盘，重开引擎还在；同类许可只在内存里。
+#[test]
+fn permission_modes_and_session_grant() {
+    let args = json!({"type": "fact", "text": "用户喜欢喝茶"});
+    let a2 = args.clone();
+    let w = world(move |_, n| if n % 2 == 0 { sse_tool("call_f", "soul_ledger_append", a2.clone()) } else { mock::sse_text(&["记下了"]) });
+    let e = &w.engine;
+    assert_eq!(e.permission_modes().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["default", "accept-edits", "auto", "plan"]);
+    assert!(e.permission_modes().iter().all(|m| !m.label.is_empty() && !m.description.is_empty()));
+    assert_eq!(e.default_permission_mode(), PermissionMode::AcceptEdits);
+    let p = e.session_permission(w.sid.clone()).unwrap();
+    assert_eq!((p.mode, p.explicit, p.grants.len()), (PermissionMode::AcceptEdits, false, 0));
+    assert!(matches!(e.session_permission("s_0123456789abcdef".into()), Err(SoulError::NotFound { .. })));
+    // 默认档：改动直接放行，不弹审批
+    let (rec, o) = obs();
+    e.start_turn(w.sid.clone(), input("记一下"), o).unwrap();
+    assert_eq!(rec.finished().outcome, TurnOutcome::Completed);
+    assert!(!rec.all().iter().any(|ev| matches!(ev, Ev::Approval(_))), "AcceptEdits 不问改动");
+    // 切到 Default：L2 要批，可以本会话允许
+    e.set_session_permission_mode(w.sid.clone(), Some(PermissionMode::Default)).unwrap();
+    let (rec, o) = obs();
+    let h = e.start_turn(w.sid.clone(), input("再记一下"), o).unwrap();
+    let req = rec.wait("on_approval", |evs| evs.iter().find_map(|ev| if let Ev::Approval(r) = ev { Some(r.clone()) } else { None }));
+    assert_eq!((req.level, req.session_grantable, req.category.as_deref()), (CapabilityLevel::L2, true, Some("edit")));
+    h.approve_for_session(req.request_id.clone()).unwrap();
+    assert!(matches!(h.approve_for_session(req.request_id), Err(SoulError::NotFound { .. })), "一次性");
+    assert_eq!(rec.finished().outcome, TurnOutcome::Completed);
+    let p = e.session_permission(w.sid.clone()).unwrap();
+    assert_eq!((p.mode, p.explicit, p.grants.clone()), (PermissionMode::Default, true, vec!["edit".to_string()]));
+    // 同会话再来：不再问
+    let (rec, o) = obs();
+    e.start_turn(w.sid.clone(), input("第三次"), o).unwrap();
+    assert_eq!(rec.finished().outcome, TurnOutcome::Completed);
+    assert!(!rec.all().iter().any(|ev| matches!(ev, Ev::Approval(_))), "同类已允许");
+    // 收回许可
+    e.clear_session_grants(w.sid.clone()).unwrap();
+    assert!(e.session_permission(w.sid.clone()).unwrap().grants.is_empty());
+    // 默认档落盘；会话档位落在会话目录
+    e.set_default_permission_mode(PermissionMode::Plan).unwrap();
+    assert_eq!(e.default_permission_mode(), PermissionMode::Plan);
+    e.shutdown(3000);
+    let (reopened, _e) = open(w._dir.path(), true);
+    assert_eq!(reopened.default_permission_mode(), PermissionMode::Plan);
+    let p = reopened.session_permission(w.sid.clone()).unwrap();
+    assert_eq!((p.mode, p.explicit, p.grants.len()), (PermissionMode::Default, true, 0), "许可只在内存里");
+    // 回到跟随默认档
+    reopened.set_session_permission_mode(w.sid.clone(), None).unwrap();
+    let p = reopened.session_permission(w.sid.clone()).unwrap();
+    assert_eq!((p.mode, p.explicit), (PermissionMode::Plan, false));
 }
 
 /// 挂起的 ask_user / 审批：换 observer（转屏、从通知点回来）后先补发当前状态，再补发挂起的弹窗。
@@ -373,6 +517,9 @@ fn turn_end_indexes_the_session() {
         kinds: vec![],
         limit: 10,
         fresh: false,
+        explain: false,
+        include_injected: false,
+        include_transcripts: false,
     };
     // 索引在 on_finished 之后的后台任务里写，最多等 5 秒
     let deadline = Instant::now() + Duration::from_secs(5);

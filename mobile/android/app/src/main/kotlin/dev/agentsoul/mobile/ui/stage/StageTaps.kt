@@ -148,31 +148,18 @@ object StageTaps {
     val ABYSSAL_ON_PORTRAIT: List<StageHitRegion> =
         ABYSSAL_RIG.map { it.remap(896f, 1200f, 768f, 1024f, srcAx = 395.5f, srcAy = 203f, dstAx = 361.5f, dstAy = 145f, k = 0.70f) }
 
-    // 941 × 1672 的全裙立绘中，角色头部占的比例比原先的半身图小。
-    val ION_PORTRAIT = listOf(
-        DEFAULT_PORTRAIT[0].copy(x0 = .36f, y0 = .012f, x1 = .553f, y1 = .075f),
-        DEFAULT_PORTRAIT[1].copy(x0 = .554f, y0 = .015f, x1 = .66f, y1 = .101f),
-        DEFAULT_PORTRAIT[2].copy(x0 = .425f, y0 = .076f, x1 = .55f, y1 = .141f),
-        DEFAULT_PORTRAIT[3].copy(x0 = .31f, y0 = .15f, x1 = .693f, y1 = .222f),
-        StageHitRegion("palm_butterfly", "掌中月蝶", .19f, .125f, .30f, .187f, "butterfly_twirl",
-            listOf("这只小蝶记得路。要接着做上次那件事吗？")),
-        StageHitRegion("ion_stars", "裙摆六星", .37f, .327f, .59f, .476f, "happy_cheer",
-            listOf("六颗星，六个音符。最后一声又落回了 D。")),
-    )
-
     /** 这个主题的舞台演员热点（第 2 级）。 */
     fun regionsFor(theme: SoulThemeId): List<StageHitRegion> = when (theme) {
-        SoulThemeId.IonTide -> ION_PORTRAIT
         SoulThemeId.Abyssal -> ABYSSAL_ON_PORTRAIT
         SoulThemeId.Starcat -> STARCAT_ON_PORTRAIT
         else -> DEFAULT_PORTRAIT
     }
 
-    /** 主题 id → 主题；认几个别名，不认识的按默认主题（月蝶星潮，和外观设置的回退一致）。 */
+    /** 主题 id → 主题；认几个别名，不认识的按默认主题（深海鲸歌，和外观设置的回退一致）。 */
     fun themeOf(themeId: String): SoulThemeId = when (val s = themeId.trim().lowercase()) {
         "gemini_starcat", "starcat" -> SoulThemeId.Starcat
         "p3r_reload", "p3r" -> SoulThemeId.P3rReload
-        "ion", "ion-star-tide", "iontide" -> SoulThemeId.IonTide
+        "tide_letter_r2", "tide-r2" -> SoulThemeId.TideLetterR2
         else -> SoulThemeId.fromSlug(s) ?: SoulThemeId.DEFAULT
     }
 
@@ -377,15 +364,6 @@ object StageLines {
     /** 顺序：待机、开心、思考、专注、蝶讯、警觉、小憩。 */
     private fun actionLines(theme: SoulThemeId): List<String> = when (theme) {
         // 星穹液璃用 default_speech（live2d.rs:134-144）
-        SoulThemeId.IonTide -> listOf(
-            "我在。今天从哪一段接着做？",
-            "又完成一步，裙摆上也亮了一颗星。",
-            "等我把前后的记录放在一起看看。",
-            "我先专心把这一步做好。",
-            "月蝶停在指尖，等你递来下一句话。",
-            "有个地方需要再确认一下。",
-            "夜海安静下来了，晚安。",
-        )
         SoulThemeId.Astral -> listOf(
             "星穹液璃已澄澈映照，随时听候调度。",
             "太好了，今天也一起稳稳推进吧。",
@@ -484,6 +462,16 @@ object StageLines {
             "蓝移星环脉冲已发射，跨端联邦链路正在传讯。",
             "引力红移告警触发，请立即查看体征与双核看护。",
             "深空归于静谧……切入低功耗轨道巡航模式。",
+        )
+        // v4.2.3：live2d.rs:239-247 @v4.2.4-preview.1
+        SoulThemeId.TideLetterR2 -> listOf(
+            "海岸邮局信笺已铺好，克莱因蓝刻度线静候来信。",
+            "今天的潮汐与航线都恰到好处，邮戳落印清朗。",
+            "正在翻阅信纸档案与海图航线，核对线索……",
+            "海岸邮局专注态已开启，六层核心指标安静守望。",
+            "潮汐信笺正在跨端投递，联邦航线顺畅同步中。",
+            "海面观测到异常告警信号，请留意体征与系统状态。",
+            "潮水渐退、灯塔微明……暂入低功耗静息巡航。",
         )
     }
 

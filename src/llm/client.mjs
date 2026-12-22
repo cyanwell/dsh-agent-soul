@@ -83,6 +83,14 @@ function isNativeOpenAIProfile(prof) {
   return id === 'openai' || base.includes('api.openai.com');
 }
 
+function isZhixinOrQwen4Profile(prof) {
+  if (!prof) return false;
+  const id = String(prof.id || prof.provider || '').toLowerCase();
+  const model = String(prof.model || '').toLowerCase();
+  const base = String(prof.baseUrl || '').toLowerCase();
+  return id.includes('zhixin') || id === 'qwen4' || model.startsWith('zhixin-v') || model.includes('qwen4') || base.includes('agentsoul.ink');
+}
+
 // ★ 2026-12-02：本机免 key 端点（PR #37 M7A）。
 //   判断依据看实际地址：
 //     · 回环地址（localhost / 127.x / ::1）一律允许免 key；
@@ -1542,8 +1550,17 @@ export class LlmClient {
           body.thinking = { type: 'enabled' };
         }
       } else {
-        if (eff !== 'off' && !this.#noReasoningEffortEndpoints.has(strictTemplateKey(prof))) {
-          body.reasoning_effort = (eff === 'max' || eff === 'xhigh') ? 'high' : eff;
+        const isZhixin = isZhixinOrQwen4Profile(prof);
+        if (eff === 'off') {
+          if ((isZhixin || prof.strictNoThinking) && !this.#noReasoningEffortEndpoints.has(strictTemplateKey(prof))) {
+            body.reasoning_effort = 'none';
+          }
+        } else if (!this.#noReasoningEffortEndpoints.has(strictTemplateKey(prof))) {
+          if (isZhixin && (eff === 'max' || eff === 'xhigh')) {
+            body.reasoning_effort = 'xhigh';
+          } else {
+            body.reasoning_effort = (eff === 'max' || eff === 'xhigh') ? 'high' : eff;
+          }
         }
       }
     }

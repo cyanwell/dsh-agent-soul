@@ -16,7 +16,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
@@ -66,6 +65,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -86,9 +86,6 @@ import dev.agentsoul.mobile.engine.TurnUiState
 import dev.agentsoul.mobile.ui.components.Dot
 import dev.agentsoul.mobile.ui.components.SemanticBadge
 import dev.agentsoul.mobile.ui.components.SoulChip
-import dev.agentsoul.mobile.ui.components.ionPanel
-import dev.agentsoul.mobile.ui.theme.SoulThemeId
-import androidx.compose.ui.focus.onFocusChanged
 import dev.agentsoul.mobile.ui.components.SoulIcons
 import dev.agentsoul.mobile.ui.components.leftBar
 import dev.agentsoul.mobile.ui.theme.Soul
@@ -103,13 +100,7 @@ import kotlinx.coroutines.launch
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ChatScreen(
-    modifier: Modifier = Modifier,
-    vm: ChatViewModel = viewModel(),
-    onOpenModels: () -> Unit = {},
-    onOpenDesktop: () -> Unit = {},
-    onOpenRemote: () -> Unit = {},
-) {
+fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), onOpenModels: () -> Unit = {}, onOpenDesktop: () -> Unit = {}) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     val turn by vm.turn.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
@@ -131,15 +122,13 @@ fun ChatScreen(
     val stepCap by sessionStore.stepCap.collectAsStateWithLifecycle()
     // 会话级模型弹层（A31）
     var modelSheet by remember { mutableStateOf(false) }
+    /** 换气时间轴弹层（U-24）。 */
+    var timeline by remember { mutableStateOf(false) }
+    /** 聚焦弹层（FFI 20 §1.20 A）。 */
+    var focus by remember { mutableStateOf(false) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val p = Soul.palette
-    val appCtx = androidx.compose.ui.platform.LocalContext.current.applicationContext as? dev.agentsoul.mobile.AgentSoulApp
-    val federatedEnabled by dev.agentsoul.mobile.ui.desktop.DesktopLinkState.federatedEnabled.collectAsStateWithLifecycle()
-    val autoSync by dev.agentsoul.mobile.engine.AutoSyncState.snapshot.collectAsStateWithLifecycle()
-    val triState by dev.agentsoul.mobile.ui.desktop.DesktopLinkState.triState.collectAsStateWithLifecycle()
-    // 折叠屏展开态左侧栏页签：0 = 会话列表，1 = 联邦记忆快查
-    var foldSideTab by rememberSaveable { mutableStateOf(0) }
     // 每次回到对话页都刷新一次：在供应商页选了模型、在别处改了东西，横幅和会话列表要跟上
     LaunchedEffect(Unit) { vm.refresh() }
     val quote: (String) -> Unit = { t -> input = "> " + t.replace('\n', ' ').take(120) + "\n" + input }
@@ -149,38 +138,45 @@ fun ChatScreen(
         if (ui.restoreInput != null) vm.consumeRestoreInput()
     }
 
-    val toggleFederated: () -> Unit = {
-        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            runCatching {
-                val next = dev.agentsoul.mobile.ui.desktop.DesktopLinkState.api.setFederatedRecallEnabled(!federatedEnabled)
-                dev.agentsoul.mobile.ui.desktop.DesktopLinkState.publishFederated(next)
-                dev.agentsoul.mobile.ui.components.Toasts.show(if (next) "已开启：本机+电脑主库记忆联邦" else "已切回：仅手机本机记忆")
+    ModalNavigationDrawer(
+        drawerState = drawer,
+        drawerContent = {
+            ModalDrawerSheet(drawerContainerColor = p.surface1, modifier = Modifier.width(300.dp)) {
+                SessionDrawer(
+                    sessions = ui.sessions,
+                    archived = ui.archived,
+                    current = ui.current,
+                    onNew = {
+                        vm.newSession()
+                        scope.launch { drawer.close() }
+                    },
+                    onSelect = { sid ->
+                        vm.select(sid)
+                        scope.launch { drawer.close() }
+                    },
+                    onArchive = { vm.archive(it) },
+                    onRestore = { vm.restore(it) },
+                    onDelete = { confirmDelete = it },
+                    onOpenDesktop = {
+                        scope.launch { drawer.close() }
+                        onOpenDesktop()
+                    },
+                    onSearchBody = { vm.searchBody(it) },
+                    onOpenHit = { sid, seq ->
+                        vm.openAt(sid, seq)
+                        scope.launch { drawer.close() }
+                    },
+                )
             }
-        }
-    }
-    val pushSyncNow: () -> Unit = {
-        appCtx?.let { app ->
-            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                val rep = dev.agentsoul.mobile.engine.AutoSyncState.runOnce(app)
-                val msg = when (rep?.status) {
-                    "pushed" -> "已上行 ${rep.pushed} 条新增记忆至电脑主库"
-                    "no_changes" -> "暂无新增记忆，已与电脑主库对齐"
-                    "epoch_changed" -> "电脑端账本纪元已变，请先在电脑 /pairing 重置纪元"
-                    else -> "当前离线或未配对，手机保持独立运行"
-                }
-                dev.agentsoul.mobile.ui.components.Toasts.show(msg, ok = rep?.status == "pushed" || rep?.status == "no_changes")
-            }
-        }
-    }
-
-    val mainChatBody: @Composable (Boolean) -> Unit = { expandedFold ->
-        Column(Modifier.fillMaxSize().imePadding()) {
+        },
+    ) {
+        Column(modifier.fillMaxSize().imePadding()) {
             val title = (ui.sessions + ui.archived).firstOrNull { it.sessionId == ui.current }?.let { sessionMeta.title(it) } ?: "新对话空间"
             val isArchived = ui.archived.any { it.sessionId == ui.current }
             ChatTopBar(
                 title = title,
                 turn = turn,
-                onMenu = { if (!expandedFold) scope.launch { drawer.open() } },
+                onMenu = { scope.launch { drawer.open() } },
                 onNew = { vm.newSession() },
                 onManage = { manage = true },
                 manageEnabled = ui.current != null,
@@ -249,161 +245,64 @@ fun ChatScreen(
                     modifier = Modifier.fillMaxWidth().padding(16.dp).testTag("archived_readonly"),
                 )
             } else {
-                QueueStrip(
-                    queue = ui.queue.filter { it.sessionId == ui.current },
-                    held = ui.queueHeld,
-                    running = running,
-                    onRemove = { vm.removeQueued(it) },
-                    onClear = { vm.clearQueue() },
-                    onSendHead = { vm.sendQueuedHead() },
-                )
-                // 单手竖屏拇指可达快捷胶囊栏（联邦记忆 / 远程电脑灵魂 / 立即同步上行）
-                PortraitQuickBar(
-                    federatedEnabled = federatedEnabled,
-                    triState = triState,
-                    autoSync = autoSync,
-                    onToggleFederated = toggleFederated,
-                    onOpenRemote = onOpenRemote,
-                    onSyncNow = pushSyncNow,
-                )
-                // 视觉门禁：当前模型没开图片识别时，贴图入口置灰；点了或已经选了图就给去设置的入口（UI-CONTRACT §1.10）
-                val noVision = ui.profile?.supportsVision == false
-                var showGate by remember { mutableStateOf(false) }
-                if (noVision && (showGate || ui.images.isNotEmpty())) {
-                    dev.agentsoul.mobile.ui.harness.VisionGateStrip(ui.profile?.name ?: "当前模型", onOpenSettings = onOpenModels)
-                }
-                // 肺活量：输入框正上方（电脑端 composer.rs:350-356：有窗口才显示）
-                ui.vitals?.let { v -> if (v.windowTokens > 0uL) dev.agentsoul.mobile.ui.harness.LungBar(v, compacting = ui.compacting, busy = running, onCompact = { vm.compact(it) }) }
-                Composer(
-                    input = input,
-                    onInput = { input = it },
-                    running = running,
-                    images = ui.images,
-                    // 会话单独选了模型显示「会话：」，否则「全局：」；全局也没配好就是 null（chip 显示「模型没配好」）
-                    model = ui.sessionModel?.let { "会话：${it.model}" } ?: ui.readiness?.let { if (it.ready) "全局：${it.model}" else null },
-                    onRemoveImage = { vm.removeImage(it) },
-                    visionOff = noVision,
-                    onPick = {
-                        if (noVision) showGate = true
-                        else picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                    },
-                    onStop = { vm.stop() },
-                    onModelChip = { if (ui.current != null) modelSheet = true else onOpenModels() },
-                    stepCap = stepCap,
-                    onStepCap = { sessionStore.setStepCap(it) },
-                    onQueue = {
-                        vm.enqueue(input)
-                        input = ""
-                    },
-                    onSend = {
-                        if (!askedNotif && Build.VERSION.SDK_INT >= 33) {
-                            // 第一次发起回合时申请通知权限；拒绝也不影响回合，只是通知栏看不到
-                            askedNotif = true
-                            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        }
-                        vm.send(input)
-                        input = ""
-                    },
-                    // 换气期间对同一会话开回合会报 Busy：发送置忙
-                    canSend = !ui.compacting && (input.isNotBlank() || (ui.images.isNotEmpty() && !running)),
-                    finishing = turn?.let { it.finished == null && it.state == dev.agentsoul.mobile.core.TurnState.Finishing } == true,
-                )
+            QueueStrip(
+                queue = ui.queue.filter { it.sessionId == ui.current },
+                held = ui.queueHeld,
+                running = running,
+                onRemove = { vm.removeQueued(it) },
+                onClear = { vm.clearQueue() },
+                onSendHead = { vm.sendQueuedHead() },
+            )
+            // 视觉门禁：当前模型没开图片识别时，贴图入口置灰；点了或已经选了图就给去设置的入口（UI-CONTRACT §1.10）
+            val noVision = ui.profile?.supportsVision == false
+            var showGate by remember { mutableStateOf(false) }
+            if (noVision && (showGate || ui.images.isNotEmpty())) {
+                dev.agentsoul.mobile.ui.harness.VisionGateStrip(ui.profile?.name ?: "当前模型", onOpenSettings = onOpenModels)
             }
-        }
-    }
-
-    // Samsung Galaxy Z Fold5 折叠屏展开态（maxWidth >= 600.dp）自适应双栏布局；窄屏外屏保持单手竖屏抽屉布局
-    BoxWithConstraints(modifier.fillMaxSize()) {
-        val isExpandedFold = maxWidth >= 600.dp
-        if (isExpandedFold) {
-            Row(Modifier.fillMaxSize().testTag("fold_dual_pane")) {
-                Column(
-                    Modifier
-                        .width(280.dp)
-                        .fillMaxHeight()
-                        .background(p.surface1.copy(alpha = 0.94f))
-                        .border(0.5.dp, p.hairline)
-                        .testTag("fold_side_pane"),
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        SoulChip(
-                            "会话列表",
-                            selected = foldSideTab == 0,
-                            onClick = { foldSideTab = 0 },
-                            modifier = Modifier.weight(1f).testTag("fold_tab_sessions"),
-                        )
-                        SoulChip(
-                            "联邦记忆",
-                            selected = foldSideTab == 1,
-                            onClick = { foldSideTab = 1 },
-                            modifier = Modifier.weight(1f).testTag("fold_tab_federated"),
-                        )
-                    }
-                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                        if (foldSideTab == 0) {
-                            SessionDrawer(
-                                sessions = ui.sessions,
-                                archived = ui.archived,
-                                current = ui.current,
-                                onNew = { vm.newSession() },
-                                onSelect = { sid -> vm.select(sid) },
-                                onArchive = { vm.archive(it) },
-                                onRestore = { vm.restore(it) },
-                                onDelete = { confirmDelete = it },
-                                onOpenDesktop = onOpenDesktop,
-                                onSearchBody = { vm.searchBody(it) },
-                                onOpenHit = { sid, seq -> vm.openAt(sid, seq) },
-                            )
-                        } else {
-                            dev.agentsoul.mobile.ui.echo.EchoSearchPanel(
-                                ledgerName = ui.ledgerName,
-                                currentSessionId = ui.current,
-                                onOpenSession = { sid, seq -> vm.openAt(sid, seq) },
-                            )
-                        }
-                    }
-                }
-                Box(Modifier.weight(1f).fillMaxHeight()) {
-                    mainChatBody(true)
-                }
+            // 肺活量：输入框正上方（电脑端 composer.rs:350-356：有窗口才显示）
+            // 三段式肺活量和缓存护盾（U-01）：体征一变（估算 token 变了、换了会话）就重读一次上一轮的上下文统计
+            val lungStats by androidx.compose.runtime.produceState<dev.agentsoul.mobile.core.ContextStats?>(null, ui.current, ui.vitals?.estimatedTokens) {
+                value = ui.current?.let { vm.stats(it) }
             }
-        } else {
-            ModalNavigationDrawer(
-                drawerState = drawer,
-                drawerContent = {
-                    ModalDrawerSheet(drawerContainerColor = p.surface1, modifier = Modifier.width(300.dp)) {
-                        SessionDrawer(
-                            sessions = ui.sessions,
-                            archived = ui.archived,
-                            current = ui.current,
-                            onNew = {
-                                vm.newSession()
-                                scope.launch { drawer.close() }
-                            },
-                            onSelect = { sid ->
-                                vm.select(sid)
-                                scope.launch { drawer.close() }
-                            },
-                            onArchive = { vm.archive(it) },
-                            onRestore = { vm.restore(it) },
-                            onDelete = { confirmDelete = it },
-                            onOpenDesktop = {
-                                scope.launch { drawer.close() }
-                                onOpenDesktop()
-                            },
-                            onSearchBody = { vm.searchBody(it) },
-                            onOpenHit = { sid, seq ->
-                                vm.openAt(sid, seq)
-                                scope.launch { drawer.close() }
-                            },
-                        )
-                    }
+            // 刚回溯过（U-24）：给「撤销」
+            ui.rewound?.takeIf { it.sessionId == ui.current }?.let { d -> RewoundStrip(d, onUndo = { vm.undoRewind() }, onDismiss = { vm.dismissRewound() }) }
+            ui.vitals?.let { v -> if (v.windowTokens > 0uL) dev.agentsoul.mobile.ui.harness.LungBar(v, compacting = ui.compacting, busy = running, onCompact = { vm.compact(it) }, stats = lungStats, onTimeline = { timeline = true }, onFocus = { focus = true }) }
+            Composer(
+                input = input,
+                onInput = { input = it },
+                running = running,
+                images = ui.images,
+                // 会话单独选了模型显示「会话：」，否则「全局：」；全局也没配好就是 null（chip 显示「模型没配好」）
+                model = ui.sessionModel?.let { "会话：${it.model}" } ?: ui.readiness?.let { if (it.ready) "全局：${it.model}" else null },
+                onRemoveImage = { vm.removeImage(it) },
+                visionOff = noVision,
+                onPick = {
+                    if (noVision) showGate = true
+                    else picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                 },
-            ) {
-                mainChatBody(false)
+                onStop = { vm.stop() },
+                // 语音输入（H-12）：识别出的文字追加进输入框，不自动发送
+                voice = { dev.agentsoul.mobile.ui.voice.VoiceSlot { t -> input += t } },
+                onModelChip = { if (ui.current != null) modelSheet = true else onOpenModels() },
+                stepCap = stepCap,
+                onStepCap = { sessionStore.setStepCap(it) },
+                onQueue = {
+                    vm.enqueue(input)
+                    input = ""
+                },
+                onSend = {
+                    if (!askedNotif && Build.VERSION.SDK_INT >= 33) {
+                        // 第一次发起回合时申请通知权限；拒绝也不影响回合，只是通知栏看不到
+                        askedNotif = true
+                        notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                    vm.send(input)
+                    input = ""
+                },
+                // 换气期间对同一会话开回合会报 Busy：发送置忙
+                canSend = !ui.compacting && (input.isNotBlank() || (ui.images.isNotEmpty() && !running)),
+                finishing = turn?.let { it.finished == null && it.state == dev.agentsoul.mobile.core.TurnState.Finishing } == true,
+            )
             }
         }
     }
@@ -422,6 +321,18 @@ fun ChatScreen(
             ledgerName = ui.ledgerName,
             onOpenSession = { sid, seq -> vm.openAt(sid, seq) },
         )
+    }
+
+    // 聚焦 · 目标和约束（FFI 20 §1.20 A）：肺活量条展开后打开
+    if (focus) {
+        ui.current?.let { sid -> FocusSheet(sessionId = sid, vm = vm, onDismiss = { focus = false }) }
+    }
+
+    // 换气时间轴 · 检查点时间旅行（U-24）：肺活量条展开后点「时间轴」打开
+    if (timeline) {
+        ui.current?.let { sid ->
+            CheckpointTimelineSheet(sessionId = sid, vm = vm, busy = running || ui.compacting, onDismiss = { timeline = false })
+        }
     }
 
     // 会话级模型（A31）：点输入框下面的模型 chip 打开
@@ -518,6 +429,11 @@ fun ChatScreen(
             title = { Text("需要你批准（${req.level.name}）") },
             text = {
                 Column {
+                    // 审批原因（FFI 21 §1.21 C）：内核写好的中文说明，原样显示在标题下面；
+                    // 有 reasonCode（这一版只有 EXEC_DUPLICATE_SUSPECT）时只批这一次，不放宽同类权限
+                    req.reason?.takeIf { it.isNotBlank() }?.let {
+                        Text(it, style = Soul.type.body.copy(color = Soul.palette.warn), modifier = Modifier.testTag("approve_reason"))
+                    }
                     Text("工具：${req.tool}")
                     Text(req.argsPreview, fontFamily = FontFamily.Monospace, style = Soul.type.caption)
                     Text("${req.expiresInSec} 秒内有效；批准一次只对这一次调用有效。", style = Soul.type.caption)
@@ -525,47 +441,6 @@ fun ChatScreen(
             },
             confirmButton = { Button(onClick = { vm.approve(req.requestId, true) }, modifier = Modifier.testTag("approve_button")) { Text("批准") } },
             dismissButton = { OutlinedButton(onClick = { vm.approve(req.requestId, false) }, modifier = Modifier.testTag("deny_button")) { Text("拒绝") } },
-        )
-    }
-}
-
-/** 单手竖屏拇指区紧凑快捷胶囊栏：联邦记忆开关 / 远程电脑灵魂 / 立即上行同步。 */
-@Composable
-private fun PortraitQuickBar(
-    federatedEnabled: Boolean,
-    triState: dev.agentsoul.mobile.ui.desktop.ConnectionTriState,
-    autoSync: dev.agentsoul.mobile.engine.AutoSyncSnapshot,
-    onToggleFederated: () -> Unit,
-    onOpenRemote: () -> Unit,
-    onSyncNow: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 10.dp, vertical = 4.dp)
-            .testTag("portrait_quick_bar"),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        SoulChip(
-            if (federatedEnabled) "联邦记忆：开" else "联邦记忆：仅本机",
-            selected = federatedEnabled && triState != dev.agentsoul.mobile.ui.desktop.ConnectionTriState.OFFLINE_LOCAL,
-            onClick = onToggleFederated,
-            modifier = Modifier.testTag("quick_federated_toggle"),
-        )
-        SoulChip(
-            "远程电脑灵魂",
-            selected = false,
-            onClick = onOpenRemote,
-            modifier = Modifier.testTag("quick_remote_soul"),
-        )
-        SoulChip(
-            if (autoSync.running) "同步中…" else "立即同步 · ${autoSync.shortLabel()}",
-            selected = autoSync.status == "pushed",
-            enabled = !autoSync.running,
-            onClick = onSyncNow,
-            modifier = Modifier.testTag("quick_sync_now"),
         )
     }
 }
@@ -719,7 +594,13 @@ private fun MessageList(
                 }
             }
             items(items, key = { it.key }) { item ->
-                Box(if (item.key == flash) Modifier.fillMaxWidth().background(p.accentPrimary.copy(alpha = 0.10f)).testTag("chat_jump_target") else Modifier) {
+                // 被回溯跳过的帧（U-24，FrameView.rewoundAway）：照常显示、画灰，原话不删
+                val away = when (item) {
+                    is ChatItem.Single -> item.frame.rewoundAway
+                    is ChatItem.Tools -> item.away
+                }
+                val base = if (item.key == flash) Modifier.fillMaxWidth().background(p.accentPrimary.copy(alpha = 0.10f)).testTag("chat_jump_target") else Modifier
+                Box(if (away) base.alpha(0.45f).testTag("rewound_away_${item.key}") else base) {
                     when (item) {
                         is ChatItem.Tools -> ToolGroup(item.key, item.calls, onFullText = onFullText, open = toolOpen[item.key] ?: false, onOpenChange = { toolOpen[item.key] = it })
                         is ChatItem.Single -> {
@@ -790,6 +671,7 @@ private fun FrameRow(f: FrameView, onImage: (FrameView, Int) -> Unit, onQuote: (
         "assistant" -> AssistantBlock(text = f.text, streaming = false, time = time, reasoning = f.reasoning.orEmpty(), onQuote = onQuote)
         "error" -> NoticeCard("出错了", f.text, NoticeKind.Error)
         "summary" -> CheckpointCard(f)
+        "rewind" -> f.rewind?.let { RewindDivider(it.label, it.hiddenFrames.toLong()) }
         "event" -> NoticeCard(
             when (f.subKind) {
                 "step-limit" -> "步数到了本轮上限"
@@ -833,26 +715,20 @@ private fun Composer(
     canSend: Boolean,
     /** 回合在收尾：这时发送按「排队」处理（插话会被引擎丢掉）。 */
     finishing: Boolean = false,
+    /** 语音输入按钮（H-12，设置里打开了才有），放在贴图按钮后面。 */
+    voice: (@Composable () -> Unit)? = null,
 ) {
     val p = Soul.palette
     val shape = p.blockShape(15f)
-    val ion = p.id == SoulThemeId.IonTide
-    var editFocus by remember { mutableStateOf(false) }
-    val ring = if (running && !ion) {
-        val pulse by motionPulse(2.4f)
-        p.accentPrimary.copy(alpha = 0.55f + 0.45f * pulse)
-    } else p.hairline
+    val pulse by motionPulse(2.4f)
+    val ring = if (running) p.accentPrimary.copy(alpha = 0.55f + 0.45f * pulse) else p.hairline
     Column(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 10.dp, vertical = 8.dp)
-            .then(
-                if (ion) Modifier.ionPanel(
-                    if (running) p.accentWarm else p.accentPrimary,
-                    RoundedCornerShape(23.dp), focused = running || editFocus,
-                ) else Modifier.clip(shape).background(p.bgGlassStrong)
-                    .border(if (running) 1.2.dp else p.borderWidth.dp, ring, shape)
-            )
+            .clip(shape)
+            .background(p.bgGlassStrong)
+            .border(if (running) 1.2.dp else p.borderWidth.dp, ring, shape)
             .padding(horizontal = 6.dp, vertical = 4.dp),
     ) {
         if (images.isNotEmpty()) {
@@ -867,7 +743,7 @@ private fun Composer(
         TextField(
             value = input,
             onValueChange = onInput,
-            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).onFocusChanged { editFocus = it.hasFocus }.testTag("chat_input"),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("chat_input"),
             placeholder = { Text(if (running) "插话纠偏……" else "说点什么", style = Soul.type.body.copy(color = p.textMuted)) },
             textStyle = Soul.type.body,
             maxLines = 8,
@@ -885,6 +761,7 @@ private fun Composer(
             IconButton(onClick = onPick, enabled = !running, modifier = Modifier.testTag("chat_pick_image")) {
                 Icon(SoulIcons.Image, contentDescription = if (visionOff) "贴图（当前模型没开图片识别）" else "贴图", tint = if (running || visionOff) p.textMuted.copy(alpha = 0.5f) else p.textSecondary)
             }
+            voice?.invoke()
             // 本轮步数上限（A32）：发新消息时填 UserInput.maxSteps。回合在跑时发的是插话，用不上，收起来给停止、排队腾地方
             if (!running) StepCapPicker(stepCap, onPick = onStepCap)
             Spacer(Modifier.weight(1f))
@@ -932,6 +809,8 @@ private fun SessionDrawer(
     val meta by store.state.collectAsStateWithLifecycle()
     var q by rememberSaveable { mutableStateOf("") }
     var showArchived by rememberSaveable { mutableStateOf(false) }
+    /** 超过 10 条时是否全部展开（默认折叠，U-07）。 */
+    var showAll by rememberSaveable { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<SessionSummary?>(null) }
     val list = SessionPrefs.order(
         (if (showArchived) archived else sessions).filter { s ->
@@ -1003,8 +882,11 @@ private fun SessionDrawer(
                 style = Soul.type.caption,
             )
         }
+        // 超过 10 条：其余收进「展开更多」（U-07，同电脑端左栏）；搜索时全部列出
+        val searching = q.isNotBlank()
+        val shown = SessionListRules.visibleCount(list.size, showAll, searching)
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            list.forEachIndexed { i, s ->
+            list.take(shown).forEachIndexed { i, s ->
                 val pinned = s.sessionId in meta.pinned
                 if (hasPinned && (i == 0 || (!pinned && list[i - 1].sessionId in meta.pinned))) {
                     item(key = "hdr-$i") {
@@ -1013,6 +895,13 @@ private fun SessionDrawer(
                 }
                 item(key = s.sessionId) {
                     SessionRow(s, meta, selected = s.sessionId == current, onSelect, onArchive, onRestore, onDelete, store, onRename = { renaming = s })
+                }
+            }
+            if (SessionListRules.hasFoldToggle(list.size, searching)) {
+                item(key = "fold") {
+                    TextButton(onClick = { showAll = !showAll }, modifier = Modifier.testTag("sessions_fold")) {
+                        Text(SessionListRules.foldLabel(list.size, showAll), style = Soul.type.caption.copy(color = p.accentPrimary))
+                    }
                 }
             }
             // 标题匹配下面：正文里提到的（活跃、归档都搜，归档的带徽章）
@@ -1110,6 +999,12 @@ private fun SessionRow(
                     )
                 }
             }
+            // 低饱和相对时间（U-07）：刚刚 / 5m / 7h / 2d
+            Text(
+                SessionListRules.relativeTime(s.updatedAt.toLong(), System.currentTimeMillis()),
+                style = Soul.type.micro.copy(fontFamily = FontFamily.Monospace, color = p.textMuted),
+                modifier = Modifier.padding(end = 8.dp).testTag("session_when_${s.sessionId}"),
+            )
             if (starred) Dot(p.accentHighlight, size = 7.dp, modifier = Modifier.padding(end = 8.dp).testTag("session_star_${s.sessionId}"))
             if (s.activeTurn != null) {
                 val a by motionPulse(3f)
@@ -1231,40 +1126,50 @@ private suspend fun androidx.compose.foundation.lazy.LazyListState.scrollToEnd(t
 /** 工具完整原文：一页 16000 字，「继续读」往后翻，「复制已读部分」（电脑端「拉取完整输出 / 复制输出」，tool_group.rs:288-502）。 */
 @Composable
 private fun ToolFullTextDialog(sid: String, seq: ULong, vm: ChatViewModel, onClose: () -> Unit) {
-    var text by remember(seq) { mutableStateOf("") }
-    var next by remember(seq) { mutableStateOf<ULong?>(0uL) }
-    var total by remember(seq) { mutableStateOf<ULong?>(null) }
-    var title by remember(seq) { mutableStateOf("工具原文") }
-    var loading by remember(seq) { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
+    var text by remember(sid, seq) { mutableStateOf("") }
+    var next by remember(sid, seq) { mutableStateOf<ULong?>(0uL) }
+    var total by remember(sid, seq) { mutableStateOf<ULong?>(null) }
+    var title by remember(sid, seq) { mutableStateOf("工具原文") }
+    var error by remember(sid, seq) { mutableStateOf<String?>(null) }
+    // 要读的那一页（偏移）；null = 没在读。读取跟着它走：弹层离开组合再回来会从头重读，不会停在「读取中」
+    var pending by remember(sid, seq) { mutableStateOf<ULong?>(0uL) }
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
-    fun more() {
-        val off = next ?: return
-        loading = true
-        scope.launch {
-            vm.toolLog(sid, seq, off)?.let { s ->
-                text += s.text
-                next = s.nextOffset
-                total = s.totalChars
-                title = (if (s.kind == "tool_call") "入参" else "输出") + (s.toolName?.let { " · $it" } ?: "")
-            } ?: run { next = null }
-            loading = false
+    LaunchedEffect(sid, seq, pending) {
+        val off = pending ?: return@LaunchedEffect
+        val r = vm.toolLog(sid, seq, off)
+        val s = r.value
+        if (s != null) {
+            text += s.text
+            next = s.nextOffset
+            total = s.totalChars
+            title = (if (s.kind == "tool_call") "入参" else "输出") + (s.toolName?.let { " · $it" } ?: "")
+            error = null
+        } else {
+            // 读失败：错误留在弹层里，偏移不动，「重试」接着读这一页
+            error = r.error ?: "没读出来"
         }
+        pending = null
     }
-    LaunchedEffect(seq) { more() }
     AlertDialog(
         onDismissRequest = onClose,
-        title = { Text("$title（${total?.let { "共 $it 字" } ?: "读取中"}）") },
+        title = { Text("$title（${total?.let { "共 $it 字" } ?: if (error != null) "没读出来" else "读取中"}）") },
         text = {
-            Text(
-                text.ifEmpty { "读取中……" },
-                style = Soul.type.mono,
-                modifier = Modifier.heightIn(max = 420.dp).verticalScroll(androidx.compose.foundation.rememberScrollState()).testTag("tool_full_text_body"),
-            )
+            Column {
+                error?.let { Text(it, style = Soul.type.caption.copy(color = Soul.palette.err), modifier = Modifier.testTag("tool_full_text_error")) }
+                Text(
+                    text.ifEmpty { if (error != null) "" else "读取中……" },
+                    style = Soul.type.mono,
+                    modifier = Modifier.heightIn(max = 420.dp).verticalScroll(androidx.compose.foundation.rememberScrollState()).testTag("tool_full_text_body"),
+                )
+            }
         },
         confirmButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (next != null && text.isNotEmpty()) TextButton(onClick = { more() }, enabled = !loading, modifier = Modifier.testTag("tool_full_text_more")) { Text("继续读") }
+                if (error != null && next != null) {
+                    TextButton(onClick = { pending = next }, enabled = pending == null, modifier = Modifier.testTag("tool_full_text_retry")) { Text("重试") }
+                } else if (next != null && text.isNotEmpty()) {
+                    TextButton(onClick = { pending = next }, enabled = pending == null, modifier = Modifier.testTag("tool_full_text_more")) { Text("继续读") }
+                }
                 TextButton(onClick = {
                     clipboard.setText(androidx.compose.ui.text.AnnotatedString(text))
                     dev.agentsoul.mobile.ui.components.Toasts.show("已复制 ${text.length} 字")

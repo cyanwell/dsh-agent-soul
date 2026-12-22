@@ -290,6 +290,12 @@ pub struct FrameView {
     /// assistant 帧里存的思考内容（FFI 17）；没有就是 None。最多 16000 字，超出截断并以「…」结尾。
     #[uniffi(default = None)]
     pub reasoning: Option<String>,
+    /// 回溯以后被跳过的帧（FFI 19）：还在盘上，模型看不见，界面可以画灰。
+    #[uniffi(default = false)]
+    pub rewound_away: bool,
+    /// 回溯控制帧（`kind = "rewind"`）的说明（FFI 19），界面据此画分隔线。
+    #[uniffi(default = None)]
+    pub rewind: Option<crate::timetravel::RewindMark>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -351,6 +357,29 @@ pub struct ContextStats {
     /// `index-changed`、`window-slide`、`trimmed`、`turn-fold`。没断开、第一次请求或判断不了都是 `None`。
     #[uniffi(default = None)]
     pub break_reason: Option<String>,
+    /// 前缀缓存锁死到第几条消息（FFI 19）：开头的 system 加检查点块。
+    #[uniffi(default = None)]
+    pub prefix_cache_boundary: Option<u32>,
+    /// 最近一次请求里步级遮蔽的工具结果条数、省下的 token（FFI 19，K-02）。
+    #[uniffi(default = 0)]
+    pub step_masked_results: u32,
+    #[uniffi(default = 0)]
+    pub step_mask_saved_tokens: u64,
+    /// 行为监督（FFI 19，H-01）：最近一个回合的。
+    #[uniffi(default = None)]
+    pub watchdog: Option<WatchdogVitals>,
+}
+
+/// 行为监督的体征（FFI 19 §1.19 C）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct WatchdogVitals {
+    pub enabled: bool,
+    pub nudge_count: u32,
+    pub max_nudges: u32,
+    pub no_progress_steps: u32,
+    /// `error_loop` / `no_progress`。
+    pub last_signal: Option<String>,
+    pub last_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -434,6 +463,9 @@ pub struct ProviderView {
     /// 配的鉴权写法（FFI 17）：`auto`（按协议默认）/ `bearer` / `x-api-key` / `both` / `api-key` / `query` / `none`。
     #[uniffi(default = "auto")]
     pub auth_style: String,
+    /// 供应商级默认窗口（FFI 19 §1.19 F）：这个供应商下没有更具体覆写的模型都用它；None 表示没设。
+    #[uniffi(default = None)]
+    pub context_window: Option<u64>,
 }
 
 /// 保存自定义供应商（预设不能用它改；给预设存 key 用 `set_api_key`）。
@@ -453,6 +485,9 @@ pub struct ProviderInput {
     /// 鉴权写法（FFI 17）：`auto` / `bearer` / `x-api-key` / `both` / `api-key` / `query` / `none`；不填按协议默认。
     #[uniffi(default = None)]
     pub auth_style: Option<String>,
+    /// 供应商级默认窗口（FFI 19 §1.19 F），范围同模型覆写的窗口；不填表示不设（改的时候不填就清掉）。
+    #[uniffi(default = None)]
+    pub context_window: Option<u64>,
 }
 
 /// 选定默认供应商和模型（P2 新增，§5.3 里没有的接口）。
@@ -482,6 +517,16 @@ pub struct ProbeResult {
     pub error: Option<String>,
     pub detail: Option<String>,
     pub hint: Option<String>,
+    /// 上游模型列表顺带给了窗口的模型（FFI 19 §1.19 F，来源 Upstream）。探测成功会记下来，之后算窗口时用。
+    #[uniffi(default = [])]
+    pub context_windows: Vec<ProbedWindow>,
+}
+
+/// 探测到的一个模型的上游窗口。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ProbedWindow {
+    pub model: String,
+    pub context_window: u64,
 }
 
 /// 「测试连接」成功的结果。失败一律是 `SoulError`（网络失败带 `SendPhase`）。
@@ -691,6 +736,19 @@ pub struct ApprovalRequest {
     pub args_preview: String,
     pub scope_hash: String,
     pub expires_in_sec: u32,
+    /// 能不能「本会话允许同类」（FFI 19 E）：交互回合里的 L2 才是 true；L3 要每次人签，不给。
+    #[uniffi(default = false)]
+    pub session_grantable: bool,
+    /// `edit` / `execute`，界面据此写「本会话允许改动」。
+    #[uniffi(default = None)]
+    pub category: Option<String>,
+    /// 为什么要问（FFI 21，dshgo H-08）：这一版只有 `EXEC_DUPLICATE_SUSPECT`（续跑时同工具同参数的写操作上次结果不明）。
+    /// 有值时 `session_grantable` 恒为 false。
+    #[uniffi(default = None)]
+    pub reason_code: Option<String>,
+    /// 给人看的说明，内核写好，界面原样显示在审批卡标题下面。
+    #[uniffi(default = None)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -720,7 +778,7 @@ pub struct ErrorView {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct TurnSummary {
     pub turn_id: String,
     pub outcome: TurnOutcome,
@@ -728,6 +786,9 @@ pub struct TurnSummary {
     pub usage: UsageView,
     pub error: Option<ErrorView>,
     pub last_ptr: Option<String>,
+    /// 用户回合结束时演化后的情绪（FFI 21 B）；自主、续跑回合为 null。
+    #[uniffi(default = None)]
+    pub emotion: Option<crate::emotion_ffi::EmotionStateView>,
 }
 
 // —— 自检、心跳、提醒 ——

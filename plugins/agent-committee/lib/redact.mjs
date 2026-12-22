@@ -44,6 +44,7 @@ const NEVER_EXPORT_KEYS = new Set([
   'actorToken',
   'actor_token',
   'rationalePath',
+  'reportBodyPath',
   'forensicPath',
   'memberRuntime',
   'requireActorToken',
@@ -57,6 +58,10 @@ const SEALED_PAYLOAD_KEYS = new Set([
   'delta',
   'conditions',
   'rationale',
+  'findings',
+  'reportBody',
+  'reportBodyPreview',
+  'artifacts',
   'proposedResolution',
   'openQuestions',
 ]);
@@ -254,6 +259,8 @@ export function redactCommitteeForGraph(committeeRaw, swarmStatus = null) {
           id: m.id,
           alias: aliasOf(c, m.id),
           role: m.role || null,
+          expertId: m.expertId || null,
+          expertName: m.expertName || null,
           host: m.host || null,
           model: m.model || null,
           reviewHost: m.reviewHost || null,
@@ -261,6 +268,7 @@ export function redactCommitteeForGraph(committeeRaw, swarmStatus = null) {
           execHost: m.execHost || null,
           execModel: m.execModel || null,
           skillsCount: Array.isArray(m.skills) ? m.skills.length : 0,
+          resolvedSkillNames: Array.isArray(m.resolvedSkills) ? m.resolvedSkills.map((s) => s.name) : [],
         };
       }
       return { alias: aliasOf(c, m.id), role: m.role || null };
@@ -300,8 +308,8 @@ function buildPhaseViews(c, { sealed, revealed, allMemberIds }) {
   const del = c.deliberation || {};
 
   // ── 审议视图 ────────────────────────────────────────────────
-  if (phase === 'DELIBERATING' || phase === 'TALLYING' || phase === 'AWAITING_USER' || phase === 'FINAL_VOTING') {
-    if (sealed) {
+  if (c.deliberation && (phase === 'DELIBERATING' || phase === 'TALLYING' || phase === 'AWAITING_USER' || phase === 'FINAL_VOTING' || (revealed && phase !== 'OPEN'))) {
+    if (sealed && (phase === 'DELIBERATING' || phase === 'FINAL_VOTING')) {
       const bucket = phase === 'FINAL_VOTING' ? (del.finalReports || {}) : (del.reports || {});
       views.deliberation = buildSealedSlice({
         phase,
@@ -309,7 +317,7 @@ function buildPhaseViews(c, { sealed, revealed, allMemberIds }) {
         submittedMembers: Object.keys(bucket),
         allMemberIds,
       });
-    } else {
+    } else if (!sealed) {
       // DECIDED 之前（TALLYING / AWAITING_USER）：只暴露聚合计票与提交数，不暴露逐委员票面明文与 memberId
       const rawReports = del.reports || {};
       const rawFinal = del.finalReports || {};
@@ -438,15 +446,32 @@ export function projectSwarmView(swarmStatus, { sealed, revealed, committee } = 
       base.model = m.model || null;
       base.sessionId = m.sessionId || null;
       base.parent = m.parent || null;
+      if (m.meta?.expertId) base.expertId = m.meta.expertId;
+      if (m.meta?.expertName) base.expertName = m.meta.expertName;
     }
     return base;
   });
+
+  const anonymizeBoardText = (rawText) => {
+    let text = String(rawText || '').slice(0, 400);
+    if (revealed || !text) return text;
+    const members = Array.isArray(c.members) ? c.members : [];
+    for (const m of members) {
+      const id = String(m && m.id || '').trim();
+      if (!id) continue;
+      const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const alias = aliasFor(id) || '匿名委员';
+      text = text.replace(new RegExp(`@?(?:rev|fin|acc|disc|exec)-${escaped}(?:-[a-z0-9]+)?`, 'gi'), alias);
+      text = text.replace(new RegExp(`(?<![a-zA-Z0-9_-])${escaped}(?![a-zA-Z0-9_-])`, 'g'), alias);
+    }
+    return text;
+  };
 
   const board = (Array.isArray(swarmStatus.recentBoard) ? swarmStatus.recentBoard : []).map((e) => {
     const item = { seq: e.seq, channel: e.channel || null, kind: e.kind || null, at: e.at || e.createdAt || null };
     if (!sealed) {
       item.agent = revealed ? e.agent : (aliasFor(e.agent) || '匿名');
-      item.text = String(e.text || '').slice(0, 400);
+      item.text = anonymizeBoardText(e.text);
       item.mentionsCount = Array.isArray(e.mentions) ? e.mentions.length : 0;
     }
     return item;

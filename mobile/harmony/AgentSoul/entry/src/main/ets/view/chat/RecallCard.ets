@@ -10,6 +10,7 @@ import { mixColor } from '../Widgets';
 @Component
 export struct RecallCard {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** 门牌原文。 */
   @Prop ptr: string = '';
   /** 分值（两位小数）。 */
@@ -21,7 +22,7 @@ export struct RecallCard {
   onOpen: () => void = () => {};
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   build() {

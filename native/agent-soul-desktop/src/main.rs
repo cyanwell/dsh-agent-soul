@@ -632,23 +632,26 @@ impl MemoryViewTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TeamViewTab {
     Unified,
+    ChatRoom,
     Committee,
 }
 
 #[allow(dead_code)]
 impl TeamViewTab {
-    pub(crate) const ALL: [Self; 2] = [Self::Unified, Self::Committee];
+    pub(crate) const ALL: [Self; 3] = [Self::Unified, Self::ChatRoom, Self::Committee];
 
     pub(crate) fn label_zh(self) -> &'static str {
         match self {
-            Self::Unified => "团队作战群聊",
-            Self::Committee => "委员会 14 态详图",
+            Self::Unified => "团队指挥台",
+            Self::ChatRoom => "群聊室",
+            Self::Committee => "委员会审议详情",
         }
     }
 
     fn icon(self) -> IconKind {
         match self {
             Self::Unified => IconKind::FederationMesh,
+            Self::ChatRoom => IconKind::VoiceWave,
             Self::Committee => IconKind::CommitteeGroup,
         }
     }
@@ -657,6 +660,7 @@ impl TeamViewTab {
         let tp = active_palette();
         match self {
             Self::Unified => tp.accent_secondary,
+            Self::ChatRoom => tp.accent_primary,
             Self::Committee => tp.seal_red,
         }
     }
@@ -5173,6 +5177,13 @@ impl AgentSoulApp {
                     self.api.fetch_team_detail(k, id);
                 }
             }
+            TeamViewTab::ChatRoom => {
+                self.panels.chat_room.loaded = true;
+                self.api.fetch_chat_rooms();
+                if let Some(rid) = self.panels.chat_room.selected_room_id.clone() {
+                    self.api.fetch_chat_room_detail(rid);
+                }
+            }
             TeamViewTab::Committee => {
                 self.panels.committee_loaded = true;
                 self.api.fetch_committee_overview();
@@ -8049,6 +8060,14 @@ impl AgentSoulApp {
                     // 仅当存在运行中的 Codex 专家/流水线或联合作战群活跃时按需轮询，静止零空转
                     if self.panels.codex_deck.has_active_work() || swarm_soul_working {
                         self.api.fetch_codex_overview();
+                    }
+                }
+                TeamViewTab::ChatRoom => {
+                    if self.panels.team_auto_refresh || self.has_active_swarm_soul_working() {
+                        self.api.fetch_team_overview();
+                        self.api.fetch_team_instances(
+                            self.panels.team_filter.as_param().map(str::to_string),
+                        );
                     }
                 }
                 TeamViewTab::Committee => {
@@ -15015,6 +15034,14 @@ impl eframe::App for AgentSoulApp {
                     WorkspaceTab::Team => match self.team_view_tab {
                         TeamViewTab::Unified => {
                             render_team_panel(ui, &self.api, &mut self.panels, self.elapsed)
+                        }
+                        TeamViewTab::ChatRoom => {
+                            panels::render_chat_room_panel(
+                                ui,
+                                &self.api,
+                                &mut self.panels.chat_room,
+                                self.elapsed,
+                            )
                         }
                         TeamViewTab::Committee => {
                             ui.horizontal(|ui| {

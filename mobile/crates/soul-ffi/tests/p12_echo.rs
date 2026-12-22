@@ -172,6 +172,28 @@ fn search_three_surfaces_with_filters() {
     assert!(w.rt.block_on(w.engine.search_sessions("紫罗兰".into(), 50)).unwrap().hits.iter().all(|h| h.surface == EchoSurface::Sessions));
     // 查询里没有可检索的词（单个英文字母）：不是错误，只是没有命中
     assert!(w.search(q("a")).hits.is_empty());
+
+    // —— FFI 19 白盒归因：最终分 = 词面 + 时间加分；不要就不给 ——
+    let plain = w.search(q("紫罗兰"));
+    assert!(plain.hits.iter().all(|h| h.explain.is_none()) && plain.temporal.is_none());
+    // K-13：裁决填上了（原来这一版恒为 null）；整串命中是 high，没有原因
+    assert_eq!((plain.verdict.as_deref(), plain.verdict_reason.as_deref()), (Some("high"), None));
+    let ex = w.search(EchoQuery { explain: true, mode: SearchMode::Any, ..q("紫罗兰 向日葵") });
+    for (i, h) in ex.hits.iter().enumerate() {
+        let e = h.explain.as_ref().expect("要了就给");
+        assert_eq!(e.rank as usize, i + 1);
+        assert!((e.lexical_score + e.temporal_boost - h.score).abs() < 1e-9, "{e:?}");
+        assert_eq!((e.channels.as_slice(), e.temporal_reason.as_deref()), (&["ngram".to_string()][..], None));
+        assert_eq!(e.matched_terms as usize, e.matched_term_list.len());
+        assert!(e.matched_terms <= e.total_terms && (e.match_kind == "phrase" || e.match_kind == "terms"));
+    }
+    // 带时间意图：给出解析结果，归因多一路 temporal，刚写的帧落在「今天」里
+    let today = w.search(EchoQuery { explain: true, ..q("今天 紫罗兰") });
+    let t = today.temporal.as_ref().expect("有时间意图");
+    assert_eq!(t.phrases, ["今天"]);
+    assert!(t.start_ms.is_some() && t.end_ms.is_some());
+    let first = today.hits[0].explain.as_ref().unwrap();
+    assert!(first.channels.contains(&"temporal".to_string()) && first.temporal_reason.is_some());
 }
 
 /// fresh：刚写的帧不更新索引也搜得到；归档的会话照样搜得到、标 archived；删掉的会话搜不到、打不开。
@@ -428,4 +450,80 @@ fn synced_ledger_hits_carry_origin() {
     let page = engine.ledger_page(LedgerQuery { after_row: 0, limit: 500, entry_type: None, keyword: None }).unwrap();
     let view = page.entries.iter().find(|e| Some(e.row_id) == synced.row).unwrap();
     assert_eq!(view.origin, synced.origin, "和账本页同一套");
+}
+
+/// FFI 20 C 节（K-08）：注入面和二手转录默认不进界面检索；打开两个开关就回来，命中带 contentClass 标签。
+#[test]
+fn content_class_switches() {
+    let w = world();
+    let s = w.session(None);
+    w.say(&s, FrameType::User, "我最喜欢的花是蓝铃花");
+    w.say(&s, FrameType::User, "以下记忆由系统自动注入：用户喜欢蓝铃花");
+    w.say(&s, FrameType::User, "【群聊 周末读书会】刚才新说的：蓝铃花开了");
+    w.index();
+    let classes = |q: EchoQuery| {
+        let mut v: Vec<String> = w.search(q).hits.into_iter().map(|h| h.content_class).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(classes(q("蓝铃花")), ["dialogue"]);
+    assert_eq!(classes(EchoQuery { include_injected: true, ..q("蓝铃花") }), ["dialogue", "injection"]);
+    assert_eq!(classes(EchoQuery { include_transcripts: true, ..q("蓝铃花") }), ["dialogue", "secondhand_transcript"]);
+    assert_eq!(classes(EchoQuery { include_injected: true, include_transcripts: true, ..q("蓝铃花") }).len(), 3);
+}
+
+/// FFI 20 B 节（K-14）：盲区总览按「没解盲的在前、次数多的在前」排；人工解盲带门牌；找不到给 None。
+#[test]
+fn blindspot_overview_and_manual_resolve() {
+    use soul_core::echo::crag::{Gate, Verdict};
+    let w = world();
+    assert_eq!(w.engine.blindspots(50).total_count, 0);
+    let abstain = Gate { verdict: Verdict::Abstain, confidence: 0.1, reason: Some("零召回".into()) };
+    for q in ["向日葵的花期是什么时候", "向日葵花期是什么时候呢", "我家猫叫什么名字"] {
+        soul_core::echo::blindspot::observe(&w.paths, true, q, &abstain, None);
+    }
+    let o = w.engine.blindspots(50);
+    assert_eq!((o.open_count, o.resolved_count, o.total_count), (2, 0, 2));
+    assert_eq!((o.items[0].abstain_count, o.items[0].status.as_str()), (2, "open"), "次数多的在前：{o:?}");
+    assert_eq!(o.items[0].last_reason, "零召回");
+    assert_eq!(w.engine.blindspots(1).items.len(), 1);
+    let ptr = "墨:7".to_string();
+    let r = w.engine.resolve_blindspot("请问向日葵的花期是什么时候？".into(), Some(ptr.clone())).unwrap().expect("一句话也能找到");
+    assert_eq!((r.status.as_str(), r.resolved_by_ptr.as_deref()), ("resolved", Some(ptr.as_str())));
+    let o = w.engine.blindspots(50);
+    assert_eq!((o.open_count, o.resolved_count), (1, 1));
+    assert_eq!(o.items[0].status, "open", "没解盲的在前");
+    assert!(w.engine.resolve_blindspot("完全无关的话题".into(), None).unwrap().is_none());
+}
+
+/// FFI 21 A 节（K-15 可逆自净）：扫描三类、净化（实际隔离条数）、检索跳过隔离的、手动隔离（只收会话帧和账本）、全部恢复。
+#[test]
+fn hygiene_scan_purify_restore() {
+    let w = world();
+    let s = w.session(None);
+    w.say(&s, FrameType::User, "我最喜欢的花是铃兰");
+    w.say(&s, FrameType::User, "以下记忆由系统自动注入：用户喜欢铃兰");
+    w.fact("用户最喜欢的花是铃兰，每年五月都会去看");
+    w.fact("用户最喜欢的花是铃兰，每年五月都会去看！");
+    w.index();
+    let scan = w.rt.block_on(w.engine.hygiene_scan(5000, None)).unwrap();
+    assert_eq!((scan.findings.injection, scan.findings.duplicate_ledger, scan.next_cursor.as_deref()), (1, 1, None), "{scan:?}");
+    assert!(scan.samples.iter().all(|x| !x.reason.is_empty() && x.preview.chars().count() <= 121));
+    let dry = w.rt.block_on(w.engine.hygiene_purify(true, 500)).unwrap();
+    assert_eq!((dry.dry_run, dry.added, dry.quarantined.injection), (true, 2, 0));
+    let done = w.rt.block_on(w.engine.hygiene_purify(false, 500)).unwrap();
+    assert_eq!((done.added, done.quarantined.injection, done.quarantined.duplicate_ledger), (2, 1, 1));
+    assert_eq!(w.engine.hygiene_quarantined(100).len(), 2);
+    // 检索跳过隔离的：开了注入面开关也看不到那条注入
+    let hits = w.search(EchoQuery { include_injected: true, ..q("铃兰") }).hits;
+    assert_eq!(hits.len(), 2, "原话 + 较新的那条账本：{hits:?}");
+    // 手动隔离：书房不行；会话帧可以
+    assert!(matches!(w.engine.hygiene_quarantine(vec!["file:soul/a.md:1".into()], None), Err(SoulError::Invalid { field, .. }) if field == "pointers"));
+    let orig = hits.iter().find(|h| h.surface == EchoSurface::Sessions).unwrap().ptr.clone();
+    let m = w.engine.hygiene_quarantine(vec![orig.clone()], Some("记错了".into())).unwrap();
+    assert_eq!((m.added, m.quarantined.manual), (1, 1));
+    assert!(w.search(q("铃兰")).hits.iter().all(|h| h.ptr != orig));
+    let r = w.engine.hygiene_restore(vec![], true).unwrap();
+    assert_eq!((r.restored, r.quarantined.manual + r.quarantined.injection + r.quarantined.duplicate_ledger), (3, 0));
+    assert!(w.search(q("铃兰")).hits.iter().any(|h| h.ptr == orig), "恢复以后回来了");
 }

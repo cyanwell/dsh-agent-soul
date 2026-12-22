@@ -121,6 +121,9 @@ pub struct RemoteChoice {
     pub name: String,
     pub description: Option<String>,
     pub group: Option<String>,
+    /// 手机上能不能选（§1.19 D）：远程模式里的 `auto` 是 false，只能在电脑上切。
+    #[uniffi(default = true)]
+    pub selectable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -140,8 +143,14 @@ pub struct RemoteConfig {
     pub options: Vec<RemoteConfigOption>,
     pub model_option_id: Option<String>,
     pub thought_level_option_id: Option<String>,
-    /// 电脑端会话的当前模式（只显示）。
+    /// 电脑端会话的当前模式（只显示，给的是名字）。
     pub mode: Option<String>,
+    /// 当前模式的 id（§1.19 D，`remoteSetMode` 用）。
+    #[uniffi(default = None)]
+    pub mode_id: Option<String>,
+    /// 电脑端声明的全部模式；`auto` 的 `selectable` 是 false。
+    #[uniffi(default = [])]
+    pub modes: Vec<RemoteChoice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

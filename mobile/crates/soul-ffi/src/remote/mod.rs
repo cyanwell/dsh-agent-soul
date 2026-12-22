@@ -9,6 +9,10 @@
 //! 拒绝走取消这一轮的路子（规范只在客户端取消回合时用 `cancelled`）。
 //!
 //! 前后台（K1）：切到后台超过 30 秒就断开（`Paused`），回前台自动重连并恢复当前会话。
+//!
+//! 定时同步（§1.19 D，见 `hub.rs` 模块注释）：间隔取 `config/link.json` 顶层的 `remoteSyncIntervalSecs`（兼容旧的 `remote.syncIntervalSecs`；
+//! 默认 60 秒；0 表示不定时补拉，回合收尾后的那次照做；手改文件写的 1–9 按 10 秒算，最长 3600 秒）。
+//! 引擎第一次用到时读一次、每次 `remoteConnect` 再读；FFI 20 起 `setRemoteSyncInterval` 可改，连着时立即生效。
 
 mod hub;
 pub(crate) mod map;
@@ -16,7 +20,7 @@ pub mod observer;
 pub(crate) mod timeline;
 pub mod types;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -30,6 +34,7 @@ use zeroize::Zeroizing;
 use self::hub::{Hub, HubInit, StatusChange, StatusSink, info_of};
 use self::map::{acp_error, check_auth, check_request_id, error_code};
 pub use self::observer::{RemoteEvent, RemoteEventQueue, RemoteObserver};
+use self::hub::{SyncClock, SyncPolicy};
 pub use self::types::*;
 use crate::engine::{Inner, SoulEngine};
 use crate::error::SoulError;
@@ -40,6 +45,16 @@ use crate::types::UserInput;
 pub(crate) const ACP_SLOT: &str = "link:acp";
 /// 切到后台多久以后断开。
 pub const PAUSE_AFTER_MS: u64 = 30_000;
+/// 定时同步的默认间隔（秒）。
+pub const SYNC_INTERVAL_SECS: u32 = 60;
+
+/// `remote.syncIntervalSecs` → 毫秒：None 用默认，0 关掉，其余夹到 10..=3600 秒。
+fn sync_interval_ms(secs: Option<u32>) -> u64 {
+    match secs.unwrap_or(SYNC_INTERVAL_SECS) {
+        0 => 0,
+        s => u64::from(s.clamp(10, 3600)) * 1000,
+    }
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -93,6 +108,12 @@ pub(crate) struct RemoteRuntime {
     pause_after_ms: AtomicU64,
     /// 重连退避的起点（测试可以调短）。
     backoff_ms: AtomicU64,
+    /// 定时同步的间隔（0 = 不定时补拉），连着的远程灵魂共用：改了立即生效。
+    sync_clock: Arc<SyncClock>,
+    /// `sync_clock` 已经从 link.json 读过。
+    sync_loaded: AtomicBool,
+    /// 回合收尾后补拉一次（只有测试会关掉）。
+    sync_after_turn: AtomicBool,
 }
 
 impl Default for RemoteRuntime {
@@ -103,11 +124,28 @@ impl Default for RemoteRuntime {
             pause_timer: Mutex::new(None),
             pause_after_ms: AtomicU64::new(PAUSE_AFTER_MS),
             backoff_ms: AtomicU64::new(1_000),
+            sync_clock: Arc::new(SyncClock::new(sync_interval_ms(None))),
+            sync_loaded: AtomicBool::new(false),
+            sync_after_turn: AtomicBool::new(true),
         }
     }
 }
 
 impl RemoteRuntime {
+    /// 定时同步的间隔；第一次用到时从 link.json 读（宽松夹值）。
+    fn sync_clock(&self, inner: &Inner) -> &Arc<SyncClock> {
+        if !self.sync_loaded.load(Ordering::SeqCst) {
+            self.load_sync_interval(inner);
+        }
+        &self.sync_clock
+    }
+
+    /// 从 link.json 读间隔（宽松夹值）。
+    fn load_sync_interval(&self, inner: &Inner) {
+        self.sync_clock.set(sync_interval_ms(crate::link::sync_interval_secs(inner)));
+        self.sync_loaded.store(true, Ordering::SeqCst);
+    }
+
     fn hub(&self) -> Option<Arc<Hub>> {
         lock(&self.hub).clone()
     }
@@ -407,6 +445,7 @@ async fn connect_link(inner: Arc<Inner>, link: Arc<dyn AcpLink>, url: String, pr
         dispatcher: inner.dispatcher.clone(),
         rt: inner.rt().clone(),
         sink,
+        sync: SyncPolicy { clock: rt.sync_clock.clone(), after_turn: rt.sync_after_turn.load(Ordering::SeqCst) },
     });
     {
         let mut s = lock(&rt.st);
@@ -460,6 +499,27 @@ impl SoulEngine {
         }
     }
 
+    /// 定时同步的间隔（秒，FFI 20 E）：当前生效的值，0 表示关掉定时补拉；没设过是 60。
+    pub fn remote_sync_interval(&self) -> u32 {
+        let clock = self.inner.remote.sync_clock(&self.inner);
+        u32::try_from(clock.every_ms() / 1000).unwrap_or(u32::MAX)
+    }
+
+    /// 设定时同步的间隔（秒，FFI 20 E）：0 关掉定时补拉（回合收尾后那次照做），或 10..=3600。
+    /// 越界报 `Invalid(field = secs)`，不悄悄夹值；整体只读报 `ReadOnly`。
+    /// 写进 `config/link.json` 顶层的 `remoteSyncIntervalSecs`，别的键不动；连着时立即生效，正在等的那一轮按新间隔重新计时。
+    pub fn set_remote_sync_interval(&self, secs: u32) -> Result<(), SoulError> {
+        self.inner.alive()?;
+        if secs != 0 && !(10..=3600).contains(&secs) {
+            return Err(SoulError::invalid("INVALID_INPUT", "secs", "同步间隔要么是 0（关掉），要么在 10 到 3600 秒之间"));
+        }
+        self.inner.writable()?;
+        crate::link::save_sync_interval(&self.inner, secs)?;
+        let clock = self.inner.remote.sync_clock(&self.inner);
+        clock.set(u64::from(secs) * 1000);
+        Ok(())
+    }
+
     /// 这个会话最新的配置项；还不知道时为 None。
     pub fn remote_config(&self, session_id: String) -> Option<RemoteConfig> {
         self.inner.remote.hub()?.config(&session_id)
@@ -501,7 +561,10 @@ impl SoulEngine {
         let link = make_link(&self.inner, &url, pin.as_deref(), &auth, token)?;
         let protection = protection_of(&url, pin.as_deref());
         let inner = self.inner.clone();
-        let saved = crate::link::RemoteFile { url: url.clone(), pin: pin.clone(), header: auth.header.clone(), prefix: auth.prefix.clone(), source: auth.source.clone() };
+        // 连之前再读一次 link.json（手改过文件也照新的来）
+        self.inner.remote.load_sync_interval(&self.inner);
+        // 间隔不写在 remote 块里（顶层 remoteSyncIntervalSecs，save_remote 负责把旧位置的值挪过去）
+        let saved = crate::link::RemoteFile { url: url.clone(), pin: pin.clone(), header: auth.header.clone(), prefix: auth.prefix.clone(), source: auth.source.clone(), sync_interval_secs: None };
         let info = self.inner.run_cancellable(move |_cancel| connect_link(inner, link, url, protection, observer)).await?;
         if self.inner.writable().is_ok()
             && let Err(e) = crate::link::save_remote(&self.inner, saved)
@@ -566,6 +629,16 @@ impl SoulEngine {
         let hub = self.inner.remote.live()?;
         self.inner.run_cancellable(move |_| async move { hub.set_config(&session_id, &config_id, value).await }).await
     }
+
+    /// 切电脑端会话的权限模式（§1.19 D），返回切完以后的整份配置。
+    /// 不在 `RemoteConfig.modes` 里报 Invalid(ACP_INVALID)；`auto` 报 Gate(REMOTE_MODE_DESKTOP_ONLY)；
+    /// 往宽了切（plan < default < accept-edits，认不出的一律当往宽了切）没带 `confirmWiden` 报 Gate(REMOTE_MODE_CONFIRM_REQUIRED)。
+    #[uniffi::method(default(confirm_widen = false))]
+    pub async fn remote_set_mode(&self, session_id: String, mode_id: String, confirm_widen: bool) -> Result<RemoteConfig, SoulError> {
+        self.inner.alive()?;
+        let hub = self.inner.remote.live()?;
+        self.inner.run_cancellable(move |_| async move { hub.set_mode(&session_id, &mode_id, confirm_widen).await }).await
+    }
 }
 
 /// 测试入口（不导出给 App）：用给定的传输连接，跳过地址、鉴权和凭证；调短切后台的等待和重连退避。
@@ -597,5 +670,18 @@ pub mod testing {
     pub fn set_timing(engine: &SoulEngine, pause_after_ms: u64, backoff_ms: u64) {
         engine.inner.remote.pause_after_ms.store(pause_after_ms, Ordering::SeqCst);
         engine.inner.remote.backoff_ms.store(backoff_ms, Ordering::SeqCst);
+    }
+
+    /// 定时同步（§1.19 D）：间隔（毫秒，0 = 不定时补拉；连着时立即生效）、回合收尾后补不补拉（下一次连接起生效）。
+    /// 绕开 `setRemoteSyncInterval` 的 10..=3600 秒限制，测试用短间隔；不写文件。
+    pub fn set_sync(engine: &SoulEngine, every_ms: u64, after_turn: bool) {
+        engine.inner.remote.sync_loaded.store(true, Ordering::SeqCst);
+        engine.inner.remote.sync_clock.set(every_ms);
+        engine.inner.remote.sync_after_turn.store(after_turn, Ordering::SeqCst);
+    }
+
+    /// `config/link.json` 的 `remote.syncIntervalSecs` 换算成的间隔（毫秒）。
+    pub fn sync_interval_ms_of(secs: Option<u32>) -> u64 {
+        super::sync_interval_ms(secs)
     }
 }

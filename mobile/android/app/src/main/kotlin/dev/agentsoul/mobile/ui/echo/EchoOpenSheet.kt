@@ -73,7 +73,6 @@ data class EchoOpenFailure(val title: String, val detail: String, val retryable:
 /** 抽屉的状态。[ptr] 是这份状态属于哪个门牌（界面只认和自己门牌对得上的）。 */
 data class EchoOpenUi(
     val ptr: String = "",
-    val isRemote: Boolean = false,
     val context: UInt = ECHO_CONTEXT_DEFAULT,
     val loading: Boolean = false,
     val opened: EchoOpened? = null,
@@ -119,32 +118,31 @@ class EchoOpenVm(app: Application) : EngineVm(app) {
     }
 
     /** 抽屉出现时调：还没打开过这个门牌才去取（转屏重建抽屉时不重取，也不丢「多看一些」）。 */
-    fun ensure(ptr: String, isRemote: Boolean = false) {
-        if (_ui.value.ptr != ptr || _ui.value.isRemote != isRemote) open(ptr, ECHO_CONTEXT_DEFAULT, isRemote)
+    fun ensure(ptr: String) {
+        if (_ui.value.ptr != ptr) open(ptr, ECHO_CONTEXT_DEFAULT)
     }
 
     /** 取一次。同一个门牌加大前后文时，先留着已经显示的内容，取回来再换，不闪成空白。 */
-    fun open(ptr: String, context: UInt, isRemote: Boolean = _ui.value.isRemote) {
+    fun open(ptr: String, context: UInt) {
         job?.cancel()
-        val keep = _ui.value.takeIf { it.ptr == ptr && it.isRemote == isRemote }?.opened
-        _ui.value = EchoOpenUi(ptr = ptr, isRemote = isRemote, context = context, loading = true, opened = keep)
+        val keep = _ui.value.takeIf { it.ptr == ptr }?.opened
+        _ui.value = EchoOpenUi(ptr = ptr, context = context, loading = true, opened = keep)
         job = viewModelScope.launch(Dispatchers.IO) {
             val next = try {
-                val e = holder.engine()
-                val o = if (isRemote) e.remotePointerOpen(ptr, context) else e.echoOpen(ptr, context)
-                EchoOpenUi(ptr = ptr, isRemote = isRemote, context = context, opened = o)
+                val o = holder.engine().echoOpen(ptr, context)
+                EchoOpenUi(ptr = ptr, context = context, opened = o)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                EchoOpenUi(ptr = ptr, isRemote = isRemote, context = context, opened = keep, failure = echoOpenFailure(e))
+                EchoOpenUi(ptr = ptr, context = context, opened = keep, failure = echoOpenFailure(e))
             }
-            _ui.update { cur -> if (cur.ptr == ptr && cur.context == context && cur.isRemote == isRemote) next else cur }
+            _ui.update { cur -> if (cur.ptr == ptr && cur.context == context) next else cur }
         }
     }
 
     fun retry() {
         val cur = _ui.value
-        if (cur.ptr.isNotEmpty()) open(cur.ptr, cur.context, cur.isRemote)
+        if (cur.ptr.isNotEmpty()) open(cur.ptr, cur.context)
     }
 
     /** 抽屉关掉时清空，下次打开同一个门牌重新取（原文可能变了，比如会话被归档）。 */
@@ -173,15 +171,14 @@ fun EchoOpenSheet(
     onDismiss: () -> Unit,
     title: String? = null,
     ledgerName: String = DEFAULT_LEDGER_NAME,
-    isRemote: Boolean = false,
     onOpenSession: ((sessionId: String, seq: ULong?) -> Unit)? = null,
     onOpenLedgerRow: ((row: ULong) -> Unit)? = null,
     vm: EchoOpenVm = viewModel(key = "echo_open_sheet"),
 ) {
-    LaunchedEffect(ptr, isRemote) { vm.ensure(ptr, isRemote) }
+    LaunchedEffect(ptr) { vm.ensure(ptr) }
     val state by vm.ui.collectAsStateWithLifecycle()
     // 状态还属于上一个门牌时（刚换门牌的那一帧）当作加载中
-    val ui = state.takeIf { it.ptr == ptr && it.isRemote == isRemote } ?: EchoOpenUi(ptr = ptr, isRemote = isRemote, loading = true)
+    val ui = state.takeIf { it.ptr == ptr } ?: EchoOpenUi(ptr = ptr, loading = true)
     val close = {
         vm.reset()
         onDismiss()
@@ -193,10 +190,10 @@ fun EchoOpenSheet(
             ui = ui,
             title = title,
             ledgerName = ledgerName,
-            onMore = { vm.open(ptr, it, isRemote) },
+            onMore = { vm.open(ptr, it) },
             onRetry = { vm.retry() },
-            onOpenSession = if (isRemote) null else onOpenSession?.let { go -> { sid: String, seq: ULong? -> close(); go(sid, seq) } },
-            onOpenLedgerRow = if (isRemote) null else onOpenLedgerRow?.let { go -> { row: ULong -> close(); go(row) } },
+            onOpenSession = onOpenSession?.let { go -> { sid: String, seq: ULong? -> close(); go(sid, seq) } },
+            onOpenLedgerRow = onOpenLedgerRow?.let { go -> { row: ULong -> close(); go(row) } },
         )
     }
 }
@@ -227,8 +224,7 @@ private fun EchoOpenContent(
         verticalArrangement = Arrangement.spacedBy(SoulSpacing.s),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
-            Text(if (ui.isRemote) "电脑主库门牌原文（只读）" else "门牌原文", style = Soul.type.subtitle, modifier = Modifier.weight(1f))
-            if (ui.isRemote) SemanticBadge("电脑主库", p.accentWarm)
+            Text("门牌原文", style = Soul.type.subtitle, modifier = Modifier.weight(1f))
             if (ui.loading) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
         }
         title?.takeIf { it.isNotBlank() }?.let { Text(it, style = Soul.type.body) }

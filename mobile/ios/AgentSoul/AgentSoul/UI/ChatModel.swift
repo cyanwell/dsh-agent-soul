@@ -80,12 +80,16 @@ final class ChatModel: ObservableObject {
     @Published var sessions: [SessionItem] = []
     @Published var currentId: String? = nil
     @Published var items: [ChatItem] = []
+    /// 被回溯跳过的帧号（FrameItem.rewoundAway，U-24）。
+    @Published private(set) var rewoundSeqs: Set<UInt64> = []
     @Published var live: LiveState? = nil
     /// 流式回复解析好的 Markdown 块（后台解析，比 live.text 慢一拍；空的时候界面先按原文显示）。
     @Published private(set) var liveBlocks: [MdBlock] = []
     @Published var error: String? = nil
     /// 一句短提示（换气完成之类），几秒后自己收起。
     @Published var notice: String? = nil
+    /// 刚做完的一次回溯（U-24）：对话页底部给「撤销」；发了新消息、换了会话、撤销过就清掉。
+    @Published var rewound: RewindDone? = nil
     @Published var readiness: Readiness? = nil
     @Published var input = ""
     @Published var ask: AskPrompt? = nil
@@ -266,6 +270,7 @@ final class ChatModel: ObservableObject {
             visionGateShown = false
             // 到顶横幅、会话模型、跳转标记都跟着会话走：换了会话就清掉（会话模型随后由 refreshHarness 重读）
             stepLimit = nil
+            rewound = nil
             sessionModel = nil
             flashItemId = nil
             await reloadFrames(id, keepLoaded: false)
@@ -284,13 +289,21 @@ final class ChatModel: ObservableObject {
     }
 
     /// keepLoaded：同一个会话刷新时，保留已经往前翻过的历史（最多 2000 帧）；换会话从最近 100 帧开始。
+    /// 刷新只补末尾新落的帧，不往前多拿：以已加载的最早一帧为界（原来每刷一次多拿 20 帧，页面反复出现几次，
+    /// 更早的历史就不知不觉全加载了，「加载更早」也跟着没了）。
     private func reloadFrames(_ sid: String, keepLoaded: Bool) async {
         guard currentId == sid else { return }
+        let oldest = keepLoaded ? frames.first?.seq : nil
         let want = keepLoaded ? min(Self.maxFrames, max(Int(Self.pageSize), frames.count + 20)) : Int(Self.pageSize)
         do {
             let batch = try await engine.frames(sessionId: sid, beforeSeq: nil, limit: UInt32(want))
             guard currentId == sid else { return }
-            setFrames(batch.frames, hasMore: batch.hasMore)
+            if let o = oldest {
+                let kept = batch.frames.filter { $0.seq >= o }
+                setFrames(kept, hasMore: batch.hasMore || kept.count < batch.frames.count)
+            } else {
+                setFrames(batch.frames, hasMore: batch.hasMore)
+            }
         } catch {
             if currentId == sid { self.error = describeError(error) }
         }
@@ -302,6 +315,8 @@ final class ChatModel: ObservableObject {
         hasMore = more
         // 历史帧的思考（FFI 17 FrameView.reasoning）：同一轮各步的思考攒到这一轮显示出来的回复上，默认折叠
         items = chatAttachReasoning(groupFrames(list), frames: list)
+        // 被回溯跳过的帧（U-24）：界面整项画灰；工具组按组里第一帧算
+        rewoundSeqs = Set(list.filter { $0.rewoundAway }.map { $0.seq })
         if let sid = currentId { fillRecallAnchors(sid, list) }
     }
 
@@ -442,8 +457,9 @@ final class ChatModel: ObservableObject {
         attachments = []
         error = nil
         visionGateShown = false
-        // 发了新消息：到顶横幅不再显示
+        // 发了新消息：到顶横幅、回溯的「撤销」条不再显示
         stepLimit = nil
+        rewound = nil
         // 本轮步数上限（A31）：输入区选的；「跟随」不填，用换气设置里的 maxSteps
         follow(sessionId: sid, opening: .send(text: text, images: images, maxSteps: stepCap.steps))
     }
@@ -652,6 +668,8 @@ final class ChatModel: ObservableObject {
         approval = nil
         guardedTurnId = nil
         background.end()
+        // 灵境：不再跟这个回合（已经喂过结束的就什么都不做；没开起来的按中止安静收尾）
+        StageMood.feed(nil)
     }
 
     /// 停止跟随（切会话、页面消失）：不取消回合。回合还在跑的话，后台时间留到总线报它结束再还。
@@ -659,6 +677,8 @@ final class ChatModel: ObservableObject {
         guard let f = following else { return }
         following = nil
         f.task?.cancel()
+        // 灵境：放掉回合（同安卓 ChatViewModel.detach 里的 StageMood.feed(null)）
+        StageMood.feed(nil)
         if let tid = f.turnId, bus.activeTurns.contains(where: { $0.turnId == tid }) {
             guardedTurnId = tid
         } else {
@@ -737,6 +757,8 @@ final class ChatModel: ObservableObject {
 
     private func apply(_ u: TurnUpdate, sessionId sid: String, turnId: String) {
         guard var l = live else { return }
+        // 灵境：这一下带来的回合结束结果（喂给情绪导演）
+        var stageEnd: TurnEnd? = nil
         switch u {
         case let .phase(ph):
             l.phase = ph
@@ -754,6 +776,13 @@ final class ChatModel: ObservableObject {
             // §1.10：回合进行中收到用量时可以取一次水位
             refreshVitalsSoon()
         case let .finished(end):
+            stageEnd = end
+            // 回合结束后拉一次内核情绪（FFI 21 §1.21 B），给灵境当底色；拿不到（假引擎）就不动
+            Task { [engine] in
+                if let e = await engine.emotionState() {
+                    StageMood.setEmotion(EmotionTint(valence: e.valence, arousal: e.arousal, dominant: e.dominant))
+                }
+            }
             if end == .stepLimit {
                 // 步数到顶不当错误说：给「继续执行」横幅（步数随总线的 turnEnded 补上）
                 noteStepLimit(sessionId: sid, turnId: turnId, steps: nil)
@@ -762,9 +791,17 @@ final class ChatModel: ObservableObject {
             }
         }
         live = l
+        // 灵境情绪喂入（Stage/Feed/StageFeed.swift，同安卓 ChatViewModel.follow 的 StageMood.feed(st)）：快照没变时导演那边没有差异，什么都不发
+        StageMood.feed(stageTurnInputOf(turnId: turnId, live: l, askId: ask?.id, approvalId: approval?.id, end: stageEnd))
         if case .text = u {
             scheduleLiveMarkdown()
         }
+    }
+
+    /// 灵境：提问 / 审批答完了，再喂一次（待拍板解除）。回合已经结束过的，导演那边不会重演。
+    private func refeedStage() {
+        guard let tid = following?.turnId, let l = live else { return }
+        StageMood.feed(stageTurnInputOf(turnId: tid, live: l, askId: ask?.id, approvalId: approval?.id, end: nil))
     }
 
     /// 流式回复的 Markdown 在后台解析：同一时间只解析一份，中间到的字攒到下一份；
@@ -996,6 +1033,41 @@ final class ChatModel: ObservableObject {
         }
     }
 
+    // —— 检查点时间旅行（U-24，§1.19 A）——
+
+    /// 时间轴弹层回溯成功以后调：记下「撤销」要用的保护点，重读帧和水位。
+    func didRewind(sessionId: String, title: String, outcome: RewindOutcome, hiddenFrames: UInt32) {
+        guard currentId == sessionId else { return }
+        rewound = RewindDone(sessionId: sessionId, title: title, safetyCheckpointId: outcome.safetyCheckpointId, hiddenFrames: hiddenFrames)
+        showNotice("已回溯到「\(title)」，跳过 \(hiddenFrames) 帧")
+        Task {
+            await self.reloadFrames(sessionId, keepLoaded: true)
+            await self.refreshVitals()
+        }
+    }
+
+    /// 撤销刚才那次回溯：对它自动打的保护点再回溯一次（用户已经点了「撤销」，不再二次确认）。
+    func undoRewind() {
+        guard let done = rewound else { return }
+        Task {
+            do {
+                let p = try await self.engine.rewindPreview(sessionId: done.sessionId, checkpointId: done.safetyCheckpointId)
+                _ = try await self.engine.rewindToCheckpoint(sessionId: done.sessionId, checkpointId: p.checkpointId, confirmToken: p.confirmToken)
+                self.rewound = nil
+                self.showNotice("已撤销回溯，回到回溯前的对话")
+                if self.currentId == done.sessionId {
+                    await self.reloadFrames(done.sessionId, keepLoaded: true)
+                    await self.refreshVitals()
+                }
+            } catch {
+                self.showNotice("没能撤销：" + TimelineText.describe(error))
+            }
+        }
+    }
+
+    func dismissRewound() {
+        rewound = nil
+    }
     /// 一句短提示，4 秒后收起。
     func showNotice(_ text: String) {
         notice = text
@@ -1055,6 +1127,7 @@ final class ChatModel: ObservableObject {
 
     func answer(_ a: AskPrompt, _ reply: AskReply) {
         ask = nil
+        refeedStage()
         do {
             try control?.answer(askId: a.id, reply: reply)
         } catch {
@@ -1064,6 +1137,7 @@ final class ChatModel: ObservableObject {
 
     func approve(_ a: ApprovalPrompt, _ allow: Bool) {
         approval = nil
+        refeedStage()
         do {
             try control?.approve(requestId: a.id, allow: allow)
         } catch {

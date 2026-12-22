@@ -27,6 +27,8 @@ pub(crate) struct TestIo {
     pub steers: Arc<StdMutex<Vec<String>>>,
     /// 收到的主动想起事件。
     pub recalls: StdMutex<Vec<RecallNote>>,
+    /// 批准时选「本会话允许同类」（H-02）。
+    pub for_session: bool,
 }
 
 impl TestIo {
@@ -42,6 +44,7 @@ impl TestIo {
             answers: Default::default(),
             steers: Default::default(),
             recalls: Default::default(),
+            for_session: false,
         }
     }
 }
@@ -67,7 +70,7 @@ impl TurnIo for TestIo {
         self.approvals.lock().unwrap().push(req.clone());
         let reply = if self.approve {
             let t = self.tickets.lock().unwrap().issue(&req.tool, &req.args, req.level, None, now_ms());
-            ApprovalReply::Approved { ticket_id: t.id }
+            if self.for_session { ApprovalReply::ApprovedForSession { ticket_id: t.id } } else { ApprovalReply::Approved { ticket_id: t.id } }
         } else {
             ApprovalReply::Denied
         };
@@ -94,7 +97,7 @@ pub(crate) fn harness_with(llm: ScriptedLlm, tools: ToolRegistry, providers: Vec
     let ledger = crate::ledger::Ledger::open(&paths.ledger_dir(), &paths.import_batches()).unwrap();
     let sessions = Arc::new(SessionStore::new(paths.clone()));
     let sid = sessions.create(Some("测试")).unwrap().id;
-    let env = Arc::new(ToolEnv { paths, sessions: sessions.clone(), ledger: Arc::new(Mutex::new(ledger)), whole_read_only: read_only, charter_judge: None, post_turn: Default::default(), remote_recall: None });
+    let env = Arc::new(ToolEnv { paths, sessions: sessions.clone(), ledger: Arc::new(Mutex::new(ledger)), whole_read_only: read_only, charter_judge: None, post_turn: Default::default() });
     let llm = Arc::new(llm);
     let lp = AgentLoop::new(
         sessions,
@@ -175,6 +178,37 @@ async fn max_steps_and_repeat_fuse() {
     let reqs = h.llm.requests();
     assert!(reqs[4].tail.as_deref().unwrap().contains("===== 执行策略提醒 ====="), "第 4 次之后的下一步包尾里有提醒");
     assert!(!reqs[5].tail.as_deref().unwrap().contains("执行策略提醒"), "提醒只给一次");
+}
+
+/// 行为监督（H-01）：每次换一个不存在的路径读文件，参数都不同（死循环守卫拦不住），报错高度相似 →
+/// 第 3 步轻推、隔 3 步再推一次（「最后一次」），之后还在循环就停止本回合。
+#[tokio::test]
+async fn watchdog_nudges_on_fuzzy_error_loop_then_breaks() {
+    let steps: Vec<Script> = (1..=20).map(|i| Script::tools(vec![call(&format!("c{i}"), "read_file", json!({"path": format!("notes/missing-{i:02}.md")}))])).collect();
+    let h = harness(ScriptedLlm::new(steps));
+    let r = h.lp.run(TurnInput::user(&h.sid, "把笔记一篇篇读出来"), &io(&h), &CancellationToken::new()).await;
+    assert!(matches!(&r.outcome, Outcome::LoopFused { reason } if reason.contains("行为监督") && reason.contains("error_loop")), "{:?}", r.outcome);
+    assert_eq!(r.calls, 9, "第 3 步推、第 6 步再推、第 9 步停");
+    let events: Vec<Value> = frames(&h).iter().filter(|f| f.kind == "event").map(|f| Value::Object(f.fields.clone())).collect();
+    let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["watchdog-nudge", "watchdog-nudge", "watchdog-break"]);
+    assert_eq!((events[0]["step"].as_u64(), events[0]["signal"].as_str(), events[0]["nudgeCount"].as_u64()), (Some(3), Some("error_loop"), Some(1)));
+    assert_eq!((events[1]["step"].as_u64(), events[1]["nudgeCount"].as_u64()), (Some(6), Some(2)));
+    let reqs = h.llm.requests();
+    assert!(reqs[3].tail.as_deref().unwrap().contains("===== 行为监督提醒 ====="), "轻推后的下一步包尾里有提醒");
+    assert!(!reqs[4].tail.as_deref().unwrap().contains("行为监督提醒"), "提醒只给一次");
+    assert!(reqs[6].tail.as_deref().unwrap().contains("最后一次"));
+    // 回合结束后体征还读得到（FFI 19 的 WatchdogVitals）
+    let st = h.lp.watchdog_stats(&h.sid).expect("跑过回合就有");
+    assert_eq!((st.enabled, st.nudge_count, st.max_nudges, st.broke, st.last_signal.as_deref()), (true, 2, 2, true, Some("error_loop")));
+
+    // 关掉行为监督：照样跑满（这里由步数上限收尾）
+    let steps: Vec<Script> = (1..=6).map(|i| Script::tools(vec![call(&format!("c{i}"), "read_file", json!({"path": format!("notes/missing-{i:02}.md")}))])).collect();
+    let cfg = LoopConfig { max_steps: 6, watchdog: crate::agent::watchdog::WatchdogConfig { enabled: false, ..Default::default() }, ..Default::default() };
+    let h = harness_with(ScriptedLlm::new(steps), ToolRegistry::standard(), vec![], cfg, false);
+    let r = h.lp.run(TurnInput::user(&h.sid, "读"), &io(&h), &CancellationToken::new()).await;
+    assert_eq!(r.outcome, Outcome::StepLimit);
+    assert!(!frames(&h).iter().any(|f| f.sub_kind().is_some_and(|k| k.starts_with("watchdog"))));
 }
 
 struct Slow {
@@ -347,6 +381,105 @@ async fn interrupted_turn_detected_never_auto_resent() {
     assert_eq!(h.lp.pending(&h.sid), None);
 }
 
+/// H-08：写操作执行前后记执行日志；读操作不记。中断前已经执行完的写操作，续跑时补回真实结果，不再报失败。
+#[tokio::test]
+async fn exec_journal_restores_completed_write_on_resume() {
+    use crate::agent::exec_journal;
+    // 正常执行：写操作记 start、done，读操作不记
+    let h = harness(ScriptedLlm::new([
+        Script::tools(vec![call("w0", "write_file", json!({"path": "a.md", "content": "1"})), call("r0", "read_file", json!({"path": "a.md"}))]),
+        Script::text("好"),
+    ]));
+    h.lp.run(TurnInput::user(&h.sid, "写了再读"), &io(&h), &CancellationToken::new()).await;
+    let dir = h.lp.sessions.dir(&h.sid).unwrap();
+    let ph = exec_journal::phases(&dir);
+    assert_eq!((ph.get("w0").copied(), ph.get("r0")), (Some("done"), None), "{ph:?}");
+
+    // 模拟被杀：账本追加已经做完（执行日志有 done），结果帧没来得及写
+    let h = harness(ScriptedLlm::new([Script::text("接着说")]));
+    let s = &h.lp.sessions;
+    let args = json!({"type": "fact", "text": "今天下雨"});
+    s.append(&h.sid, FrameType::User, obj(json!({"text": "记一条"}))).unwrap();
+    s.append(&h.sid, FrameType::ToolCall, obj(json!({"callId": "k1", "name": "soul_ledger_append", "args": args}))).unwrap();
+    let dir = s.dir(&h.sid).unwrap();
+    let ah = exec_journal::args_hash(&args);
+    exec_journal::record_start(&dir, &h.sid, "k1", "soul_ledger_append", &ah).unwrap();
+    exec_journal::record_done(&dir, &h.sid, "k1", "soul_ledger_append", &ah, true, "已记下第 7 行").unwrap();
+    h.lp.resolve(&h.sid, Resolution::Resume).unwrap();
+    h.lp.run(TurnInput { user_text: None, origin: Origin::Resume, ..TurnInput::user(&h.sid, "") }, &io(&h), &CancellationToken::new()).await;
+    let req = &h.llm.requests()[0];
+    let tool_msg = req.messages.iter().find(|m| m["role"] == "tool").unwrap();
+    let content = tool_msg["content"].as_str().unwrap();
+    assert!(content.starts_with("已记下第 7 行") && content.contains("补回来") && !content.contains("[失败]"), "{content}");
+    assert!(!exec_journal::is_suspect(&dir, "soul_ledger_append", &ah), "做完了的不算可疑");
+}
+
+/// H-08：中断时写操作开始了、没有结果：续跑时告诉模型结果不明；之后同样参数的写操作不会悄悄重做——
+/// 交互回合先问用户（批了才执行，执行后清掉可疑标记；拒了照样可疑），自主回合直接拒绝。
+#[tokio::test]
+async fn exec_journal_unknown_write_needs_confirmation() {
+    use crate::agent::exec_journal;
+    let args = json!({"path": "a.md", "content": "1"});
+    let setup = |llm: ScriptedLlm| {
+        let h = harness(llm);
+        let s = &h.lp.sessions;
+        s.append(&h.sid, FrameType::User, obj(json!({"text": "写一下"}))).unwrap();
+        s.append(&h.sid, FrameType::ToolCall, obj(json!({"callId": "k1", "name": "write_file", "args": args}))).unwrap();
+        let dir = s.dir(&h.sid).unwrap();
+        exec_journal::record_start(&dir, &h.sid, "k1", "write_file", &exec_journal::args_hash(&args)).unwrap();
+        h.lp.resolve(&h.sid, Resolution::Resume).unwrap();
+        (h, dir)
+    };
+    let redo = || ScriptedLlm::new([Script::tools(vec![call("k2", "write_file", args.clone())]), Script::text("好")]);
+    let resume = |h: &H| TurnInput { user_text: None, origin: Origin::Resume, ..TurnInput::user(&h.sid, "") };
+    let result_of = |h: &H, id: &str| frames(h).into_iter().find(|f| f.kind == "tool_result" && f.str_field("callId") == Some(id)).unwrap().str_field("content").unwrap().to_string();
+    let ah = exec_journal::args_hash(&args);
+
+    // 用户批准：问了一次（默认档本来不问改动），审批卡带原因，执行了，可疑标记清掉。
+    // 界面回了「本会话允许同类」也只当允许一次，不记同类许可
+    let (h, dir) = setup(redo());
+    let mut ok = io(&h);
+    ok.for_session = true;
+    h.lp.run(resume(&h), &ok, &CancellationToken::new()).await;
+    let k1 = result_of(&h, "k1");
+    assert!(k1.starts_with("[失败]") && k1.contains("结果不明"), "{k1}");
+    let asks = ok.approvals.lock().unwrap().clone();
+    assert_eq!(asks.iter().map(|a| a.tool.as_str()).collect::<Vec<_>>(), ["write_file"]);
+    assert_eq!((asks[0].reason_code, asks[0].reason.as_deref()), (Some(REASON_EXEC_DUPLICATE_SUSPECT), Some(REASON_EXEC_DUPLICATE_SUSPECT_TEXT)));
+    assert!(!frames(&h).iter().any(|f| f.kind == "event" && f.str_field("kind") == Some("permission-grant")), "可疑审批不记同类许可");
+    assert!(!result_of(&h, "k2").contains("[失败]"), "{}", result_of(&h, "k2"));
+    assert!(!exec_journal::is_suspect(&dir, "write_file", &ah));
+    assert_eq!(exec_journal::phases(&dir).get("k2"), Some(&"done"));
+
+    // 普通审批不带原因（default 档问改动）
+    let h = harness(ScriptedLlm::new([Script::tools(vec![call("n1", "write_file", json!({"path": "n.md", "content": "1"}))]), Script::text("好")]));
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Default));
+    let plain = io(&h);
+    h.lp.run(TurnInput::user(&h.sid, "写"), &plain, &CancellationToken::new()).await;
+    let a = plain.approvals.lock().unwrap()[0].clone();
+    assert_eq!((a.reason_code, a.reason), (None, None));
+
+    // 用户拒绝：没执行，照样可疑
+    let (h, dir) = setup(redo());
+    let deny = TestIo::new(h.lp.tickets.clone(), false);
+    h.lp.run(resume(&h), &deny, &CancellationToken::new()).await;
+    assert!(result_of(&h, "k2").contains("CAPABILITY_APPROVAL_DENIED"));
+    assert!(exec_journal::is_suspect(&dir, "write_file", &ah));
+    assert_eq!(exec_journal::phases(&dir).get("k2"), None, "没执行就没有记录");
+
+    // 自主回合：同样参数的 L1 写操作也不重做
+    let todo = json!({"todos": [{"content": "买菜", "status": "pending"}]});
+    let h = harness(ScriptedLlm::new([Script::tools(vec![call("t2", "todo_write", todo.clone())]), Script::text("好")]));
+    let dir = h.lp.sessions.dir(&h.sid).unwrap();
+    h.lp.sessions.append(&h.sid, FrameType::ToolCall, obj(json!({"callId": "t1", "name": "todo_write", "args": todo}))).unwrap();
+    exec_journal::record_start(&dir, &h.sid, "t1", "todo_write", &exec_journal::args_hash(&todo)).unwrap();
+    assert_eq!(exec_journal::reconcile(&dir, "t1").unwrap(), exec_journal::Reconciled::Unknown);
+    let auto = io(&h);
+    h.lp.run(TurnInput { origin: Origin::Autonomy, ..TurnInput::user(&h.sid, "自主") }, &auto, &CancellationToken::new()).await;
+    assert!(auto.approvals.lock().unwrap().is_empty());
+    assert!(result_of(&h, "t2").contains("EXEC_DUPLICATE_SUSPECT"), "{}", result_of(&h, "t2"));
+}
+
 /// 发出后结果不明：只调一次、不重试；落 UNCONFIRMED 的 error 帧；重启后照样待处理、照样不发；放弃后恢复正常。
 #[tokio::test]
 async fn unconfirmed_never_auto_retried() {
@@ -423,6 +556,87 @@ async fn promise_needs_approval_ticket() {
     assert!(io3.approvals.lock().unwrap().is_empty());
     let res = frames(&h).into_iter().find(|f| f.kind == "tool_result").unwrap();
     assert!(res.str_field("content").unwrap().contains("CAPABILITY_APPROVAL_REQUIRED"));
+}
+
+/// 4 档会话权限（H-02）：default 问改动、本会话允许同类以后不再问；plan 直接拒；auto 特权操作也不问；
+/// 默认档保持以前的行为（accept-edits）；换档清空同类许可；自主回合不受档位影响。
+#[tokio::test]
+async fn session_permission_modes() {
+    let two_writes = || {
+        ScriptedLlm::new([
+            Script::tools(vec![call("w1", "write_file", json!({"path": "a.md", "content": "1"}))]),
+            Script::tools(vec![call("w2", "write_file", json!({"path": "b.md", "content": "2"}))]),
+            Script::text("写好了"),
+        ])
+    };
+    let results = |h: &H| -> Vec<String> { frames(h).into_iter().filter(|f| f.kind == "tool_result").map(|f| f.str_field("content").unwrap().to_string()).collect() };
+
+    // 默认档（没单独设）：以前的行为，改动不问
+    let h = harness(two_writes());
+    assert_eq!(h.lp.permission_mode(&h.sid), PermissionMode::AcceptEdits);
+    let io0 = io(&h);
+    h.lp.run(TurnInput::user(&h.sid, "写两个"), &io0, &CancellationToken::new()).await;
+    assert!(io0.approvals.lock().unwrap().is_empty());
+
+    // default：两次改动各问一次
+    let h = harness(two_writes());
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Default));
+    let io1 = io(&h);
+    h.lp.run(TurnInput::user(&h.sid, "写两个"), &io1, &CancellationToken::new()).await;
+    assert_eq!(io1.approvals.lock().unwrap().len(), 2);
+    assert!(results(&h).iter().all(|c| !c.contains("失败")), "{:?}", results(&h));
+
+    // default + 本会话允许同类：只问第一次，落 permission-grant 事件
+    let h = harness(two_writes());
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Default));
+    let mut io2 = io(&h);
+    io2.for_session = true;
+    h.lp.run(TurnInput::user(&h.sid, "写两个"), &io2, &CancellationToken::new()).await;
+    assert_eq!(io2.approvals.lock().unwrap().len(), 1);
+    assert_eq!(h.lp.session_grants(&h.sid), vec![ActionCategory::Edit]);
+    assert!(frames(&h).iter().any(|f| f.sub_kind() == Some("permission-grant") && f.str_field("category") == Some("edit")));
+    // 换档清空同类许可；设回同一档不清
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Default));
+    assert_eq!(h.lp.session_grants(&h.sid), vec![ActionCategory::Edit]);
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Plan));
+    assert!(h.lp.session_grants(&h.sid).is_empty());
+
+    // plan：改动直接拒，不弹窗
+    let h = harness(two_writes());
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Plan));
+    let io3 = io(&h);
+    h.lp.run(TurnInput::user(&h.sid, "写两个"), &io3, &CancellationToken::new()).await;
+    assert!(io3.approvals.lock().unwrap().is_empty());
+    assert!(results(&h).iter().all(|c| c.contains("PERMISSION_PLAN_READONLY")), "{:?}", results(&h));
+
+    // auto：L3（写 promise）也不问
+    let h = harness(ScriptedLlm::new([Script::tools(vec![call("p", "soul_ledger_append", json!({"type": "promise", "text": "明天提醒你"}))]), Script::text("好")]));
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Auto));
+    let io4 = io(&h);
+    h.lp.run(TurnInput::user(&h.sid, "答应我"), &io4, &CancellationToken::new()).await;
+    assert!(io4.approvals.lock().unwrap().is_empty());
+    assert!(!results(&h)[0].contains("CAPABILITY_APPROVAL"), "{:?}", results(&h));
+
+    // 特权操作（L3，写 promise）选了「本会话允许同类」也只算这一次，不记许可（每次都要人签）
+    let h = harness(ScriptedLlm::new([Script::tools(vec![call("p", "soul_ledger_append", json!({"type": "promise", "text": "明天提醒你"}))]), Script::text("好")]));
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Default));
+    let mut io6 = io(&h);
+    io6.for_session = true;
+    h.lp.run(TurnInput::user(&h.sid, "答应我"), &io6, &CancellationToken::new()).await;
+    assert_eq!(io6.approvals.lock().unwrap().len(), 1);
+    assert!(h.lp.session_grants(&h.sid).is_empty());
+    assert!(!frames(&h).iter().any(|f| f.sub_kind() == Some("permission-grant")));
+
+    // 自主回合不看档位：auto 也照旧拒绝改动
+    let h = harness(two_writes());
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Auto));
+    let io5 = io(&h);
+    h.lp.run(TurnInput { origin: Origin::Autonomy, ..TurnInput::user(&h.sid, "自主") }, &io5, &CancellationToken::new()).await;
+    assert!(results(&h)[0].contains("CAPABILITY_APPROVAL_REQUIRED"));
+
+    // 回到默认档
+    h.lp.set_permission_mode(&h.sid, None);
+    assert_eq!((h.lp.permission_mode(&h.sid), h.lp.permission_mode_explicit(&h.sid)), (PermissionMode::AcceptEdits, None));
 }
 
 /// 整体只读：表外（写）的调用一律 SOUL_READONLY，读照常。
@@ -542,9 +756,15 @@ async fn watermark_triggers_compaction_before_request() {
     assert!(!cps.is_empty(), "到水位后应当压缩过");
     assert_eq!(cps[0].str_field("reason"), Some("watermark"));
     assert!(frames(&h).iter().any(|f| f.kind == "event" && f.sub_kind() == Some("huanqi-native-compact")));
-    // 压缩之后的请求里带着检查点（summary 渲染成 system 消息）
+    // 压缩之后的请求里带着检查点：user 消息开头的 [CHECKPOINT_CONTEXT] 块（电脑端 v3.3.0），不再是中间的 system
     let last = h.llm.requests().last().cloned().unwrap();
-    assert!(last.messages.iter().any(|m| m["role"] == "system" && m["content"].as_str().unwrap_or("").contains("会话检查点")), "{:?}", last.messages);
+    let text_of = |m: &serde_json::Value| m["content"].as_str().map(str::to_string).unwrap_or_else(|| m["content"][0]["text"].as_str().unwrap_or("").to_string());
+    assert!(
+        last.messages.iter().any(|m| m["role"] == "user" && text_of(m).starts_with(crate::agent::context::CHECKPOINT_CONTEXT_TAG) && text_of(m).contains("会话检查点")),
+        "{:?}",
+        last.messages
+    );
+    assert_eq!(last.messages.iter().filter(|m| m["role"] == "system").count(), 1, "只有开头那一条 system");
     assert!(!h.llm.fill_requests().is_empty(), "先尝试了模型填写（失败后退回规则版）");
 }
 
@@ -832,7 +1052,7 @@ fn loop_with(llm: Arc<dyn LlmBackend>, cfg: LoopConfig) -> (tempfile::TempDir, A
     let ledger = crate::ledger::Ledger::open(&paths.ledger_dir(), &paths.import_batches()).unwrap();
     let sessions = Arc::new(SessionStore::new(paths.clone()));
     let sid = sessions.create(Some("测试")).unwrap().id;
-    let env = Arc::new(ToolEnv { paths, sessions: sessions.clone(), ledger: Arc::new(Mutex::new(ledger)), whole_read_only: false, charter_judge: None, post_turn: Default::default(), remote_recall: None });
+    let env = Arc::new(ToolEnv { paths, sessions: sessions.clone(), ledger: Arc::new(Mutex::new(ledger)), whole_read_only: false, charter_judge: None, post_turn: Default::default() });
     let lp = AgentLoop::new(
         sessions,
         llm,
@@ -1026,11 +1246,25 @@ async fn recall_pushes_one_memory_into_tail() {
     assert_eq!((io.recalls.lock().unwrap().len(), h.lp.stats().recall_pushes), (1, 1));
 }
 
+/// K-14 元认知盲区：同一个话题两轮都想不起来（弃权），第二轮的包尾里多一句「认知盲区自检」提醒别编；
+/// 盲区登记在 hub/echo-blindspots.json。第一轮只登记，不提示。
+#[tokio::test]
+async fn blindspot_advisory_after_repeated_abstain() {
+    let cfg = LoopConfig { recall: RecallConfig { dwell_turns: 1, ..Default::default() }, ..Default::default() };
+    let h = harness_with(ScriptedLlm::new([Script::text("不记得"), Script::text("还是不记得")]), ToolRegistry::standard(), vec![], cfg, false);
+    h.lp.run(TurnInput::user(&h.sid, "我家猫叫什么名字来着"), &io(&h), &CancellationToken::new()).await;
+    assert!(!h.llm.requests()[0].tail.as_deref().unwrap_or("").contains("认知盲区自检"), "第一轮只登记");
+    assert!(crate::echo::blindspot::Store::path_of(&h.lp.env.paths).exists());
+    h.lp.run(TurnInput::user(&h.sid, "我家猫叫什么名字"), &io(&h), &CancellationToken::new()).await;
+    let t = h.llm.requests()[1].tail.clone().unwrap();
+    assert!(t.contains("认知盲区自检") && t.contains("切勿编造"), "{t}");
+}
+
 /// R-27 设备用例同款：dwell = 1、minScore = 0.34、cooldown = 0；先记一条账本「测试暗号 青瓷灯塔 FAKE」，
 /// 再发一句含「青瓷灯塔」的话，第 1 步就推出这条 `墨:<行>`（用户这句自己刚写进帧，不算）；冷却 0 时下一轮可以再推。
 #[tokio::test]
 async fn recall_ledger_entry_on_first_turn() {
-    let cfg = LoopConfig { recall: RecallConfig { enabled: true, min_score: 0.34, dwell_turns: 1, cooldown_turns: 0, ..Default::default() }, ..Default::default() };
+    let cfg = LoopConfig { recall: RecallConfig { enabled: true, min_score: 0.34, dwell_turns: 1, cooldown_turns: 0 }, ..Default::default() };
     let h = harness_with(ScriptedLlm::new([Script::text("记得"), Script::text("还在")]), ToolRegistry::standard(), vec![], cfg, false);
     let req = crate::ledger::AppendRequest {
         entry_type: "fact".into(),
@@ -1068,9 +1302,9 @@ async fn recall_off_does_nothing() {
     assert_eq!(h.lp.stats().recall_pushes, 0);
 }
 
-/// S-03：几百帧、带大图的长会话，每一步只按索引尾读至多 160 帧，从不整读帧文件；旧图只留占位，
-/// 只有最新一条带图的 user 帧原样读、它的图照旧发给模型；起点按 40 帧对齐，同一回合各步的正文前缀不断；
-/// 起点往后挪了，前缀断开的原因是 window-slide。
+/// S-03 / K-20：上千帧、带大图、一直没换气的长会话，活跃窗口超过 [`CONTEXT_MAX_FRAMES`] 时每一步只按索引读至多这么多帧，
+/// 从不整读帧文件；旧图只留占位，只有最新一条带图的 user 帧原样读、它的图照旧发给模型；起点按 40 帧对齐，
+/// 同一回合各步的正文前缀不断；起点往后挪了，前缀断开的原因是 window-slide。
 #[tokio::test]
 async fn long_session_reads_only_the_tail() {
     let script = [
@@ -1081,10 +1315,10 @@ async fn long_session_reads_only_the_tail() {
     ];
     let h = harness(ScriptedLlm::new(script));
     let junk = "!".repeat(512 * 1024); // 不是合法 base64：谁把它读成字符串发出去都会露馅
-    for i in 0..300 {
+    for i in 0..1300 {
         let mut f = obj(json!({"text": format!("第 {i} 句")}));
         if i % 50 == 8 {
-            let data = if i == 258 { "QUJD".to_string() } else { junk.clone() };
+            let data = if i == 1258 { "QUJD".to_string() } else { junk.clone() };
             f.insert("images".into(), json!([{"mediaType": "image/png", "data": data}]));
         }
         h.lp.sessions.append(&h.sid, if i % 2 == 0 { FrameType::User } else { FrameType::Assistant }, f).unwrap();
@@ -1094,42 +1328,161 @@ async fn long_session_reads_only_the_tail() {
     assert_eq!((r.outcome, r.steps), (Outcome::Completed, 3));
     let p = crate::session::store::probe::take();
     assert_eq!(p.full_loads, 0, "从不整读帧文件：{p:?}");
-    assert!(p.tail_reads.len() >= 3 && p.tail_reads.iter().all(|n| *n <= CONTEXT_TAIL_FRAMES), "{p:?}");
+    assert!(p.tail_reads.len() >= 3 && p.tail_reads.iter().all(|n| *n <= CONTEXT_MAX_FRAMES), "{p:?}");
     assert!(p.stubbed_image_frames > 0, "旧图只留占位：{p:?}");
     let reqs = h.llm.requests();
     for req in &reqs {
         let body = serde_json::to_string(&req.messages).unwrap();
         assert!(!body.contains("!!!!!!!!"), "旧图没有发出去");
         assert!(body.contains("\"QUJD\"") && body.contains("接着说"), "最新的图和本回合的话都在");
-        // 300 句 + 头帧 + 本回合：起点对齐到 seq 160（第 159 句）
-        assert_eq!(req.messages[1], json!({"role": "assistant", "content": "第 159 句"}));
+        // 1300 句 + 头帧 + 本回合：起点对齐到 seq 120（第 119 句）
+        assert_eq!(req.messages[1], json!({"role": "assistant", "content": "第 119 句"}));
     }
     let s = r.sample.unwrap();
     assert_eq!((s.prefix_ratio, s.break_reason), (Some(1.0), None), "同一回合各步只追加");
     // 再长 40 帧：起点往后挪
-    for i in 300..340 {
+    for i in 1300..1340 {
         h.lp.sessions.append(&h.sid, if i % 2 == 0 { FrameType::User } else { FrameType::Assistant }, obj(json!({"text": format!("第 {i} 句")}))).unwrap();
     }
     let r = h.lp.run(TurnInput::user(&h.sid, "还在吗"), &io(&h), &CancellationToken::new()).await;
     assert_eq!(r.sample.unwrap().break_reason.as_deref(), Some("window-slide"));
-    assert_eq!(h.llm.requests()[3].messages[1], json!({"role": "assistant", "content": "第 199 句"}));
+    assert_eq!(h.llm.requests()[3].messages[1], json!({"role": "assistant", "content": "第 159 句"}));
 }
 
-/// S-03：一个回合就超过尾读范围时，本回合那条 user 帧钉在最前（模型不会看不到要做什么）；调用在范围外的工具结果去掉。
+/// K-04：用户说了硬约束、读了文件以后，下一步的包尾最前面多一段 FocusState（目标、约束、活跃文件），
+/// 落在会话目录的 focus.json；编译清单的 S1 记上这一段的 token。
+#[tokio::test]
+async fn focus_state_enters_tail_and_persists() {
+    let h = harness(ScriptedLlm::new([Script::tools(vec![call("c1", "read_file", json!({"path": "notes/a.md"}))]), Script::text("看完了")]));
+    h.lp.run(TurnInput::user(&h.sid, "帮我看看 notes 里的笔记，禁止改动任何文件"), &io(&h), &CancellationToken::new()).await;
+    let reqs = h.llm.requests();
+    let tail1 = reqs[0].tail.clone().unwrap_or_default();
+    let tail2 = reqs[1].tail.clone().unwrap();
+    assert!(tail1.contains(crate::agent::focus::TITLE), "第 1 步已经有约束：{tail1}");
+    assert!(tail2.contains("约束[hard_constraint]") && tail2.contains("R:notes/a.md"), "{tail2}");
+    let dir = h.lp.sessions.dir(&h.sid).unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(dir.join(crate::agent::focus::FILE)).unwrap()).unwrap();
+    assert_eq!(saved["activeFiles"][0]["path"], "notes/a.md");
+    let manifest = std::fs::read_to_string(dir.join(crate::agent::manifest::FILE)).unwrap();
+    let last: Value = serde_json::from_str(manifest.lines().last().unwrap()).unwrap();
+    assert!(last["segments"]["s1_focusState"].as_u64().unwrap() > 0, "{last}");
+}
+
+/// 情绪段（包尾里「情绪姿态」那一段）的正文。
+fn emotion_section(tail: &str) -> Option<String> {
+    let rest = tail.split("===== 情绪姿态 =====").nth(1)?;
+    Some(rest.split("\n\n=====").next().unwrap_or(rest).split("</runtime_tail>").next().unwrap_or("").trim().to_string())
+}
+
+/// K-21 情绪（按 MORPH Affect V4 对齐，使用者 / 群主 12-15 定）：
+/// - 普通用户回合每轮都带 L0 心境侧写；这一句冲激强时加 L1 应对姿态；只给自然语言，**没有裸数值**；带护栏；≤ 200 token；
+/// - 瞬态：情绪段不落帧，也不进下一轮的历史；
+/// - 自主回合（对应电脑端主动搭话）：侧写 + 这次的姿态，≤ 320 token，整轮不变；
+/// - 开关关掉以后不放。
+#[tokio::test]
+async fn emotion_observed_on_user_turns_and_cued_on_autonomy() {
+    let h = harness(ScriptedLlm::new([Script::text("好"), Script::text("好呀"), Script::tools(vec![call("c1", "todo_read", json!({}))]), Script::text("嗯"), Script::text("再说")]));
+    h.lp.run(TurnInput::user(&h.sid, "今天去超市买了菜"), &io(&h), &CancellationToken::new()).await;
+    let s0 = emotion_section(&h.llm.requests()[0].tail.clone().unwrap_or_default()).expect("L0 每轮都带");
+    assert!(s0.starts_with("（当前状态侧写：") && s0.contains(crate::emotion::GUARD) && !s0.contains("冲激引导"), "{s0}");
+    assert!(!s0.chars().any(|c| c.is_ascii_digit()), "严禁裸数值：{s0}");
+    assert!(crate::agent::context::estimate_tokens(&s0) <= crate::emotion::INJECT_MAX_TOKENS, "{s0}");
+    // 强冲激（敌意）：加 L1 应对姿态
+    h.lp.run(TurnInput::user(&h.sid, "滚，闭嘴，烦死了"), &io(&h), &CancellationToken::new()).await;
+    let s1 = emotion_section(&h.llm.requests()[1].tail.clone().unwrap_or_default()).unwrap();
+    assert!(s1.contains("（冲激引导：对方情绪很冲") && !s1.chars().any(|c| c.is_ascii_digit()), "L1：{s1}");
+    assert!(h.lp.emotion_state().affection < crate::emotion::BASE_AFFECTION, "依恋度被敌意拉低");
+    // 瞬态：不落帧、不进下一轮的历史
+    let frames = std::fs::read_to_string(h.lp.sessions.dir(&h.sid).unwrap().join(crate::session::store::FRAMES_FILE)).unwrap();
+    assert!(!frames.contains("当前状态侧写") && !frames.contains("冲激引导"), "情绪段不落帧");
+    // 自主回合：侧写 + 这次的姿态，整轮不变，≤ 320
+    h.lp.run(TurnInput { origin: Origin::Autonomy, ..TurnInput::user(&h.sid, "【自主】静默 25 分钟，阈值 15 分钟。") }, &io(&h), &CancellationToken::new()).await;
+    let reqs = h.llm.requests();
+    let body = serde_json::to_string(&reqs[2].messages).unwrap();
+    assert!(!body.contains("当前状态侧写") && !body.contains("冲激引导"), "上一轮的情绪段不进历史");
+    let (a1, a2) = (emotion_section(&reqs[2].tail.clone().unwrap()).unwrap(), emotion_section(&reqs[3].tail.clone().unwrap()).unwrap());
+    assert!(a1.contains("（自主时间：这次按「") && a1.contains(crate::emotion::GUARD) && !a1.chars().any(|c| c.is_ascii_digit()), "{a1}");
+    assert!(crate::agent::context::estimate_tokens(&a1) <= crate::emotion::AUTONOMY_INJECT_MAX_TOKENS);
+    assert_eq!(a1, a2, "整轮冻结");
+    // 换气质：落盘
+    assert!(h.lp.set_emotion_preset("calm") && !h.lp.set_emotion_preset("nope"));
+    assert_eq!(crate::emotion::load(&h.lp.env.paths).preset, "calm");
+    // 开关关掉：不再放情绪段，状态照样演化
+    h.lp.set_emotion_inject(false);
+    h.lp.run(TurnInput::user(&h.sid, "哈哈太好了，又搞定一个"), &io(&h), &CancellationToken::new()).await;
+    assert!(emotion_section(&h.llm.requests()[4].tail.clone().unwrap_or_default()).is_none());
+    assert!(!crate::emotion::load(&h.lp.env.paths).inject);
+}
+
+/// 公开场景（Safe-Projection）：打开以后 Desire 置 0，侧写不提亲近、想靠近这类私密语感。
+#[tokio::test]
+async fn emotion_public_scene_projects_safely() {
+    let h = harness(ScriptedLlm::new([Script::text("嗯"), Script::text("嗯嗯")]));
+    h.lp.run(TurnInput::user(&h.sid, "好想你，想抱你，贴贴，谢谢你一直陪我，有你真好"), &io(&h), &CancellationToken::new()).await;
+    assert!(h.lp.emotion_state().desire > 0.0, "私密受控场景 Desire 照常演化");
+    h.lp.set_emotion_public_scene(true);
+    assert_eq!(h.lp.emotion_state().desire, 0.0);
+    h.lp.run(TurnInput::user(&h.sid, "好想你，贴贴"), &io(&h), &CancellationToken::new()).await;
+    let s = emotion_section(&h.llm.requests()[1].tail.clone().unwrap_or_default()).unwrap();
+    assert!(!s.contains("想靠近") && !s.contains("很亲近"), "{s}");
+    assert_eq!(h.lp.emotion_state().desire, 0.0);
+}
+/// K-05：每一步在会话目录的 compile-manifests.jsonl 追加一行，零正文（对话、工具输出都不在里面），步号连着。
+#[tokio::test]
+async fn compile_manifest_one_line_per_step_without_text() {
+    let h = harness(ScriptedLlm::new([Script::tools(vec![call("c1", "todo_read", json!({}))]), Script::text("紫藤花开了")]));
+    let r = h.lp.run(TurnInput::user(&h.sid, "院子里的紫藤开了吗"), &io(&h), &CancellationToken::new()).await;
+    assert_eq!((r.outcome, r.steps), (Outcome::Completed, 2));
+    let path = h.lp.sessions.dir(&h.sid).unwrap().join(crate::agent::manifest::FILE);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.iter().map(|l| l["step"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2]);
+    assert!(lines.iter().all(|l| l["version"] == "ccp-manifest/1.0" && l["segments"]["total"].as_u64().unwrap() > 0));
+    assert!(!text.contains("紫藤"), "零正文：{text}");
+}
+
+/// K-20：活跃窗口从最后一个压缩检查点起整段读，不再先截 160 帧（电脑端 v4.1 去掉了固定硬滑窗）：
+/// 没换过气的几百帧会话从头都在；检查点早于最后 160 帧时检查点和它之后的帧都在，它覆盖掉的旧帧不在。
+#[tokio::test]
+async fn active_window_is_not_cut_at_160_frames() {
+    let h = harness(ScriptedLlm::new([Script::text("好"), Script::text("再好")]));
+    let say = |i: usize| {
+        h.lp.sessions.append(&h.sid, if i.is_multiple_of(2) { FrameType::User } else { FrameType::Assistant }, obj(json!({"text": format!("第 {i} 句")}))).unwrap();
+    };
+    (0..300).for_each(say);
+    h.lp.run(TurnInput::user(&h.sid, "接着说"), &io(&h), &CancellationToken::new()).await;
+    let req = &h.llm.requests()[0];
+    assert_eq!(req.messages[1], json!({"role": "user", "content": "第 0 句"}), "没换过气：整个会话都在");
+    // 检查点覆盖到第 9 句（seq 10），之后又聊了 300 多帧
+    let h = harness(ScriptedLlm::new([Script::text("好")]));
+    let say = |i: usize| {
+        h.lp.sessions.append(&h.sid, if i.is_multiple_of(2) { FrameType::User } else { FrameType::Assistant }, obj(json!({"text": format!("第 {i} 句")}))).unwrap();
+    };
+    (0..10).for_each(say);
+    h.lp.sessions.append(&h.sid, FrameType::Summary, obj(json!({"kind": "native-checkpoint", "text": "会话检查点：前十句聊了天气", "coveredToSeq": 10}))).unwrap();
+    (10..320).for_each(say);
+    h.lp.run(TurnInput::user(&h.sid, "接着说"), &io(&h), &CancellationToken::new()).await;
+    let body = serde_json::to_string(&h.llm.requests()[0].messages).unwrap();
+    // 检查点并进它后面第一条 user 消息的开头（K-01），所以这里按子串找
+    assert!(body.contains("前十句聊了天气") && body.contains("第 10 句") && body.contains("第 319 句"), "检查点和它之后的都在");
+    assert!(!body.contains("第 9 句"), "检查点覆盖掉的旧帧不在");
+}
+
+/// S-03 / K-20：一个回合就超过读取上限（[`CONTEXT_MAX_FRAMES`]）时，本回合那条 user 帧钉在最前（模型不会看不到要做什么）；调用在范围外的工具结果去掉。
 #[tokio::test]
 async fn long_turn_pins_anchor_and_drops_orphan_results() {
     let h = harness(ScriptedLlm::new([Script::text("接着做完了")]));
     let s = &h.lp.sessions;
-    s.append(&h.sid, FrameType::User, obj(json!({"text": "把这 100 个文件都读一遍"}))).unwrap();
+    s.append(&h.sid, FrameType::User, obj(json!({"text": "把这 700 个文件都读一遍"}))).unwrap();
     s.append(&h.sid, FrameType::Assistant, obj(json!({"text": "好的，一个个读"}))).unwrap();
-    for i in 0..100 {
+    for i in 0..700 {
         s.append(&h.sid, FrameType::ToolCall, obj(json!({"callId": format!("k{i}"), "name": "read_file", "args": {"path": format!("f{i}")}}))).unwrap();
         s.append(&h.sid, FrameType::ToolResult, obj(json!({"callId": format!("k{i}"), "name": "read_file", "content": format!("文件 {i} 的内容")}))).unwrap();
     }
     let input = TurnInput { user_text: None, origin: Origin::Resume, ..TurnInput::user(&h.sid, "") };
     assert_eq!(h.lp.run(input, &io(&h), &CancellationToken::new()).await.outcome, Outcome::Completed);
     let req = &h.llm.requests()[0];
-    assert_eq!(req.messages[1], json!({"role": "user", "content": "把这 100 个文件都读一遍"}), "锚点钉在最前");
+    assert_eq!(req.messages[1], json!({"role": "user", "content": "把这 700 个文件都读一遍"}), "锚点钉在最前");
     let mut called = std::collections::HashSet::new();
     for m in &req.messages {
         for tc in m.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
@@ -1139,8 +1492,8 @@ async fn long_turn_pins_anchor_and_drops_orphan_results() {
             assert!(called.contains(m["tool_call_id"].as_str().unwrap()), "孤立的工具结果：{m}");
         }
     }
-    // 起点对齐到 seq 80（k38 的结果，调用在范围外，去掉）：剩 k39..k99 共 61 对
-    assert_eq!(req.messages.iter().filter(|m| m["role"] == "tool").count(), 61);
+    // 起点对齐到 seq 240（k118 的结果，调用在范围外，去掉）：剩 k119..k699 共 581 对
+    assert_eq!(req.messages.iter().filter(|m| m["role"] == "tool").count(), 581);
 }
 
 /// 六槽位与前缀断开的原因：①②③ 与工具表的估算；服务端缓存读写；同一回合只追加时没有原因；

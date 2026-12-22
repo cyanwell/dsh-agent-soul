@@ -34,6 +34,7 @@ export function ledgerTime(iso: string): string {
 @Component
 export struct LedgerStatsCard {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   @Prop stats: LedgerStatsInfo = emptyLedgerStats();
   @Prop loaded: boolean = false;
   @Prop ledgerName: string = '';
@@ -45,7 +46,7 @@ export struct LedgerStatsCard {
   onOpenRef: (ptr: string) => void = (ptr: string) => {};
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   /** 筛选片列哪些类型：固定的八种，再加上统计里多出来的（以后内核加了类型也筛得到，排最后）。 */

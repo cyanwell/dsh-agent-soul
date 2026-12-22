@@ -117,7 +117,9 @@ function withReasoningText(f: FrameItem, reasoning: string): FrameItem {
     toolName: f.toolName,
     steer: f.steer,
     images: f.images,
-    reasoning: reasoning
+    reasoning: reasoning,
+    rewoundAway: f.rewoundAway,
+    rewind: f.rewind
   };
   return c;
 }
@@ -158,7 +160,7 @@ export function withReasoning(items: ChatItem[], frames: FrameItem[]): ChatItem[
     if (r === undefined) {
       return it;
     }
-    const out: ChatItem = { key: it.key, frame: withReasoningText(f, r) };
+    const out: ChatItem = { key: it.key, frame: withReasoningText(f, r), away: it.away };
     return out;
   });
 }

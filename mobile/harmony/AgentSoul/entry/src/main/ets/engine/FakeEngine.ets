@@ -9,6 +9,15 @@
 import fs from '@ohos.file.fs';
 import {
   AboutInfo,
+  BlindspotItem,
+  BlindspotSummary,
+  CompileStep,
+  FocusInfo,
+  FocusPinRequest,
+  CheckpointCompareInfo,
+  CheckpointItem,
+  RewindOutcomeInfo,
+  RewindTicketInfo,
   ActiveTurn,
   AppStatus,
   ApprovalPrompt,
@@ -26,6 +35,7 @@ import {
   CheckItemInfo,
   CompactResult,
   ContextLevelKind,
+  ContextSlotsInfo,
   ContextVitalsInfo,
   DiagFindingInfo,
   DiagType,
@@ -86,6 +96,17 @@ import {
   ReadOnlyInfo,
   ReadOnlyKind,
   Readiness,
+  ElicitReply,
+  FAKE_REMOTE_TEXT,
+  RemoteAuthInput,
+  RemoteConfigInfo,
+  RemoteHello,
+  RemoteLinkState,
+  RemoteLinkStatus,
+  RemoteListener,
+  RemoteLoadInfo,
+  RemoteSessionBatch,
+  RemoteSessionItem,
   ReopenInfo,
   RequestEventInfo,
   RequestQueryInput,
@@ -130,7 +151,11 @@ import {
   phaseOf,
   validateAutonomyConfig,
   validateHuanqiConfig,
-  validatePrices
+  validatePrices,
+  EmotionInfo,
+  EmotionPresetItem,
+  HygieneEntryItem,
+  HygieneScanInfo
 } from './EngineApi';
 import {
   lastDoctorReport,
@@ -1445,7 +1470,8 @@ export class FakeEngine implements EngineApi {
       tool: 'patch_file',
       level: 'L2',
       argsPreview: '{"path":"workspace/notes.md","note":"演示"}',
-      expiresInSec: 300
+      expiresInSec: 300,
+      reason: '要改工作区里的文件（演示）'
     };
     control.pendingApproval = ap;
     const w2: TurnUpdate = { kind: UpdateKind.Phase, phase: phaseOf(PhaseKind.WaitingApproval, 0, '') };
@@ -1589,6 +1615,11 @@ export class FakeEngine implements EngineApi {
     return start;
   }
 
+  async contextStats(sessionId: string): Promise<ContextSlotsInfo | null> {
+    // 假引擎不算六槽：肺活量照旧一整段
+    return null;
+  }
+
   async contextVitals(sessionId: string): Promise<ContextVitalsInfo> {
     const all = this.frameStore.get(sessionId);
     if (all === undefined) {
@@ -1690,6 +1721,132 @@ export class FakeEngine implements EngineApi {
     validateHuanqiConfig(settings);
     this.huanqi = copyHuanqiConfig(settings);
     return copyHuanqiConfig(this.huanqi);
+  }
+
+  // —— 检查点时间旅行（FFI 19）：假引擎不做，一律报「不支持」；时间轴页把它当普通错误显示 ——
+
+  async checkpoints(sessionId: string): Promise<CheckpointItem[]> {
+    throw new EngineError('假引擎不支持检查点时间轴', 'UNSUPPORTED');
+  }
+
+  async createCheckpoint(sessionId: string, label?: string): Promise<CheckpointItem> {
+    throw new EngineError('假引擎不支持检查点时间轴', 'UNSUPPORTED');
+  }
+
+  async checkpointDiff(sessionId: string, fromId: string, toId: string): Promise<CheckpointCompareInfo> {
+    throw new EngineError('假引擎不支持检查点时间轴', 'UNSUPPORTED');
+  }
+
+  async rewindPreview(sessionId: string, checkpointId: string): Promise<RewindTicketInfo> {
+    throw new EngineError('假引擎不支持检查点时间轴', 'UNSUPPORTED');
+  }
+
+  async rewindToCheckpoint(sessionId: string, checkpointId: string, confirmToken: string): Promise<RewindOutcomeInfo> {
+    throw new EngineError('假引擎不支持检查点时间轴', 'UNSUPPORTED');
+  }
+
+  // —— FFI 20：假引擎读的给空、写的报「不支持」 ——
+
+  async focusState(sessionId: string): Promise<FocusInfo> {
+    const f: FocusInfo = { constraints: [], activeFiles: [], notes: [], renderTokens: 0, truncated: false };
+    return f;
+  }
+
+  async focusPin(sessionId: string, request: FocusPinRequest): Promise<FocusInfo> {
+    throw new EngineError('假引擎不支持这项操作', 'UNSUPPORTED');
+  }
+
+  async focusUnpin(sessionId: string, pinId: string): Promise<FocusInfo> {
+    throw new EngineError('假引擎不支持这项操作', 'UNSUPPORTED');
+  }
+
+  async blindspots(limit: number): Promise<BlindspotSummary | null> {
+    return null;
+  }
+
+  async resolveBlindspot(topic: string, sourcePtr?: string): Promise<BlindspotItem | null> {
+    throw new EngineError('假引擎不支持这项操作', 'UNSUPPORTED');
+  }
+
+  async compileManifests(sessionId: string, limit: number): Promise<CompileStep[]> {
+    return [];
+  }
+
+  async remoteSyncInterval(): Promise<number> {
+    return 60;
+  }
+
+  async setRemoteSyncInterval(secs: number): Promise<void> {
+    throw new EngineError('假引擎不支持这项操作', 'UNSUPPORTED');
+  }
+
+  // —— FFI 21（§1.21）：假引擎扫不出东西；手动隔离、恢复、气质预设记在内存里 ——
+
+  private quarantinedItems: HygieneEntryItem[] = [];
+  private emotionPresetCode: string = 'balanced';
+
+  async hygieneScan(limit: number): Promise<HygieneScanInfo | null> {
+    const manual = this.quarantinedItems.length;
+    const x: HygieneScanInfo = {
+      scannedUnits: 0,
+      findings: { injection: 0, secondhandTranscript: 0, duplicateLedger: 0, manual: 0 },
+      quarantined: { injection: 0, secondhandTranscript: 0, duplicateLedger: 0, manual: manual },
+      samples: []
+    };
+    return x;
+  }
+
+  async hygienePurify(limit: number): Promise<number> {
+    return 0;
+  }
+
+  async hygieneQuarantined(limit: number): Promise<HygieneEntryItem[]> {
+    return this.quarantinedItems.slice(0, Math.max(1, limit));
+  }
+
+  async hygieneQuarantine(pointers: string[]): Promise<number> {
+    if (pointers.length === 0) {
+      throw new EngineError('要给至少一个门牌', 'INVALID_INPUT', 'pointers');
+    }
+    let added = 0;
+    for (const p of pointers) {
+      if (this.quarantinedItems.some((e: HygieneEntryItem) => e.pointer === p)) {
+        continue;
+      }
+      const e: HygieneEntryItem = { pointer: p, kind: 'manual', reason: '你说别再用这条', quarantinedAt: new Date().toISOString() };
+      this.quarantinedItems.unshift(e);
+      added++;
+    }
+    return added;
+  }
+
+  async hygieneRestore(pointers: string[], all: boolean): Promise<number> {
+    const before = this.quarantinedItems.length;
+    this.quarantinedItems = all ? [] : this.quarantinedItems.filter((e: HygieneEntryItem) => !pointers.includes(e.pointer));
+    return before - this.quarantinedItems.length;
+  }
+
+  async emotionState(): Promise<EmotionInfo | null> {
+    const x: EmotionInfo = { valence: 0.2, arousal: 0.3, intensity: 0.25, dominant: 'warm', dominantLabel: '温柔关切', preset: this.emotionPresetCode };
+    return x;
+  }
+
+  async emotionPresets(): Promise<EmotionPresetItem[]> {
+    const all: string[][] = [
+      ['balanced', '均衡', '起伏适中'],
+      ['lively', '活泼', '情绪来得快、表现得明显'],
+      ['gentle', '温柔', '起伏平缓，偏暖'],
+      ['tsundere', '傲娇', '嘴硬心软'],
+      ['calm', '沉静', '不太外露']
+    ];
+    return all.map((a: string[]) => {
+      const x: EmotionPresetItem = { code: a[0], label: a[1], description: a[2], current: a[0] === this.emotionPresetCode };
+      return x;
+    });
+  }
+
+  async setEmotionPreset(code: string): Promise<void> {
+    this.emotionPresetCode = code;
   }
 
   // —— 检索与门牌（FFI 17）：在内存里的会话帧、账本、一篇演示笔记上做子串匹配 ——
@@ -2877,6 +3034,68 @@ export class FakeEngine implements EngineApi {
 
   lastRestoreNote(): string | null {
     return this.restoreNote;
+  }
+
+  // —— 远程灵魂（FFI 18）：演示模式不连电脑。连接、开会话、发消息、改配置报「演示模式不支持远程灵魂」，其余返回空 ——
+
+  async remoteConnect(url: string, pin: string | null, auth: RemoteAuthInput): Promise<RemoteHello> {
+    throw new EngineError(FAKE_REMOTE_TEXT, 'FAKE_REMOTE');
+  }
+
+  remoteDisconnect(): void {
+  }
+
+  remoteStatus(): RemoteLinkStatus {
+    const s: RemoteLinkStatus = { state: RemoteLinkState.Disconnected, plaintext: false };
+    return s;
+  }
+
+  remoteSetToken(token: string | null): void {
+  }
+
+  remoteForget(): void {
+  }
+
+  async remoteSessions(cursor: string | null): Promise<RemoteSessionBatch> {
+    const b: RemoteSessionBatch = { items: [] };
+    return b;
+  }
+
+  async remoteNewSession(cwd: string | null): Promise<RemoteSessionItem> {
+    throw new EngineError(FAKE_REMOTE_TEXT, 'FAKE_REMOTE');
+  }
+
+  async remoteLoad(sessionId: string, afterSeq: number | null): Promise<RemoteLoadInfo> {
+    const r: RemoteLoadInfo = { reset: false, items: 0 };
+    return r;
+  }
+
+  async remotePrompt(sessionId: string, text: string, requestId: string): Promise<void> {
+    throw new EngineError(FAKE_REMOTE_TEXT, 'FAKE_REMOTE');
+  }
+
+  async remoteCancel(sessionId: string): Promise<void> {
+  }
+
+  remoteAnswerPermission(requestKey: string, allow: boolean): boolean {
+    return false;
+  }
+
+  remoteAnswerElicitation(requestKey: string, action: ElicitReply, contentJson: string | null): boolean {
+    return false;
+  }
+
+  remoteConfig(sessionId: string): RemoteConfigInfo | null {
+    return null;
+  }
+
+  async remoteSetConfig(sessionId: string, configId: string, value: string): Promise<RemoteConfigInfo> {
+    throw new EngineError(FAKE_REMOTE_TEXT, 'FAKE_REMOTE');
+  }
+
+  onRemoteEvent(listener: RemoteListener): () => void {
+    return () => {
+    };
   }
 
   // —— 关于 ——

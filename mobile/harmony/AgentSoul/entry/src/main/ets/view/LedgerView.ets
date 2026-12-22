@@ -19,6 +19,8 @@ import { DEFAULT_LEDGER_NAME, displayRef, ledgerTypeLabel } from '../common/Logi
 import { sessionTitle } from '../common/SessionTitles';
 import { Palette, paletteFor } from '../common/Theme';
 import { ErrorLine } from './Widgets';
+import { BlindspotsView } from './ffi20/Ffi20Views';
+import { HygieneView } from './ffi21/Ffi21Views';
 import { EchoOpenSheet } from './echo/EchoOpenSheet';
 import { EchoSearchView } from './echo/EchoSearchView';
 import { LedgerStatsCard, emptyLedgerStats } from './ledger/LedgerStatsCard';
@@ -57,6 +59,10 @@ const WRITER_SHOWN: number = 8;
 /** 页签。 */
 const TAB_LEDGER: number = 0;
 const TAB_ECHO: number = 1;
+/** 我不确定的事（K-14 盲区，FFI 20 §1.20 B）。 */
+const TAB_BLIND: number = 2;
+/** 整理记忆（K-15 可逆自净，FFI 21 §1.21 A）。 */
+const TAB_HYGIENE: number = 3;
 
 /** 第一段往前翻多少行：不筛选时正好是原来的「最近 100 行」。 */
 const FIRST_WINDOW: number = 100;
@@ -108,6 +114,7 @@ function rowMeta(r: LedgerRow): string {
 @Component
 struct LedgerRowView {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   @Prop row: LedgerRow = {
     rowId: 0, t: '', entryType: '', text: '', byUser: false, imported: false
   };
@@ -118,7 +125,7 @@ struct LedgerRowView {
   onOpenRef: (ptr: string) => void = (ptr: string) => {};
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   long(): boolean {
@@ -174,6 +181,7 @@ struct LedgerRowView {
 @Component
 export struct LedgerView {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** 只读级别（EngineBus.BUS_READ_ONLY_LEVEL_KEY，装饰器里写字面值）：1 账本只读、2 整体只读，都写不了账本。 */
   @StorageProp('busReadOnlyLevel') roLevel: number = 0;
   /** 引擎代数（EngineHolder.ENGINE_GENERATION_KEY）：变了整页重取。 */
@@ -223,7 +231,7 @@ export struct LedgerView {
   private debounceTimer: number = -1;
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   get engine(): EngineApi {
@@ -798,7 +806,7 @@ export struct LedgerView {
   @Builder
   tabHead(index: number, tabId: string) {
     Column() {
-      Text(index === TAB_LEDGER ? this.name : '检索')
+      Text(index === TAB_LEDGER ? this.name : (index === TAB_ECHO ? '检索' : (index === TAB_BLIND ? '盲区' : '整理')))
         .fontSize(15)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -845,6 +853,8 @@ export struct LedgerView {
         Row() {
           this.tabHead(TAB_LEDGER, 'tab_ledger')
           this.tabHead(TAB_ECHO, 'tab_echo')
+          this.tabHead(TAB_BLIND, 'tab_blindspots')
+          this.tabHead(TAB_HYGIENE, 'tab_hygiene')
         }
         .width('100%')
         .backgroundColor(this.p.surface1)
@@ -869,6 +879,24 @@ export struct LedgerView {
         .layoutWeight(1)
         .width('100%')
         .visibility(this.tab === TAB_ECHO ? Visibility.Visible : Visibility.None)
+
+        // 盲区：切到这一页才建（每次进来重读一遍）
+        if (this.tab === TAB_BLIND) {
+          Column() {
+            BlindspotsView({ ledgerName: this.name })
+          }
+          .layoutWeight(1)
+          .width('100%')
+        }
+
+        // 整理：同样切到这一页才建
+        if (this.tab === TAB_HYGIENE) {
+          Column() {
+            HygieneView()
+          }
+          .layoutWeight(1)
+          .width('100%')
+        }
       }
       .width('100%')
       .height('100%')

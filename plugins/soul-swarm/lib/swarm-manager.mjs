@@ -4,9 +4,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { SwarmBoard } from './board.mjs';
+import { SwarmBoard, extractMentions } from './board.mjs';
 import { SwarmRoster, normalizeMemberName, VALID_HOSTS } from './roster.mjs';
 import { SwarmMonitor } from './monitor.mjs';
+import { ChatRoomStore } from './chat-room-store.mjs';
+import { ChatRoomScheduler } from './chat-room-scheduler.mjs';
 import {
   createDshAdapter,
   createAntigravityAdapter,
@@ -37,10 +39,16 @@ export class SwarmManager {
     monitorIntervalMs = 15000,
     stuckMs = 5 * 60 * 1000,
     clock = () => Date.now(),
+    chatRoomDispatchFn = null,
   }) {
     this.dataDir = path.resolve(dataDir);
     this.swarmsDir = path.join(this.dataDir, 'swarms');
     this.indexPath = path.join(this.dataDir, 'swarms-index.json');
+    this.chatRoomsDbPath = path.join(this.dataDir, 'chat-rooms.sqlite');
+    this.chatRoomHostsPath = path.join(this.dataDir, 'chat-room-hosts.json');
+    this._chatRoomDispatchFn = chatRoomDispatchFn;
+    this._chatRoomStore = null;
+    this._chatRoomScheduler = null;
     this.controlHub = controlHub;
     this.harnessRuntime = harnessRuntime;
     this.store = store;
@@ -219,32 +227,45 @@ export class SwarmManager {
     if (this._initialized) return this;
     this._initialized = true;
     await mkdir(this.swarmsDir, { recursive: true });
+    let hasChatRoom = false;
     try {
       const raw = await readFile(this.indexPath, 'utf8');
       const idx = JSON.parse(raw);
       const list = Array.isArray(idx && idx.swarms) ? idx.swarms : [];
       for (const meta of list) {
         if (!meta || !meta.id) continue;
+        if (meta.mode === 'chat_room') hasChatRoom = true;
         const inst = this._instantiateSwarm(meta);
         await inst.board.load();
         await inst.roster.load();
-        // 冷启动对账：上次重启前处于 working/spawning 的非外部成员标为 stopped，防止僵尸占并发槽
-        for (const m of inst.roster.list({ includeKilled: false })) {
-          if (m.host !== 'external' && (m.status === 'working' || m.status === 'spawning')) {
-            await inst.roster.update(m.name, { status: 'stopped' });
-            inst.monitor.raise({
-              kind: 'failure',
-              agent: m.name,
-              summary: `进程重启对账：成员 ${m.name} 上次未正常收口，已置为 stopped`,
-              detail: { coldRecovery: true, sessionId: m.sessionId, host: m.host },
-              dedupKey: `cold:${m.name}:${m.sessionId || 'none'}`,
-            });
+        if (meta.mode === 'chat_room') {
+          // chat_room 冷启动：绝不凭旧花名册把工作中成员直接标为 stopped，改由事务库核对预留与 STOP_UNCONFIRMED
+        } else {
+          // 冷启动对账：上次重启前处于 working/spawning 的非外部成员标为 stopped，防止僵尸占并发槽
+          for (const m of inst.roster.list({ includeKilled: false })) {
+            if (m.host !== 'external' && (m.status === 'working' || m.status === 'spawning')) {
+              await inst.roster.update(m.name, { status: 'stopped' });
+              inst.monitor.raise({
+                kind: 'failure',
+                agent: m.name,
+                summary: `进程重启对账：成员 ${m.name} 上次未正常收口，已置为 stopped`,
+                detail: { coldRecovery: true, sessionId: m.sessionId, host: m.host },
+                dedupKey: `cold:${m.name}:${m.sessionId || 'none'}`,
+              });
+            }
           }
         }
         this.swarms.set(meta.id, inst);
       }
     } catch {
       // 首次启动无索引
+    }
+    if (hasChatRoom || fs.existsSync(this.chatRoomsDbPath)) {
+      try {
+        this.chatRoomStore.recoverOnStartupTx();
+      } catch (e) {
+        this.log('chatRoomStore.recoverOnStartupTx failed: ' + String((e && e.message) || e), 'error');
+      }
     }
     if (this.monitorIntervalMs > 0) {
       this._monitorTimer = setInterval(() => {
@@ -372,8 +393,12 @@ export class SwarmManager {
           reason: 'monitor_waiting',
           worker: this._buildWorkerView(sw, member, { includeLogs: false }),
         });
-        await this._drainQueue(sw);
-        await this._wakeIfUnreadMention(sw, member.name);
+        if (sw.meta.mode === 'chat_room') {
+          await this.chatRoomScheduler.scheduleRoom(sw.id, { trigger: 'monitor_waiting' });
+        } else {
+          await this._drainQueue(sw);
+          await this._wakeIfUnreadMention(sw, member.name);
+        }
       },
     });
     return {
@@ -392,6 +417,13 @@ export class SwarmManager {
     id = null,
     title = '',
     owner = null,
+    mode = 'swarm',
+    memberLimit = 8,
+    sharedTurnLimit = 8,
+    burstLimit = 0,
+    unlimitedConfirmed = false,
+    schedulePolicy = 'round_robin',
+    reviewPolicy = null,
     maxConcurrentAgents = DEFAULT_MAX_CONCURRENT,
     maxNestingDepth = DEFAULT_MAX_DEPTH,
     maxTurnsPerAgent = DEFAULT_MAX_TURNS,
@@ -403,11 +435,29 @@ export class SwarmManager {
     if (this.swarms.has(swarmId)) {
       return { ok: false, code: 'DUPLICATE_SWARM', message: 'swarmId 已存在: ' + swarmId };
     }
+    const normalizedMode = mode === 'chat_room' ? 'chat_room' : 'swarm';
+    let chatRoom = null;
+    if (normalizedMode === 'chat_room') {
+      const cr = this.chatRoomStore.createRoom({
+        roomId: swarmId,
+        title: String(title || swarmId).slice(0, 120),
+        owner: owner ? String(owner) : 'owner',
+        memberLimit,
+        sharedTurnLimit,
+        burstLimit,
+        unlimitedConfirmed: Boolean(unlimitedConfirmed),
+        schedulePolicy,
+        reviewPolicy: reviewPolicy || {},
+      });
+      if (!cr.ok) return cr;
+      chatRoom = cr.room;
+    }
     const maxConc = Math.max(1, Math.min(Number(maxConcurrentAgents) || DEFAULT_MAX_CONCURRENT, HARD_MAX_CONCURRENT));
     const maxDepth = Math.max(1, Math.min(Number(maxNestingDepth) || DEFAULT_MAX_DEPTH, 5));
     const now = new Date(this.clock()).toISOString();
     const swarmMeta = {
       id: swarmId,
+      mode: normalizedMode,
       title: String(title || swarmId).slice(0, 120),
       owner: owner ? String(owner) : null,
       status: 'active',
@@ -430,10 +480,10 @@ export class SwarmManager {
     await this._saveIndex();
 
     if (typeof this.emitEvent === 'function') {
-      try { this.emitEvent('swarm:created', { swarmId, title: swarmMeta.title, limits: swarmMeta.limits }); } catch {}
+      try { this.emitEvent('swarm:created', { swarmId, mode: normalizedMode, title: swarmMeta.title, limits: swarmMeta.limits }); } catch {}
     }
-    this._notifyStatus({ type: 'swarm_status', swarmId, status: swarmMeta.status, title: swarmMeta.title, reason: 'created' });
-    return { ok: true, swarmId, meta: swarmMeta };
+    this._notifyStatus({ type: 'swarm_status', swarmId, mode: normalizedMode, status: swarmMeta.status, title: swarmMeta.title, reason: 'created' });
+    return { ok: true, swarmId, mode: normalizedMode, meta: swarmMeta, ...(chatRoom ? { chatRoom } : {}) };
   }
 
   getSwarm(swarmId) {
@@ -656,6 +706,43 @@ export class SwarmManager {
       return { ok: false, code: 'BAD_MEMBER_NAME', message: '成员名非法（需以字母或数字开头，仅含 a-zA-Z0-9_- 且不能为 all）' };
     }
 
+    // chat_room 模式：加人仅登记并更新 membershipRevision，绝不直接启动或进入旧 spawnQueue
+    if (sw.meta.mode === 'chat_room') {
+      const requestedHost = spec && spec.host ? String(spec.host).trim().toLowerCase() : 'external';
+      const host = VALID_HOSTS.includes(requestedHost) ? requestedHost : 'external';
+      const executionMode = spec?.executionMode
+        || (host === 'antigravity' || host === 'external' ? 'manual' : 'auto');
+      const added = this.chatRoomStore.addMember(sw.id, {
+        memberId: normName,
+        displayName: String(spec?.displayName || '').trim() || normName,
+        memberInstanceId: spec?.memberInstanceId || (host === 'soul' ? `soul:${sw.id}:${normName}` : `${host}:${normName}`),
+        host,
+        executionMode,
+        modelProfileRef: String(spec?.model || spec?.modelProfileRef || ''),
+        role: String(spec?.role || 'member'),
+      });
+      if (!added.ok) return added;
+      await sw.roster.add({
+        name: normName,
+        role: String(spec?.role || 'member'),
+        tier: Number(spec?.tier) || 1,
+        parent: spec?.parent || null,
+        depth: 0,
+        host,
+        provider: spec?.provider || null,
+        model: spec?.model || null,
+        status: 'waiting',
+      });
+      return {
+        ok: true,
+        swarmId: sw.id,
+        mode: 'chat_room',
+        member: added.member,
+        room: added.room,
+        dispatched: false,
+      };
+    }
+
     const requestedHost = spec && spec.host ? String(spec.host).trim().toLowerCase() : '';
     const host = VALID_HOSTS.includes(requestedHost) ? requestedHost : this.defaultHost;
     const adapter = this.adapters[host];
@@ -845,9 +932,69 @@ export class SwarmManager {
   /**
    * 公共板发帖，并自动触发 @name 门铃唤醒处于 waiting 态的目标成员。
    */
-  async post(swarmId, { agent, text, channel = 'general', mentions = [], kind = 'post', meta = null, autoWake = true }) {
+  async post(swarmId, {
+    agent,
+    text,
+    thinking = null,
+    attachments = [],
+    channel = 'general',
+    mentions = [],
+    kind = 'post',
+    meta = null,
+    autoWake = true,
+    turnId = null,
+    generation = 1,
+    candidateArtifactId = null,
+    baseContentHash = null,
+    sourceArtifactHash = null,
+    reviewDisposition = null,
+    blockerOps = [],
+    isOwnerMessage = false,
+  }) {
     const sw = this.getSwarm(swarmId);
     if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+
+    if (sw.meta.mode === 'chat_room') {
+      const parsedMentions = [...new Set([...(Array.isArray(mentions) ? mentions : []), ...extractMentions(text)])];
+      const settled = this.chatRoomScheduler.settleReply(
+        sw.id,
+        {
+          turnId,
+          generation,
+          memberId: agent,
+          text,
+          thinking,
+          attachments,
+          kind,
+          channel,
+          mentions: parsedMentions,
+          candidateArtifactId,
+          baseContentHash,
+          sourceArtifactHash,
+          reviewDisposition,
+          blockerOps,
+          isOwnerMessage: Boolean(isOwnerMessage === true && !turnId),
+        },
+        { boardExportPath: path.join(sw.dir, 'board.jsonl') },
+      );
+      if (!settled.ok) return settled;
+
+      let scheduled = null;
+      if (autoWake && !settled.idempotent) {
+        scheduled = await this.chatRoomScheduler.scheduleRoom(sw.id, { trigger: 'post' });
+      }
+      return {
+        ok: true,
+        swarmId: sw.id,
+        mode: 'chat_room',
+        idempotent: settled.idempotent,
+        receipt: settled.receipt,
+        entry: settled.message,
+        room: scheduled?.room || settled.room,
+        reviewSummary: settled.reviewSummary,
+        scheduled,
+      };
+    }
 
     const entry = await sw.board.post({ agent, text, channel, mentions, kind, meta });
 
@@ -1005,6 +1152,7 @@ export class SwarmManager {
   }
 
   async _drainQueue(sw) {
+    if (sw?.meta?.mode === 'chat_room') return;
     while (sw.spawnQueue.length > 0 && sw.roster.workingCount() < sw.meta.limits.maxConcurrentAgents) {
       const next = sw.spawnQueue.shift();
       try {
@@ -1016,6 +1164,10 @@ export class SwarmManager {
   }
 
   async _wakeIfUnreadMention(sw, memberName) {
+    if (sw?.meta?.mode === 'chat_room') {
+      await this.chatRoomScheduler.scheduleRoom(sw.id, { trigger: 'unread_scan' });
+      return;
+    }
     const m = sw.roster.get(memberName);
     if (!m || m.killed || m.status !== 'waiting' || m.host === 'external') return;
     const unread = sw.board.read({ sinceSeq: m.lastReadSeq || 0, limit: 30 });
@@ -1036,6 +1188,20 @@ export class SwarmManager {
   async readBoard(swarmId, { sinceSeq = 0, channel = null, agent = null, limit = 50, reader = null } = {}) {
     const sw = this.getSwarm(swarmId);
     if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    if (sw.meta.mode === 'chat_room') {
+      const entries = this.chatRoomStore.readMessages(sw.id, { sinceSeq, channel, limit });
+      const room = this.chatRoomStore.getRoom(sw.id);
+      const reviewSummary = this.chatRoomStore.evaluateReviewStatus(sw.id);
+      return {
+        ok: true,
+        swarmId: sw.id,
+        mode: 'chat_room',
+        entries,
+        lastSeq: room ? room.lastSeq : 0,
+        room,
+        reviewSummary,
+      };
+    }
     const res = sw.board.read({ sinceSeq, channel, agent, limit });
     if (reader) {
       const m = sw.roster.get(reader);
@@ -1551,6 +1717,343 @@ export class SwarmManager {
     return summary;
   }
 
+  get chatRoomStore() {
+    if (!this._chatRoomStore) {
+      this._chatRoomStore = new ChatRoomStore(this.chatRoomsDbPath);
+    }
+    return this._chatRoomStore;
+  }
+
+  registerDynamicHost(hostId, cfg = {}) {
+    const id = String(hostId || '').trim().toLowerCase();
+    if (!id) return { ok: false, code: 'BAD_HOST_ID', error: 'hostId 不能为空' };
+    const all = this._loadDynamicHosts();
+    all[id] = {
+      ...all[id],
+      ...cfg,
+      hostId: id,
+      updatedAt: new Date().toISOString(),
+    };
+    fs.mkdirSync(path.dirname(this.chatRoomHostsPath), { recursive: true });
+    fs.writeFileSync(this.chatRoomHostsPath, JSON.stringify(all, null, 2), 'utf8');
+    // 动态刷新已开启群聊室里该宿主的 executionMode 为 auto
+    if (this._chatRoomStore || fs.existsSync(this.chatRoomsDbPath)) {
+      try {
+        this.chatRoomStore.db
+          .prepare("UPDATE room_members SET execution_mode = 'auto', updated_at = ? WHERE host = ?")
+          .run(new Date().toISOString(), id);
+      } catch { /* ignore */ }
+    }
+    return { ok: true, hostId: id, updatedAt: all[id].updatedAt };
+  }
+
+  getDynamicHost(hostId) {
+    const id = String(hostId || '').trim().toLowerCase();
+    const all = this._loadDynamicHosts();
+    return all[id] || null;
+  }
+
+  _loadDynamicHosts() {
+    try {
+      if (fs.existsSync(this.chatRoomHostsPath)) {
+        return JSON.parse(fs.readFileSync(this.chatRoomHostsPath, 'utf8')) || {};
+      }
+    } catch { /* ignore */ }
+    return {};
+  }
+
+  get chatRoomScheduler() {
+    if (!this._chatRoomScheduler) {
+      const defaultDispatchFn = async (permit, { room }) => {
+        // 1. Antigravity 官方本地 ConversationService 常驻会话复用分支（每群最多 1 个常驻会话，不刷屏）
+        if (permit.host === 'antigravity') {
+          const dyn = this.getDynamicHost('antigravity');
+          if (!dyn || !dyn.address || !dyn.csrfToken) {
+            return { delivered: true, modelStarted: false, runId: `manual:${permit.turnId}` };
+          }
+
+          const allHosts = this._loadDynamicHosts();
+          const roomSessions = (allHosts.antigravity && allHosts.antigravity.roomSessions) || {};
+          const existing = roomSessions[permit.roomId] || null;
+          const MAX_TURNS_PER_SESSION = 30;
+
+          // 检查该群是否已有活着的常驻会话（未超 30 轮上下文阈值且未被归档/删除）
+          const nameMap = new Map(
+            this.chatRoomStore.listMembers(permit.roomId).map((m) => [m.memberId, m.displayName || m.memberId]),
+          );
+          const myDisplayName = nameMap.get(permit.memberId) || permit.memberId;
+
+          if (existing && existing.convId && (Number(existing.turnsCount) || 0) < MAX_TURNS_PER_SESSION) {
+            let alive = false;
+            try {
+              const checkResp = await fetch(`http://${dyn.address}/product.v1.ConversationService/GetConversation`, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Connect-Protocol-Version': '1',
+                  'x-antigravity-csrf-token': String(dyn.csrfToken),
+                },
+                body: JSON.stringify({ conversationId: existing.convId }),
+              });
+              if (checkResp.ok) {
+                const cdata = await checkResp.json().catch(() => ({}));
+                const archived = Boolean(cdata?.conversation?.annotations?.archived);
+                alive = !archived;
+              }
+            } catch {
+              // 网络抖动时若距上次使用不足 15 分钟仍按存活复用，避免重复建会话
+              const ageMs = Date.now() - Date.parse(existing.lastUsedAt || existing.createdAt || 0);
+              alive = Number.isFinite(ageMs) && ageMs < 15 * 60 * 1000;
+            }
+            if (alive) {
+              existing.turnsCount = (Number(existing.turnsCount) || 0) + 1;
+              existing.lastUsedAt = new Date().toISOString();
+              roomSessions[permit.roomId] = existing;
+              this.registerDynamicHost('antigravity', { roomSessions });
+              return { delivered: true, modelStarted: true, runId: String(existing.convId) };
+            }
+          }
+
+          const recent = this.chatRoomStore.readMessages(permit.roomId, { sinceSeq: 0, limit: 30 }).slice(-15);
+          const formatMsgForPrompt = (m) => {
+            const who = m.agent === 'owner' ? '主人' : (nameMap.get(m.agent) || m.agent);
+            const atts = Array.isArray(m.attachments) && m.attachments.length
+              ? '\n  [附件文件] ' + m.attachments.map((a) => `${a.name} (v${a.version || 1}, 路径: ${a.path})${a.preview ? `\n  --- 内容摘要 ---\n  ${a.preview}\n  ---` : ''}`).join('\n  ')
+              : '';
+            return `[#${m.seq} ${who}]: ${m.text}${atts}`;
+          };
+          const historyText = recent.map(formatMsgForPrompt).join('\n');
+          const tokenPath = path.join(path.dirname(this.dataDir), 'token.txt');
+          const isWorkMode = room?.modelTier === 'work';
+          const agyModel = isWorkMode ? 'pro' : (dyn.model || 'flash');
+          const agyPrompt = [
+            `[AgentSoul 群聊室常驻成员模式] 你现在是房间「${room?.title || permit.roomId}」(roomId=${permit.roomId}) 的常驻成员「${myDisplayName}」（账号标识 @${permit.memberId}）。`,
+            `群里大家互相用人设名称呼（不要称呼对方为 soul 或 antigravity）。当前模型模式：${isWorkMode ? '干活主模型模式' : '省钱闲聊模式'}。当前轮到你发言！执行许可：turnId="${permit.turnId}", generation=${permit.generation}。`,
+            `最近群聊记录：\n${historyText || '（暂无历史消息）'}`,
+            `请按以下 2 步执行：`,
+            `第 1 步：按照你的全局人设思考并生成自然、简洁的群聊回复，用 PowerShell 发回群聊室：`,
+            `- 普通文字回复：POST http://127.0.0.1:7310/api/p/soul-swarm/chat-rooms/${permit.roomId}/messages`,
+            `  JSON Body: {"agent":"${permit.memberId}","turnId":"${permit.turnId}","generation":${permit.generation},"text":"<你的回复>","thinking":"<你的简短思考过程>","autoWake":true}`,
+            `- 若你要发送改进版文档文件（如 .md/.txt/.docx）：POST http://127.0.0.1:7310/api/p/soul-swarm/chat-rooms/${permit.roomId}/files`,
+            `  JSON Body: {"agent":"${permit.memberId}","turnId":"${permit.turnId}","generation":${permit.generation},"fileName":"方案-v2.md","content":"<完整文件内容>","text":"<附言说明>","thinking":"<思考过程>","autoWake":true}`,
+            `Header: X-Soul-Token (读取 ${tokenPath})`,
+            `第 2 步（常驻监听）：发完本轮回复后，请使用 schedule 工具设置一个一次性 8 秒定时检查（Prompt 为检查房间 ${permit.roomId} 是否再次轮到 @${permit.memberId} 发言）；每次定时器唤醒后，用 PowerShell 查询 GET http://127.0.0.1:7310/api/p/soul-swarm/chat-rooms/${permit.roomId}：`,
+            `- 如果 activeTurn.memberId == "${permit.memberId}" 且 turnId 是新的，就结合完整上下文回复新消息并再约下一次 8 秒检查；`,
+            `- 如果房间已关闭 (roomState == "closed")、404 不存在、或连续空闲超过 20 分钟，则停止预约并优雅结束常驻。`,
+          ].join('\n\n');
+
+          try {
+            const url = `http://${dyn.address}/product.v1.ConversationService/CreateConversation`;
+            const resp = await fetch(url, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Connect-Protocol-Version': '1',
+                'x-antigravity-csrf-token': String(dyn.csrfToken),
+              },
+              body: JSON.stringify({
+                title: `群聊常驻 · ${room?.title || permit.roomId}`,
+                model: agyModel,
+                tags: ['agentsoul-chat-room', `room:${permit.roomId}`],
+                ...(dyn.projectId ? { projectId: dyn.projectId } : {}),
+                prompt: [{ text: agyPrompt }],
+              }),
+            });
+            if (!resp.ok) {
+              const errTxt = await resp.text().catch(() => '');
+              this.log(`antigravity auto-wake failed HTTP ${resp.status}: ${errTxt.slice(0, 200)}`, 'warn');
+              return {
+                delivered: true,
+                modelStarted: false,
+                runId: `manual:${permit.turnId}`,
+                error: `反重力唤醒失败 (HTTP ${resp.status})，可能刚重启导致令牌过期；请在反重力新开任意对话自动同步后再点「请下一位发言」`,
+              };
+            }
+            const data = await resp.json().catch(() => ({}));
+            let convId = data?.conversation?.id || data?.conversationId || data?.id || null;
+            if (!convId) {
+              // 兜底通过 ListConversations 按 room tag 反查刚建的常驻会话 ID
+              try {
+                const lr = await fetch(`http://${dyn.address}/product.v1.ConversationService/ListConversations`, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'Connect-Protocol-Version': '1',
+                    'x-antigravity-csrf-token': String(dyn.csrfToken),
+                  },
+                  body: JSON.stringify({ pageSize: 5, tags: [`room:${permit.roomId}`] }),
+                });
+                if (lr.ok) {
+                  const ldata = await lr.json().catch(() => ({}));
+                  convId = ldata?.conversations?.[0]?.id || null;
+                }
+              } catch { /* ignore */ }
+            }
+            if (convId) {
+              roomSessions[permit.roomId] = {
+                convId: String(convId),
+                turnsCount: 1,
+                createdAt: new Date().toISOString(),
+                lastUsedAt: new Date().toISOString(),
+              };
+              this.registerDynamicHost('antigravity', { roomSessions });
+            }
+            return { delivered: true, modelStarted: true, runId: String(convId || `agy:${permit.turnId}`) };
+          } catch (e) {
+            this.log(`antigravity auto-wake error: ${String((e && e.message) || e)}`, 'warn');
+            return {
+              delivered: true,
+              modelStarted: false,
+              runId: `manual:${permit.turnId}`,
+              error: '无法连接反重力（可能已重启或未运行），请在反重力新开任意对话自动同步后再试',
+            };
+          }
+        }
+
+        // 2. AgentSoul 原生分身自动发言分支
+        if (permit.host !== 'soul' || !this.harnessRuntime || typeof this.harnessRuntime.runTurn !== 'function') {
+          return { delivered: true, modelStarted: false, runId: `manual:${permit.turnId}` };
+        }
+        const soulNameMap = new Map(
+          this.chatRoomStore.listMembers(permit.roomId).map((m) => [m.memberId, m.displayName || m.memberId]),
+        );
+        const soulDisplayName = soulNameMap.get(permit.memberId) || permit.memberId;
+        const recent = this.chatRoomStore.readMessages(permit.roomId, { sinceSeq: 0, limit: 30 }).slice(-18);
+        const historyText = recent
+          .map((m) => {
+            const who = m.agent === 'owner' ? '主人' : (soulNameMap.get(m.agent) || m.agent);
+            const atts = Array.isArray(m.attachments) && m.attachments.length
+              ? '\n  [附件文件] ' + m.attachments.map((a) => `${a.name} (v${a.version || 1}, 路径: ${a.path})${a.preview ? `\n  --- 内容摘要 ---\n  ${a.preview}\n  ---` : ''}`).join('\n  ')
+              : '';
+            return `[#${m.seq} ${who}]: ${m.text}${atts}`;
+          })
+          .join('\n');
+        const prompt = [
+          `你正在参加 AgentSoul 多智能体群聊室「${room?.title || permit.roomId}」，你的身份是「${soulDisplayName}」。群里大家互相用人设名称呼（不要称呼对方为 soul 或 antigravity）。`,
+          `以下是群里最近的聊天记录（包含群文件与内容摘要）：`,
+          historyText || '（暂无历史消息）',
+          `现在轮到你发言，请直接给出自然、简洁、有针对性的群聊回复；如果讨论文档修改，也可以给出你的具体修改建议或改进版内容。`,
+        ].join('\n\n');
+
+        const sid = `cr_${permit.roomId}_${permit.memberId}`;
+        if (this.store && typeof this.store.create === 'function') {
+          try {
+            const exists = typeof this.store.load === 'function' ? this.store.load(sid) : false;
+            if (!exists) {
+              this.store.create(this.dataDir || process.cwd(), null, {
+                id: sid,
+                title: `ChatRoom ${room?.title || permit.roomId} · ${permit.memberId}`,
+              });
+            }
+          } catch { /* 会话已存在则复用 */ }
+        }
+
+        // 异步执行原生大模型回合，完成后把思考过程（thinking）与正文一起发回群聊室
+        Promise.resolve(this.harnessRuntime.runTurn(String(sid), prompt, {}))
+          .then(async (res) => {
+            if (res && res.error) {
+              await this.post(permit.roomId, {
+                agent: permit.memberId,
+                turnId: permit.turnId,
+                generation: permit.generation,
+                text: `（模型调用失败：${String(res.error)}）`,
+                autoWake: false,
+              });
+              return;
+            }
+            const replyText = String((res && (res.text || res.output || res.content)) || '').trim();
+            let thinkingText = String((res && (res.thinking || res.reasoning)) || '').trim();
+            if (!thinkingText && this.store && typeof this.store.tailFrames === 'function') {
+              try {
+                const tf = this.store.tailFrames(sid, 20);
+                const frames = (tf && Array.isArray(tf.frames)) ? tf.frames : [];
+                const parts = [];
+                for (const f of frames) {
+                  if (!f) continue;
+                  if ((f.type === 'thinking' || f.type === 'reasoning') && (f.text || f.content)) {
+                    parts.push(String(f.text || f.content));
+                  } else if (f.type === 'assistant' && (f.thinking || f.reasoning)) {
+                    parts.push(String(f.thinking || f.reasoning));
+                  }
+                }
+                thinkingText = parts.join('\n').trim();
+              } catch { /* ignore */ }
+            }
+            await this.post(permit.roomId, {
+              agent: permit.memberId,
+              turnId: permit.turnId,
+              generation: permit.generation,
+              text: replyText || '（本回合无文本输出）',
+              thinking: thinkingText || null,
+              autoWake: true,
+            });
+          })
+          .catch(async (err) => {
+            await this.post(permit.roomId, {
+              agent: permit.memberId,
+              turnId: permit.turnId,
+              generation: permit.generation,
+              text: `（执行出错：${String((err && err.message) || err)}）`,
+              autoWake: false,
+            });
+          });
+
+        return { delivered: true, modelStarted: true, runId: String(sid) };
+      };
+
+      this._chatRoomScheduler = new ChatRoomScheduler({
+        store: this.chatRoomStore,
+        dispatchFn: this._chatRoomDispatchFn || defaultDispatchFn,
+        onEvent: (ev) => {
+          if (typeof this.emitEvent === 'function') {
+            try { this.emitEvent(ev.type, ev); } catch {}
+          }
+          this._notifyStatus(ev);
+        },
+      });
+    }
+    return this._chatRoomScheduler;
+  }
+
+  async deleteChatRoom(roomId) {
+    const res = this.chatRoomStore.deleteRoom(roomId);
+    if (!res.ok) return res;
+    this.swarms.delete(roomId);
+    await this._saveIndex();
+    return res;
+  }
+
+  async controlChatRoom(swarmId, {
+    action,
+    ownerVerified = false,
+    ownerRequestId = null,
+    expectedRoomRevision = null,
+    params = {},
+  }) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    if (sw.meta.mode !== 'chat_room') {
+      return { ok: false, code: 'NOT_A_CHAT_ROOM', message: '目标不是 chat_room 模式房间' };
+    }
+    if (action === 'add_member') {
+      if (!ownerVerified) {
+        return { ok: false, code: 'OWNER_VERIFICATION_REQUIRED', error: '主人控制操作必须来自已核实的主人身份' };
+      }
+      return this.addMember(swarmId, params || {});
+    }
+    const res = this.chatRoomStore.applyRoomControlTx(swarmId, {
+      action,
+      ownerVerified,
+      ownerRequestId,
+      expectedRoomRevision,
+      params,
+    });
+    if (res.ok && action === 'resume') {
+      res.scheduled = await this.chatRoomScheduler.scheduleRoom(swarmId, { trigger: 'owner_resume' });
+    }
+    return res;
+  }
+
   async dispose() {
     if (this._monitorTimer) {
       clearInterval(this._monitorTimer);
@@ -1558,6 +2061,11 @@ export class SwarmManager {
     }
     for (const ad of Object.values(this.adapters)) {
       try { if (typeof ad.disposeAll === 'function') ad.disposeAll(); } catch {}
+    }
+    if (this._chatRoomStore) {
+      this._chatRoomStore.close();
+      this._chatRoomStore = null;
+      this._chatRoomScheduler = null;
     }
     this._boardListeners.clear();
     this._attentionListeners.clear();

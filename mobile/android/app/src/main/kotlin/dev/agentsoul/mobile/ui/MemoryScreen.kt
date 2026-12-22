@@ -16,7 +16,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import dev.agentsoul.mobile.ui.components.Toasts
 import dev.agentsoul.mobile.ui.echo.EchoSearchPanel
-import dev.agentsoul.mobile.ui.echo.PulsePanel
 import dev.agentsoul.mobile.ui.theme.Soul
 
 /**
@@ -68,13 +67,23 @@ fun MemoryScreen(ledgerName: String, onOpenSession: ((sessionId: String, seq: UL
                 unselectedContentColor = p.textSecondary,
                 modifier = Modifier.testTag("tab_echo"),
             )
+            // 我不确定的事（K-14 盲区，FFI 20 §1.20 B）
             Tab(
                 selected = tab == 4,
                 onClick = { tab = 4 },
-                text = { Text("复核", maxLines = 1) },
+                text = { Text("盲区") },
                 selectedContentColor = p.accentPrimary,
                 unselectedContentColor = p.textSecondary,
-                modifier = Modifier.testTag("tab_pulse_review"),
+                modifier = Modifier.testTag("tab_blindspots"),
+            )
+            // 整理记忆（K-15 可逆自净，FFI 21 §1.21 A）
+            Tab(
+                selected = tab == 5,
+                onClick = { tab = 5 },
+                text = { Text("整理") },
+                selectedContentColor = p.accentPrimary,
+                unselectedContentColor = p.textSecondary,
+                modifier = Modifier.testTag("tab_hygiene"),
             )
         }
         Box(Modifier.weight(1f)) {
@@ -82,7 +91,8 @@ fun MemoryScreen(ledgerName: String, onOpenSession: ((sessionId: String, seq: UL
                 0 -> LedgerScreen()
                 1 -> DoctorScreen()
                 2 -> VitalsScreen()
-                4 -> PulsePanel()
+                4 -> BlindspotsScreen()
+                5 -> HygieneScreen()
                 else -> EchoSearchPanel(
                     ledgerName = ledgerName,
                     onOpenSession = onOpenSession,

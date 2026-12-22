@@ -56,6 +56,7 @@ function layerHealthLabel(s: StepLevel): string {
 @Component
 export struct DoctorPage {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** EngineHolder.ENGINE_GENERATION_KEY：引擎代数，变了就整页重取。 */
   @StorageProp('engineGeneration') @Watch('onGeneration') generation: number = 0;
   @State report: DoctorReportInfo = EMPTY_REPORT;
@@ -76,7 +77,7 @@ export struct DoctorPage {
   private unsubscribe: (() => void) | null = null;
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {

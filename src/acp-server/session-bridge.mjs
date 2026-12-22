@@ -484,6 +484,16 @@ export function createSessionBridge({
       });
   }
 
+  /** Read-only telemetry for ACP status aggregation. */
+  function getTelemetry() {
+    const activeSet = new Set();
+    for (const [sid, owner] of ownerConnBySession.entries()) {
+      if (owner && owner.open) activeSet.add(sid);
+    }
+    for (const sid of activeAcpTurns.keys()) activeSet.add(sid);
+    return { activeSessions: activeSet.size, activeTurns: activeAcpTurns.size };
+  }
+
   function cancelSession(rawParams) {
     if (!isPlainObject(rawParams) || typeof rawParams.sessionId !== 'string') return;
     const sid = rawParams.sessionId.trim();
@@ -512,21 +522,6 @@ export function createSessionBridge({
     for (const [sid, owner] of ownerConnBySession.entries()) {
       if (owner === conn) ownerConnBySession.delete(sid);
     }
-  }
-
-  /** 只读运行时遥测：活跃会话数（已关联在线连接或正在运行回合的去重会话集合）与运行中回合数。 */
-  function getTelemetry() {
-    const activeSet = new Set();
-    for (const [sid, owner] of ownerConnBySession.entries()) {
-      if (owner && owner.open) activeSet.add(sid);
-    }
-    for (const sid of activeAcpTurns.keys()) {
-      activeSet.add(sid);
-    }
-    return {
-      activeSessions: activeSet.size,
-      activeTurns: activeAcpTurns.size,
-    };
   }
 
   return {

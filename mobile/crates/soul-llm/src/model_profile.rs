@@ -2,8 +2,17 @@
 //! `src/llm/providers.mjs` 的 `normalizeModelOverrideEntry`、`mergeModelProfile`，
 //! 以及 `src/llm/context-window.mjs` 的 `resolveEffectiveContextWindow`）。
 //!
-//! 优先级：用户覆写 > 上游探测（预留，手机端还没做）> 内置预设 > 保守默认。
-//! - 窗口：预设没命中就按默认 1M，和电脑端一样，不用名称推断出来的 128K。
+//! 窗口的优先级（照电脑端 v4.2.4 `context-window.mjs` 的 `resolveEffectiveContextWindow`，FFI 19 §1.19 F）：
+//! 1. 「供应商 + 模型」的覆写（电脑端 providers[pid].modelOverrides[mid] / models[{id, contextWindow}]）→ User；
+//! 2. 只写模型名、不分供应商的覆写（电脑端 llm.modelOverrides[mid]、llm.modelWindows[mid]）→ User；
+//! 3. 供应商级默认窗口（电脑端 providers[pid].contextWindow）→ User；
+//! 4. 上游探测到的真实窗口（`/models` 的 context_length、Gemini 的 inputTokenLimit……，见 [`crate::probe::extract_context_window`]）→ Upstream；
+//! 5. 内置预设精确匹配 → Preset；
+//! 6. 默认 1M → Default。
+//!
+//! 前三项在电脑端都算 user 类，所以都排在上游前面。电脑端的全局 `llm.contextWindow`（2b）手机不做：和 `context.maxTokens` 重复。
+//! 其余字段（输出上限、图片、思考）：「供应商 + 模型」的覆写逐项优先，没写的项再看只写模型名的覆写，再看预设。
+//! - 窗口：都没有就按默认 1M，和电脑端一样，不用名称推断出来的 128K。
 //! - 图片：没有任何声明时按名称推断（预设表外的 gpt-4o、claude、gemini 等）；推断不出就当不收图片。
 //! - 请求里的 `max_tokens`：有覆写用覆写，否则 4096（电脑端运行时也是全局默认值，预设的上限只给界面当滑块上界）。
 
@@ -88,8 +97,9 @@ pub fn validate_override(raw: &ModelOverride) -> Result<ModelOverride, OverrideE
 /// 窗口来源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowSource {
+    /// 用户写的：「供应商 + 模型」的覆写、只写模型名的覆写、供应商级默认窗口。
     User,
-    /// 上游探测到的（预留：手机端还没做上游元数据探测）。
+    /// 探测时从上游接口取到的。
     Upstream,
     Preset,
     Default,
@@ -115,16 +125,58 @@ pub struct EffectiveModel {
     pub disable_thinking_compat: bool,
 }
 
-/// 合成：用户覆写 > 预设（> 名称推断）> 保守默认。
+/// 窗口和覆写的其余来源（FFI 19 §1.19 F），都可以没有。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WindowInputs<'a> {
+    /// 只写模型名、不分供应商的覆写（已校验）。
+    pub global_override: Option<&'a ModelOverride>,
+    /// 供应商级默认窗口。
+    pub provider_window: Option<u64>,
+    /// 探测时从上游取到的窗口。
+    pub upstream_window: Option<u64>,
+}
+
+/// 窗口在合法范围里才用（电脑端 validPositiveWindow），否则当没有。
+fn valid_window(w: Option<u64>) -> Option<u64> {
+    w.filter(|w| (MIN_CONTEXT_WINDOW..=MAX_CONTEXT_WINDOW).contains(w))
+}
+
+/// 两层覆写逐项合并：`specific`（供应商 + 模型）写了的项优先，没写的项取 `global`（只写模型名）。
+pub fn layered_override(specific: Option<&ModelOverride>, global: Option<&ModelOverride>) -> ModelOverride {
+    let s = specific.cloned().unwrap_or_default();
+    let Some(g) = global else { return s };
+    ModelOverride {
+        context_window: s.context_window.or(g.context_window),
+        max_output_tokens: s.max_output_tokens.or(g.max_output_tokens),
+        supports_vision: s.supports_vision.or(g.supports_vision),
+        supports_reasoning: s.supports_reasoning.or(g.supports_reasoning),
+        reasoning_efforts: s.reasoning_efforts.or_else(|| g.reasoning_efforts.clone()),
+        default_reasoning_effort: s.default_reasoning_effort.or_else(|| g.default_reasoning_effort.clone()),
+        disable_thinking_compat: s.disable_thinking_compat.or(g.disable_thinking_compat),
+    }
+}
+
+/// 合成，只看「供应商 + 模型」的覆写（没有别的来源时；同 [`effective_model_with`] 传空的 [`WindowInputs`]）。
 pub fn effective_model(provider: &str, model: &str, ov: Option<&ModelOverride>) -> EffectiveModel {
+    effective_model_with(provider, model, ov, WindowInputs::default())
+}
+
+/// 合成：覆写 > 预设（> 名称推断）> 保守默认；窗口按模块说明的六级优先级。
+pub fn effective_model_with(provider: &str, model: &str, ov: Option<&ModelOverride>, inputs: WindowInputs<'_>) -> EffectiveModel {
     let preset: Option<ModelInfo> = lookup_preset_model(provider, model);
     let base = preset.clone().unwrap_or_else(|| resolve_static_model_info(provider, model));
-    let ov = ov.cloned().unwrap_or_default();
-
-    let (context_window, window_source) = match (ov.context_window, &preset) {
-        (Some(w), _) => (w, WindowSource::User),
-        (None, Some(p)) if p.context_window >= MIN_CONTEXT_WINDOW => (p.context_window, WindowSource::Preset),
-        _ => (DEFAULT_CONTEXT_WINDOW, WindowSource::Default),
+    // 1、2：layered_override 按先后合好（供应商 + 模型 > 只写模型名）
+    let ov = layered_override(ov, inputs.global_override);
+    let (context_window, window_source) = if let Some(w) = valid_window(ov.context_window) {
+        (w, WindowSource::User)
+    } else if let Some(w) = valid_window(inputs.provider_window) {
+        (w, WindowSource::User)
+    } else if let Some(w) = valid_window(inputs.upstream_window) {
+        (w, WindowSource::Upstream)
+    } else if let Some(p) = preset.as_ref().filter(|p| p.context_window >= MIN_CONTEXT_WINDOW) {
+        (p.context_window, WindowSource::Preset)
+    } else {
+        (DEFAULT_CONTEXT_WINDOW, WindowSource::Default)
     };
     let supports_vision = ov
         .supports_vision
@@ -189,6 +241,34 @@ mod tests {
         let ov = ModelOverride { context_window: Some(32_768), max_output_tokens: Some(2048), ..Default::default() };
         let u = effective_model("deepseek-official", "deepseek-chat", Some(&ov));
         assert_eq!((u.context_window, u.window_source, u.max_output_tokens), (32_768, WindowSource::User, 2048));
+    }
+
+    /// FFI 19 §1.19 F：六级优先级，一级一级拿掉看下一级接上；不合法的窗口当没有；其余字段逐项合并。
+    #[test]
+    fn six_level_window_order() {
+        let specific = ModelOverride { context_window: Some(40_000), ..Default::default() };
+        let global = ModelOverride { context_window: Some(50_000), max_output_tokens: Some(3000), supports_vision: Some(true), ..Default::default() };
+        let all = WindowInputs { global_override: Some(&global), provider_window: Some(60_000), upstream_window: Some(70_000) };
+        let w = |ov: Option<&ModelOverride>, i: WindowInputs<'_>| {
+            let e = effective_model_with("deepseek-official", "deepseek-chat", ov, i);
+            (e.context_window, e.window_source)
+        };
+        assert_eq!(w(Some(&specific), all), (40_000, WindowSource::User), "1. 供应商 + 模型的覆写");
+        assert_eq!(w(None, all), (50_000, WindowSource::User), "2. 只写模型名的覆写");
+        assert_eq!(w(None, WindowInputs { global_override: None, ..all }), (60_000, WindowSource::User), "3. 供应商级");
+        assert_eq!(w(None, WindowInputs { upstream_window: Some(70_000), ..Default::default() }), (70_000, WindowSource::Upstream), "4. 上游");
+        assert_eq!(w(None, WindowInputs::default()).1, WindowSource::Preset, "5. 预设");
+        let d = effective_model_with("my-relay", "my-model", None, WindowInputs::default());
+        assert_eq!((d.context_window, d.window_source), (DEFAULT_CONTEXT_WINDOW, WindowSource::Default), "6. 默认");
+        // 不合法的（太小、太大）当没有，落到下一级
+        let bad = WindowInputs { provider_window: Some(100), upstream_window: Some(MAX_CONTEXT_WINDOW + 1), ..Default::default() };
+        assert_eq!(w(None, bad).1, WindowSource::Preset);
+        // 其余字段：供应商 + 模型写了的优先，没写的取只写模型名的
+        let mix = ModelOverride { max_output_tokens: Some(2000), ..Default::default() };
+        let e = effective_model_with("my-relay", "my-model", Some(&mix), WindowInputs { global_override: Some(&global), ..Default::default() });
+        assert_eq!((e.max_output_tokens, e.supports_vision, e.context_window), (2000, true, 50_000));
+        // 不传别的来源时和以前的 effective_model 一样
+        assert_eq!(effective_model("deepseek-official", "deepseek-chat", Some(&specific)), effective_model_with("deepseek-official", "deepseek-chat", Some(&specific), WindowInputs::default()));
     }
 
     #[test]

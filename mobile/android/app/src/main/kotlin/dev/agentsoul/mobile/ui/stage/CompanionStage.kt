@@ -308,9 +308,6 @@ private fun CompanionExpanded(
     onTapWhisper: (String) -> Unit,
 ) {
     Box(Modifier.fillMaxWidth().height(heightDp.dp).testTag("companion_expanded")) {
-        if (themeId == dev.agentsoul.mobile.ui.theme.SoulThemeId.IonTide.slug) {
-            dev.agentsoul.mobile.ui.theme.IonStageSky(Modifier.fillMaxSize())
-        }
         // 点按出的轻语进底部那条（导演指令的轻语伴随条自己收，舞台这里不再往外交，免得重复）
         SoulStage(
             Modifier.fillMaxSize().bustFraming(CompanionPolicy.BUST_ZOOM),

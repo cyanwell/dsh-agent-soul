@@ -74,8 +74,30 @@ struct ChatLungBar: View {
     /// 有回合在跑：这时换气会报正忙，按钮置灰。
     let busy: Bool
     let onCompact: (Bool) -> Void
+    /// 上一轮的上下文统计：有六槽数据时填充分三段（固定前缀 / 正文 / 包尾），并显示缓存命中（U-01、U-23）。
+    var stats: ContextSlots? = nil
+    /// 展开后的「换气时间轴」入口（U-24）；nil 不显示。
+    var onTimeline: (() -> Void)? = nil
+    /// 展开后的「聚焦 · 目标和约束」「这一步怎么拼的」入口（FFI 20 §1.20 A、D）；nil 不显示。
+    var onFocus: (() -> Void)? = nil
+    var onCompile: (() -> Void)? = nil
     @State private var expanded = false
     @State private var confirming = false
+
+    /// 行为监督一行（H-01，§1.19 C），同安卓 watchdogLine。
+    static func watchdogLine(_ w: WatchdogInfo) -> String {
+        if !w.enabled { return "行为监督：关着" }
+        let signal: String?
+        switch w.lastSignal {
+        case "error_loop"?: signal = "反复出错"
+        case "no_progress"?: signal = "没有进展"
+        default: signal = w.lastSignal
+        }
+        var s = "行为监督：已提醒 \(w.nudgeCount)/\(w.maxNudges) 次 · 无进展 \(w.noProgressSteps) 步"
+        if let sig = signal { s += " · 最近信号：\(sig)" }
+        if let sum = w.lastSummary, !sum.isEmpty { s += "（\(sum)）" }
+        return s
+    }
 
     private var levelColor: Color {
         switch vitals.level {
@@ -136,6 +158,31 @@ struct ChatLungBar: View {
         return "水位线：温和 \(warn)% · 预警 \(alert)% · 紧急 \(emergency)% · 每步预算 \(Self.tokens(vitals.budgetTokens))"
     }
 
+    /// 六槽一行：人格 / 手册 / 索引 / 工具 / 正文 / 包尾，外加缓存读写（U-23）。
+    private func slotsLine(_ s: ContextSlots) -> String {
+        func n(_ v: UInt64?) -> String { v.map { Self.tokens($0) } ?? "-" }
+        var line = "六槽：人格 \(n(s.persona)) · 手册 \(n(s.manual)) · 索引 \(n(s.index)) · 工具 \(n(s.tools)) · 正文 \(n(s.body)) · 包尾 \(n(s.tail))"
+        if let r = s.cacheReadTokens { line += " · 缓存读 \(Self.tokens(r))" }
+        if let w = s.cacheWriteTokens { line += " · 缓存写 \(Self.tokens(w))" }
+        return line
+    }
+
+    /// 前缀缓存断开的原因（UI-CONTRACT §1.17 C），同安卓 cacheBreakLabel；认不出的原样显示。
+    static func breakLabel(_ code: String) -> String {
+        switch code {
+        case "model-switch": return "换了模型"
+        case "tools-changed": return "工具列表变了"
+        case "compact": return "刚换过气"
+        case "persona-changed": return "人格变了"
+        case "manual-changed": return "手册变了"
+        case "index-changed": return "索引变了"
+        case "window-slide": return "窗口往前滑了"
+        case "trimmed": return "裁掉了旧材料"
+        case "turn-fold": return "旧回合折叠了"
+        default: return code
+        }
+    }
+
     var body: some View {
         let ratio = CGFloat(min(1, max(0, vitals.usageRatio)))
         let mark = CGFloat(min(1, max(0, vitals.watermarkAlert)))
@@ -154,9 +201,23 @@ struct ChatLungBar: View {
                                     .fill(p.surface2)
                                     .frame(height: 3.5)
                                 if ratio > 0.002 {
-                                    Capsule()
-                                        .fill(color)
-                                        .frame(width: max(w * ratio, 3), height: 3.5)
+                                    let fillW = max(w * ratio, 3)
+                                    if let s = stats, s.hasSlots {
+                                        // 三段：固定前缀（人格、手册、索引、工具）/ 正文 / 包尾，按 token 比例分
+                                        let total = Double(s.prefixTokens + (s.body ?? 0) + (s.tail ?? 0))
+                                        HStack(spacing: 0) {
+                                            p.accentSecondary.frame(width: fillW * CGFloat(Double(s.prefixTokens) / total))
+                                            color.frame(width: fillW * CGFloat(Double(s.body ?? 0) / total))
+                                            p.accentHighlight.frame(width: fillW * CGFloat(Double(s.tail ?? 0) / total))
+                                        }
+                                        .frame(width: fillW, height: 3.5)
+                                        .clipShape(Capsule())
+                                        .accessibilityIdentifier("lung_segments")
+                                    } else {
+                                        Capsule()
+                                            .fill(color)
+                                            .frame(width: fillW, height: 3.5)
+                                    }
                                 }
                                 Rectangle()
                                     .fill(p.textMuted)
@@ -170,6 +231,12 @@ struct ChatLungBar: View {
                             .font(.caption2.monospaced())
                             .foregroundStyle(color)
                             .accessibilityIdentifier("lung_pct")
+                        if let hit = stats?.cacheHitRatio {
+                            Text(verbatim: "缓存 \(Self.percent(hit))%")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(p.ok)
+                                .accessibilityIdentifier("lung_cache")
+                        }
                     }
                     .contentShape(Rectangle())
                 }
@@ -191,7 +258,43 @@ struct ChatLungBar: View {
                     Text(verbatim: detailModel)
                     Text(verbatim: detailEstimate)
                     Text(verbatim: detailWatermarks)
+                    if let s = stats, s.hasSlots {
+                        Text(verbatim: slotsLine(s))
+                            .accessibilityIdentifier("lung_parts")
+                        Text(verbatim: s.breakReason.map { "前缀缓存这一轮断开了：\(Self.breakLabel($0))" } ?? "前缀缓存没有断开")
+                            .accessibilityIdentifier("six_slots_break")
+                    }
+                    // FFI 19 体征（U-23，§1.19 C）：前缀缓存锁死区、步级遮蔽、行为监督；没有数据的一项不显示
+                    if let b = stats?.prefixCacheBoundary {
+                        Text(verbatim: "前缀缓存锁到第 \(b) 条消息（开头的系统提示和检查点块）")
+                            .accessibilityIdentifier("lung_cache_boundary")
+                    }
+                    if let s = stats, s.stepMaskedResults > 0 {
+                        Text(verbatim: "步级遮蔽：上一次请求遮了 \(s.stepMaskedResults) 条旧工具结果，省下约 \(Self.tokens(s.stepMaskSavedTokens))")
+                            .accessibilityIdentifier("lung_step_mask")
+                    }
+                    if let w = stats?.watchdog {
+                        Text(verbatim: Self.watchdogLine(w))
+                            .foregroundStyle(w.lastSignal != nil ? p.warn : p.textSecondary)
+                            .accessibilityIdentifier("lung_watchdog")
+                    }
                     Text("「换气」可以按规则整理（不联网），也可以用模型提炼检查点（要联网，最长约 25 秒）。")
+                    // 换气时间轴 · 检查点时间旅行（U-24）
+                    if let go = onTimeline {
+                        Button("换气时间轴 · 书签和回溯", action: go)
+                            .font(.caption)
+                            .accessibilityIdentifier("lung_timeline")
+                    }
+                    if let go = onFocus {
+                        Button("聚焦 · 目标和约束", action: go)
+                            .font(.caption)
+                            .accessibilityIdentifier("lung_focus")
+                    }
+                    if let go = onCompile {
+                        Button("这一步的上下文怎么拼的", action: go)
+                            .font(.caption)
+                            .accessibilityIdentifier("lung_compile")
+                    }
                 }
                 .font(.caption2)
                 .foregroundStyle(p.textSecondary)

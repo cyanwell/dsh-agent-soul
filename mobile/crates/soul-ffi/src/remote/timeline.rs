@@ -7,6 +7,12 @@
 //!   还没被回放碰过，就先清空再拼；同一代里的后续分片接着拼。实时回合先拼成了全文，断线重连以后 load(afterSeq) 又整条
 //!   回放一遍，不清空就会重复。实时分片不带 `seq`，照常追加。按代号而不是按窗口判断，所以回放分片比载入的响应晚到
 //!   （中间多一跳转发）也不会重复；[`Timeline::end_replay`] 只结束计数。
+//! - 对账补拉（[`Timeline::begin_check`]，§1.19 D 定时同步）：增量回放之外，再看回放和本地拼出来的对不上没有：
+//!   - 回放里出现 `seq <= afterSeq` 的分片：电脑端的帧号和本地记的接不上（改写过、没认 afterSeq）；
+//!   - 回放新建了项，而本地已有、这次回放没碰到的项里还有实时拼的（没有 seq）：同一段内容电脑端换了个 id，
+//!     增量拼上就会重复一段（作者统一 messageId 之前，电脑端实时 `m_<sid>_t<n>_a`、回放 `m_<sid>_<seq>_a`）。
+//!
+//!   电脑端不回放的帧（会话头、没文字的回答）会让 seq 自然跳号，所以跳号本身不算对不上。
 
 use std::collections::{HashMap, HashSet};
 
@@ -97,6 +103,28 @@ pub struct Timeline {
     /// 计数窗口（`RemoteLoadResult.items`）：开着时记下碰过的项。
     counting: Option<HashSet<usize>>,
     max_seq: Option<u64>,
+    /// 对账补拉进行中（[`Timeline::begin_check`]）。
+    check: Option<Check>,
+}
+
+/// 一次对账补拉的记录。
+#[derive(Debug)]
+struct Check {
+    after: u64,
+    /// 开始时已有几项。
+    pre_len: usize,
+    /// 回放新建过项。
+    inserted: bool,
+    conflict: Option<Mismatch>,
+}
+
+/// 对账补拉发现的对不上（见模块注释）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mismatch {
+    /// 回放出现了 `seq <= afterSeq` 的分片。
+    Seq,
+    /// 同一段内容电脑端换了 id。
+    Id,
 }
 
 impl Timeline {
@@ -123,6 +151,25 @@ impl Timeline {
     /// 结束计数，返回这次载入碰到的项数。代号不收回：晚到的回放分片照样按这一代处理。
     pub fn end_replay(&mut self) -> u32 {
         self.counting.take().map(|w| w.len() as u32).unwrap_or(0)
+    }
+
+    /// 开始一次对账补拉（按 `after` 增量回放）：同 [`Self::begin_replay`]，另外记下对不上的地方。
+    pub fn begin_check(&mut self, after: u64) {
+        self.begin_replay();
+        self.check = Some(Check { after, pre_len: self.keys.len(), inserted: false, conflict: None });
+    }
+
+    /// 结束对账补拉：返回（碰到的项数，对不上的原因）。
+    pub fn end_check(&mut self) -> (u32, Option<Mismatch>) {
+        let check = self.check.take();
+        let touched = self.counting.take().unwrap_or_default();
+        let n = touched.len() as u32;
+        let Some(c) = check else { return (n, None) };
+        if c.conflict.is_some() {
+            return (n, c.conflict);
+        }
+        let stale_live = (0..c.pre_len.min(self.seqs.len())).any(|i| self.seqs[i].is_none() && !touched.contains(&i));
+        (n, (c.inserted && stale_live).then_some(Mismatch::Id))
     }
 
     /// 某个工具调用的 key（审批、提问挂在它上面时用）。
@@ -234,6 +281,13 @@ impl Timeline {
         if let Some(win) = self.counting.as_mut() {
             win.insert(idx);
         }
+        // 对账：只看回放分片（带 seq），实时分片照常
+        if let (Some(c), Some(s)) = (self.check.as_mut(), seq) {
+            if s <= c.after {
+                c.conflict.get_or_insert(Mismatch::Seq);
+            }
+            c.inserted |= inserted;
+        }
         if let Some(s) = seq {
             let cur = &mut self.seqs[idx];
             *cur = Some(cur.map_or(s, |c| c.max(s)));
@@ -333,6 +387,58 @@ mod tests {
         // 窗口外的实时分片照常追加
         let (a, _) = item(t.apply(&up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "？"}, "messageId": "m_s_1_a"}))));
         assert_eq!(a.text, "收到：你好！？");
+    }
+
+    /// 对账补拉（§1.19 D）：id 对得上、seq 跳号都不算对不上；回放换了 id 重新建项、或者出现 `seq <= afterSeq` 才算。
+    #[test]
+    fn check_detects_id_and_seq_mismatch() {
+        let chunk = |id: &str, text: &str, seq: Option<u64>| {
+            let mut v = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}, "messageId": id});
+            if let Some(s) = seq {
+                v["_meta"] = json!({"dev.agentsoul/seq": s});
+            }
+            up(v)
+        };
+        // 整份载入过两帧，之后实时一轮
+        let mut t = Timeline::new(1);
+        t.begin_replay();
+        t.apply(&chunk("m_s_1_a", "一", Some(1)));
+        t.apply(&chunk("m_s_2_a", "二", Some(2)));
+        t.end_replay();
+        t.insert_local_user("r1", "问");
+        t.apply(&chunk("m_s_t1_a", "实时答", None));
+
+        // 回放 id 和实时一样（帧号跳过 3）：对得上
+        let mut same = Timeline::new(1);
+        same.begin_replay();
+        same.apply(&chunk("m_s_2_a", "二", Some(2)));
+        same.end_replay();
+        same.apply(&chunk("m_s_4_a", "实时", None));
+        same.begin_check(2);
+        same.apply(&chunk("m_s_4_a", "实时", Some(4)));
+        assert_eq!(same.end_check(), (1, None));
+
+        // 回放换了 id：新建了一项，实时拼的那项没被碰到 → Id
+        t.begin_check(2);
+        t.apply(&up(json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "问"}, "messageId": "m_s_3_u",
+            "_meta": {"dev.agentsoul/seq": 3, "dev.agentsoul/requestId": "r1"}})));
+        t.apply(&chunk("m_s_4_a", "实时答", Some(4)));
+        assert_eq!(t.end_check(), (2, Some(Mismatch::Id)));
+
+        // 回放里出现 seq <= afterSeq → Seq
+        let mut back = Timeline::new(1);
+        back.begin_check(5);
+        back.apply(&chunk("m_s_2_a", "二", Some(2)));
+        assert_eq!(back.end_check(), (1, Some(Mismatch::Seq)));
+
+        // 只有新帧、本地没有实时拼的：对得上
+        let mut fresh = Timeline::new(1);
+        fresh.begin_replay();
+        fresh.apply(&chunk("m_s_1_a", "一", Some(1)));
+        fresh.end_replay();
+        fresh.begin_check(1);
+        fresh.apply(&chunk("m_s_9_a", "新", Some(9)));
+        assert_eq!(fresh.end_check(), (1, None));
     }
 
     /// 没有消息 id 的项用代号拼 key；工具调用按 id，输出截断，门牌收集去重。

@@ -205,9 +205,23 @@ export function extractUpstreamModelProfile(rawItem, providerId = '') {
     || supportedParams.includes('include_reasoning')
     || Boolean(rawItem.supports_reasoning || rawItem.thinking);
   const supportsReasoning = upReasoning || Boolean(base.supportsReasoning || base.reasoning);
-  const reasoningEfforts = (base.reasoning && Array.isArray(base.reasoning.efforts) && base.reasoning.efforts.length)
-    ? [...base.reasoning.efforts]
-    : (supportsReasoning ? ['low', 'medium', 'high'] : []);
+  let upEfforts = [];
+  if (Array.isArray(rawItem.reasoning_efforts) && rawItem.reasoning_efforts.length) {
+    for (const e of rawItem.reasoning_efforts) {
+      const ne = normalizeReasoningEffort(e);
+      if (ne && ne !== 'off' && !upEfforts.includes(ne)) upEfforts.push(ne);
+    }
+  }
+  const reasoningEfforts = upEfforts.length
+    ? upEfforts
+    : (
+        (base.reasoning && Array.isArray(base.reasoning.efforts) && base.reasoning.efforts.length)
+          ? [...base.reasoning.efforts]
+          : (supportsReasoning ? ['low', 'medium', 'high'] : [])
+      );
+  const upDefaultEffort = rawItem.default_reasoning_effort !== undefined && rawItem.default_reasoning_effort !== null && rawItem.default_reasoning_effort !== ''
+    ? normalizeReasoningEffort(rawItem.default_reasoning_effort)
+    : '';
 
   const label = String(rawItem.displayName || rawItem.display_name || (rawItem.name && rawItem.name !== rawId ? rawItem.name : '') || base.name || clean).trim();
 
@@ -221,7 +235,7 @@ export function extractUpstreamModelProfile(rawItem, providerId = '') {
     maxTokens: upMaxOut || Number(base.maxTokens) || 4096,
     supportsReasoning,
     reasoningEfforts,
-    defaultReasoningEffort: (base.reasoning && base.reasoning.defaultEffort) || (supportsReasoning ? 'medium' : 'off'),
+    defaultReasoningEffort: upDefaultEffort || (base.reasoning && base.reasoning.defaultEffort) || (supportsReasoning ? 'medium' : 'off'),
   };
 }
 
@@ -573,10 +587,28 @@ export function resolveStaticModelInfo(providerId, modelId) {
   }
   // 未知自定义模型：按名称关键词仅给出安全启发式（vision 留空 null = 默认保守 ['text']，由用户勾选开启）
   const low = mKey.toLowerCase();
+  // 知心系列（Qwen4-A-KF / zhixin-v3*）内置静态能力档案：原生视觉 + 四挡可切换思考（默认 off，-thinking 默认 high）
+  if (/^(?:zhixin[-_]?v[23](?:[-_].+)?|qwen4[-_]?a[-_]?kf[-_]?zhixin(?:[-_].+)?)$/i.test(low)) {
+    const isV2 = /zhixin[-_]?v2/i.test(low);
+    const isThinking = /thinking/i.test(low);
+    const ctx = /(?:350k|ultra)/i.test(low) ? 358400 : (/256k/i.test(low) ? 262144 : 307200);
+    return {
+      provider: String(providerId || 'qwen4'),
+      id: mKey,
+      name: mKey,
+      contextWindow: ctx,
+      contextWindowSource: 'preset',
+      maxTokens: isV2 ? 4096 : 65536,
+      inputModalities: isV2 ? ['text'] : ['text', 'image'],
+      reasoning: isV2 ? null : { efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: isThinking ? 'high' : 'off' },
+      supportsReasoning: !isV2,
+      supportsCache: true,
+    };
+  }
   const isDeepSeekV4 = /deepseek[-_/]?(?:v4|flash)/i.test(low);
   const deepSeekV4Name = isDeepSeekV4 ? resolveDeepSeekV4FriendlyName(mKey) : '';
-  const visionGuess = /claude-3|claude-(?:sonnet|opus|haiku)-4|gemini|gpt-4o|gpt-4\.1|gpt-5|qwen.*vl|glm-4v/i.test(low) ? ['text', 'image'] : null;
-  const reasoningGuess = /(?:reasoner|r1|o1|o3|o4|thinking|claude-3-7|claude-(?:sonnet|opus|haiku)-4|gemini-(?:2\.5|3)|deepseek-(?:chat|flash|v4)|gpt-5|qwen3|glm-4\.[567])/i.test(low);
+  const visionGuess = /claude-3|claude-(?:sonnet|opus|haiku)-4|gemini|gpt-4o|gpt-4\.1|gpt-5|qwen4|qwen.*vl|glm-4v/i.test(low) ? ['text', 'image'] : null;
+  const reasoningGuess = /(?:reasoner|r1|o1|o3|o4|thinking|claude-3-7|claude-(?:sonnet|opus|haiku)-4|gemini-(?:2\.5|3)|deepseek-(?:chat|flash|v4)|gpt-5|qwen[34]|glm-4\.[567])/i.test(low);
   const cacheGuess = /(?:deepseek|claude|gpt-4|gpt-5|o1|o3|o4|gemini|kimi|qwen|glm)/i.test(low);
   return {
     provider: String(providerId || 'custom'),

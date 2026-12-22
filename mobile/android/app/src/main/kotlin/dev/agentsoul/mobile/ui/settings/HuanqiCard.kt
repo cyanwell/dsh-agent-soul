@@ -57,6 +57,7 @@ private fun HuanqiSettings.withCardDefaults(): HuanqiSettings = copy(
     contextMaxTokens = HUANQI_DEFAULTS.contextMaxTokens,
     turnFold = HUANQI_DEFAULTS.turnFold,
     processGuard = HUANQI_DEFAULTS.processGuard,
+    watchdogEnabled = HUANQI_DEFAULTS.watchdogEnabled,
 )
 
 /**
@@ -75,6 +76,8 @@ fun HuanqiCard(saved: HuanqiSettings, fieldError: Pair<String, String>?, onSave:
         Toggle("回合中自动换气", "水位到了自动压缩，上下文超长时自愈", s.autoCompact, "huanqi_auto") { s = s.copy(autoCompact = it) }
         Toggle("过往回合工具结果折叠", "旧回合的工具结果只给模型摘要和门牌，要原文时它会自己回读；对话记录不变", s.turnFold, "huanqi_fold") { s = s.copy(turnFold = it) }
         Toggle("过程熔断", "思考里出现大段复读时当场掐断这一步", s.processGuard, "huanqi_guard") { s = s.copy(processGuard = it) }
+        // 行为监督（H-01，FFI 19 §1.19 C）：阈值用内核默认，不开放
+        Toggle("行为监督", "反复出错或一直没有进展时，提醒模型换个做法；提醒次数有上限", s.watchdogEnabled, "huanqi_watchdog") { s = s.copy(watchdogEnabled = it) }
         NumIn("上下文上限（token，2000～1000000）", s.contextMaxTokens.toString(), fe("contextMaxTokens"), "huanqi_max") { t -> t.toULongOrNull()?.let { s = s.copy(contextMaxTokens = it) } }
         TextButton(onClick = { advanced = !advanced }, modifier = Modifier.testTag("huanqi_advanced")) { Text(if (advanced) "收起高级微调" else "高级微调") }
         if (advanced) {

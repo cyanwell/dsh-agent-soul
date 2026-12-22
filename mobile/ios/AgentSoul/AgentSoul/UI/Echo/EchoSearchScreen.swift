@@ -261,6 +261,9 @@ struct MemEchoForm: Equatable {
     var surfaces: [EchoScope] = []
     var mode: EchoMatch = .allTerms
     var range: MemEchoRange = .any
+    /// 也查注入面 / 二手转录（FFI 20 §1.20 C），默认不查。
+    var includeInjected = false
+    var includeTranscripts = false
     /// 「自己选日期」的起止（本地日期，含首尾两天）；nil = 这一头不限。
     var since: Date? = nil
     var until: Date? = nil
@@ -303,7 +306,11 @@ struct MemEchoAsk: Equatable {
             until: until,
             kinds: form.kinds,
             limit: limit,
-            fresh: true
+            fresh: true,
+            // 白盒归因（U-20，§1.19 B）：每条命中带上 explain，「为什么命中」抽屉用
+            explain: true,
+            includeInjected: form.includeInjected,
+            includeTranscripts: form.includeTranscripts
         )
     }
 }
@@ -461,6 +468,11 @@ struct EchoSearchPanel: View {
     @FocusState private var queryFocused: Bool
     @State private var opened: MemEchoTarget? = nil
     @State private var showKinds = false
+    /// 展开了归因抽屉的命中（按名次下标，U-20）。
+    @State private var whyOpen: Set<Int> = []
+    /// 「别再用这条」要确认的那一条（FFI 21 手动隔离）。
+    @State private var quarantineTarget: EchoSearchHit? = nil
+    @State private var showQuarantine = false
 
     init(model: EchoSearchModel, ledgerName: String, onOpenSession: ((_ sessionId: String, _ seq: UInt64?) -> Void)? = nil) {
         _model = ObservedObject(wrappedValue: model)
@@ -488,7 +500,27 @@ struct EchoSearchPanel: View {
         }
     }
 
+    /// 换了一次查询（关键词或排第一的结果变了）：结果出来后把第一条滚进屏幕。「多取一些」不算。
+    private var resultKey: String {
+        "\(model.ask?.text ?? "")|\(hits.first?.ptr ?? "")"
+    }
+
     var body: some View {
+        ScrollViewReader { proxy in
+            list
+                .onChange(of: resultKey) { _ in
+                    // 表单（查哪里、时间、也查这些……）比一屏还高时结果在屏幕下面，查完了看不到：滚到第一条，
+                    // 放在屏幕中间，上面的索引状态也还在屏幕上
+                    guard !hits.isEmpty else { return }
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                        withAnimation { proxy.scrollTo("echo_hit_row_0", anchor: .center) }
+                    }
+                }
+        }
+    }
+
+    private var list: some View {
         List {
             Section { formRows }
             Section { statusRows }
@@ -499,6 +531,7 @@ struct EchoSearchPanel: View {
                 Section {
                     ForEach(Array(hits.enumerated()), id: \.offset) { pair in
                         hitRow(pair.offset, pair.element)
+                            .id("echo_hit_row_\(pair.offset)")
                     }
                     if canMore {
                         Button("只取了前 \(model.ask?.limit ?? MemEcho.defaultLimit) 条 · 多取一些（最多 \(MemEcho.maxLimit) 条）") {
@@ -516,6 +549,19 @@ struct EchoSearchPanel: View {
         .scrollDismissesKeyboard(.interactively)
         .background(p.surface0)
         .accessibilityIdentifier("echo_page")
+        .alert("别再用这条？", isPresented: $showQuarantine, presenting: quarantineTarget) { h in
+            Button("别再用") {
+                Task {
+                    let added = (try? await app.engine.hygieneQuarantine(pointers: [h.ptr])) ?? 0
+                    _ = added
+                    model.retry()
+                }
+            }
+            .accessibilityIdentifier("echo_quarantine_ok")
+            Button("算了", role: .cancel) {}
+        } message: { _ in
+            Text("以后检索、主动想起、模型查资料都跳过它。原话不删，到「记忆 → 整理」随时能恢复。")
+        }
         .sheet(item: $opened) { target in
             EchoOpenSheet(pointer: target.ptr, onOpenSession: jump)
                 .environmentObject(app)
@@ -585,6 +631,20 @@ struct EchoSearchPanel: View {
                 }
                 MemChip(title: "部分命中也算", selected: model.form.mode == .anyTerm, id: "echo_mode_any") {
                     model.update { $0.mode = .anyTerm }
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+
+        // 内容面（FFI 20 §1.20 C）：默认屏蔽注入块和二手转录，免得检索被系统文字、别处转来的聊天淹没
+        VStack(alignment: .leading, spacing: 6) {
+            MemCaption(text: "也查这些")
+            MemFlowLayout {
+                MemChip(title: "系统注入", selected: model.form.includeInjected, id: "echo_include_injected") {
+                    model.update { $0.includeInjected.toggle() }
+                }
+                MemChip(title: "二手转录", selected: model.form.includeTranscripts, id: "echo_include_transcripts") {
+                    model.update { $0.includeTranscripts.toggle() }
                 }
             }
         }
@@ -757,6 +817,19 @@ struct EchoSearchPanel: View {
                 .font(.caption)
                 .foregroundStyle(p.textSecondary)
                 .accessibilityIdentifier("echo_stats")
+            // 白盒（U-20）：查询里解析出的时间窗；CRAG 裁决（这一版内核恒为 nil，有了才显示）
+            if let w = r.temporal, let line = EchoExplainText.temporalWindow(startMs: w.startMs, endMs: w.endMs, phrases: w.phrases) {
+                Text(line)
+                    .font(.caption)
+                    .foregroundStyle(p.accentSecondary)
+                    .accessibilityIdentifier("echo_temporal")
+            }
+            if let v = EchoExplainText.verdictLabel(r.verdict) {
+                Text("裁决：" + v + (r.verdictReason.map { "：" + $0 } ?? ""))
+                    .font(.caption)
+                    .foregroundStyle(r.verdict == "correct" ? p.ok : (r.verdict == "incorrect" ? p.err : p.warn))
+                    .accessibilityIdentifier("echo_verdict")
+            }
         } else {
             VStack(alignment: .leading, spacing: 4) {
                 Text("输入几个关键词，查会话原文、账本和书房。点结果能看门牌指的原文和前后文。")
@@ -868,6 +941,68 @@ struct EchoSearchPanel: View {
     }
 
     private func hitRow(_ i: Int, _ h: EchoSearchHit) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            hitButton(i, h)
+            // 白盒归因抽屉（U-20）：为什么命中、各项分数怎么加出来的
+            if let e = h.explain {
+                Button(whyOpen.contains(i) ? "收起归因" : "为什么命中") {
+                    if whyOpen.contains(i) { whyOpen.remove(i) } else { whyOpen.insert(i) }
+                }
+                .font(.caption)
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("echo_why_\(i)")
+                // 别再用这条（FFI 21 §1.21 A 手动隔离）：只对会话帧和账本，书房文件不行；先确认
+                if h.surface != .docs {
+                    Button("别再用这条") {
+                        quarantineTarget = h
+                        showQuarantine = true
+                    }
+                    .font(.caption)
+                    .buttonStyle(.borderless)
+                    .foregroundColor(p.textMuted)
+                    .accessibilityIdentifier("echo_quarantine_\(i)")
+                }
+                if whyOpen.contains(i) {
+                    explainDrawer(i, e, score: h.score, color: MemEcho.surfaceColor(h.surface, p))
+                }
+            }
+        }
+    }
+
+    /// 白盒归因抽屉：名次和匹配方式、命中的词和没中的个数、分数算式、时间加分的原因、检索路数。
+    private func explainDrawer(_ i: Int, _ e: EchoWhy, score: Double, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("第 \(e.rank) 名 · " + EchoExplainText.matchLine(kind: e.matchKind, matched: Int64(e.matchedTerms), total: Int64(e.totalTerms)))
+                .font(.caption)
+                .foregroundStyle(p.textPrimary)
+            if !e.matchedTermList.isEmpty {
+                HStack(spacing: 4) {
+                    ForEach(Array(e.matchedTermList.enumerated()), id: \.offset) { _, term in
+                        MemBadge(text: term, color: p.ok)
+                    }
+                    let miss = EchoExplainText.missed(matched: Int64(e.matchedTerms), total: Int64(e.totalTerms))
+                    if miss > 0 { MemBadge(text: "没中 \(miss) 个", color: p.textMuted) }
+                }
+            }
+            Text(EchoExplainText.formula(lexical: e.lexicalScore, temporal: e.temporalBoost, total: score))
+                .font(.caption.monospaced())
+                .accessibilityIdentifier("echo_formula_\(i)")
+            if let r = EchoExplainText.temporalReason(e.temporalReason) {
+                Text("时间：" + r).font(.caption)
+            }
+            Text("检索路数：" + EchoExplainText.channels(e.channels) + "（手机只有词面一路，没有向量和精排）")
+                .font(.caption2)
+                .foregroundStyle(p.textMuted)
+        }
+        .foregroundStyle(p.textSecondary)
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(color.opacity(p.isLight ? 0.06 : 0.10)))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("echo_explain_\(i)")
+    }
+
+    private func hitButton(_ i: Int, _ h: EchoSearchHit) -> some View {
         let color = MemEcho.surfaceColor(h.surface, p)
         let meta = hitMeta(h)
         return Button {
@@ -891,16 +1026,19 @@ struct EchoSearchPanel: View {
                         .font(.caption2)
                         .foregroundStyle(p.textMuted)
                 }
-                Text(MemEcho.highlight(h.snippet, query: model.ask?.text ?? "", color: color, isLight: p.isLight))
+                // 有归因时按内核切的词高亮（§1.19 B：不要自己再切一遍）
+                Text(MemEcho.highlight(h.snippet, query: h.explain.map { $0.matchedTermList.joined(separator: " ") }.flatMap { $0.isEmpty ? nil : $0 } ?? (model.ask?.text ?? ""), color: color, isLight: p.isLight))
                     .font(.callout)
                     .foregroundStyle(p.textPrimary)
                     .lineLimit(6)
                     .multilineTextAlignment(.leading)
-                if h.archived || h.origin != nil {
+                if h.archived || h.origin != nil || EchoExplainText.contentClassLabel(h.contentClass) != nil {
                     HStack(spacing: 6) {
                         if h.archived { MemBadge(text: "已归档", color: p.textSecondary) }
                         // 记忆同步进来的条目：引擎已经写成「来自 <电脑名>」
                         if let o = h.origin { MemBadge(text: o, color: p.info) }
+                        // 内容面（FFI 20）：开了「也查这些」才会出现
+                        if let c = EchoExplainText.contentClassLabel(h.contentClass) { MemBadge(text: c, color: p.info) }
                     }
                 }
             }

@@ -265,20 +265,19 @@ export function createApprovalBridge({
     return true;
   }
 
-  /** 只读运行时遥测：统计当前挂起未决审批数（不泄露审批内容或凭据）。 */
+  /** Count pending mobile approval records without exposing prompts or credentials. */
   function pendingCount() {
     const ids = new Set(activeByQuestion.keys());
     if (questionStore && typeof questionStore.list === 'function') {
       try {
         const all = questionStore.list({ status: 'open' });
         if (Array.isArray(all)) {
-          for (const q of all) {
-            if (q && q.id && q.status === 'open' && q.stage === 'approval-pending') {
-              ids.add(String(q.id));
-            }
+          for (const item of all) {
+            const id = String(item?.id || item?.questionId || '').trim();
+            if (id) ids.add(id);
           }
         }
-      } catch { /* ignore */ }
+      } catch { /* telemetry remains best effort */ }
     }
     return ids.size;
   }

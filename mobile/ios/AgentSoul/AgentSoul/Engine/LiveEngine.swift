@@ -198,7 +198,7 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
     /// 引擎错误 → EngineError（话术同安卓 EngineVm.describe）。
     static func map(_ error: Error) -> Error {
         if let e = error as? EngineError { return e }
-        if let e = error as? SoulError { return EngineError(message: describe(e), code: code(e), field: field(e)) }
+        if let e = error as? SoulError { return EngineError(message: describe(e), code: code(e), field: field(e), remote: remoteFailure(e)) }
         if let e = error as? CipherError { return EngineError(message: "密钥需要重新输入：\(e)", code: "CIPHER") }
         return EngineError(message: "出错了：\(error.localizedDescription)")
     }
@@ -284,7 +284,37 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
     private static func frame(_ f: FrameView) -> FrameItem {
         FrameItem(
             seq: f.seq, kind: f.kind, subKind: f.subKind, t: f.t, text: f.text, toolName: f.toolName, steer: f.steer, images: f.images,
-            reasoning: f.reasoning
+            reasoning: f.reasoning,
+            rewoundAway: f.rewoundAway,
+            rewind: f.rewind.map {
+                RewindNote(targetCheckpointId: $0.targetCheckpointId, label: $0.label, hiddenFrames: $0.hiddenFrames, safetyCheckpointId: $0.safetyCheckpointId)
+            }
+        )
+    }
+
+    static func checkpointEntry(_ c: CheckpointInfo) -> CheckpointEntry {
+        CheckpointEntry(
+            checkpointId: c.checkpointId, seq: c.seq, createdAt: c.createdAt, kind: c.kind, reason: c.reason, label: c.label,
+            frameCount: c.frameCount, estimatedTokens: c.estimatedTokens, current: c.current
+        )
+    }
+
+    static func checkpointCompare(_ d: CheckpointDiff) -> CheckpointCompare {
+        CheckpointCompare(
+            fromId: d.fromId, toId: d.toId,
+            fromFrames: d.from.frameCount, fromTokens: d.from.estimatedTokens,
+            toFrames: d.to.frameCount, toTokens: d.to.estimatedTokens,
+            deltaFrames: d.deltaFrames, deltaTokens: d.deltaTokens,
+            addedKinds: d.addedKinds, removedKinds: d.removedKinds,
+            addedPreviews: d.addedPreviews.map { CheckpointPreviewRow(seq: $0.seq, kind: $0.kind, preview: $0.preview) }
+        )
+    }
+
+    static func echoWhy(_ e: EchoExplain) -> EchoWhy {
+        EchoWhy(
+            matchKind: e.matchKind, matchedTerms: e.matchedTerms, totalTerms: e.totalTerms, matchedTermList: e.matchedTermList,
+            lexicalScore: e.lexicalScore, temporalBoost: e.temporalBoost, temporalReason: e.temporalReason,
+            rank: e.rank, channels: e.channels
         )
     }
 
@@ -572,7 +602,10 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
             until: r.until,
             kinds: r.kinds,
             limit: r.limit,
-            fresh: r.fresh
+            fresh: r.fresh,
+            explain: r.explain,
+            includeInjected: r.includeInjected,
+            includeTranscripts: r.includeTranscripts
         )
     }
 
@@ -580,12 +613,18 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
         EchoSearchHit(
             ptr: h.ptr, surface: LiveEngine.scope(h.surface),
             sessionId: h.sessionId, sessionTitle: h.sessionTitle, seq: h.seq, row: h.row,
-            kind: h.kind, t: h.t, snippet: h.snippet, score: h.score, archived: h.archived, origin: h.origin
+            kind: h.kind, t: h.t, snippet: h.snippet, score: h.score, archived: h.archived, origin: h.origin,
+            explain: h.explain.map(LiveEngine.echoWhy),
+            contentClass: h.contentClass
         )
     }
 
     static func echoResult(_ r: EchoResult) -> EchoSearchResult {
-        EchoSearchResult(hits: r.hits.map(LiveEngine.echoHit), indexedUnits: r.indexedUnits, indexUpdatedAt: r.indexUpdatedAt)
+        EchoSearchResult(
+            hits: r.hits.map(LiveEngine.echoHit), indexedUnits: r.indexedUnits, indexUpdatedAt: r.indexUpdatedAt,
+            temporal: r.temporal.map { EchoWindow(startMs: $0.startMs, endMs: $0.endMs, direction: $0.direction, phrases: $0.phrases) },
+            verdict: r.verdict, verdictReason: r.verdictReason
+        )
     }
 
     static func passage(_ o: EchoOpened) -> EchoPassage {
@@ -634,7 +673,8 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
             recallEnabled: s.recallEnabled,
             recallMinScore: s.recallMinScore,
             recallDwellTurns: s.recallDwellTurns,
-            recallCooldownTurns: s.recallCooldownTurns
+            recallCooldownTurns: s.recallCooldownTurns,
+            watchdogEnabled: s.watchdogEnabled
         )
     }
 
@@ -662,7 +702,8 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
             recallEnabled: p.recallEnabled,
             recallMinScore: p.recallMinScore,
             recallDwellTurns: p.recallDwellTurns,
-            recallCooldownTurns: p.recallCooldownTurns
+            recallCooldownTurns: p.recallCooldownTurns,
+            watchdogEnabled: p.watchdogEnabled
         )
     }
 
@@ -1347,6 +1388,25 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
         }
     }
 
+    func contextStats(sessionId: String) async -> ContextSlots? {
+        // 绑定里 contextStats 同步、不抛；io 只在引擎已关闭（重启中）时抛，那就当没有
+        try? await io { [engine] () throws -> ContextSlots in
+            let s = engine.contextStats(sessionId: sessionId)
+            return ContextSlots(
+                persona: s.personaTokens, manual: s.manualTokens, index: s.indexTokens, tools: s.toolsTokens,
+                body: s.bodyTokens, tail: s.tailTokens,
+                cacheHitRatio: s.cacheHitRatio,
+                cacheReadTokens: s.cacheReadTokens, cacheWriteTokens: s.cacheWriteTokens,
+                breakReason: s.breakReason,
+                prefixCacheBoundary: s.prefixCacheBoundary,
+                stepMaskedResults: s.stepMaskedResults,
+                stepMaskSavedTokens: s.stepMaskSavedTokens,
+                watchdog: s.watchdog.map {
+                    WatchdogInfo(enabled: $0.enabled, nudgeCount: $0.nudgeCount, maxNudges: $0.maxNudges, noProgressSteps: $0.noProgressSteps, lastSignal: $0.lastSignal, lastSummary: $0.lastSummary)
+                }
+            )
+        }
+    }
     func compactSession(sessionId: String, useModel: Bool) async throws -> CompactResult {
         let r = try await call { try await engine.compactSession(sessionId: sessionId, useModel: useModel) }
         return LiveEngine.compactResult(r)
@@ -1361,6 +1421,177 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
         return try await io { [engine] () throws -> HuanqiPrefs in
             let v = try engine.setHuanqiSettings(settings: s)
             return LiveEngine.huanqiPrefs(v)
+        }
+    }
+
+    // —— FFI 21（§1.21）——
+
+    static func tally(_ c: HygieneCounts) -> HygieneTally {
+        HygieneTally(injection: c.injection, secondhandTranscript: c.secondhandTranscript, duplicateLedger: c.duplicateLedger, manual: c.manual)
+    }
+
+    func hygieneScan(limit: UInt32) async -> HygieneScanInfo? {
+        guard let s = try? await call({ try await engine.hygieneScan(limit: limit, cursor: nil) }) else { return nil }
+        return HygieneScanInfo(
+            scannedUnits: s.scannedUnits, findings: LiveEngine.tally(s.findings), quarantined: LiveEngine.tally(s.quarantined),
+            samples: s.samples.map { HygieneSampleItem(pointer: $0.pointer, kind: $0.kind, reason: $0.reason, preview: $0.preview) },
+            nextCursor: s.nextCursor
+        )
+    }
+
+    func hygienePurify(limit: UInt32) async throws -> UInt32 {
+        try await call { try await engine.hygienePurify(dryRun: false, limit: limit) }.added
+    }
+
+    func hygieneQuarantined(limit: UInt32) async -> [HygieneEntryItem] {
+        await ioValue { [engine] () -> [HygieneEntryItem] in
+            engine.hygieneQuarantined(limit: limit).map {
+                HygieneEntryItem(pointer: $0.pointer, kind: $0.kind, reason: $0.reason, quarantinedAt: $0.quarantinedAt)
+            }
+        }
+    }
+
+    func hygieneQuarantine(pointers: [String]) async throws -> UInt32 {
+        try await io { [engine] () throws -> UInt32 in try engine.hygieneQuarantine(pointers: pointers, reason: nil).added }
+    }
+
+    func hygieneRestore(pointers: [String], all: Bool) async throws -> UInt32 {
+        try await io { [engine] () throws -> UInt32 in try engine.hygieneRestore(pointers: pointers, all: all).restored }
+    }
+
+    func emotionState() async -> EmotionInfo? {
+        try? await io { [engine] () throws -> EmotionInfo in
+            let s = engine.emotionState()
+            return EmotionInfo(valence: s.valence, arousal: s.arousal, intensity: s.intensity, dominant: s.dominant, dominantLabel: s.dominantLabel, preset: s.preset)
+        }
+    }
+
+    func emotionPresets() async -> [EmotionPresetItem] {
+        await ioValue { [engine] () -> [EmotionPresetItem] in
+            engine.emotionPresets().map { EmotionPresetItem(code: $0.code, label: $0.label, description: $0.description, current: $0.current) }
+        }
+    }
+
+    func setEmotionPreset(_ code: String) async throws {
+        try await io { [engine] () throws -> Void in try engine.setEmotionPreset(code: code) }
+    }
+
+    // —— FFI 20（§1.20）——
+
+    static func focusInfo(_ s: FocusStateView) -> FocusInfo {
+        FocusInfo(
+            goal: s.goal.map { FocusGoalItem(pinId: $0.pinId, text: $0.text, source: $0.source, pinned: $0.pinned) },
+            constraints: s.constraints.map { FocusConstraintItem(pinId: $0.pinId, text: $0.text, source: $0.source, reference: $0.reference, pinned: $0.pinned) },
+            activeFiles: s.activeFiles.map { FocusFileItem(pinId: $0.pinId, path: $0.path, op: $0.op, pinned: $0.pinned, touchedAt: $0.touchedAt) },
+            currentStep: s.currentStep.map { FocusStepItem(title: $0.title, status: $0.status, completed: $0.completed, total: $0.total) },
+            notes: s.notes.map { FocusNoteItem(pinId: $0.pinId, text: $0.text) },
+            updatedAt: s.updatedAt, renderTokens: s.renderTokens, truncated: s.truncated
+        )
+    }
+
+    static func focusKind(_ k: FocusPinWhat) -> FocusPinKind {
+        switch k {
+        case .goal: return .goal
+        case .constraint: return .constraint
+        case .file: return .file
+        case .note: return .note
+        }
+    }
+
+    static func blindspotItem(_ b: BlindspotView) -> BlindspotItem {
+        BlindspotItem(
+            topic: b.topic, status: b.status, abstainCount: b.abstainCount, lastReason: b.lastReason,
+            firstSeenAt: b.firstSeenAt, lastAbstainAt: b.lastAbstainAt, resolvedAt: b.resolvedAt, resolvedByPtr: b.resolvedByPtr,
+            samples: b.samples
+        )
+    }
+
+    static func compileStep(_ m: CompileManifestView) -> CompileStep {
+        CompileStep(
+            manifestId: m.manifestId, step: m.step, anchorSeq: m.anchorSeq, at: m.at, model: m.model,
+            staticCore: m.staticCore, focusState: m.focusState, compiledMemory: m.compiledMemory, hotDialog: m.hotDialog,
+            currentInput: m.currentInput, total: m.total, budget: m.budget,
+            prefixStable: m.prefixStable, prefixMatchRatio: m.prefixMatchRatio, breakReason: m.breakReason,
+            cacheReadTokens: m.cacheReadTokens, cacheWriteTokens: m.cacheWriteTokens,
+            trimmedRounds: m.trimmedRounds, trimmedMaterials: m.trimmedMaterials,
+            stepMaskedResults: m.stepMaskedResults, stepMaskSavedTokens: m.stepMaskSavedTokens
+        )
+    }
+
+    func focusState(sessionId: String) async throws -> FocusInfo {
+        try await io { [engine] () throws -> FocusInfo in try LiveEngine.focusInfo(engine.focusState(sessionId: sessionId)) }
+    }
+
+    func focusPin(sessionId: String, _ request: FocusPinRequest) async throws -> FocusInfo {
+        let input = FocusPinInput(kind: LiveEngine.focusKind(request.kind), id: request.id, text: request.text, path: request.path)
+        return try await io { [engine] () throws -> FocusInfo in try LiveEngine.focusInfo(engine.focusPin(sessionId: sessionId, input: input)) }
+    }
+
+    func focusUnpin(sessionId: String, pinId: String) async throws -> FocusInfo {
+        try await io { [engine] () throws -> FocusInfo in try LiveEngine.focusInfo(engine.focusUnpin(sessionId: sessionId, pinId: pinId)) }
+    }
+
+    func blindspots(limit: UInt32) async -> BlindspotSummary? {
+        try? await io { [engine] () throws -> BlindspotSummary in
+            let o = engine.blindspots(limit: limit)
+            return BlindspotSummary(openCount: o.openCount, resolvedCount: o.resolvedCount, totalCount: o.totalCount, items: o.items.map(LiveEngine.blindspotItem))
+        }
+    }
+
+    func resolveBlindspot(topic: String, sourcePtr: String?) async throws -> BlindspotItem? {
+        try await io { [engine] () throws -> BlindspotItem? in
+            try engine.resolveBlindspot(topic: topic, sourcePtr: sourcePtr).map(LiveEngine.blindspotItem)
+        }
+    }
+
+    func compileManifests(sessionId: String, limit: UInt32) async throws -> [CompileStep] {
+        try await io { [engine] () throws -> [CompileStep] in
+            try engine.compileManifests(sessionId: sessionId, limit: limit).map(LiveEngine.compileStep)
+        }
+    }
+
+    func remoteSyncInterval() async -> UInt32 {
+        await ioValue { [engine] () -> UInt32 in engine.remoteSyncInterval() }
+    }
+
+    func setRemoteSyncInterval(_ secs: UInt32) async throws {
+        try await io { [engine] () throws -> Void in try engine.setRemoteSyncInterval(secs: secs) }
+    }
+
+    // —— 检查点时间旅行（FFI 19，§1.19 A）：绑定里都是同步、会抛 ——
+
+    func checkpoints(sessionId: String) async throws -> [CheckpointEntry] {
+        try await io { [engine] () throws -> [CheckpointEntry] in
+            try engine.checkpoints(sessionId: sessionId).map(LiveEngine.checkpointEntry)
+        }
+    }
+
+    func createCheckpoint(sessionId: String, label: String?) async throws -> CheckpointEntry {
+        try await io { [engine] () throws -> CheckpointEntry in
+            try LiveEngine.checkpointEntry(engine.createCheckpoint(sessionId: sessionId, label: label))
+        }
+    }
+
+    func checkpointDiff(sessionId: String, fromId: String, toId: String) async throws -> CheckpointCompare {
+        try await io { [engine] () throws -> CheckpointCompare in
+            try LiveEngine.checkpointCompare(engine.checkpointDiff(sessionId: sessionId, fromId: fromId, toId: toId))
+        }
+    }
+
+    func rewindPreview(sessionId: String, checkpointId: String) async throws -> RewindTicket {
+        try await io { [engine] () throws -> RewindTicket in
+            let p = try engine.rewindPreview(sessionId: sessionId, checkpointId: checkpointId)
+            return RewindTicket(
+                checkpointId: p.checkpointId, targetSeq: p.targetSeq, hiddenFrames: p.hiddenFrames, hiddenTokens: p.hiddenTokens,
+                confirmToken: p.confirmToken, expiresInSec: p.expiresInSec
+            )
+        }
+    }
+
+    func rewindToCheckpoint(sessionId: String, checkpointId: String, confirmToken: String) async throws -> RewindOutcome {
+        try await io { [engine] () throws -> RewindOutcome in
+            let r = try engine.rewindToCheckpoint(sessionId: sessionId, checkpointId: checkpointId, confirmToken: confirmToken)
+            return RewindOutcome(safetyCheckpointId: r.safetyCheckpointId, activeFrameCount: r.activeFrameCount)
         }
     }
 
@@ -1800,6 +2031,7 @@ private final class TurnPipe: @unchecked Sendable {
                 id: request.requestId,
                 tool: request.tool,
                 level: LiveEngine.level(request.level),
+                reason: request.reason,
                 argsPreview: request.argsPreview,
                 expiresInSec: request.expiresInSec
             )))
@@ -1855,6 +2087,287 @@ private final class LiveTurnControl: TurnControl {
         } catch {
             throw LiveEngine.map(error)
         }
+    }
+}
+
+// —— 远程灵魂（FFI 18，§1.18）——
+// 绑定名已按 swift-names-ffi18/soul_ffi.swift 核对：同步的 remoteStatus / remoteConfig / remoteDisconnect / remoteForget /
+// remoteAnswerPermission（不抛）、remoteSetToken / remoteAnswerElicitation（throws），其余 async throws。
+// 同步的放到后台队列上调（io / ioValue），async 的经 call 调；错误统一走 LiveEngine.map（EngineError.remote 带原样分类）。
+
+extension LiveEngine {
+    func remoteConnect(url: String, pin: String?, auth: RemoteAuthSpec?, onSignal: @escaping RemoteSignalHandler) async throws -> RemoteAgentInfo {
+        let target = LinkTarget(kind: .remote, address: "", url: url, pin: pin)
+        let a: RemoteAuth? = auth.map { RemoteAuth(header: $0.header, prefix: $0.prefix, source: $0.source) }
+        let observer = RemoteObserverBridge(emit: onSignal)
+        let info = try await call { try await engine.remoteConnect(target: target, observer: observer, auth: a) }
+        return LiveEngine.agentInfoOf(info)
+    }
+
+    func remoteDisconnect() async {
+        await ioValue { [engine] () -> Void in engine.remoteDisconnect() }
+    }
+
+    func remoteStatus() async -> RemoteLinkStatus {
+        await ioValue { [engine] () -> RemoteLinkStatus in LiveEngine.linkStatusOf(engine.remoteStatus()) }
+    }
+
+    func remoteForget() async {
+        await ioValue { [engine] () -> Void in engine.remoteForget() }
+    }
+
+    func remoteSetToken(_ token: String?) async throws {
+        try await io { [engine] () throws -> Void in try engine.remoteSetToken(token: token) }
+    }
+
+    func remoteSessions(cursor: String?) async throws -> RemoteSessionList {
+        let page = try await call { try await engine.remoteSessions(cursor: cursor) }
+        return RemoteSessionList(items: page.items.map(LiveEngine.sessionEntryOf), nextCursor: page.nextCursor)
+    }
+
+    func remoteNewSession(cwd: String?) async throws -> RemoteSessionEntry {
+        let s = try await call { try await engine.remoteNewSession(cwd: cwd) }
+        return LiveEngine.sessionEntryOf(s)
+    }
+
+    func remoteLoad(sessionId: String, afterSeq: UInt64?) async throws -> RemoteLoadOutcome {
+        let r = try await call { try await engine.remoteLoad(sessionId: sessionId, afterSeq: afterSeq) }
+        return RemoteLoadOutcome(reset: r.reset, items: r.items)
+    }
+
+    func remotePrompt(sessionId: String, text: String, requestId: String) async throws {
+        // 这一期只发文字；步数由电脑端定，maxSteps 不用
+        let input = UserInput(text: text, images: [], maxSteps: nil)
+        try await call { try await engine.remotePrompt(sessionId: sessionId, input: input, requestId: requestId) }
+    }
+
+    func remoteCancel(sessionId: String) async throws {
+        try await call { try await engine.remoteCancel(sessionId: sessionId) }
+    }
+
+    func remoteAnswerPermission(requestKey: String, allow: Bool) async -> Bool {
+        await ioValue { [engine] () -> Bool in engine.remoteAnswerPermission(requestKey: requestKey, allow: allow) }
+    }
+
+    func remoteAnswerElicitation(requestKey: String, action: RemoteElicitReply, contentJson: String?) async throws -> Bool {
+        let a = LiveEngine.elicitationActionOf(action)
+        return try await io { [engine] () throws -> Bool in
+            try engine.remoteAnswerElicitation(requestKey: requestKey, action: a, contentJson: contentJson)
+        }
+    }
+
+    func remoteConfig(sessionId: String) async -> RemoteSessionConfig? {
+        await ioValue { [engine] () -> RemoteSessionConfig? in engine.remoteConfig(sessionId: sessionId).map(LiveEngine.sessionConfigOf) }
+    }
+
+    func remoteSetConfig(sessionId: String, configId: String, value: String) async throws -> RemoteSessionConfig {
+        let c = try await call { try await engine.remoteSetConfig(sessionId: sessionId, configId: configId, value: value) }
+        return LiveEngine.sessionConfigOf(c)
+    }
+
+    // —— 远程的转换（绑定 → App 类型）——
+
+    /// SoulError → 远程错误的原样分类（13 种照绑定逐个写，不带 default）。
+    fileprivate static func remoteFailure(_ e: SoulError) -> RemoteFailure {
+        switch e {
+        case let .ReadOnly(code, detail): return .readOnly(code: code, detail: detail)
+        case let .Busy(code, detail): return .busy(code: code, detail: detail)
+        case let .Gate(code, detail): return .gate(code: code, detail: detail)
+        case let .NotConfigured(code, detail): return .notConfigured(code: code, detail: detail)
+        case let .Invalid(code, _, detail): return .invalid(code: code, detail: detail)
+        case let .NotFound(what): return .notFound(what: what)
+        case let .Io(detail): return .other(detail: detail)
+        case let .Network(phase, detail): return .network(afterSend: phase == .afterSend, detail: detail)
+        case let .Http(status, detail): return .http(status: status, detail: detail)
+        case let .Tls(detail): return .tls(detail: detail)
+        case let .Cipher(detail): return .other(detail: detail)
+        case .Cancelled: return .cancelled
+        case let .Internal(detail): return .other(detail: detail)
+        }
+    }
+
+    fileprivate static func linkStateOf(_ s: RemoteState) -> RemoteLinkState {
+        switch s {
+        case .disconnected: return .disconnected
+        case .connecting: return .connecting
+        case .connected: return .connected
+        case .reconnecting: return .reconnecting
+        case .paused: return .paused
+        }
+    }
+
+    fileprivate static func protectionOf(_ p: RemoteProtection) -> RemoteProtectionLevel {
+        switch p {
+        case .plaintext: return .plaintext
+        case .publicCa: return .publicCa
+        case .pinned: return .pinned
+        }
+    }
+
+    fileprivate static func linkStatusOf(_ s: RemoteStatus) -> RemoteLinkStatus {
+        RemoteLinkStatus(
+            state: linkStateOf(s.state),
+            url: s.url,
+            plaintext: s.plaintext,
+            protection: s.protection.map(LiveEngine.protectionOf),
+            agentName: s.agentName,
+            agentVersion: s.agentVersion,
+            lastOkAt: s.lastOkAt,
+            errorCode: s.errorCode,
+            errorDetail: s.errorDetail,
+            retryInMs: s.retryInMs,
+            currentSessionId: s.currentSessionId
+        )
+    }
+
+    fileprivate static func agentInfoOf(_ i: RemoteInfo) -> RemoteAgentInfo {
+        RemoteAgentInfo(
+            agentName: i.agentName,
+            agentTitle: i.agentTitle,
+            agentVersion: i.agentVersion,
+            protocolVersion: i.protocolVersion,
+            loadSession: i.loadSession,
+            listSessions: i.listSessions,
+            resume: i.resume,
+            images: i.images,
+            ext: i.ext.map { RemoteAgentExt(version: $0.version, methods: $0.methods, notifications: $0.notifications) }
+        )
+    }
+
+    fileprivate static func sessionEntryOf(_ s: RemoteSessionInfo) -> RemoteSessionEntry {
+        RemoteSessionEntry(sessionId: s.sessionId, cwd: s.cwd, title: s.title, updatedAt: s.updatedAt)
+    }
+
+    fileprivate static func entryKindOf(_ k: RemoteItemKind) -> RemoteEntryKind {
+        switch k {
+        case .user: return .user
+        case .agent: return .agent
+        case .thought: return .thought
+        case .tool: return .tool
+        }
+    }
+
+    fileprivate static func timelineEntryOf(_ i: RemoteItem) -> RemoteTimelineEntry {
+        RemoteTimelineEntry(
+            key: i.key,
+            kind: entryKindOf(i.kind),
+            text: i.text,
+            seq: i.seq,
+            attachments: i.attachments,
+            pointers: i.pointers,
+            toolTitle: i.toolTitle,
+            toolKind: i.toolKind,
+            toolStatus: i.toolStatus
+        )
+    }
+
+    fileprivate static func sessionConfigOf(_ c: RemoteConfig) -> RemoteSessionConfig {
+        RemoteSessionConfig(
+            options: c.options.map { o in
+                RemoteConfigItem(
+                    id: o.id,
+                    name: o.name,
+                    description: o.description,
+                    category: o.category,
+                    kind: o.kind,
+                    current: o.current,
+                    choices: o.choices.map { RemoteConfigChoice(value: $0.value, name: $0.name, description: $0.description, group: $0.group) }
+                )
+            },
+            modelOptionId: c.modelOptionId,
+            thoughtLevelOptionId: c.thoughtLevelOptionId,
+            mode: c.mode
+        )
+    }
+
+    fileprivate static func approvalOf(_ p: RemotePermission) -> RemoteApproval {
+        RemoteApproval(
+            requestKey: p.requestKey,
+            title: p.title,
+            toolKind: p.toolKind,
+            toolKey: p.toolKey,
+            level: p.level,
+            canAllow: p.canAllow,
+            canReject: p.canReject
+        )
+    }
+
+    fileprivate static func questionOf(_ e: RemoteElicitation) -> RemoteQuestion {
+        RemoteQuestion(requestKey: e.requestKey, message: e.message, mode: e.mode, schemaJson: e.schemaJson, url: e.url, toolKey: e.toolKey)
+    }
+
+    fileprivate static func turnResultOf(_ t: RemoteTurnEnd) -> RemoteTurnResult {
+        RemoteTurnResult(
+            sessionId: t.sessionId,
+            requestId: t.requestId,
+            stopReason: t.stopReason,
+            error: t.error.map { RemoteErrorInfo(code: $0.code, detail: $0.detail) },
+            unconfirmed: t.unconfirmed
+        )
+    }
+
+    fileprivate static func elicitationActionOf(_ a: RemoteElicitReply) -> ElicitationAction {
+        switch a {
+        case .accept: return .accept
+        case .decline: return .decline
+        case .cancel: return .cancel
+        }
+    }
+}
+
+/// 远程观察者（UniFFI 回调接口 RemoteObserver 的实现，§1.18 F）。
+/// - 回调在引擎的 soul-ui-dispatch 线程上：这里只做类型转换，再交给 emit（RemoteSoulStore 把它塞进自己的 AsyncStream，
+///   在主线程上按先后归约），不阻塞，也不回头调引擎（同 §1.9）；
+/// - 每次 remoteConnect 新建一个；引擎换了观察者以后旧的不再被调。
+private final class RemoteObserverBridge: RemoteObserver, @unchecked Sendable {
+    private let emit: RemoteSignalHandler
+
+    init(emit: @escaping RemoteSignalHandler) {
+        self.emit = emit
+    }
+
+    func onConnection(status: RemoteStatus) {
+        emit(.connection(LiveEngine.linkStatusOf(status)))
+    }
+
+    func onItem(sessionId: String, item: RemoteItem, inserted: Bool) {
+        emit(.item(sessionId: sessionId, item: LiveEngine.timelineEntryOf(item), inserted: inserted))
+    }
+
+    func onReset(sessionId: String) {
+        emit(.reset(sessionId: sessionId))
+    }
+
+    func onPlan(sessionId: String, entries: [RemotePlanEntry]) {
+        emit(.plan(sessionId: sessionId, entries: entries.map { RemotePlanStep(content: $0.content, priority: $0.priority, status: $0.status) }))
+    }
+
+    func onUsage(sessionId: String, usage: RemoteUsage) {
+        emit(.usage(sessionId: sessionId, usage: RemoteContextUsage(used: usage.used, size: usage.size, costAmount: usage.costAmount, costCurrency: usage.costCurrency)))
+    }
+
+    func onConfig(sessionId: String, config: RemoteConfig) {
+        emit(.config(sessionId: sessionId, config: LiveEngine.sessionConfigOf(config)))
+    }
+
+    func onPermission(sessionId: String, request: RemotePermission) {
+        emit(.permission(sessionId: sessionId, request: LiveEngine.approvalOf(request)))
+    }
+
+    func onElicitation(sessionId: String?, request: RemoteElicitation) {
+        emit(.elicitation(sessionId: sessionId, request: LiveEngine.questionOf(request)))
+    }
+
+    func onRequestWithdrawn(sessionId: String?, requestKey: String) {
+        emit(.withdrawn(sessionId: sessionId, requestKey: requestKey))
+    }
+
+    func onTurnEnded(end: RemoteTurnEnd) {
+        emit(.turnEnded(LiveEngine.turnResultOf(end)))
+    }
+
+    func onExt(method: String, paramsJson: String) {
+        emit(.ext(method: method, paramsJson: paramsJson))
     }
 }
 

@@ -229,6 +229,7 @@ function cardMarkup(session, graph, nodes, index) {
        </div>`;
 
   const tags = [];
+  if (session.expertName) tags.push(`<span class="cm-pill is-violet" title="${esc(session.expertId || session.expertName)}">专家 · ${esc(truncate(session.expertName, 14))}</span>`);
   if (session.source === 'queue') tags.push('<span class="cm-pill is-warn">排队</span>');
   if (session.source === 'roster') tags.push('<span class="cm-pill">roster</span>');
   if (round) tags.push(`<span class="cm-pill is-mono">${esc(round)}</span>`);

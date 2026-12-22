@@ -48,7 +48,7 @@ class HeartbeatWorkerTest {
         assertTrue("一律 success：$r", r is ListenableWorker.Result.Success)
         val out = (r as ListenableWorker.Result.Success).outputData
         assertTrue(out.getBoolean("ran", false))
-        assertEquals("S1,S2,S3,S4,S5,S6,S7", out.getString("steps"))
+        assertEquals("S1,S2,S2h,S3,S4,S5,S6,S7", out.getString("steps"))
         assertEquals(null, out.getString("autonomyPhase"))
         val run1 = out.getString("runId")
         assertNotNull(run1)
@@ -57,7 +57,7 @@ class HeartbeatWorkerTest {
         val r2 = TestListenableWorkerBuilder<HeartbeatWorker>(ctx).build().doWork()
         assertTrue(r2 is ListenableWorker.Result.Success)
         val out2 = (r2 as ListenableWorker.Result.Success).outputData
-        assertEquals("S1,S2,S3,S4,S5,S6,S7", out2.getString("steps"))
+        assertEquals("S1,S2,S2h,S3,S4,S5,S6,S7", out2.getString("steps"))
         val run2 = out2.getString("runId")!!
         assertNotEquals(run1, run2)
         assertEquals(1, logOf(run2))

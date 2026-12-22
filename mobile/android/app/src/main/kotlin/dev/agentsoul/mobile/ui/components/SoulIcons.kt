@@ -48,4 +48,5 @@ object SoulIcons {
     val Stop = icon("stop", "M7,7h10v10H7z", fill = true)
     val Inspector = icon("inspector", "M4,5h16v14H4z", "M14,5v14")
     val Search = icon("search", "M10.5,4a6.5,6.5 0 1 0 0,13a6.5,6.5 0 1 0 0,-13z", "M15.5,15.5L20,20")
+    val Mic = icon("mic", "M12,3a3,3 0 0 1 3,3v6a3,3 0 0 1 -6,0V6a3,3 0 0 1 3,-3z", "M6,11a6,6 0 0 0 12,0", "M12,17v4", "M9,21h6")
 }

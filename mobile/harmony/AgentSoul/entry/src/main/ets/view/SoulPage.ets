@@ -54,6 +54,7 @@ function phaseLabel(phase: string): string {
 @Component
 export struct SoulPage {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** PlatformFacts.PLATFORM_NOTIFY_KEY（装饰器里写字面值）。 */
   @StorageProp('platformNotifyGranted') notifyGranted: boolean = false;
   /** EngineHolder.ENGINE_GENERATION_KEY：引擎代数，变了就重取策略、清掉上一次心跳的结果。 */
@@ -68,7 +69,7 @@ export struct SoulPage {
   private engine: EngineApi = getEngine();
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {

@@ -14,6 +14,7 @@ const VIEWER_EDGE: number = 2048;
 @Component
 export struct FrameThumb {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   sessionId: string = '';
   seq: number = 0;
   index: number = 0;
@@ -23,7 +24,7 @@ export struct FrameThumb {
   private pm: image.PixelMap | null = null;
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {
@@ -83,11 +84,12 @@ export struct FrameThumb {
 @Component
 export struct PicThumb {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   thumb: image.PixelMap | null = null;
   onRemove: () => void = () => {};
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   build() {
@@ -136,6 +138,7 @@ export struct PicThumb {
 @Component
 export struct ImageViewer {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   sessionId: string = '';
   seq: number = 0;
   total: number = 1;
@@ -149,7 +152,7 @@ export struct ImageViewer {
   private generation: number = 0;
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {

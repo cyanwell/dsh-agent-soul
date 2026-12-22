@@ -28,6 +28,7 @@ const STEPS: string[] = ['1 认识', '2 配置模型', '3 启程'];
 @Component
 export struct OnboardingView {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   onDone: () => void = () => {};
   @State step: number = 0;
   @State name: string = '';
@@ -40,7 +41,7 @@ export struct OnboardingView {
   private engine: EngineApi = getEngine();
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {

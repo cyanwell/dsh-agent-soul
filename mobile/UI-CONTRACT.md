@@ -2,7 +2,7 @@
 
 重写 Compose 界面时，只对接本文列出的东西。灵魂语义都在 Rust 里，Kotlin 只负责展示和调度。
 
-- 接口版本：soul-ffi `FFI_API_VERSION = 19`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
+- 接口版本：soul-ffi `FFI_API_VERSION = 21`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
   - 8 新增：§1.7a 提示音与语音播报（主会话）。
   - 9 新增：§1.10 模型能力与上下文水位，`startTurn` 的图片门禁（核心层期 A）。
   - 10 新增：§1.11 换气检查点压缩 `compactSession`（核心层期 B）。
@@ -14,13 +14,15 @@
   - 16 新增：§1.16 拉取式事件队列（`TurnEventQueue`、`EngineEventQueue`）与内存密钥加密器 `memoryKeyCipher`，给鸿蒙 NEXT 用。
   - 17 新增：§1.17 检索与门牌、回合控制与会话级模型、用量与价格、导出与还原、账本与洞察；`TurnObserver.onMemoryRecall`（破坏性，三端观察者都要补）。
   - 18 新增：§1.18 远程灵魂（ACP）：`remote*` 方法、`RemoteObserver`、`RemoteEventQueue`；`LinkTarget` 加 `url`、`pin`（带默认值，不破坏旧代码）。
-  - 19 新增：v4.3 联邦记忆召回、静默自动上行同步与 QR 一键配对：`remoteEchoRecall`、`remotePointerOpen`、`memorySyncAutoPush`、`parsePairingQr`、`federatedRecallEnabled`、`setFederatedRecallEnabled`（`LinkTarget(Remote, url = "https://...")` 解除公网/隧道限制）。
+  - 19 新增：§1.19 检查点时间旅行、检索白盒、上下文体征、会话权限档、窗口设置、远程切档；`WindowSource.Upstream` 开始真的出现（这个值 FFI 8 起就在枚举里，不是破坏性变化）。
+  - 20 新增：§1.20 FocusState 读取与置顶、盲区总览与人工解盲、检索内容面开关、编译清单读取、远程同步间隔；没有破坏性变化（鸿蒙要给 `EchoQuery` 补两个字段，见 §1.20）。
+  - 21 新增：§1.21 可逆自净（治理页）、情绪状态、审批原因；`TurnSummary.emotion`、`ApprovalRequest.reasonCode` / `reason`（都带默认值）；没有破坏性变化。
   - 和别的分支并行加接口时，谁先合进集成分支谁先占号，后合的一方顺延，并重算下一行的方法数。
 - 绑定包名：`dev.agentsoul.mobile.core`。
 - 方法表从生成的绑定里机械提取：`SoulEngine` 89 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4 + 连接电脑 6 + 反馈 1 + 记忆同步 5）、`TurnHandle` 8 个；
   FFI 16 起另有顶层函数 `memoryKeyCipher`，`TurnEventQueue` 和 `EngineEventQueue` 各 4 个方法加构造函数。
   FFI 17 起 `SoulEngine` 共 116 个（再加 §1.17 的 27 个，含 H 节的 `shutdown`；`exportBundle` 只是加了带默认值的参数，不算新方法）；`TurnObserver` 9 个。
-  FFI 18 起 `SoulEngine` 共 130 个（再加 §1.18 的 14 个）；另有 `RemoteObserver` 11 个，`RemoteEventQueue` 3 个方法加构造函数。
+  FFI 18 起 `SoulEngine` 共 130 个（再加 §1.18 的 14 个）；FFI 19 起共 144 个（再加 §1.19 的 14 个），`TurnHandle` 9 个；FFI 20 起共 152 个（再加 §1.20 的 8 个）；FFI 21 起共 162 个（再加 §1.21 的 10 个）；另有 `RemoteObserver` 11 个，`RemoteEventQueue` 3 个方法加构造函数。
 
 ## 0. 通用约定
 
@@ -202,7 +204,7 @@
 | 字段 | 说明 |
 |---|---|
 | `provider`、`model`、`name` | `name` 是显示名，取自预设，没有就用模型名 |
-| `contextWindow`、`windowSource` | 窗口和来源（`WindowSource`：`User` / `Upstream` / `Preset` / `Default`），见下面「窗口解析」。`Upstream` 要等上游元数据探测做完才会出现，期 A 不会出现 |
+| `contextWindow`、`windowSource` | 窗口和来源（`WindowSource`：`User` / `Upstream` / `Preset` / `Default`），见下面「窗口解析」。`Upstream` 从 FFI 19 起出现（探测记下的上游窗口，§1.19 F） |
 | `maxOutputTokens` | 实际发出的 `max_tokens`：有覆写用覆写，否则 4096 |
 | `maxOutputLimit` | UInt?：预设或推断给出的模型输出上限，给滑块定上界用；不知道就是 `null` |
 | `supportsVision` | 能不能收图片 |
@@ -996,7 +998,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   - `options: List<RemoteConfigOption>`；
   - `modelOptionId: String?`：哪一项是模型，没有为 null；
   - `thoughtLevelOptionId: String?`：哪一项是思考档位，没有为 null；
-  - `mode: String?`：电脑端会话的当前模式（只显示，这一期手机不能改，见 I 节）。
+  - `mode: String?`：电脑端会话的当前模式名。FFI 19 起可以用 `remoteSetMode` 切，规则见 §1.19 D。
 - `RemoteConfigOption { id, name, description: String?, category: String?, kind: String, current: String, choices: List<RemoteChoice> }`：
   - `kind` 取 `select` 或 `boolean`；
   - `boolean` 时，`current` 是 `"true"` / `"false"`，`choices` 为空。
@@ -1170,13 +1172,407 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 
 - L3 审批过本机生物识别（E 节）。
 - 4 档会话权限（上游 B-03）：本机灵魂的会话档位，另起一期。
-- 切换电脑端会话的模式（比如电脑端的 auto 档）：放宽策略和「总是允许」一样，只能在电脑上做。这一期 `RemoteConfig.mode` 只显示。
+- 切换电脑端会话的模式：FFI 19 已做（§1.19 D）。切到 `auto` 仍然只能在电脑上做，放宽策略和「总是允许」一样。
 - 发图片、显示图片内容。
 - 自家扩展方法（账本、ECHO、体检，`ACP-契约草案.md` §3.3），以及把 `onExt` 接到主动想起和情绪导演。
 - ACP v2 的 `replayFrom` 增量回放（`session/resume` 本身 v1 已经稳定，但不回放）：出来以后 `remoteLoad(afterSeq)` 改用它，对界面透明。
 - 电脑本机发起的回合「在不在跑」：v1 没有这类通知（v2 才有），这一期手机只能从 `onItem` 推测。以后电脑端扩展加 `_dev.agentsoul/turn_state`，引擎转成 `onSessionState(sessionId, running)`；第三方 agent 不显示。
 - 能力清单加 `remote-soul` 一项。
 
+### 1.19 检查点时间旅行、检索白盒、上下文体征、会话权限档、窗口设置、远程收尾（FFI 19）
+
+来源：电脑端 v4.2.4-preview.1 对齐（`android-port/parity/v4.2.4-对齐/`），差距编号 K-03、U-20、U-23、H-01、H-02、H-09、H-13。主会话 12-14 同意。兼容规则同 §1.17：已有记录新加的字段都带默认值；加枚举值的地方单独标出来。
+#### A. 检查点时间旅行（K-03 / U-24，照电脑端 v4.2.1 `src/agent/checkpoint-timeline.mjs`）
+
+全忆永不删：书签、回溯都是**只追加**的控制帧，原始对话帧一帧不删、不改。回溯只是移动「活跃视图」：之后的回合从回溯点接着往下走，被跳过的那段仍然在盘上，检索、门牌、导出都照旧能找到。
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `checkpoints(sessionId): List<CheckpointInfo>` | 同步 | 抛 | 时间轴，按时间升序。只给元数据和脱敏后的摘要，不给正文 |
+| `createCheckpoint(sessionId, label: String? = null): CheckpointInfo` | 同步 | 抛 | 在当前活跃头打一个书签 |
+| `checkpointDiff(sessionId, fromId, toId): CheckpointDiff` | 同步 | 抛 | 比较两个检查点，或者一个检查点和当前（`toId = "current"`） |
+| `rewindPreview(sessionId, checkpointId): RewindPreview` | 同步 | 抛 | 回溯第一步：告诉界面会跳过多少帧，给一个确认令牌 |
+| `rewindToCheckpoint(sessionId, checkpointId, confirmToken: String): RewindResult` | 同步 | 抛 | 回溯第二步：先自动打一个 `pre-rewind-safety` 保护书签，再落回溯控制帧 |
+
+- `CheckpointInfo`：
+  - `checkpointId: String`：`cp_…` 是书签；`compact:<seq>` 是换气压缩出来的检查点；`base` 是会话开头（会话里一个书签都没有时才有这一条）；
+  - `seq: ULong`：这个检查点对应的帧号；
+  - `createdAt: String`（ISO）；
+  - `kind: String`：`bookmark` / `safety` / `compaction` / `base`；
+  - `reason: String`：`manual` / `pre-rewind-safety` / 压缩的原因（`watermark`、`manual` …）；
+  - `label: String`：最多 180 字，脱敏；
+  - `frameCount: UInt`、`estimatedTokens: ULong`：在这个检查点的活跃视图里，有多少帧、多少 token；
+  - `current: Boolean`：时间轴上要高亮的那一个，也就是当前活跃视图所在分支上最近的检查点。整条时间轴恰好一个为 true。
+- `CheckpointDiff { fromId, toId, from: CheckpointStat, to: CheckpointStat, deltaFrames: Long, deltaTokens: Long, addedKinds: Map<String, UInt>, removedKinds: Map<String, UInt>, addedPreviews: List<DiffPreview> }`：
+  - `CheckpointStat { frameCount: UInt, estimatedTokens: ULong }`；
+  - `DiffPreview { seq: ULong, kind: String, preview: String }`：最多 20 条，每条最多 160 字，过脱敏（`sk-`、Bearer、`token=` 一类）。
+- `RewindPreview { checkpointId, targetSeq: ULong, hiddenFrames: UInt, hiddenTokens: ULong, confirmToken: String, expiresInSec: UInt }`：
+  - 令牌 120 秒有效、只能用一次，绑定会话、目标检查点和当前活跃头。
+  - 活跃头变了（中间又说了话）就作废，第二步报 `Gate(REWIND_STALE)`，界面重新预览。
+- `RewindResult { safetyCheckpointId: String, activeFrameCount: UInt }`。
+- 回溯以后：
+  - 模型看到的上下文从回溯点接着往下（`select_active_window` 照控制帧过滤）；
+  - `frames()` 照旧能翻到被跳过的帧，`FrameView` 加 `rewoundAway: Boolean = false`，界面可以画灰；
+  - `frames()` 也返回回溯控制帧本身，`kind = "rewind"`，`FrameView` 加 `rewind: RewindMark? = null`：`RewindMark { targetCheckpointId, label: String, hiddenFrames: UInt, safetyCheckpointId: String }`。界面据此在对话里画分隔线「回溯到 <label>（跳过 N 帧）」。书签控制帧不出现在 `frames()` 里，只在时间轴里；
+  - `SessionSummary.frames` 仍是总帧数。
+- **撤销回溯**：
+  - 对回溯时自动打的保护书签（`RewindResult.safetyCheckpointId`）再走一遍 `rewindPreview` → `rewindToCheckpoint`，就回到回溯前的活跃视图，被跳过的那段重新变成活跃。界面在回溯成功的提示里放「撤销」按钮，调的就是这个。
+  - 撤销本身也会先打一个保护书签，所以撤销也能再撤销。
+  - 回溯以后新说的话，撤销以后会被跳过；同样不删，还能再回溯回去。
+- 规则：
+  - 会话里有回合在跑、或者正在手动换气，报 `Busy(TURN_ACTIVE)`；
+  - 整体只读时 `createCheckpoint`、`rewind*` 报 `ReadOnly`，`checkpoints`、`checkpointDiff` 照常可用；
+  - 检查点不存在报 `NotFound`；令牌不对报 `Invalid(REWIND_TOKEN_INVALID, confirmToken)`。
+- 归档、删除会话时，控制帧跟着会话走；导出包照常含控制帧。
+
+#### B. 检索白盒归因（U-20，对应电脑端 v4.2.0 的「白盒归因」抽屉）
+
+手机的检索只有一路：n-gram 词面，加上 K-12 的时间加分。没有向量、精排、2-hop，所以归因字段照手机的实际情况给，电脑端那几路一律不造假数。
+
+- `EchoQuery` 加 `explain: Boolean = false`。为 true 时每条命中带上 `explain`。
+- `EchoHit` 加 `explain: EchoExplain? = null`：
+  - `matchKind: String`：`phrase`（整串命中）/ `terms`（按词命中）/ `symbol`（查询里的错误码、标识符、版本号这类精确符号给的分，跨命名规范等价，内核 K-16 起出现；界面不认识的值按 `terms` 显示）；
+  - `matchedTerms: UInt`、`totalTerms: UInt`；`matchedTermList: List<String>`：命中了哪几个词（内核切的词，界面列「命中 / 没中」和高亮都用它，不要自己再切一遍）；
+  - `lexicalScore: Double`：词面分；
+  - `temporalBoost: Double`：时间加分；
+  - `temporalReason: String?`：`in_window` / `outside_window` / `no_time` / null（查询没有时间意图）；
+  - `rank: UInt`：最终名次（从 1 数）；
+  - `channels: List<String>`：恒有 `"ngram"`；加上时间加分时多一个 `"temporal"`；查询里的精确符号命中了多一个 `"symbol"`（内核 K-16 起）。
+  - 最终分：**`EchoHit.score = lexicalScore + temporalBoost`**，抽屉可以直接把加号写出来。
+    - `lexicalScore` 取两种算法里高的：用原文算，和用去掉时间片段以后的查询算。
+    - `phrase` 整串命中记 1；`terms` 是命中词数 ÷ 总词数。
+- `EchoResult` 加：
+  - `temporal: EchoTemporal? = null`：解析出的时间窗 `{ startMs: Long?, endMs: Long?, direction: String?, phrases: List<String> }`；
+  - `verdict: String? = null`：CRAG 三态裁决，取值同电脑端：`high`（证据够）/ `ambiguous`（弱相关，建议核实）/ `abstain`（证据不够，宁缺毋滥）。内核 K-13 起填写；没有命中时为 null。
+    - 界面检索照样列出全部命中，只附上裁决：`abstain` 时提示「没有找到足够可靠的记忆」，`ambiguous` 时提示「相关度一般，建议打开原文核实」。
+    - 模型用的检索工具（`soul_echo_search`、`soul_recall`）和主动想起在 `abstain` 时不给结果（同电脑端）。
+    - 草案里写的 `correct` / `incorrect` 不用，跟电脑端的名字走。界面不认识的值按 null 处理；
+  - `verdictReason: String? = null`：弃权的原因，或待核实的提示；`high` 时为 null。
+
+#### C. 上下文体征（U-23 / H-01）
+
+`ContextStats` 新加字段，都带默认值：
+
+1. 六槽：已有 persona、manual、index、tools、body、tail 的 token 数。加 `prefixCacheBoundary: UInt? = null`：前缀缓存锁死到第几条消息（开头 system 加检查点块算锁死区）。
+2. 步级遮蔽（K-02）：`stepMaskedResults: UInt = 0`、`stepMaskSavedTokens: ULong = 0`，最近一次请求的。
+3. 行为监督（H-01，形状照 dshgo）：`watchdog: WatchdogVitals? = null`，最近一个回合的。
+   - `WatchdogVitals { enabled: Boolean, nudgeCount: UInt, maxNudges: UInt, noProgressSteps: UInt, lastSignal: String?, lastSummary: String? }`；
+   - `lastSignal` 取 `error_loop` / `no_progress`。
+4. dSB：手机没有 dSB 打包器（K-06，P2），**这一版不加字段**。界面的 dSB 条在手机上不显示。
+
+设置：`HuanqiSettings` 加 `watchdogEnabled: Boolean = true`；阈值保持内核默认，不开放。
+
+#### D. ACP 收尾（H-09）
+
+- **电脑端 JSON-RPC 错误的 `data.code`**（dshgo `RpcError::data_code()`）映射成具体错误：
+  - `SESSION_BUSY` → `Busy(REMOTE_SESSION_BUSY)`；
+  - `RUNTIME_UNAVAILABLE` → `NotConfigured(REMOTE_RUNTIME_UNAVAILABLE)`，界面提示「电脑上的灵魂还没就绪」；
+  - `METHOD_NOT_FOUND` → `Gate(ACP_UNSUPPORTED)`；
+  - 其余 → 照旧 `Gate(ACP_RPC)`，`detail` 带上 data.code。
+  - 回调里（`RemoteTurnEnd.error.code`）用同样的码。
+- **断线重连的临时办法**：电脑端回放和实时用的 messageId 规则不一样，作者改好之前这样处理：
+  - 断线时，这台手机发起的回合如果还没收尾，重连恢复当前会话时**先 `onReset`，再整份载入**，不做 afterSeq 增量补拉；
+  - 没有未收尾回合的，照旧增量。
+  - 这是实现细节，接口不变，§1.18 F 节加一句说明。
+- **定时同步**（作者方针「电脑端定期统一维护，手机定时同步」，卡点 B-01）：
+  - 引擎自己用 afterSeq 补拉当前会话，不加 FFI 方法。时机：
+    - 空闲时每隔一段时间一次；空闲指这台手机没有在跑的回合，这段时间里也没收到这个会话的实时更新；
+    - 这台手机发起的回合收尾后一次；
+    - 切后台、断开、重连中不补拉。
+  - 补拉到的先攒着不推：
+    - 和本地对得上，就照常经 `onItem` 推出去；
+    - 对不上就丢掉，先 `onReset` 再整份载入，界面不会出现重复。对不上指两种：回放为同一段内容换了 id（重新建了项，本地实时拼的那项没被碰到）；或者回放里出现 `seq <= afterSeq`。seq 跳号不算，电脑端本来就不回放没内容的帧。
+  - 重连恢复当前会话时的增量补拉，也按这个规则对账。
+  - 补拉期间界面对同一个会话调 `remoteLoad`，会等补拉做完再载入，不报 `REMOTE_BUSY`。
+  - 间隔放在 `config/link.json` 的 `remote.syncIntervalSecs`：不写是 60 秒；`0` 关掉定时补拉，回合收尾后那次照做；1–9 按 10 秒算；最长 3600 秒。每次 `remoteConnect` 时读，界面不用管。
+- **远程档位**（主会话 12-14 已定）：
+  - `remoteSetMode(sessionId, modeId, confirmWiden: Boolean = false)`：挂起，会抛。只发对方 `availableModes` 里有的值，不在列表里报 `Invalid(ACP_INVALID, modeId)`。
+  - 由引擎把关，界面只展示（同 §3.1 第 1 条）：
+    - **手机上不能切到 `auto`**：报 `Gate(REMOTE_MODE_DESKTOP_ONLY)`，界面把这一档置灰，提示「要放开全部权限，请到电脑上切」。理由同「总是允许只能在电脑上点」：从手机放宽电脑端的策略。
+    - 宽严顺序是 `plan` < `default` < `accept-edits`。往严了切直接生效；往宽了切，要先让用户二次确认，再带 `confirmWiden = true` 调，否则报 `Gate(REMOTE_MODE_CONFIRM_REQUIRED)`。
+    - 不认识的模式 id（第三方 agent 自定义的）一律按往宽了切处理，要二次确认；当前模式不认识时同样处理。
+  - `RemoteConfig` 加 `modeId: String? = null`、`modes: List<RemoteChoice> = []`。`RemoteChoice` 加 `selectable: Boolean = true`（`auto` 为 false）。
+  - §1.18 I 节「电脑端会话模式只显示」那一条随之改掉。
+
+#### E. 会话权限档（H-02，内核 c7473ee4 已就绪）
+
+| 方法 / 类型 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `enum PermissionMode { Default, AcceptEdits, Auto, Plan }` | | | |
+| `permissionModes(): List<PermissionModeInfo>` | 同步 | — | `{ mode, id, label, shortLabel, description }`，文字由内核给 |
+| `sessionPermission(sessionId): SessionPermission` | 同步 | 抛 | `{ mode, explicit: Boolean, grants: List<String> }`，grants 取 `edit` / `execute` |
+| `setSessionPermissionMode(sessionId, mode: PermissionMode?)` | 同步 | 抛 | null 表示回到默认档；换档时清空同类许可 |
+| `clearSessionGrants(sessionId)` | 同步 | 抛 | |
+| `defaultPermissionMode(): PermissionMode` / `setDefaultPermissionMode(mode)` | 同步 | 后者抛 | 新会话的默认档，默认 `AcceptEdits`（主会话已定：和电脑端的 `default` 有意不同） |
+| `TurnHandle.approveForSession(requestId)` | 同步 | 抛 | 「本会话允许同类」：照常核销票据，再记许可。**建议只对 L2 开放**，L3 报 `Invalid(APPROVAL_NOT_GRANTABLE)`，见下 |
+
+- `ApprovalRequest` 加：
+  - `sessionGrantable: Boolean = false`：交互回合、等级是 L2 时为 true（`plan` 档的改动直接拒，不会弹审批）；
+  - `category: String? = null`：`edit` / `execute`，界面据此写「本会话允许改动」「本会话允许特权操作」。
+- **和 dshgo 草案的差别**：
+  - 「本会话允许」做成 `TurnHandle` 上的新方法，**不往 `ApprovalDecision` 里加枚举值**。Kotlin 的 `when`、Swift 的 `switch` 都按穷举写，加值会让三端已有代码编不过（同上游审计 B-dev §4.3 的结论）。
+  - 全局默认档做成两个方法，不放进 `HuanqiSettings`：枚举字段写不了默认值。
+- 持久化（主会话让任务2 定）：
+  - 会话档位存会话目录里的侧车 `permission.json`，写法同 `model.json`，跟着会话归档、删除；
+  - 全局默认单独存 `config/permission.json`（实现时从 `harness.json` 挪出来：存换气设置会整份重写 `harness.json`，放一起会被冲掉）；
+  - 同类许可只在内存里，重启就没了（同电脑端）。
+  - 开会话、开回合前，由 FFI 把档位设回内核。
+- **L3 不给「本会话允许」**（和电脑端不同，请主会话、dshgo 确认）：手机的 L3 主要是写 promise 这类「人签」动作，账本闸门要求每次人签（`PROMISE_HUMAN_REQUIRED`）。一次授权放行整个会话的 L3，会绕开这条红线。电脑端的 execute 类（shell 等）手机本来就没有。
+- `plan` 档拒绝时，工具结果里是 `PERMISSION_PLAN_READONLY：…`，不是异常。
+- 自主回合不看档位，照旧只放行 L1。
+
+#### F. 上下文窗设置（H-13，形状照 dshgo §2，内核由 dshgo 在 soul-llm 做）
+
+- `ProbeResult` 加 `contextWindows: List<ProbedWindow> = []`，`ProbedWindow { model: String, contextWindow: ULong }`：探测时顺带取上游的窗口（草案写的 `ProbedModel` 在 FFI 里没有，探测结果的模型列表是 `List<String>`，所以另列一张表）。
+  - 探测成功就由引擎记下，界面不用另存：带了 `provider` 且地址和它存的一致，直接记到它名下；没带（新建供应商时），先放在内存里，随后 `saveProvider` 保存同一地址时记到新供应商名下。整体只读时不记。
+  - 删供应商时连同它的上游窗口一起删。
+- **`WindowSource.Upstream` 开始出现**。这个值 FFI 8 起就在枚举里（当时预留），三端的穷举本来就有这一支，不是破坏性变化；界面要给它一个说法，比如「上游给的」。
+  - 优先级：用户覆盖 > 只写模型名的覆盖 > 供应商级 > 上游 > 预设 > 默认。
+  - dshgo 草案里写的是「用户 > 上游 > 预设」，加上另外两项以后排成上面这样，dshgo 已按这个顺序实现（`soul-llm/src/model_profile.rs` 模块说明）。不合法的窗口逐级落下。
+- `ProviderInput` 加 `contextWindow: ULong? = null`；`ProviderView` 加 `contextWindow: ULong? = null`。
+  - 范围同模型覆写的窗口，越界报 `Invalid(field = contextWindow)`；改供应商时不填就是清掉（同 `temperature`）。
+  - `saveProvider` 只管自定义供应商，所以供应商级窗口只有自定义供应商能设；预设供应商用模型覆写。
+  - 窗口来源记 `User`。
+- 只写模型名的覆盖：
+  - `globalModelOverrides(): List<ModelOverride>`：按模型名排序，每项的 `provider` 是空串；
+  - `setGlobalModelOverride(model: String, value: ModelOverride? = null)`：传 null 或全部字段为空就删除；`value` 里的 `provider`、`model` 不看，以参数 `model` 为准；
+  - 实现时没有另立 `GlobalModelOverride` 记录：参数名 `override` 在 Rust 里是保留字，直接复用 `ModelOverride` 更省；
+  - 校验沿用 `validate_override`；窗口来源记 `User`。
+- 除窗口外的字段（思考挡位、输出上限等），「供应商 + 模型」和「只写模型名」两层覆写逐字段合并，请求和界面用同一个结果。
+- 电脑端的全局 `llm.contextWindow` 不做：和 `context.maxTokens` 重复。
+
+#### 版本与数量
+
+- `FFI_API_VERSION = 19`。
+- SoulEngine 新增：
+  - A 节 5 个；
+  - D 节 1 个（`remoteSetMode`）；
+  - E 节 6 个（`permissionModes`、`sessionPermission`、`setSessionPermissionMode`、`clearSessionGrants`、`defaultPermissionMode`、`setDefaultPermissionMode`）；
+  - F 节 2 个（`globalModelOverrides`、`setGlobalModelOverride`）。
+  - 合计 14 个。
+- TurnHandle 新增 1 个（`approveForSession`）。
+- 没有破坏性变化：都是只加字段（带默认值）和只加方法。`WindowSource.Upstream` FFI 8 起就在枚举里，F 节只是让它开始出现。
+
+### 1.20 FocusState 置顶、盲区、检索内容面、编译清单、远程同步间隔（FFI 20）
+
+草案和各方意见见 `android-port/parity/v4.2.4-对齐/FFI20-契约草案.md`。
+
+**兼容规则**：
+- 只加东西：新方法、新记录、新枚举，以及已有记录上带默认值的新字段。不往已有枚举里加值，不改已有方法的签名。
+- 安卓、iOS 已有代码不用动。
+- **鸿蒙**：ArkTS 绑定里带默认值的字段也必填。这一版界面会构造的已有记录只有 `EchoQuery` 加了字段，`LiveEngine.echoQueryOf` 要补 `includeInjected: false`、`includeTranscripts: false`。
+
+#### A. FocusState 读取与置顶（K-04）
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `focusState(sessionId): FocusStateView` | 同步 | 抛 | 没有 `focus.json` 给空的；会话不存在报 `NotFound` |
+| `focusPin(sessionId, input: FocusPinInput): FocusStateView` | 同步 | 抛 | 置顶一项，从下一步起生效 |
+| `focusUnpin(sessionId, pinId): FocusStateView` | 同步 | 抛 | 取消置顶；便签是删除。找不到原样返回 |
+
+- `enum FocusPinKind { Goal, Constraint, File, Note }`。
+- `FocusPinInput { kind, id: String? = null, text: String? = null, path: String? = null }`：
+  - `Goal`：给 `text` 就改写目标（来源 `manual`，≤ 160 字）；不给就置顶当前目标，没有目标时报 `Invalid(field = text)`。
+  - `Constraint`：给 `id` 置顶已有的一条（没有这条报 `Invalid(field = id)`）；给 `text` 新加一条手写约束（≤ 140 字）。
+  - `File`：给 `path`。带 `..` 的报 `Invalid(field = path)`；绝对路径只留最后两段。
+  - `Note`：给 `text`。每条 ≤ 200 字、最多 8 条，超出报 `Invalid(FOCUS_PIN_LIMIT)`。
+- 置顶内容合计（含段头）不超过 600 token，超了报 `Invalid(FOCUS_PIN_BUDGET)`，不写入。
+- 置顶项永不被包尾预算裁剪，也不被 6 条约束、8 个文件的上限挤出；没置顶的项照旧在 400 token 里排。
+- `FocusStateView`：
+  - `goal: FocusGoal?`、`constraints`、`activeFiles`、`currentStep: FocusStep?`、`notes`；
+  - `updatedAt: String?`；
+  - `renderTokens: UInt`：下一步包尾里这一段的估算，0 表示不渲染；
+  - `truncated: Boolean`：有没置顶的项被挤掉了。
+- 每类条目都带 `pinId`，界面原样传回 `focusUnpin`：目标是 `goal`；约束、便签用自己的 id；文件是 `file:<path>`。
+  - `FocusGoal { pinId, text, source, pinned }`：`source` 取 `auto` / `manual`。
+  - `FocusConstraint { pinId, text, source, reference: String?, pinned }`：`source` 取 `hard_constraint` / `high_surprise` / `manual`；`reference` 是出处门牌。草案里叫 `ref`，Rust 保留字，改名了。
+  - `FocusFile { pinId, path, op, pinned, touchedAt }`：`op` 取 `read` / `write`，`touchedAt` 是毫秒时间戳。
+  - `FocusStep { title, status, completed, total }`：`status` 取 `pending` / `running` / `done`，不能置顶。
+  - `FocusNote { pinId, text }`。
+- 整体只读：两个写方法报 `ReadOnly`。
+
+#### B. 盲区总览与人工解盲（K-14）
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `blindspots(limit: UInt = 50): BlindspotOverview` | 同步 | — | 没解盲的在前、次数多的在前、再按最近；`limit` 夹到 1..=200 |
+| `resolveBlindspot(topic, sourcePtr: String? = null): BlindspotView?` | 同步 | 抛 | 人工解盲。`topic` 可以给原样主题，也可以给一句话；`sourcePtr` 记进 `resolvedByPtr`（参数不能叫 `ptr`：UniFFI 保留名）。找不到返回 null；整体只读报 `ReadOnly` |
+
+- `BlindspotOverview { openCount, resolvedCount, totalCount, items }`。
+- `BlindspotView`：
+  - `topic`；`status`：`open` / `resolved`；`abstainCount`；
+  - `lastReason`：内核给的中文句子，原样显示；
+  - `firstSeenAt`、`lastAbstainAt`；`resolvedAt?`、`resolvedByPtr?`；
+  - `samples`：已脱敏，≤ 3 条，每条 ≤ 96 字。
+
+#### C. echoSearch 的内容面开关（K-08）
+
+- `EchoQuery` 加 `includeInjected: Boolean = false`、`includeTranscripts: Boolean = false`。
+- `EchoHit` 加 `contentClass: String = "dialogue"`：取值 `dialogue` / `injection` / `secondhand_transcript`。
+- 模型用的检索工具不受影响，照旧屏蔽这两类。
+
+#### D. 编译清单读取（K-05）
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `compileManifests(sessionId, limit: UInt = 20): List<CompileManifestView>` | 同步 | 抛 | 最新的在前，`limit` 夹到 1..=200；没有清单给空列表；会话不存在报 `NotFound` |
+
+`CompileManifestView` 是一张扁平记录，零正文：
+- 标识：
+  - `manifestId`；
+  - `step`：回合内第几步，从 1 数；
+  - `anchorSeq: ULong?`：回合锚点 user 帧，按它分回合、跳转；
+  - `lastSeq: ULong?`；
+  - `at`、`provider`、`model`、`protocol`、`status`。
+- 各段：`staticCore`、`focusState`、`compiledMemory`、`hotDialog`、`currentInput`、`total`、`budget`。
+- 缓存：`prefixStable`、`prefixMatchRatio`、`prefixCacheBoundary?`、`breakReason?`、`inputTokens?`、`outputTokens?`、`cacheReadTokens`、`cacheWriteTokens`。
+- 裁剪与遮蔽：`trimmedRounds`、`trimmedMaterials`、`stepMaskedResults`、`stepMaskSavedTokens`。
+- `systemPrefixHash`。
+- FFI 20 之前写的行没有 `anchorSeq` / `lastSeq`，为 null。
+
+#### E. 远程定时同步的间隔（§1.18 / §1.19 D，dshgo）
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `remoteSyncInterval(): UInt` | 同步 | — | 当前生效的间隔（秒），0 表示关掉，默认 60 |
+| `setRemoteSyncInterval(secs: UInt)` | 同步 | 抛 | 合法值是 0 或 10..=3600，其余报 `Invalid(field = secs)`，不悄悄夹值；整体只读报 `ReadOnly` |
+
+- 存在 `config/link.json` 顶层的 `remoteSyncIntervalSecs`。
+  - 读的时候兼容旧的 `remote.syncIntervalSecs`；
+  - 连之前就能设，`remoteForget` 也不会丢；
+  - link.json 里不认识的键都保住。
+- 已连着时立即生效：正在等的那一轮按新间隔重新计时。没连时，下次 `remoteConnect` 照新的来。
+
+#### 版本与数量
+
+- `FFI_API_VERSION = 20`。
+- `SoulEngine` 新增 8 个（A 3、B 2、D 1、E 2），共 152 个；`TurnHandle` 不变，9 个。
+- 新增枚举 1 个、记录 10 个。没有破坏性变化（鸿蒙见上面的兼容规则）。
+### 1.21 可逆自净（治理页）、情绪状态、审批原因（FFI 21）
+
+草案和各方意见见 `android-port/parity/v4.2.4-对齐/FFI21-契约草案.md`。
+
+**兼容规则**：只加东西。不往已有枚举里加值，不改已有方法签名，不给回调接口加方法。`TurnSummary`、`ApprovalRequest` 是输出记录，加的字段都带默认值；鸿蒙 App 层不构造它们，不用补字段。
+
+#### A. 可逆自净（K-15）
+
+- **零删除**：会话帧、账本一个字不动，隔离只记在旁路 `hub/echo-hygiene.jsonl`（只追加）。
+- **可逆**：恢复只追加一笔，隔离记录留痕。
+- 检索的所有路径都跳过隔离的门牌：界面检索、模型工具、主动想起。
+- 扫描三类：
+  - 注入面、二手转录（K-08 的分类）；
+  - 《墨》正文重复的旧副本：保留最新一行，归一化是小写、去空白标点、数字归成 #。
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `hygieneScan(limit: UInt = 5000, cursor: String? = null): HygieneScan` | 挂起 | — | 只读扫描一页（会话单元按索引顺序，账本重复只在第一页）；`limit` 夹到 1..=20000 |
+| `hygienePurify(dryRun: Boolean = false, limit: UInt = 500): HygienePurifyResult` | 挂起 | 抛 | 把扫出来的记进隔离，最多 `limit` 条，夹到 1..=5000。`added` 是**实际**新隔离的条数。整体只读报 `ReadOnly` |
+| `hygieneQuarantined(limit: UInt = 100): List<HygieneEntry>` | 同步 | — | 当前隔离的条目，新的在前 |
+| `hygieneQuarantine(pointers: List<String>, reason: String? = null): HygienePurifyResult` | 同步 | 抛 | **手机独有，电脑端没有**：手动隔离。检索结果上长按「别再用这条」 |
+| `hygieneRestore(pointers: List<String>, all: Boolean = false): HygieneRestoreResult` | 同步 | 抛 | 按门牌或全量恢复；整体只读报 `ReadOnly` |
+
+- `hygieneQuarantine` 的细节：
+  - 只收会话帧（`v4log:`）和账本（`墨:`）的门牌，书房文件报 `Invalid(field = pointers)`；
+  - `kind` 记 `manual`；`reason` 不给时记「用户手动隔离」；
+  - 可以恢复。
+- 参数一律叫 `pointers`：UniFFI 保留名守卫不让叫 `ptr`。
+- 记录：
+  - `HygieneCounts { injection, secondhandTranscript, duplicateLedger, manual }`；
+  - `HygieneSample { pointer, kind, reason, preview }`：`preview` 已脱敏，≤ 120 字；
+  - `HygieneScan { scannedUnits, findings, quarantined, samples, nextCursor }`：`samples` 每类 ≤ 8 条、合计 ≤ 24；`nextCursor` 为 null 表示扫完了；
+  - `HygienePurifyResult { dryRun, added, quarantined }`；
+  - `HygieneEntry { pointer, kind, reason, quarantinedAt }`；
+  - `HygieneRestoreResult { restored, quarantined }`。
+- 界面：记忆页「整理记忆」。先扫描，列三类数字和样例；确认后净化，拿 `added` 和扫描时的数核对；已隔离的可以逐条恢复，也可以全部恢复。
+
+#### B. 情绪状态（K-21，按 MORPH Affect V4 对齐）
+
+设计文档：`android-port/parity/v4.2.4-对齐/情绪-MORPH-Affect-V4.md`，是使用者给的最新预览版设计。状态存 `hub/emotion-state.json`。
+
+**六维心境状态机**：
+- 维度：
+  - Valence（效价，-1..1）；
+  - Arousal（唤醒度）；
+  - Dominance（支配度）；
+  - Affection（依恋度）；
+  - Tension（认知张力）；
+  - Desire（高阶亲密张力，私密维）。
+  - 后五维都在 0..1。
+- 冲击：每个用户回合按用户这句话生成冲击向量 ΔS，S = clamp(S + ΔS)。手机不调模型，全用规则和词表：
+  - V / A 照电脑端 always-on-intent 的词表和锚点牵引，10 种情绪；
+  - 支配度：被肯定 ↑，被质疑、被否定 ↓；
+  - 依恋度：感谢、关心、亲近 ↑，敌意、驱赶 ↓；
+  - 认知张力：催促、报错、出事 ↑，「不急、慢慢来」↓；
+  - 亲密张力：「想你、贴贴」之类 ↑；
+  - 另补一条「难过、委屈」让效价 ↓：电脑端词表没有悲伤一类。
+  - 单维单轮增量夹在 ±0.3 以内。
+  - 规则表见 `soul-core/src/emotion.rs` 的 `DIM_RULES`。
+- 回归：离开基线时按 S = 基线 + (S − 基线)·e^(−Δt/τ) 回归。
+  - 基线：V 0、A 0.15、Dominance 0.5、Affection 0.5、Tension 0.2、Desire 0；
+  - τ：V / A 随气质预设，同电脑端；Dominance 120 秒、Tension 90 秒、Desire 30 分钟、Affection 6 小时。
+- 后台余韵（Echo Tick）：每次心跳把衰减落实到状态里，长时间没交互的余热自然平复，下次唤醒不会断层跳变。
+- 冲激：强度是这一轮六维增量的范数。类别按优先级判：敌意 → 质疑 → 急迫 → 低落 → 亲近 → 欣喜 → 轻微。
+
+**分级注入**：
+- **严禁裸数值**，只给自然语言。
+- 使用者定「全注入」；电脑端普通对话不注入，这里是有意不同。
+- 各级：
+  - **L0 潜意识底色**：**每轮都带**。六维坐标映射成一句心境侧写，比如「（当前状态侧写：精神平稳，心情不错，从容自信。）」。
+  - **久别重逢**（距上个用户回合 ≥ 12 小时）：加一句「先自然地打个招呼，接上上次的话头」。
+  - **L1 瞬时冲激**：这一句冲激强（强度 ≥ 0.25，且不是「轻微」）时，加应对姿态，不给台词。例如质疑时：「（冲激引导：面对质疑或意见分歧，保持自信理性的从容阐述，不必急于退让迎合，也无须对抗。）」
+  - **L2 表达门控**，三种情况：
+    - Tension ≥ 0.6，或 Arousal ≤ 0.10 → 精炼字数、少铺垫；
+    - Affection ≥ 0.65 且 Arousal ≥ 0.55 → 多一点打趣和主动分享；
+    - 冲激过载（强度 ≥ 0.45），或 Tension ≥ 0.8 → 先想清楚再开口，意图不明时先确认，不急着抢答。
+  - 护栏一句一直带着：「遇代码、核查或排障时，情绪只留在称呼与收尾留白，绝不稀释事实与结论密度。」
+- **自主回合**（对应电脑端的主动搭话）：侧写，加上这次挑中的情绪姿态（兜底池 + 灵敏度 + 双轴反复抑制，同电脑端，只给自然语言），再加门控和护栏。
+- **瞬态**：只拼进这一轮发给模型的请求，不写进 frames，不进会话历史、检索索引和导出；下一轮重新算、重新拼；一轮里每一步都用同一段。
+- 位置：包尾里的「情绪姿态」一段，在 FocusState 之后、记忆段之前，不进 system 前缀。
+- **上限**：普通回合 200 token，自主回合 320 token。超了先去掉门控，再去掉重逢、冲激两行；侧写和护栏一直在。
+- **开关**：`setEmotionInject`，默认开。关掉以后照样演化、照样给灵境当底色，只是不注入。
+- 换了气质预设，下一轮就跟着变。
+- 群主的「六维情绪动力学（2+2+2，慢层底流加瞬时波澜）」上游还没发布，等发布后再对齐；这一版的六维取自 MORPH Affect V4。
+
+**公私分域（Safe-Projection）**：
+- 手机本机灵魂只有机主一个人，按「私密受控场景」处理，Desire 照常演化。
+- 留一个「公开场景」标志 `setEmotionPublicScene(true)`，以后接群聊或远程共享时用。打开以后：
+  - Desire 置 0，也不再演化；
+  - 对外的 Affection 降级为泛用社交信赖（≤ 0.5）；
+  - 侧写不再提亲近、想靠近；
+  - `emotionState()` 给的也是对外投影。
+
+| 方法 / 字段 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `emotionState(): EmotionStateView` | 同步 | — | 读的时候按时间衰减；公开场景下给对外投影 |
+| `emotionPresets(): List<EmotionPresetInfo>` | 同步 | — | 5 档：`balanced` / `lively` / `gentle` / `tsundere` / `calm`，文字由内核给 |
+| `setEmotionPreset(code: String)` | 同步 | 抛 | 立即生效；不认识的报 `Invalid(field = code)`；整体只读报 `ReadOnly` |
+| `setEmotionInject(enabled: Boolean)` | 同步 | 抛 | 情绪进提示词的开关，默认开；整体只读报 `ReadOnly` |
+| `setEmotionPublicScene(enabled: Boolean)` | 同步 | 抛 | 公开场景标志，默认关；整体只读报 `ReadOnly`。参数原来叫 `public`，是 ArkTS 保留字、鸿蒙绑定编不过，已改名 |
+| `TurnSummary.emotion: EmotionStateView? = null` | | | 用户回合结束时附上；自主、续跑回合为 null |
+
+- `EmotionStateView`：
+  - `valence`（-1..1）、`arousal`、`intensity`；
+  - **`dominance = 0.5`、`affection = 0.5`、`tension = 0.2`、`desire = 0.0`**（0..1，带默认值）；
+  - `dominant`：10 种之一；`dominantLabel`：中文；
+  - `preset`；`updatedAt?`；
+  - `timeline`：≤ 24 个点；
+  - `injectEnabled = true`；`publicScene = false`。
+- `EmotionPoint { at, valence, arousal, dominant }`；`EmotionPresetInfo { code, label, description, current }`。
+- 界面（调研已同意）：灵境的 D16 导演保留，情绪只当底色叠加；静谧时底色归零；「性格」五档放在灵境设置里。新加的四维怎么上底色，由调研定。
+#### C. 审批原因（dshgo H-08）
+
+- `ApprovalRequest` 加 `reasonCode: String? = null`、`reason: String? = null`。
+  - 这一版只有 `EXEC_DUPLICATE_SUSPECT`：续跑时，同工具同参数的写操作上次结果不明，再执行要用户确认。
+  - `reason` 是内核写好的中文说明，界面原样显示在审批卡标题下面。
+- 有 `reasonCode` 时 `sessionGrantable` 恒为 false：这张卡要确认的是「会不会重复」，不顺手放宽同类权限。内核也兜了底：回了 `approveForSession` 也只当允许一次。
+
+#### 版本与数量
+
+- `FFI_API_VERSION = 21`。
+- `SoulEngine` 新增 10 个（A 5、B 5），共 162 个；`TurnHandle` 不变，9 个。
+- 新记录 9 个：`HygieneCounts`、`HygieneSample`、`HygieneScan`、`HygienePurifyResult`、`HygieneEntry`、`HygieneRestoreResult`、`EmotionStateView`、`EmotionPoint`、`EmotionPresetInfo`。
+- 已有输出记录加字段：`TurnSummary` 1 个，`ApprovalRequest` 2 个，都带默认值。
+- 没有破坏性变化。
 ### 1.8 调试接口
 
 `debugPing`、`debugPingAsync`（suspend）、`debugDemoTurn`、`debugCipherRoundtrip`、`debugTlsSelftest`、`debugFail`、`debugPanic`、`debugStressLedger`。
@@ -1219,6 +1615,10 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   - 界面**不要**自己启停这个服务，也不要靠页面存活来保活回合：ViewModel 销毁时只 `close()` 句柄，不取消回合。
 - **WorkManager**
   - `soul-heartbeat`（`HeartbeatWorker`）只跑 S1–S7。
+    - 其中 S2h 是记忆自净定期扫描（K-15，★ 手机独有，电脑端只能手动扫），排在 S2 之后。
+    - 只在 `Periodic` / `Manual` 触发时跑；隔 24 小时以上才扫；剩余截止时间不到 3 秒就留到下次。
+    - 只读全量扫，数出还没隔离的候选，写进 `hub/echo-hygiene-hint.json`；绝不自动隔离，也不进提示词和收件箱。
+    - 结果先在 `HeartbeatOutcome.steps` 里 S2h 一步的 `note` 带出来；下一版 FFI 加 `hygieneHint()` 读这个文件，给治理页上角标。
   - `soul-autonomy`（`AutonomyWorker`）只跑 S8，要求联网，只在自主开关打开时排期。
   - 每次的截止时间是 9 分钟，一律返回 success，不追补。
   - 界面**不要**自己排周期任务；改了自主设置后调 `WorkScheduler.schedule(context, engine)`。

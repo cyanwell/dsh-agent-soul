@@ -1,0 +1,9 @@
+{
+  "id": "soul-vm-bridge",
+  "name": "Soul VM 操控桥接插件",
+  "version": "1.1.0",
+  "description": "将 Soul VM 的 9 个虚拟机操控工具（启停、快照、QMP 静默截屏与键鼠控制）挂载到对话工具集；停用或卸载后 Soul 无法操控虚拟机，不影响用户手动使用。",
+  "category": "system",
+  "main": "index.mjs",
+  "capabilities": ["tool"]
+}

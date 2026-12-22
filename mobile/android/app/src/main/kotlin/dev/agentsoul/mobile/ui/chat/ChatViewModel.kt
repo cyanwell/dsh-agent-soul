@@ -100,7 +100,12 @@ data class ChatUi(
     val recalls: Map<String, List<RecallMark>> = emptyMap(),
     /** 账本的显示名：线索卡把 `墨:12` 说成「<账本名> 第 12 行」。 */
     val ledgerName: String = dev.agentsoul.mobile.ui.DEFAULT_LEDGER_NAME,
+    /** 刚做完的一次回溯（U-24）：对话页底部给一条「撤销」；发了新消息、换了会话、撤销过就清掉。 */
+    val rewound: RewindDone? = null,
 )
+
+/** 一次回溯的结果：回到了哪个检查点（标题），撤销要用的保护点。 */
+data class RewindDone(val sessionId: String, val title: String, val safetyCheckpointId: String, val hiddenFrames: Long)
 
 /** 排队的一条消息（只有文字；带图请等本轮结束后直接发）。 */
 data class Queued(val sessionId: String, val text: String)
@@ -235,6 +240,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 stepLimit = if (it.current == sid) it.stepLimit else null,
                 sessionModel = if (it.current == sid) it.sessionModel else null,
                 jumpTo = if (it.current == sid) it.jumpTo else null,
+                rewound = if (it.current == sid) it.rewound else null,
             )
         }
         // 换了会话：先放掉原来那个会话的回合（只 close 句柄，回合照常跑）
@@ -307,6 +313,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 runCatching { h?.close() }
                 // 步数到顶（A33）：对话末尾给「继续执行」横幅；别的结束状态把旧横幅清掉
                 _ui.update { it.copy(lastUsage = fin.usage, stepLimit = if (fin.outcome == TurnOutcome.STEP_LIMIT) StepLimitHit(sid, fin.steps) else null) }
+                // 用户回合结束时内核附上演化后的情绪（FFI 21 §1.21 B）：给灵境当底色
+                fin.emotion?.let { e -> dev.agentsoul.mobile.ui.stage.StageMood.setEmotion(dev.agentsoul.mobile.ui.stage.EmotionTint(e.valence.toFloat(), e.arousal.toFloat(), e.dominant)) }
                 io { engine ->
                     open(engine, _ui.value.current ?: return@io)
                     drainQueue(engine, sid, fin.outcome)
@@ -431,8 +439,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val s = TurnSession()
         // 本轮步数上限（A32）：输入区选的；「跟随设置」不填，用设置里的 maxSteps
         val h = engine.startTurn(sid, UserInput(text = text, images = imgs, maxSteps = prefs.stepCap.value.steps), s)
-        // 发了新消息：到顶横幅不再显示
-        _ui.update { it.copy(pending = null, error = null, stepLimit = null, images = if (imgs.isEmpty()) it.images else emptyList()) }
+        // 发了新消息：到顶横幅、回溯的「撤销」条不再显示（撤销仍可以在时间轴里对保护点再回溯）
+        _ui.update { it.copy(pending = null, error = null, stepLimit = null, rewound = null, images = if (imgs.isEmpty()) it.images else emptyList()) }
         // 记下回合 id：随后的 refresh/open 看到同一个回合就不会再挂一次 observer
         follow(s, h, sid, runCatching { h.turnId() }.getOrNull())
         // 回合已经开起来了：后面刷新失败也不能往外抛（否则调用方会以为没发出去而重发）
@@ -785,16 +793,106 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         open(engine, next)
     }
 
-    /** 工具原文分页回读（UI-CONTRACT §1.12）：一次最多 16000 字，按字符计。读不到返回 null，原因进 error。 */
-    suspend fun toolLog(sid: String, seq: ULong, offset: ULong): dev.agentsoul.mobile.core.ToolLogSlice? =
+    /**
+     * 工具原文分页回读（UI-CONTRACT §1.12）：一次最多 16000 字，按字符计。
+     * 读不到时原因放在结果里由弹层自己显示（不写进对话页的 error：回合收尾会把它清掉，弹层就看不到了）。
+     */
+    suspend fun toolLog(sid: String, seq: ULong, offset: ULong): TtResult<dev.agentsoul.mobile.core.ToolLogSlice> =
         kotlinx.coroutines.withContext(Dispatchers.IO) {
             try {
-                holder.engine().toolLogSlice(sid, seq, offset, 16_000u)
+                TtResult(holder.engine().toolLogSlice(sid, seq, offset, 16_000u), null, stale = false)
             } catch (e: SoulException) {
-                _ui.update { it.copy(error = describe(e)) }
-                null
+                TtResult(null, describe(e), stale = false)
             }
         }
+
+    // —— 聚焦态置顶（K-04，FFI 20 §1.20 A）：弹层自己拿结果画，错误用 focusError 说人话 ——
+
+    suspend fun focusState(sid: String): TtResult<dev.agentsoul.mobile.core.FocusStateView> = focusCall { it.focusState(sid) }
+
+    suspend fun focusPin(sid: String, input: dev.agentsoul.mobile.core.FocusPinInput): TtResult<dev.agentsoul.mobile.core.FocusStateView> =
+        focusCall { it.focusPin(sid, input) }
+
+    suspend fun focusUnpin(sid: String, pinId: String): TtResult<dev.agentsoul.mobile.core.FocusStateView> = focusCall { it.focusUnpin(sid, pinId) }
+
+    private suspend fun <T> focusCall(block: (SoulEngine) -> T): TtResult<T> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        try {
+            TtResult(block(holder.engine()), null, stale = false)
+        } catch (e: SoulException) {
+            TtResult(null, focusError(e), stale = false)
+        }
+    }
+
+    // —— 检查点时间旅行（U-24，UI-CONTRACT §1.19 A）——
+    // 时间轴弹层自己拿结果画；出错时返回 TtResult.error（中文），不写进 ui.error，免得和对话页的错误条混在一起。
+
+    /** 时间轴：按时间升序。 */
+    suspend fun checkpoints(sid: String): TtResult<List<dev.agentsoul.mobile.core.CheckpointInfo>> = tt { it.checkpoints(sid) }
+
+    /** 在当前活跃头打一个书签；label 空就不带。 */
+    suspend fun createCheckpoint(sid: String, label: String): TtResult<dev.agentsoul.mobile.core.CheckpointInfo> =
+        tt { it.createCheckpoint(sid, label.trim().takeIf { l -> l.isNotEmpty() }) }
+
+    /** 对比两个检查点；toId = "current" 是和当前比。 */
+    suspend fun checkpointDiff(sid: String, fromId: String, toId: String): TtResult<dev.agentsoul.mobile.core.CheckpointDiff> =
+        tt { it.checkpointDiff(sid, fromId, toId) }
+
+    /** 回溯第一步：会跳过多少帧，拿确认令牌。 */
+    suspend fun rewindPreview(sid: String, checkpointId: String): TtResult<dev.agentsoul.mobile.core.RewindPreview> =
+        tt { it.rewindPreview(sid, checkpointId) }
+
+    /**
+     * 回溯第二步。成功后重读这个会话的帧，并在对话页底部给「撤销」（[ChatUi.rewound]）。
+     * 令牌过期 / 中间又说了话（Gate REWIND_STALE、Invalid REWIND_TOKEN_INVALID）返回 stale = true，弹层重新预览。
+     */
+    suspend fun rewind(sid: String, preview: dev.agentsoul.mobile.core.RewindPreview, title: String): TtResult<dev.agentsoul.mobile.core.RewindResult> {
+        val r = tt { it.rewindToCheckpoint(sid, preview.checkpointId, preview.confirmToken) }
+        val ok = r.value ?: return r
+        _ui.update { it.copy(rewound = RewindDone(sid, title, ok.safetyCheckpointId, preview.hiddenFrames.toLong())) }
+        reloadAfterRewind(sid)
+        return r
+    }
+
+    /** 撤销刚才那次回溯：对它自动打的保护点再回溯一次（预览 + 执行，用户已经点了「撤销」，不再二次确认）。 */
+    fun undoRewind() {
+        val done = _ui.value.rewound ?: return
+        viewModelScope.launch {
+            val p = rewindPreview(done.sessionId, done.safetyCheckpointId)
+            val preview = p.value
+            if (preview == null) {
+                dev.agentsoul.mobile.ui.components.Toasts.show("没能撤销：${p.error}", ok = false)
+                return@launch
+            }
+            val r = tt { it.rewindToCheckpoint(done.sessionId, preview.checkpointId, preview.confirmToken) }
+            if (r.value == null) {
+                dev.agentsoul.mobile.ui.components.Toasts.show("没能撤销：${r.error}", ok = false)
+                return@launch
+            }
+            _ui.update { it.copy(rewound = null) }
+            dev.agentsoul.mobile.ui.components.Toasts.show("已撤销回溯，回到回溯前的对话")
+            reloadAfterRewind(done.sessionId)
+        }
+    }
+
+    fun dismissRewound() = _ui.update { it.copy(rewound = null) }
+
+    private suspend fun reloadAfterRewind(sid: String) = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        try {
+            val engine = holder.engine()
+            if (_ui.value.current == sid) open(engine, sid)
+        } catch (e: SoulException) {
+            _ui.update { it.copy(error = describe(e)) }
+        }
+    }
+
+    private suspend fun <T> tt(block: (SoulEngine) -> T): TtResult<T> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        try {
+            TtResult(block(holder.engine()), null, stale = false)
+        } catch (e: SoulException) {
+            val stale = (e is SoulException.Gate && e.code == "REWIND_STALE") || (e is SoulException.Invalid && e.code == "REWIND_TOKEN_INVALID")
+            TtResult(null, ttDescribe(e), stale)
+        }
+    }
 
     /** 检查器「遥测」：上下文统计（含前缀复用率）。 */
     suspend fun stats(sid: String): dev.agentsoul.mobile.core.ContextStats? =

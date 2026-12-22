@@ -109,6 +109,15 @@ pub struct EchoQuery {
     /// 也查还没进索引的最新几帧（只读，不更新索引）。
     #[uniffi(default = true)]
     pub fresh: bool,
+    /// 每条命中带上白盒归因（FFI 19 §1.19 B）。
+    #[uniffi(default = false)]
+    pub explain: bool,
+    /// 也要注入面：续接、继续执行、自主唤醒、系统注入块这类文字（FFI 20，K-08）。默认不要。
+    #[uniffi(default = false)]
+    pub include_injected: bool,
+    /// 也要二手转录：跨会话群聊 / 私聊的合帧转录（FFI 20，K-08）。默认不要。
+    #[uniffi(default = false)]
+    pub include_transcripts: bool,
 }
 
 impl Default for EchoQuery {
@@ -124,6 +133,9 @@ impl Default for EchoQuery {
             kinds: vec![],
             limit: ECHO_DEFAULT_LIMIT,
             fresh: true,
+            explain: false,
+            include_injected: false,
+            include_transcripts: false,
         }
     }
 }
@@ -150,6 +162,42 @@ pub struct EchoHit {
     pub archived: bool,
     /// 记忆同步进来的账本行：「来自 <电脑名>」。
     pub origin: Option<String>,
+    /// 白盒归因（`EchoQuery.explain` 为 true 时才有；FFI 19）。
+    #[uniffi(default = None)]
+    pub explain: Option<EchoExplain>,
+    /// 内容面（FFI 20，K-08）：`dialogue` / `injection` / `secondhand_transcript`。开了 `EchoQuery` 的两个开关以后据此打标签。
+    #[uniffi(default = "dialogue")]
+    pub content_class: String,
+}
+
+/// 一条命中的白盒归因（FFI 19 §1.19 B）。手机只有 n-gram 词面和时间加分两路，照实给。
+/// 最终分：`EchoHit.score = lexical_score + temporal_boost`。
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct EchoExplain {
+    /// `phrase`（整串命中，词面分记 1）/ `terms`（命中词数 ÷ 总词数）/ `symbol`（精确符号那一路给的分，K-16）。
+    pub match_kind: String,
+    pub matched_terms: u32,
+    pub total_terms: u32,
+    /// 命中了哪几个词（内核切的词）。
+    pub matched_term_list: Vec<String>,
+    pub lexical_score: f64,
+    pub temporal_boost: f64,
+    /// `in_window` / `outside_window` / `no_time`；查询没有时间意图时为 null。
+    pub temporal_reason: Option<String>,
+    /// 最终名次（从 1 数）。
+    pub rank: u32,
+    /// 恒有 `ngram`；查询有时间意图时多一个 `temporal`；查询里的精确符号命中了多一个 `symbol`（K-16）。
+    pub channels: Vec<String>,
+}
+
+/// 查询里解析出的时间意图（FFI 19）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct EchoTemporal {
+    pub start_ms: Option<i64>,
+    pub end_ms: Option<i64>,
+    /// `latest` / `earliest` / `chronological`。
+    pub direction: Option<String>,
+    pub phrases: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -160,6 +208,14 @@ pub struct EchoResult {
     pub indexed_units: u64,
     /// 索引最后一次提交的时间（`hub/index/meta.json` 的修改时间）；还没建过索引为空。
     pub index_updated_at: Option<String>,
+    /// 查询有时间意图时给出解析结果（FFI 19）。
+    #[uniffi(default = None)]
+    pub temporal: Option<EchoTemporal>,
+    /// CRAG 裁决和原因（FFI 19 先占位，恒为 null，等弃权门控 K-13）。
+    #[uniffi(default = None)]
+    pub verdict: Option<String>,
+    #[uniffi(default = None)]
+    pub verdict_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -243,6 +299,11 @@ struct Plan {
     kinds: Vec<String>,
     limit: usize,
     fresh: bool,
+    explain: bool,
+    include_injected: bool,
+    include_transcripts: bool,
+    /// 「现在」定在建计划的这一刻：检索和归因解析时间用同一个时刻。
+    now_ms: i64,
 }
 
 impl Plan {
@@ -261,6 +322,10 @@ impl Plan {
             kinds: q.kinds.into_iter().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect(),
             limit: q.limit.clamp(1, ECHO_MAX_LIMIT) as usize,
             fresh: q.fresh,
+            explain: q.explain,
+            include_injected: q.include_injected,
+            include_transcripts: q.include_transcripts,
+            now_ms: soul_core::session::frame::now_ms() as i64,
         })
     }
 }
@@ -347,15 +412,64 @@ fn run_search(inner: &Inner, plan: &Plan) -> Result<EchoResult, SoulError> {
         until_ms: plan.until_ms,
         limit: plan.limit,
         fresh: plan.fresh,
+        now_ms: Some(plan.now_ms),
+        // K-08：注入面和二手转录默认不进检索（同电脑端）；FFI 20 起界面可以打开
+        include_injected: plan.include_injected,
+        include_transcripts: plan.include_transcripts,
     };
     let hits = ngram::search_opts(&inner.paths, &plan.query, &opts)?;
+    let spec = soul_core::echo::temporal::extract(&plan.query, plan.now_ms, soul_core::echo::temporal::local_offset_ms());
+    let temporal = spec.has_temporal.then(|| EchoTemporal {
+        start_ms: spec.window.map(|w| w.start_ms),
+        end_ms: spec.window.map(|w| w.end_ms),
+        direction: spec.direction.map(|d| match d {
+            soul_core::echo::temporal::Direction::Latest => "latest".to_string(),
+            soul_core::echo::temporal::Direction::Earliest => "earliest".to_string(),
+            soul_core::echo::temporal::Direction::Chronological => "chronological".to_string(),
+        }),
+        phrases: spec.phrases.clone(),
+    });
+    let explains = plan.explain.then(|| ngram::explain_hits(&plan.query, &hits, Some(plan.now_ms)));
+    let gate_hits: Vec<ngram::Hit> = hits.iter().take(3).cloned().collect();
     let meta = ngram::load_meta(&inner.paths);
     let indexed_units = meta.sources.values().flat_map(|s| s.shards.iter()).map(|s| s.units).sum();
     let index_updated_at = std::fs::metadata(inner.paths.hub().join("index").join(ngram::META_FILE))
         .and_then(|m| m.modified())
         .ok()
         .map(|t| DateTime::<Local>::from(t).to_rfc3339_opts(SecondsFormat::Millis, false));
-    Ok(EchoResult { hits: decorate(inner, plan, hits), indexed_units, index_updated_at })
+    let mut out = decorate(inner, plan, hits);
+    if let Some(ex) = explains {
+        let has_time = spec.has_temporal;
+        for (i, (h, e)) in out.iter_mut().zip(ex).enumerate() {
+            let mut channels = vec!["ngram".to_string()];
+            if has_time {
+                channels.push("temporal".into());
+            }
+            // K-16：查询里的精确符号命中了，多一路 symbol；词面分是符号那一路给的，matchKind 记 symbol
+            if !e.symbols.is_empty() {
+                channels.push("symbol".into());
+            }
+            h.explain = Some(EchoExplain {
+                match_kind: if e.by_symbol { "symbol" } else if e.phrase { "phrase" } else { "terms" }.into(),
+                matched_terms: e.matched_terms.len() as u32,
+                total_terms: e.total_terms,
+                matched_term_list: e.matched_terms,
+                lexical_score: e.lexical,
+                temporal_boost: e.temporal_boost,
+                temporal_reason: e.temporal_reason.map(str::to_string),
+                rank: i as u32 + 1,
+                channels,
+            });
+        }
+    }
+    // CRAG 裁决（K-13）：界面检索照样给出全部命中，只附上裁决；模型用的检索工具在弃权时才不给结果
+    let (verdict, verdict_reason) = if out.is_empty() {
+        (None, None)
+    } else {
+        let g = ngram::gate(&plan.query, &gate_hits, Some(plan.now_ms));
+        (Some(g.verdict.as_str().to_string()), g.reason)
+    };
+    Ok(EchoResult { hits: out, indexed_units, index_updated_at, temporal, verdict, verdict_reason })
 }
 
 /// 给命中补上会话标题、归档、时间、片段和来源。
@@ -391,8 +505,10 @@ fn decorate(inner: &Inner, plan: &Plan, hits: Vec<Hit>) -> Vec<EchoHit> {
             score: h.score,
             archived,
             origin,
+            content_class: soul_core::echo::content_class::classify(&h.text).as_str().to_string(),
             kind: h.kind,
             ptr: h.ptr,
+            explain: None,
         });
     }
     out

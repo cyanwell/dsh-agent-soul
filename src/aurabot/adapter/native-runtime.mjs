@@ -1233,6 +1233,14 @@ function resolveSafeDeliveredImagePath(savedPath, copiedPath) {
 const VISION_REJECT_RE = /image_url|does not support image|multimodal|vision.*not supported/i;
 const VISION_FALLBACK_NOTICE = '【系统提示】当前所选对话模型不支持直接看图，已自动略过本轮图片；请自然礼貌地告诉对方你目前看不到图片内容。';
 
+function buildVisionFallbackNotice(img2imgEnabled, turnRefImages) {
+  if (img2imgEnabled && Array.isArray(turnRefImages) && turnRefImages.length > 0) {
+    const idxList = turnRefImages.map((r) => r.index).join(', ');
+    return `【系统提示】当前对话模型本身未开启视觉，无法直接看清本轮图片细节；但系统已将对方发来的图片自动缓存为本轮参考图（索引 ${idxList}）。如果对方是在让你照图换装、改图、转风格或结合参考图画画，请直接调用 qq_draw_image 并传入 turn_ref_indices: [0]（画自己时同时传 use_self_ref: true），生图模型可直接读取原图融合，绝不要让对方口述图片内容！仅当对方纯粹让你点评或识别图中文字且不涉及画图时，再礼貌说明当前看不到画面细节。`;
+  }
+  return VISION_FALLBACK_NOTICE;
+}
+
 function normalizeVisionMode(raw) {
   const s = String(raw ?? '').trim().toLowerCase();
   if (s === 'on' || s === 'off') return s;
@@ -1295,7 +1303,7 @@ function resolveTurnCallOpts(llm, modelOverride, log = () => {}) {
       opts.model = reqModel;
     }
   }
-  if (reqEffort && reqEffort.toLowerCase() !== 'off') {
+  if (reqEffort) {
     opts.reasoningEffort = reqEffort;
   }
   return opts;
@@ -1909,8 +1917,12 @@ async function executeInternalAurabotTurnCore(body = {}, {
       };
 
       let res = null;
+      const visionFallbackNotice = buildVisionFallbackNotice(img2imgEnabled, turnRefImages);
+      const preStrippedNotice = (rawImages.length > 0 && effectiveImages.length === 0 && img2imgEnabled && turnRefImages.length > 0)
+        ? visionFallbackNotice
+        : '';
       try {
-        res = await invokeLoopTurn(effectiveImages);
+        res = await invokeLoopTurn(effectiveImages, preStrippedNotice);
         if (effectiveImages.length > 0 && res && res.error && VISION_REJECT_RE.test(String(res.error))) {
           throw new Error(String(res.error));
         }
@@ -1919,7 +1931,7 @@ async function executeInternalAurabotTurnCore(body = {}, {
         if (effectiveImages.length > 0 && VISION_REJECT_RE.test(firstMsg)) {
           visionRejectedByUpstream = true;
           log('[aurabot-internal-turn] [warn] 上游模型拒绝图片输入，自动去图重试一次：' + formatSafeLlmError(firstMsg, 180));
-          res = await invokeLoopTurn([], VISION_FALLBACK_NOTICE, true);
+          res = await invokeLoopTurn([], visionFallbackNotice, true);
         } else {
           throw firstErr;
         }
@@ -2009,7 +2021,10 @@ async function executeInternalAurabotTurnCore(body = {}, {
   };
 
   const directImages = visionRejectedByUpstream ? [] : effectiveImages;
-  const directExtraNotice = visionRejectedByUpstream ? VISION_FALLBACK_NOTICE : '';
+  const fallbackNoticeForTurn = buildVisionFallbackNotice(img2imgEnabled, turnRefImages);
+  const directExtraNotice = (visionRejectedByUpstream || (rawImages.length > 0 && effectiveImages.length === 0 && img2imgEnabled && turnRefImages.length > 0))
+    ? fallbackNoticeForTurn
+    : '';
 
   try {
     let directRes;
@@ -2025,7 +2040,7 @@ async function executeInternalAurabotTurnCore(body = {}, {
       if (directImages.length > 0 && VISION_REJECT_RE.test(errMsg)) {
         log('[aurabot-internal-turn] [warn] 直调模型拒绝图片输入，自动去图重试一次：' + formatSafeLlmError(errMsg, 180));
         directRes = await withRequestContext({ source: 'chat' }, () => effectiveLlm.chat(
-          buildDirectMessages([], VISION_FALLBACK_NOTICE),
+          buildDirectMessages([], fallbackNoticeForTurn),
           undefined,
           undefined,
           Object.keys(callOpts).length ? callOpts : undefined,

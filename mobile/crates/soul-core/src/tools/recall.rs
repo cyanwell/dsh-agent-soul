@@ -80,8 +80,18 @@ impl Tool for SoulRecall {
                 Ok(h) => h,
                 Err(e) => return ToolOutput::fail(format!("读不了索引：{e}")),
             };
+            // CRAG 弃权门控（K-13）：搜到的都对不上就弃权，不把噪音交给模型；元认知盲区（K-14）同时登记 / 解盲
+            let gate = crate::echo::ngram::gate(query, &hits, None);
+            let advisory = crate::echo::blindspot::observe(&env.paths, !env.whole_read_only, query, &gate, hits.first().map(|h| h.ptr.as_str()));
+            let tip = advisory.map(|a| format!("\n{a}")).unwrap_or_default();
             if hits.is_empty() {
-                return ToolOutput::ok(format!("没有命中「{query}」"));
+                return ToolOutput::ok(format!("没有命中「{query}」{tip}"));
+            }
+            if gate.verdict == crate::echo::crag::Verdict::Abstain {
+                return ToolOutput::ok(format!(
+                    "「{query}」没有足够可靠的命中，已弃权（{}）。换更精确的说法或专有名词再查；确实没有就照实说不记得。{tip}",
+                    gate.reason.unwrap_or_default()
+                ));
             }
             let ledger = env.ledger();
             let mut lines = Vec::new();

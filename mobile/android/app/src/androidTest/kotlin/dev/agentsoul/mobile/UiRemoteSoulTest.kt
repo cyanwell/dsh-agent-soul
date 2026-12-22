@@ -208,10 +208,12 @@ class UiRemoteSoulTest {
         val rid = prompts[0].optJSONObject("_meta")?.acpStr(Fake.META_REQUEST_ID)
         assertTrue("prompt 要带 requestId（1..64 个字母、数字、-、_）：${prompts[0]}", rid != null && Regex("^[A-Za-z0-9_-]{1,64}$").matches(rid))
 
-        // 重新载入：电脑端整份回放，用户消息第一片带同一个 requestId，引擎认作同一项
+        // 重新载入：电脑端整份回放，用户消息第一片带同一个 requestId，引擎认作同一项。
+        // 定时同步（§1.19 D）在回合收尾后已经补拉过，时间线里有了 seq，store.open 会走增量补拉、不再整份回放；
+        // 这里要测的是整份回放，所以直接让引擎不带 afterSeq 载入（补拉还在做时引擎会等它做完，不报 REMOTE_BUSY）。
         val resets = timeline(sid).resets
         val served = agent.servedLoads.get()
-        store.open(sid)
+        runBlocking { app.engineHolder.engine().remoteLoad(sid, null) }
         waitFor("假 agent 回放完", 20_000) { agent.servedLoads.get() > served }
         waitFor("引擎先清空再回放（onReset）", 20_000) { timeline(sid).resets > resets }
         waitFor("回放后内容都在", 20_000) {

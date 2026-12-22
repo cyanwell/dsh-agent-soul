@@ -235,12 +235,15 @@ final class Notifier {
         speech.delegate = waiter
         // 大约每字 0.4 秒，再加 5 秒余量，最多一分钟
         let limit = min(60, max(5, Double(text.count) * 0.4 + 5))
+        // 灵境：本机朗读开始 / 结束告诉情绪导演（同安卓 Notifier 的 UtteranceProgressListener；在线合成的音频不算朗读）
+        StageMood.setTtsSpeaking(true)
         let ok = await waiter.wait(seconds: limit) {
             speech.speak(utterance)
             return true
         }
         if !ok && speech.isSpeaking { speech.stopSpeaking(at: .immediate) }
         speech.delegate = nil
+        StageMood.setTtsSpeaking(false)
         return ok
     }
 

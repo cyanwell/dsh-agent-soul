@@ -3,11 +3,11 @@ package dev.agentsoul.mobile.ui.theme
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 
-// 12 套主题的色板，逐个抄自电脑端原生桌面 native/agent-soul-desktop/src/theme.rs 的 ThemePalette（2.5.0 的 8 套，2.6.0 加 3 套）。
+// 12 套主题的色板，逐个抄自电脑端原生桌面 native/agent-soul-desktop/src/theme.rs 的 ThemePalette（2.5.0 的 8 套，2.6.0 加 3 套，v4.2.3 加 Tide R2）。
 // 色值以 theme.rs 为准（顶层 themes/*/manifest.json 的个别值和它不一致，不用）。
 // 只取手机用得上的字段；名字和 theme.rs 一一对应（snake_case → camelCase）。
 
-/** 主题 id，旧主题顺序保持不变。[slug] 和电脑端 as_str() 相同，存偏好用它。 */
+/** 主题 id，顺序与电脑端 ThemeId::ALL 一致。[slug] 和电脑端 as_str() 相同，存偏好用它。 */
 enum class SoulThemeId(val slug: String, val displayName: String, val shortLabel: String) {
     Abyssal("abyssal-biolume", "深海鲸歌 · Abyssal", "鲸歌"),
     Prism("obsidian-prism", "玄曜棱镜 · Prism", "棱镜"),
@@ -22,11 +22,13 @@ enum class SoulThemeId(val slug: String, val displayName: String, val shortLabel
     P3rReload("p3r-reload", "午夜电青 · P3R Reload", "P3R电青"),
     HorizonPorcelain("horizon-porcelain", "视界瓷白 · Horizon Porcelain", "视界瓷白"),
     HorizonVoid("horizon-void", "事件视界 · Horizon Void", "事件视界"),
-    IonTide("agentsoul-ion", "ION · 月蝶星潮", "星潮");
+
+    // v4.2.3–4.2.4 新增（theme.rs ThemeId::TideLetterR2，旗舰十二曜第 12 套）
+    TideLetterR2("tide-letter-r2", "潮汐来信 · Tide R2", "潮汐来信");
 
     companion object {
-        /** 与桌面和官网共用独立主题 ID。 */
-        val DEFAULT = IonTide
+        /** 电脑端默认主题是深海鲸歌。 */
+        val DEFAULT = Abyssal
 
         fun fromSlug(s: String?): SoulThemeId? = entries.firstOrNull { it.slug == s }
     }
@@ -79,7 +81,6 @@ data class SoulPalette(
     /** chip 圆角（电脑端 theme.rs:1211-1225）。 */
     val chipRadius: Float
         get() = when {
-            id == SoulThemeId.IonTide -> 22f
             chamfer != null -> if (chamfer.topStart >= 5.5f) 4f else 3f
             cardRadius <= 8f -> 4f
             cardRadius <= 13f -> 6f
@@ -89,7 +90,6 @@ data class SoulPalette(
     /** 语义徽章圆角（电脑端 theme.rs:1229-1243）。 */
     val badgeRadius: Float
         get() = when {
-            id == SoulThemeId.IonTide -> 14f
             chamfer != null -> if (chamfer.topStart >= 5.5f) 4f else 2f
             cardRadius <= 8f -> 3f
             cardRadius <= 13f -> 5f
@@ -105,7 +105,6 @@ private fun rgba(r: Int, g: Int, b: Int, a: Int): Color = Color(r, g, b, a)
 
 object SoulPalettes {
     fun of(id: SoulThemeId): SoulPalette = when (id) {
-        SoulThemeId.IonTide -> ION_TIDE
         SoulThemeId.Abyssal -> ABYSSAL
         SoulThemeId.Prism -> PRISM
         SoulThemeId.Astral -> ASTRAL
@@ -117,21 +116,10 @@ object SoulPalettes {
         SoulThemeId.P3rReload -> P3R_RELOAD
         SoulThemeId.HorizonPorcelain -> HORIZON_PORCELAIN
         SoulThemeId.HorizonVoid -> HORIZON_VOID
+        SoulThemeId.TideLetterR2 -> TIDE_LETTER_R2
     }
 
     val all: List<SoulPalette> get() = SoulThemeId.entries.map(::of)
-
-    private val ION_TIDE = SoulPalette(
-        id = SoulThemeId.IonTide, isLight = false,
-        surface0 = rgb(0x040D22), surface1 = rgb(0x0A1C36), surface2 = rgb(0x0C203A), surface3 = rgb(0x0E2441), surface4 = rgb(0x102949),
-        bgDeep = rgb(0x040D22), bgInput = rgb(0x06152D), bgGlass = rgba(10, 28, 54, 184), bgGlassStrong = rgba(15, 35, 65, 224),
-        hairline = rgb(0x385D7C), borderGlass = rgb(0x385D7C), borderGlow = rgba(85, 201, 214, 185),
-        accentPrimary = rgb(0x55F4F1), accentSecondary = rgb(0x8FAEFF), accentHighlight = rgb(0xADFFFC), accentWarm = rgb(0xFFCC80),
-        ok = rgb(0x66E6BB), warn = rgb(0xFFCC80), err = rgb(0xFF95A1), info = rgb(0x8FAEFF), sealRed = rgb(0xFF95A1),
-        codeBg = rgb(0x06132A), codeText = rgb(0xDCF6FF),
-        textPrimary = rgb(0xEFF8FF), textSecondary = rgb(0xB5CCE5), textMuted = rgb(0x8FAFCC),
-        cardRadius = 21f, borderWidth = .88f, chamfer = null, doubleBorderInset = 0f, glassRefraction = .052f,
-    )
 
     // theme.rs:674-725
     private val ABYSSAL = SoulPalette(
@@ -265,6 +253,19 @@ object SoulPalettes {
         cardRadius = 18f, borderWidth = 1f, chamfer = null, doubleBorderInset = 1.5f, glassRefraction = 0.56f,
     )
 
+    // theme.rs:1429-1484 @v4.2.4-preview.1（tide_r2_palette_for）：海岸邮局纸面——版面纸底 #ECF1F3、信纸 #F5FAF6、浮层 #FFFFFF、
+    // 正文 #081922、克莱因蓝 #002FA7、灰蓝 #3A5B79；2px 小圆角、不切角、不折射（电脑端单测 v423_tide_letter_r2_tokens_and_contrast_are_exact）
+    private val TIDE_LETTER_R2 = SoulPalette(
+        id = SoulThemeId.TideLetterR2, isLight = true,
+        surface0 = rgb(0xECF1F3), surface1 = rgb(0xF5FAF6), surface2 = rgb(0xFFFFFF), surface3 = rgb(0xF5FAF6), surface4 = rgb(0xECF1F3),
+        bgDeep = rgb(0xECF1F3), bgInput = rgb(0xFFFFFF), bgGlass = rgb(0xF5FAF6), bgGlassStrong = rgb(0xF5FAF6),
+        hairline = rgb(0x96A9BB), borderGlass = rgb(0x96A9BB), borderGlow = rgb(0x96A9BB),
+        accentPrimary = rgb(0x002FA7), accentSecondary = rgb(0x3A5B79), accentHighlight = rgb(0x002FA7), accentWarm = rgb(0x844008),
+        ok = rgb(0x005E53), warn = rgb(0x844008), err = rgb(0x982623), info = rgb(0x3F5066), sealRed = rgb(0x982623),
+        codeBg = rgb(0xF5FAF6), codeText = rgb(0x081922),
+        textPrimary = rgb(0x081922), textSecondary = rgb(0x3F5066), textMuted = rgb(0x3F5066),
+        cardRadius = 2f, borderWidth = 1f, chamfer = null, doubleBorderInset = 0f, glassRefraction = 0f,
+    )
     // theme.rs:1326-1378 @5dad624：引力透镜黑洞深空（电脑端的 GLSL 黑洞着色器手机上不做，见 android-port/parity/UI-2.6评估.md）
     private val HORIZON_VOID = SoulPalette(
         id = SoulThemeId.HorizonVoid, isLight = false,

@@ -13,6 +13,11 @@ use std::path::Path;
 /// - 回调接口方法的 `uniffi_handle`、`uniffi_out_return`、`uniffi_future_callback`、`uniffi_callback_data`。
 const RESERVED: &[&str] = &["ptr", "uniffi_out_err", "uniffi_handle", "uniffi_out_return", "uniffi_future_callback", "uniffi_callback_data"];
 
+/// ArkTS（TS 严格模式）不能当参数名的保留字。鸿蒙的绑定生成器不转义参数名，原样生成到 `soul-ffi-napi.ets`：
+/// FFI 21 的 `set_emotion_public_scene(public)` 就撞过（「The keyword 'public' is reserved」）。
+/// 单个词的参数名转成驼峰后不变，所以直接比 Rust 里的名字。
+const TS_STRICT_RESERVED: &[&str] = &["public", "private", "protected", "static", "package", "interface", "implements", "let", "yield", "arguments", "eval"];
+
 /// 去掉一行里的字符串字面量、字符字面量 `'{'` / `'}'` 和行尾注释，免得里面的花括号干扰深度计数。
 fn code_only(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
@@ -132,6 +137,9 @@ fn exported_fn_params_avoid_uniffi_reserved_names() {
                         if RESERVED.contains(&p.as_str()) {
                             bad.push(format!("{name}:{at} 参数 `{p}`：{}", s.split_whitespace().collect::<Vec<_>>().join(" ")));
                         }
+                        if TS_STRICT_RESERVED.contains(&p.as_str()) {
+                            bad.push(format!("{name}:{at} 参数 `{p}` 是 ArkTS 保留字（鸿蒙绑定编不过）：{}", s.split_whitespace().collect::<Vec<_>>().join(" ")));
+                        }
                     }
                     sig = None;
                 }
@@ -144,7 +152,7 @@ fn exported_fn_params_avoid_uniffi_reserved_names() {
     }
     // 防止解析出错时什么都没扫到却算通过：SoulEngine 一个就有一百多个导出方法
     assert!(checked >= 120, "只扫到 {checked} 个导出函数，解析可能出错了");
-    assert!(bad.is_empty(), "这些导出函数的参数名撞上了 UniFFI 生成代码自己用的名字，生成绑定后会编译失败：\n{}", bad.join("\n"));
+    assert!(bad.is_empty(), "这些导出函数的参数名撞上了 UniFFI 生成代码自己用的名字或目标语言的保留字，生成绑定后会编译失败：\n{}", bad.join("\n"));
 }
 
 /// 守卫自己的自测：撞名能被认出来，记录字段和普通参数不误报。

@@ -13,8 +13,8 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
-    MARKETING_VERSION: "0.4.0"
-    CURRENT_PROJECT_VERSION: "3"
+    MARKETING_VERSION: "0.5.0"
+    CURRENT_PROJECT_VERSION: "4"
     IPHONEOS_DEPLOYMENT_TARGET: "16.0"
     TARGETED_DEVICE_FAMILY: "1,2"
 
@@ -68,6 +68,9 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+        # 语音输入（H-12，默认关）：第一次点话筒时才申请
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "语音输入时用麦克风听你说话；声音不存盘，也不发给模型服务。"
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: "语音输入用系统的语音识别把你说的话转成文字，放进输入框。"
         ENABLE_PREVIEWS: YES
 
   # SoulCore 的 XCTest 托管在 App 里跑：SwiftPM 测试包在模拟器上没有宿主 App，拿不到钥匙串权限
@@ -84,6 +87,28 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.agentsoul.mobile.soulcoretests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/AgentSoul.app/AgentSoul"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        DEVELOPMENT_TEAM: ""
+
+  # App 自己的单元测试（先是灵境逻辑层：安卓 ui/stage 的 6 个 JVM 测试逐条移过来）。和 SoulCoreHostedTests 一样托管在 App 里跑，
+  # 用 @testable import AgentSoul 测 App 模块里的类型。App 模块引用了 SoulCore（LiveEngine.swift），导入 App 模块时编译器要能找到
+  # SoulCore 和它底下的 FFI Clang 模块，所以和 SoulCoreHostedTests 一样也依赖 SoulCore 包。
+  AgentSoulTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: AgentSoulTests
+    dependencies:
+      - target: AgentSoul
+      - package: SoulCore
+        product: SoulCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.agentsoul.mobile.tests
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/AgentSoul.app/AgentSoul"
         BUNDLE_LOADER: "$(TEST_HOST)"
@@ -110,9 +135,11 @@ schemes:
       targets:
         AgentSoul: all
         SoulCoreHostedTests: [test]
+        AgentSoulTests: [test]
         AgentSoulUITests: [test]
     test:
       config: Debug
       targets:
         - SoulCoreHostedTests
+        - AgentSoulTests
         - AgentSoulUITests

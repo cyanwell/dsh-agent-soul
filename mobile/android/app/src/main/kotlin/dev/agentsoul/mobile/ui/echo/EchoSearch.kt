@@ -2,13 +2,16 @@ package dev.agentsoul.mobile.ui.echo
 
 import android.app.Application
 import android.os.SystemClock
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -20,6 +23,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,11 +45,8 @@ import dev.agentsoul.mobile.core.EchoHit
 import dev.agentsoul.mobile.core.EchoQuery
 import dev.agentsoul.mobile.core.EchoResult
 import dev.agentsoul.mobile.core.EchoSurface
-import dev.agentsoul.mobile.core.FederatedRecallHit
 import dev.agentsoul.mobile.core.SearchMode
 import dev.agentsoul.mobile.core.SoulException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import dev.agentsoul.mobile.ui.DEFAULT_LEDGER_NAME
 import dev.agentsoul.mobile.ui.EngineVm
 import dev.agentsoul.mobile.ui.components.CardTitle
@@ -55,14 +56,10 @@ import dev.agentsoul.mobile.ui.components.SoulChip
 import dev.agentsoul.mobile.ui.components.SoulIcons
 import dev.agentsoul.mobile.ui.describe
 import dev.agentsoul.mobile.ui.theme.Soul
-import dev.agentsoul.mobile.ui.theme.IonSignature
-import dev.agentsoul.mobile.ui.theme.SoulThemeId
 import dev.agentsoul.mobile.ui.theme.SoulSpacing
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -83,75 +80,17 @@ enum class EchoRange(val label: String, val days: Long?) {
     MONTH("最近 30 天", 30),
 }
 
-/** 联邦检索范围：全部（本机 + 电脑主库融合）/ 仅电脑主库 / 仅本机。 */
-enum class EchoScope(val label: String) {
-    ALL("全部"),
-    PC("电脑主库"),
-    LOCAL("本机"),
-}
-
-/** 联邦融合后的单条命中视图：既承载本机 EchoHit，也承载电脑主库 FederatedRecallHit。 */
-data class UnifiedEchoHit(
-    val ptr: String,
-    val surface: EchoSurface,
-    val sessionId: String? = null,
-    val sessionTitle: String? = null,
-    val seq: ULong? = null,
-    val row: ULong? = null,
-    val kind: String = "",
-    val t: String? = null,
-    val snippet: String,
-    val score: Double,
-    val archived: Boolean = false,
-    val origin: String? = null,
-    val isRemote: Boolean = false,
-    val channels: List<String> = emptyList(),
-)
-
-private fun EchoHit.toUnified(): UnifiedEchoHit = UnifiedEchoHit(
-    ptr = ptr,
-    surface = surface,
-    sessionId = sessionId,
-    sessionTitle = sessionTitle,
-    seq = seq,
-    row = row,
-    kind = kind,
-    t = t,
-    snippet = snippet,
-    score = score,
-    archived = archived,
-    origin = origin,
-    isRemote = false,
-)
-
-private fun FederatedRecallHit.toUnified(): UnifiedEchoHit {
-    val surf = when {
-        ptr.startsWith("墨:") || source == "ledger" -> EchoSurface.LEDGER
-        ptr.startsWith("file:") || source == "docs" -> EchoSurface.DOCS
-        else -> EchoSurface.SESSIONS
-    }
-    return UnifiedEchoHit(
-        ptr = ptr,
-        surface = surf,
-        row = ptr.removePrefix("墨:").toULongOrNull(),
-        kind = source,
-        t = t,
-        snippet = snippet,
-        score = score,
-        origin = "电脑主库",
-        isRemote = true,
-        channels = channels,
-    )
-}
-
 /** 检索条件（关键词以外的部分）。[surfaces] 为空表示三个面都查。 */
 data class EchoForm(
-    val scope: EchoScope = EchoScope.ALL,
     val surfaces: Set<EchoSurface> = emptySet(),
     val mode: SearchMode = SearchMode.ALL,
     val range: EchoRange = EchoRange.ANY,
     /** 只查当前会话（宿主页面给了当前会话才有这一项）。 */
     val onlySession: Boolean = false,
+    /** 也查注入面（续接、继续执行、自主唤醒、系统注入块），FFI 20 §1.20 C；默认不查。 */
+    val includeInjected: Boolean = false,
+    /** 也查二手转录（跨会话群聊、私聊的合帧转录）；默认不查。 */
+    val includeTranscripts: Boolean = false,
 )
 
 /** 发出去的一次检索：关键词、条件、限定的会话、条数。重试、换条件重查都从它来。 */
@@ -162,15 +101,6 @@ data class EchoSearchUi(
     val running: Boolean = false,
     val request: EchoRequest? = null,
     val result: EchoResult? = null,
-    /** 联邦融合后的最终命中列表（已按检索范围过滤，分别去重并按来源排名交替显示）。 */
-    val hits: List<UnifiedEchoHit> = emptyList(),
-    /** 电脑主库是否在线参与了本次召回。 */
-    val pcOnline: Boolean = false,
-    val localFailed: Boolean = false,
-    val moreLocal: Boolean = false,
-    val pcLimitReached: Boolean = false,
-    /** 电脑主库侧的状态提示（如离线/超时降级说明）。 */
-    val pcNote: String? = null,
     /** 界面自己量的耗时：从发出请求到拿到结果，毫秒。 */
     val elapsedMs: Long? = null,
     /** 失败时给人看的一句话；有它就显示失败卡。 */
@@ -186,7 +116,7 @@ private fun searchFailure(e: Throwable): String = when (e) {
 
 private fun EchoRequest.toQuery(): EchoQuery = EchoQuery(
     query = text,
-    surfaces = if (sessionId != null) listOf(EchoSurface.SESSIONS) else form.surfaces.sortedBy { it.ordinal },
+    surfaces = form.surfaces.sortedBy { it.ordinal },
     sessionId = sessionId,
     mode = form.mode,
     since = form.range.days?.let(::sinceDaysAgo),
@@ -194,6 +124,11 @@ private fun EchoRequest.toQuery(): EchoQuery = EchoQuery(
     kinds = emptyList(),
     limit = limit,
     fresh = true,
+    // 白盒归因（U-20，§1.19 B）：每条命中带上 explain，「为什么命中」抽屉用
+    explain = true,
+    // 内容面（FFI 20 §1.20 C）：高级里的两个勾选项
+    includeInjected = form.includeInjected,
+    includeTranscripts = form.includeTranscripts,
 )
 
 /**
@@ -211,7 +146,6 @@ class EchoSearchVm(app: Application) : EngineVm(app) {
     val ui: StateFlow<EchoSearchUi> = _ui.asStateFlow()
 
     private var job: Job? = null
-    private val sequence = java.util.concurrent.atomic.AtomicLong()
 
     init {
         // 引擎重开（换了数据根）：旧结果的门牌可能已经不在了，按原条件重查一遍
@@ -240,64 +174,34 @@ class EchoSearchVm(app: Application) : EngineVm(app) {
         _ui.value.request?.let { launchSearch(it) }
     }
 
+    /** 手动隔离一条（FFI 21 §1.21 A，手机独有）：以后检索、主动想起、模型查资料都不再用它；隔离后重查一遍。 */
+    fun quarantine(ptr: String) = io { e ->
+        val r = e.hygieneQuarantine(listOf(ptr), null)
+        dev.agentsoul.mobile.ui.components.Toasts.show(if (r.added > 0u) "这条不再用了，到「记忆 → 整理」能恢复" else "这条早就隔离过了")
+        retry()
+    }
+
     /** 结果条数到顶时多取一些（最多 200 条）。 */
     fun more() {
         _ui.value.request?.let { launchSearch(it.copy(limit = MAX_LIMIT)) }
     }
 
     private fun launchSearch(req: EchoRequest) {
-        val epoch = sequence.incrementAndGet()
         job?.cancel()
-        if (req.form.onlySession && req.sessionId.isNullOrBlank()) {
-            _ui.value = EchoSearchUi(failure = "这段会话已关闭。请重新选择会话。")
-            return
-        }
-        _ui.value = EchoSearchUi(running = true, request = req)
+        _ui.update { it.copy(running = true, request = req, failure = null) }
         job = viewModelScope.launch(Dispatchers.IO) {
             val next = try {
                 val engine = holder.engine()
                 val started = SystemClock.elapsedRealtime()
-                val wantLocal = req.form.scope != EchoScope.PC
-                val wantPc = req.form.scope != EchoScope.LOCAL && req.sessionId == null
-                val plan = req.toQuery()
-                val (local, remote) = coroutineScope {
-                    val localDef = if (wantLocal) async { runCatching { engine.echoSearch(plan) } } else null
-                    val pcDef = if (wantPc) async {
-                        runCatching { engine.remoteEchoRecall(req.text, req.limit.coerceAtMost(20u)) }
-                    } else null
-                    localDef?.await() to pcDef?.await()
-                }
-                currentCoroutineContext().ensureActive()
-                val localRes = local?.getOrNull()
-                val pcRes = remote?.getOrNull()
-                val pcReady = pcRes?.online == true && pcRes.mode != "timeout"
-                if (wantLocal && localRes == null && !pcReady) throw local?.exceptionOrNull()
-                    ?: IllegalStateException("本机索引暂不可用")
-                val since = echoFilterInstant(plan.since)
-                val localHits = localRes?.hits.orEmpty().map { it.toUnified() }
-                val pcHits = if (!pcReady) emptyList() else pcRes?.items.orEmpty()
-                    .map { it.toUnified() }.filter { desktopEvidenceInRange(it, req.form, since) }
-                val merged = mergeEvidence(localHits, pcHits, req.limit)
-                EchoSearchUi(
-                    request = req,
-                    result = localRes,
-                    hits = merged,
-                    pcOnline = pcReady,
-                    pcNote = pcStatusNote(req.form.scope, pcRes?.online == true, pcRes?.mode, pcRes?.note),
-                    localFailed = wantLocal && localRes == null,
-                    pcLimitReached = pcReady && pcRes?.items.orEmpty().size >= 20,
-                    moreLocal = localHits.size.toUInt() >= req.limit ||
-                        (merged.size < localHits.size + pcHits.size && merged.size.toUInt() == req.limit),
-                    elapsedMs = SystemClock.elapsedRealtime() - started,
-                )
+                val r = engine.echoSearch(req.toQuery())
+                EchoSearchUi(request = req, result = r, elapsedMs = SystemClock.elapsedRealtime() - started)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 EchoSearchUi(request = req, failure = searchFailure(e))
             }
-            // Equal requests can overlap. Cancelled coroutines must not win a retry.
-            currentCoroutineContext().ensureActive()
-            _ui.update { cur -> if (sequence.get() == epoch && cur.running) next else cur }
+            // 只认最新发出的那一次：旧请求晚回来不盖掉新的
+            _ui.update { cur -> if (cur.request == req) next else cur }
         }
     }
 }
@@ -323,10 +227,9 @@ fun EchoSearchPanel(
 ) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     val form by vm.form.collectAsStateWithLifecycle()
-    // 点开的门牌、标题与是否走电脑主库远端回取
+    // 点开的门牌和它的标题（会话标题等，抽屉里显示用）
     var openPtr by rememberSaveable { mutableStateOf<String?>(null) }
     var openTitle by rememberSaveable { mutableStateOf<String?>(null) }
-    var openRemote by rememberSaveable { mutableStateOf(false) }
     val keyboard = LocalSoftwareKeyboardController.current
     val go = {
         keyboard?.hide()
@@ -334,7 +237,7 @@ fun EchoSearchPanel(
     }
     val change: ((EchoForm) -> EchoForm) -> Unit = { vm.updateForm(currentSessionId, it) }
     val p = Soul.palette
-    val hits = ui.hits
+    val hits = ui.result?.hits.orEmpty()
     val req = ui.request
 
     LazyColumn(
@@ -363,18 +266,6 @@ fun EchoSearchPanel(
                     ) { Text("检索") }
                 }
 
-                Text("记忆来源（联邦视图）", style = Soul.type.caption)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m), verticalArrangement = Arrangement.spacedBy(SoulSpacing.s)) {
-                    EchoScope.entries.forEach { sc ->
-                        SoulChip(
-                            sc.label,
-                            selected = form.scope == sc,
-                            onClick = { change { it.selectScope(sc) } },
-                            modifier = Modifier.testTag("echo_scope_${sc.name.lowercase()}"),
-                        )
-                    }
-                }
-
                 val onlySession = form.onlySession && currentSessionId != null
                 Text("查哪里", style = Soul.type.caption)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m), verticalArrangement = Arrangement.spacedBy(SoulSpacing.s)) {
@@ -385,9 +276,7 @@ fun EchoSearchPanel(
                         enabled = !onlySession,
                         modifier = Modifier.testTag("echo_surface_all"),
                     )
-                    val available = if (form.scope == EchoScope.PC) listOf(EchoSurface.SESSIONS, EchoSurface.LEDGER)
-                        else listOf(EchoSurface.SESSIONS, EchoSurface.LEDGER, EchoSurface.DOCS)
-                    available.forEach { s ->
+                    listOf(EchoSurface.SESSIONS, EchoSurface.LEDGER, EchoSurface.DOCS).forEach { s ->
                         SoulChip(
                             surfaceLabel(s),
                             selected = s in form.surfaces,
@@ -395,7 +284,7 @@ fun EchoSearchPanel(
                                 change { f ->
                                     val now = if (s in f.surfaces) f.surfaces - s else f.surfaces + s
                                     // 三个都选上等于全部
-                                    f.copy(surfaces = if (now.size == available.size) emptySet() else now)
+                                    f.copy(surfaces = if (now.size == 3) emptySet() else now)
                                 }
                             },
                             enabled = !onlySession,
@@ -407,34 +296,28 @@ fun EchoSearchPanel(
                     SoulChip(
                         "只查当前会话" + (currentSessionTitle?.let { "：$it" } ?: ""),
                         selected = form.onlySession,
-                        onClick = { change { it.selectSession() } },
+                        onClick = { change { it.copy(onlySession = !it.onlySession) } },
                         modifier = Modifier.testTag("echo_only_session"),
                     )
                     if (onlySession) Text("只查当前会话时，「查哪里」不起作用。", style = Soul.type.micro)
                 }
 
-                if (form.scope != EchoScope.PC) {
-                    Text("本机怎样算命中", style = Soul.type.caption)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m), verticalArrangement = Arrangement.spacedBy(SoulSpacing.s)) {
-                        SoulChip(
-                            "全部词都命中",
-                            selected = form.mode == SearchMode.ALL,
-                            onClick = { change { it.copy(mode = SearchMode.ALL) } },
-                            modifier = Modifier.testTag("echo_mode_all"),
-                        )
-                        SoulChip(
-                            "部分命中也算",
-                            selected = form.mode == SearchMode.ANY,
-                            onClick = { change { it.copy(mode = SearchMode.ANY) } },
-                            modifier = Modifier.testTag("echo_mode_any"),
-                        )
-                    }
-
+                Text("怎么算命中", style = Soul.type.caption)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m), verticalArrangement = Arrangement.spacedBy(SoulSpacing.s)) {
+                    SoulChip(
+                        "全部词都命中",
+                        selected = form.mode == SearchMode.ALL,
+                        onClick = { change { it.copy(mode = SearchMode.ALL) } },
+                        modifier = Modifier.testTag("echo_mode_all"),
+                    )
+                    SoulChip(
+                        "部分命中也算",
+                        selected = form.mode == SearchMode.ANY,
+                        onClick = { change { it.copy(mode = SearchMode.ANY) } },
+                        modifier = Modifier.testTag("echo_mode_any"),
+                    )
                 }
-                if (form.scope != EchoScope.LOCAL) Text(
-                    "电脑主库按 ECHO 证据检索，最多返回前 20 条会话或账本记录。时间和来源筛选应用于返回结果。",
-                    style = Soul.type.micro,
-                )
+
                 Text("时间", style = Soul.type.caption)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m), verticalArrangement = Arrangement.spacedBy(SoulSpacing.s)) {
                     EchoRange.entries.forEach { r ->
@@ -447,6 +330,24 @@ fun EchoSearchPanel(
                     }
                 }
                 if (form.range != EchoRange.ANY) Text("书房里的文件没有时间，不受时间范围影响。", style = Soul.type.micro)
+
+                // 内容面（FFI 20 §1.20 C）：默认屏蔽注入块和二手转录，免得检索被系统文字、别处转来的聊天淹没
+                Text("也查这些", style = Soul.type.caption)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m), verticalArrangement = Arrangement.spacedBy(SoulSpacing.s)) {
+                    SoulChip(
+                        "系统注入",
+                        selected = form.includeInjected,
+                        onClick = { change { it.copy(includeInjected = !it.includeInjected) } },
+                        modifier = Modifier.testTag("echo_include_injected"),
+                    )
+                    SoulChip(
+                        "二手转录",
+                        selected = form.includeTranscripts,
+                        onClick = { change { it.copy(includeTranscripts = !it.includeTranscripts) } },
+                        modifier = Modifier.testTag("echo_include_transcripts"),
+                    )
+                }
+                Text("系统注入：续接、继续执行、自主唤醒这类不是谁说的话；二手转录：从别的群聊、私聊合帧转进来的记录。默认都不查。", style = Soul.type.micro)
             }
         }
 
@@ -463,7 +364,7 @@ fun EchoSearchPanel(
                     CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                     Text("正在查「${req?.text.orEmpty()}」…", style = Soul.type.caption)
                 }
-                ui.request != null -> StatsLine(ui)
+                ui.result != null -> StatsLine(ui)
                 else -> SoulCard(Modifier.fillMaxWidth().testTag("echo_intro"), accentBar = p.accentSecondary) {
                     Text("输入几个关键词，查会话原文、账本和书房。点结果能看门牌指的原文和前后文。", style = Soul.type.body)
                     Text("「全部词都命中」只要每个词都出现的；「部分命中也算」会把沾边的也找出来，结果更多但更杂。", style = Soul.type.caption)
@@ -473,28 +374,23 @@ fun EchoSearchPanel(
 
         // 空结果：给几条能直接点的建议
         val result = ui.result
-        if (req != null && req.form.scope == EchoScope.PC && !ui.pcOnline && !ui.running && ui.failure == null) {
-            item(key = "retry_pc") {
-                OutlinedButton(onClick = { vm.retry() }, modifier = Modifier.fillMaxWidth().testTag("echo_retry_pc")) { Text("重试电脑主库") }
-            }
-        } else if ((result != null || ui.pcOnline) && req != null && hits.isEmpty() && !ui.running && ui.failure == null) {
+        if (result != null && req != null && hits.isEmpty() && !ui.running && ui.failure == null) {
             item(key = "empty") {
-                EmptyCard(req, result?.indexedUnits, onRelax = change)
+                EmptyCard(req, result.indexedUnits, onRelax = change)
             }
         }
 
-        itemsIndexed(hits, key = { i, h -> "$i|${h.isRemote}|${h.ptr}" }) { i, h ->
+        itemsIndexed(hits, key = { i, h -> "$i|${h.ptr}" }) { i, h ->
             HitCard(i, h, query = req?.text.orEmpty(), ledgerName = ledgerName, onOpen = {
                 openTitle = hitTitle(h, ledgerName)
-                openRemote = h.isRemote
                 openPtr = h.ptr
-            })
+            }, onQuarantine = if (h.surface == EchoSurface.DOCS) null else ({ vm.quarantine(h.ptr) }))
         }
 
-        if (req != null && ui.moreLocal && req.limit < MAX_LIMIT && !ui.running) {
+        if (req != null && hits.isNotEmpty() && hits.size.toUInt() >= req.limit && req.limit < MAX_LIMIT && !ui.running) {
             item(key = "more") {
                 OutlinedButton(onClick = { vm.more() }, modifier = Modifier.fillMaxWidth().testTag("echo_more")) {
-                    Text("查看更多本机记录（总计最多 $MAX_LIMIT 条）")
+                    Text("只取了前 ${req.limit} 条 · 多取一些（最多 $MAX_LIMIT 条）")
                 }
             }
         }
@@ -506,49 +402,50 @@ fun EchoSearchPanel(
             onDismiss = {
                 openPtr = null
                 openTitle = null
-                openRemote = false
             },
             title = openTitle,
             ledgerName = ledgerName,
-            isRemote = openRemote,
             onOpenSession = onOpenSession,
             onOpenLedgerRow = onOpenLedgerRow,
         )
     }
 }
 
-/** Local and desktop indexes have separate retrieval and coverage semantics. */
+/** 命中数、耗时、索引规模。 */
 @Composable
-internal fun StatsLine(ui: EchoSearchUi) {
-    val req = ui.request ?: return
-    val r = ui.result
-    val pcCount = ui.hits.count { it.isRemote }
-    val localCount = ui.hits.size - pcCount
-    val p = Soul.palette
-    val failed = ui.localFailed || ui.pcNote != null
-    SoulCard(Modifier.fillMaxWidth().testTag("echo_stats"), accentBar = if (failed) p.warn else p.accentPrimary) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
-            Text("检索结果", style = Soul.type.body.copy(fontWeight = FontWeight.Medium), modifier = Modifier.weight(1f))
-            if (p.id == SoulThemeId.IonTide) IonSignature(Modifier.size(72.dp, 24.dp))
-            ui.elapsedMs?.let { Text("$it ms", style = Soul.type.caption) }
+private fun StatsLine(ui: EchoSearchUi) {
+    val r = ui.result ?: return
+    val req = ui.request
+    val n = r.hits.size
+    val capped = req != null && n.toUInt() >= req.limit
+    val index = if (r.indexedUnits == 0uL) {
+        "索引还是空的"
+    } else {
+        "索引 ${String.format(Locale.ROOT, "%,d", r.indexedUnits.toLong())} 条" +
+            (echoTime(r.indexUpdatedAt)?.let { "（更新于 $it）" } ?: "")
+    }
+    Text(
+        "命中 $n 条" + (if (capped) "（只取了前 ${req.limit} 条）" else "") +
+            (ui.elapsedMs?.let { " · 用时 $it 毫秒" } ?: "") + " · " + index,
+        style = Soul.type.caption,
+        modifier = Modifier.testTag("echo_stats"),
+    )
+    // 白盒（U-20）：查询里解析出的时间窗；CRAG 裁决（这一版内核恒为 null，有了才显示）
+    r.temporal?.let { t ->
+        EchoExplainText.temporalWindow(t.startMs, t.endMs, t.phrases)?.let {
+            Text(it, style = Soul.type.caption.copy(color = Soul.palette.accentSecondary), modifier = Modifier.testTag("echo_temporal"))
         }
-        if (r != null) {
-            val index = if (r.indexedUnits == 0uL) "索引暂未收录内容" else
-                "索引 " + String.format(Locale.ROOT, "%,d", r.indexedUnits.toLong()) + " 条"
-            Text("本机  $localCount 条  ·  " + index +
-                (echoTime(r.indexUpdatedAt)?.let { "  ·  $it" } ?: ""), style = Soul.type.caption)
+    }
+    EchoExplainText.verdictLabel(r.verdict)?.let { v ->
+        val p = Soul.palette
+        val c = when (r.verdict) {
+            "correct" -> p.ok
+            "incorrect" -> p.err
+            else -> p.warn
         }
-        if (ui.localFailed) Text("本机检索未完成，仅列出电脑主库结果。", color = p.warn, style = Soul.type.caption)
-        if (ui.pcOnline) {
-            val limit = if (ui.pcLimitReached) "  ·  已到电脑返回上限" else ""
-            Text("电脑主库  $pcCount 条$limit", style = Soul.type.caption)
-            if (r != null && pcCount > 0 && localCount > 0) {
-                Text("两端各自排序，交替显示。点开结果可核对来源。", style = Soul.type.micro)
-            }
-        }
-        ui.pcNote?.let { Text(it, color = p.warn, style = Soul.type.caption) }
-        if (req.form.scope == EchoScope.PC && !ui.pcOnline) {
-            Text("检查电脑和手机的配对或网络连接。", style = Soul.type.caption)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(SoulSpacing.s), modifier = Modifier.testTag("echo_verdict")) {
+            SemanticBadge("裁决", c)
+            Text(v + (r.verdictReason?.takeIf { it.isNotBlank() }?.let { "：$it" } ?: ""), style = Soul.type.caption)
         }
     }
 }
@@ -556,7 +453,7 @@ internal fun StatsLine(ui: EchoSearchUi) {
 /** 空结果：说清楚可能的原因，给能直接点的放宽办法。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun EmptyCard(req: EchoRequest, indexedUnits: ULong?, onRelax: ((EchoForm) -> EchoForm) -> Unit) {
+private fun EmptyCard(req: EchoRequest, indexedUnits: ULong, onRelax: ((EchoForm) -> EchoForm) -> Unit) {
     val p = Soul.palette
     SoulCard(Modifier.fillMaxWidth().testTag("echo_empty"), accentBar = p.textMuted) {
         CardTitle("没找到「${req.text}」")
@@ -565,7 +462,7 @@ private fun EmptyCard(req: EchoRequest, indexedUnits: ULong?, onRelax: ((EchoFor
             Text("索引里还没有内容：刚装好或刚还原时，要等引擎把会话和账本收进索引。最新的几句对话不进索引也能查到。", style = Soul.type.caption)
         }
         // 「全部词都命中」时，中文按两字一组算词，一句话里只要有一组没出现就查不到
-        val canAny = req.form.scope != EchoScope.PC && req.form.mode == SearchMode.ALL && req.text.count { !it.isWhitespace() } > 2
+        val canAny = req.form.mode == SearchMode.ALL && req.text.count { !it.isWhitespace() } > 2
         val buttons = canAny || req.form.range != EchoRange.ANY || req.form.surfaces.isNotEmpty() || req.sessionId != null
         if (buttons) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m), verticalArrangement = Arrangement.spacedBy(SoulSpacing.s)) {
@@ -576,7 +473,7 @@ private fun EmptyCard(req: EchoRequest, indexedUnits: ULong?, onRelax: ((EchoFor
                     OutlinedButton(onClick = { onRelax { it.copy(range = EchoRange.ANY) } }, modifier = Modifier.testTag("echo_widen_range")) { Text("不限时间") }
                 }
                 if (req.form.surfaces.isNotEmpty()) {
-                    OutlinedButton(onClick = { onRelax { it.copy(surfaces = emptySet()) } }, modifier = Modifier.testTag("echo_all_surfaces")) { Text("查看全部来源") }
+                    OutlinedButton(onClick = { onRelax { it.copy(surfaces = emptySet()) } }, modifier = Modifier.testTag("echo_all_surfaces")) { Text("三个面都查") }
                 }
                 if (req.sessionId != null) {
                     OutlinedButton(onClick = { onRelax { it.copy(onlySession = false) } }, modifier = Modifier.testTag("echo_all_sessions")) { Text("查全部会话") }
@@ -587,28 +484,25 @@ private fun EmptyCard(req: EchoRequest, indexedUnits: ULong?, onRelax: ((EchoFor
 }
 
 /** 结果的标题：会话标题、账本第几行、书房文件。 */
-private fun hitTitle(h: UnifiedEchoHit, ledgerName: String): String = when (h.surface) {
-    EchoSurface.SESSIONS -> h.sessionTitle?.takeIf { it.isNotBlank() } ?: h.sessionId?.let { "会话 ${it.takeLast(10)}" } ?: if (h.isRemote) "电脑端过往对话" else "会话"
-    EchoSurface.LEDGER -> h.row?.let { "${if (h.isRemote) "电脑账本" else ledgerName} 第 $it 行" } ?: if (h.isRemote) "电脑主库账本" else ledgerName
+private fun hitTitle(h: EchoHit, ledgerName: String): String = when (h.surface) {
+    EchoSurface.SESSIONS -> h.sessionTitle?.takeIf { it.isNotBlank() } ?: h.sessionId?.let { "会话 ${it.takeLast(10)}" } ?: "会话"
+    EchoSurface.LEDGER -> h.row?.let { "$ledgerName 第 $it 行" } ?: ledgerName
     EchoSurface.DOCS -> docOfPtr(h.ptr)?.let { (path, line) -> docDisplayPath(path) + (line?.let { " 第 $it 行" } ?: "") } ?: h.ptr
 }
 
-/** 一条命中：面、标题、分值；第几帧、类型、时间；片段（关键词高亮）；归档、来源（含电脑主库徽章）。点开看原文。 */
+/** 一条命中：面、标题、分值；第几帧、类型、时间；片段（关键词高亮）；归档、来源。点开看原文。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun HitCard(i: Int, h: UnifiedEchoHit, query: String, ledgerName: String, onOpen: () -> Unit) {
+private fun HitCard(i: Int, h: EchoHit, query: String, ledgerName: String, onOpen: () -> Unit, onQuarantine: (() -> Unit)? = null) {
     val p = Soul.palette
-    val color = if (h.isRemote) p.accentWarm else surfaceColor(h.surface)
+    val color = surfaceColor(h.surface)
     SoulCard(
         Modifier.fillMaxWidth().testTag("echo_hit_$i"),
         accentBar = if (h.archived) p.textMuted else color,
         onClick = onOpen,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
-            if (h.isRemote) {
-                SemanticBadge("电脑主库", p.accentWarm, Modifier.testTag("echo_pc_badge_$i"))
-            }
-            SemanticBadge(surfaceLabel(h.surface), surfaceColor(h.surface))
+            SemanticBadge(surfaceLabel(h.surface), color)
             Text(
                 hitTitle(h, ledgerName),
                 style = Soul.type.body.copy(fontWeight = FontWeight.Medium),
@@ -616,30 +510,81 @@ internal fun HitCard(i: Int, h: UnifiedEchoHit, query: String, ledgerName: Strin
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            Text("第 ${i + 1} 条", style = Soul.type.micro)
+            Text("分值 " + String.format(Locale.ROOT, "%.2f", h.score), style = Soul.type.micro)
         }
         val meta = listOfNotNull(
             h.seq?.takeIf { h.surface == EchoSurface.SESSIONS }?.let { "第 $it 帧" },
             h.kind.takeIf { it.isNotBlank() && h.surface != EchoSurface.DOCS }?.let { echoKindLabel(h.surface, it) },
-            if (h.isRemote && h.channels.isNotEmpty()) h.channels.joinToString("+") else null,
-            echoTime(h.t)?.let { "记录于 $it" },
+            echoTime(h.t),
         )
         if (meta.isNotEmpty()) Text(meta.joinToString(" · "), style = Soul.type.micro)
         Text(
             highlightSnippet(
                 h.snippet,
-                query,
+                // 有归因时按内核切的词高亮（§1.19 B：不要自己再切一遍）
+                h.explain?.matchedTermList?.takeIf { it.isNotEmpty() }?.joinToString(" ") ?: query,
                 SpanStyle(color = p.textPrimary, background = color.copy(alpha = if (p.isLight) 0.22f else 0.30f), fontWeight = FontWeight.Bold),
             ),
             style = Soul.type.body,
             maxLines = 6,
             overflow = TextOverflow.Ellipsis,
         )
-        if (h.archived || h.origin != null) {
+        if (h.archived || h.origin != null || contentClassLabel(h.contentClass) != null) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.s), verticalArrangement = Arrangement.spacedBy(SoulSpacing.xs)) {
                 if (h.archived) SemanticBadge("已归档", p.warn)
-                h.origin?.let { SemanticBadge(it, if (h.isRemote) p.accentWarm else p.info) }
+                // 内容面（FFI 20）：开了「也查这些」才会出现
+                contentClassLabel(h.contentClass)?.let { SemanticBadge(it, p.info, modifier = Modifier.testTag("echo_class_$i")) }
+                // 记忆同步进来的条目：引擎已经写成「来自 <电脑名>」
+                h.origin?.let { SemanticBadge(it, p.info) }
             }
         }
+        // 白盒归因抽屉（U-20）：为什么命中、各项分数怎么加出来的
+        h.explain?.let { e ->
+            var why by rememberSaveable("why$i") { mutableStateOf(false) }
+            TextButton(onClick = { why = !why }, modifier = Modifier.testTag("echo_why_$i")) { Text(if (why) "收起归因" else "为什么命中") }
+            // 别再用这条（FFI 21 手动隔离）：只对会话帧和账本，书房文件不行；先确认
+            onQuarantine?.let { q ->
+                var ask by rememberSaveable("q$i") { mutableStateOf(false) }
+                TextButton(onClick = { ask = true }, modifier = Modifier.testTag("echo_quarantine_$i")) { Text("别再用这条", color = p.textMuted) }
+                if (ask) {
+                    androidx.compose.material3.AlertDialog(
+                        onDismissRequest = { ask = false },
+                        title = { Text("别再用这条？") },
+                        text = { Text("以后检索、主动想起、模型查资料都跳过它。原话不删，到「记忆 → 整理」随时能恢复。") },
+                        confirmButton = { TextButton(onClick = { ask = false; q() }, modifier = Modifier.testTag("echo_quarantine_ok")) { Text("别再用") } },
+                        dismissButton = { TextButton(onClick = { ask = false }) { Text("算了") } },
+                    )
+                }
+            }
+            if (why) ExplainDrawer(i, e, h.score, color)
+        }
+    }
+}
+
+/** 白盒归因抽屉：匹配方式、命中 / 没中的词、分数算式、时间加分的原因、名次和走了哪几路。 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ExplainDrawer(i: Int, e: dev.agentsoul.mobile.core.EchoExplain, score: Double, color: androidx.compose.ui.graphics.Color) {
+    val p = Soul.palette
+    val t = Soul.type.caption
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(color.copy(alpha = if (p.isLight) 0.06f else 0.10f))
+            .padding(SoulSpacing.m)
+            .testTag("echo_explain_$i"),
+        verticalArrangement = Arrangement.spacedBy(SoulSpacing.xs),
+    ) {
+        Text("第 ${e.rank} 名 · ${EchoExplainText.matchLine(e.matchKind, e.matchedTerms.toLong(), e.totalTerms.toLong())}", style = t.copy(color = p.textPrimary))
+        if (e.matchedTermList.isNotEmpty()) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.xs), verticalArrangement = Arrangement.spacedBy(SoulSpacing.xs)) {
+                e.matchedTermList.forEach { SemanticBadge(it, p.ok) }
+                val miss = EchoExplainText.missed(e.matchedTerms.toLong(), e.totalTerms.toLong())
+                if (miss > 0) SemanticBadge("没中 $miss 个", p.textMuted)
+            }
+        }
+        Text(EchoExplainText.formula(e.lexicalScore, e.temporalBoost, score), style = t.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace), modifier = Modifier.testTag("echo_formula_$i"))
+        EchoExplainText.temporalReason(e.temporalReason)?.let { Text("时间：$it", style = t) }
+        Text("检索路数：${EchoExplainText.channels(e.channels)}（手机只有词面一路，没有向量和精排）", style = Soul.type.micro)
     }
 }

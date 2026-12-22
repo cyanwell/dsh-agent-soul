@@ -75,7 +75,7 @@ fn main() -> ExitCode {
 /// xtask 的清单目录传进来），取不到才退回编译时写进二进制的路径。
 ///
 /// 只用编译时的值会出错：几个工作树共用一个 `CARGO_TARGET_DIR`（鸿蒙要 ASCII 路径的 target，ohos-env.ps1 设的是共享的
-/// `<共享目录>\ohos-target`）时，cargo 会直接复用别的工作树编出来的 xtask。那个二进制里写死的是别的工作树的路径，
+/// `D:\AI\ohos-target`）时，cargo 会直接复用别的工作树编出来的 xtask。那个二进制里写死的是别的工作树的路径，
 /// 结果整个 ohos / ohos-hap 都跑在别的工作树上（12-10 打 0.3.0 时，鸿蒙包就因此编成了旧树的 FFI 16 版本）。
 fn mobile_root() -> PathBuf {
     let manifest = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));

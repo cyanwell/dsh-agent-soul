@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use soul_core::agent::{self, ApprovalAsk, AskReply, AskRequest, LlmUsage, Phase, RecallNote, ToolNote, TurnIo};
 use soul_core::capability::{Level, TicketGate};
+use soul_core::permission::ActionCategory;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -78,6 +79,8 @@ pub(crate) struct TurnCore {
     tickets: Option<Arc<Mutex<TicketGate>>>,
     /// 这一轮已经推过的主动想起（至多一条）：`attach_observer` 换上新的 observer 时补发，界面切走再切回来不丢线索。
     recalls: Mutex<Vec<MemoryRecall>>,
+    /// 回合结束时附进 `TurnSummary.emotion` 的情绪（FFI 21 B；用户回合才有）。
+    emotion: Mutex<Option<crate::emotion_ffi::EmotionStateView>>,
 }
 
 /// 排队的插话。`closed` 之后再来的插话一律拒绝（回合在收尾，不会再有人取）。
@@ -129,7 +132,13 @@ impl TurnCore {
             usage: Mutex::new(UsageView::default()),
             tickets,
             recalls: Mutex::new(Vec::new()),
+            emotion: Mutex::new(None),
         })
+    }
+
+    /// 回合结束前由调度方设上，`finish` 时附进 `TurnSummary`（FFI 21 B）。
+    pub(crate) fn set_emotion(&self, e: crate::emotion_ffi::EmotionStateView) {
+        *lock(&self.emotion) = Some(e);
     }
 
     pub(crate) fn brief(&self) -> TurnBrief {
@@ -292,6 +301,11 @@ impl TurnCore {
             args_preview: ask.args_preview.clone(),
             scope_hash: ask.scope_hash.clone(),
             expires_in_sec: ask.expires_in_sec,
+            // 带原因的审批（可疑重复执行）要确认的是「会不会重复」，不顺手给「本会话允许同类」（内核也兜底只当允许一次）
+            session_grantable: self.origin != TurnOrigin::Autonomy && ActionCategory::of(ask.level).grantable() && ask.reason_code.is_none(),
+            category: Some(ActionCategory::of(ask.level).as_str().to_string()),
+            reason_code: ask.reason_code.map(str::to_string),
+            reason: ask.reason.clone(),
         };
         *lock(&self.pending_approval) = Some(PendingApproval { req: req.clone(), tool: ask.tool.clone(), args: ask.args.clone(), level: ask.level, tx });
         self.set_state(TurnState::WaitingApproval { request_id: req.request_id.clone() });
@@ -361,7 +375,7 @@ impl TurnCore {
         }
         self.finished_flag.store(true, Ordering::SeqCst);
 
-        let summary = TurnSummary { turn_id: self.turn_id.clone(), outcome, steps, usage: lock(&self.usage).clone(), error, last_ptr: None };
+        let summary = TurnSummary { turn_id: self.turn_id.clone(), outcome, steps, usage: lock(&self.usage).clone(), error, last_ptr: None, emotion: lock(&self.emotion).take() };
         let observer = self.observer();
         let id = self.turn_id.clone();
         self.dispatcher.post(move || {
@@ -623,6 +637,29 @@ impl TurnHandle {
             }
         };
         let _ = p.tx.send(reply);
+        Ok(())
+    }
+
+    /// 「本会话允许同类」（FFI 19 E）：这次照常签票据，之后这个会话同类动作不再问。
+    /// 只给 L2：L3 是要每次人签的动作（账本闸门 `PROMISE_HUMAN_REQUIRED`），报 `Invalid(APPROVAL_NOT_GRANTABLE)`，审批留着不动。
+    pub fn approve_for_session(&self, request_id: String) -> Result<(), SoulError> {
+        let mut slot = lock(&self.core.pending_approval);
+        let level = match slot.as_ref() {
+            Some(p) if p.req.request_id == request_id => p.level,
+            _ => return Err(SoulError::NotFound { what: format!("request_id={request_id}") }),
+        };
+        if !slot.as_ref().is_some_and(|p| p.req.session_grantable) {
+            let what = ActionCategory::of(level).label();
+            return Err(SoulError::invalid("APPROVAL_NOT_GRANTABLE", "request_id", format!("{what}要每次确认，不能本会话一直允许")));
+        }
+        let p = slot.take().expect("刚检查过");
+        drop(slot);
+        let Some(tickets) = &self.core.tickets else {
+            let _ = p.tx.send(agent::ApprovalReply::Denied);
+            return Err(SoulError::internal("这个回合没有票据闸门"));
+        };
+        let t = lock(tickets).issue(&p.tool, &p.args, p.level, None, soul_core::session::frame::now_ms());
+        let _ = p.tx.send(agent::ApprovalReply::ApprovedForSession { ticket_id: t.id });
         Ok(())
     }
 }

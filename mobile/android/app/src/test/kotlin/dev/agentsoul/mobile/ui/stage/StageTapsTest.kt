@@ -114,9 +114,7 @@ class StageTapsTest {
         assertEquals(StageTaps.ABYSSAL_ON_PORTRAIT, StageTaps.regionsFor(SoulThemeId.Abyssal))
         assertEquals(StageTaps.STARCAT_ON_PORTRAIT, StageTaps.regionsFor(SoulThemeId.Starcat))
         // P3R（deepseek-whale 头像）和其余 8 套（兜底鲸歌 stage-mascot）在电脑端都是单图微动，用默认热点
-        assertEquals("palm_butterfly", StageTaps.hitRegion(StageTaps.regionsFor(SoulThemeId.IonTide), .24f, .15f)?.id)
-        assertEquals("ion_stars", StageTaps.hitRegion(StageTaps.regionsFor(SoulThemeId.IonTide), .51f, .37f)?.id)
-        for (t in SoulThemeId.entries) if (t != SoulThemeId.Abyssal && t != SoulThemeId.Starcat && t != SoulThemeId.IonTide) {
+        for (t in SoulThemeId.entries) if (t != SoulThemeId.Abyssal && t != SoulThemeId.Starcat) {
             assertEquals(t.name, StageTaps.DEFAULT_PORTRAIT, StageTaps.regionsFor(t))
         }
     }
@@ -273,20 +271,17 @@ class StageTapsTest {
         assertEquals(SoulThemeId.Starcat, StageTaps.themeOf(" Gemini_Starcat "))
         assertEquals(SoulThemeId.P3rReload, StageTaps.themeOf("p3r-reload"))
         assertEquals(SoulThemeId.HorizonVoid, StageTaps.themeOf("horizon-void"))
-        assertEquals(SoulThemeId.IonTide, StageTaps.themeOf("no-such-theme"))
-        assertEquals(SoulThemeId.IonTide, StageTaps.themeOf("agentsoul-ion"))
+        assertEquals(SoulThemeId.Abyssal, StageTaps.themeOf("no-such-theme"))
     }
 
     @Test
     fun portraitFollowsTheDesktopMapping() {
-        assertEquals("stage/agentsoul-ion.webp", stageAssetFor(""))
-        assertEquals("stage/agentsoul-ion.webp", stageAssetFor("agentsoul-ion"))
         assertEquals("stage/gemini-starcat.png", stageAssetFor("gemini-starcat"))
         assertEquals("stage/gemini-starcat.png", stageAssetFor("starcat"))
         // D02：电脑端 P3R 落到 Web 头像 deepseek-whale/base.png
         assertEquals("stage/p3r-deepseek-whale.png", stageAssetFor("p3r-reload"))
         for (slug in listOf("abyssal-biolume", "obsidian-prism", "spatial-astral-study", "neo-celadon-editorial", "sunlit-conservatory",
-            "astrolabe-lattice", "golden-dusk-study", "horizon-porcelain", "horizon-void")) {
+            "astrolabe-lattice", "golden-dusk-study", "horizon-porcelain", "horizon-void", "")) {
             assertEquals(slug, "stage/abyssal-biolume.png", stageAssetFor(slug))
         }
     }

@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../src/config.mjs';
 import {
   defaultAntigravityRoot,
+  defaultAntigravityRoots,
   listAntigravityConversations,
   resolveTranscriptSource,
   readAntigravityTranscript,
@@ -88,15 +89,17 @@ async function callSoulIndex(hubUrl, token, sessionId, frames, timeoutMs) {
 
 export async function syncAntigravity(opts = {}) {
   const cfg = loadConfig();
-  const dataDir = process.env.AGENT_SOUL_DATA || cfg.dataDir;
+  const dataDir = opts.dataDir || process.env.AGENT_SOUL_DATA || cfg.dataDir;
   const port = Number(cfg.port) || 7310;
-  const hubUrl = process.env.SOUL_HUB_URL || `http://127.0.0.1:${port}`;
-  const agyRoot = opts.agyRoot || defaultAntigravityRoot();
+  const hubUrl = opts.hubUrl || process.env.SOUL_HUB_URL || `http://127.0.0.1:${port}`;
+  const agyRoots = opts.agyRoot
+    ? (Array.isArray(opts.agyRoot) ? opts.agyRoot : [opts.agyRoot])
+    : defaultAntigravityRoots();
   const stateFile = path.join(dataDir, 'agy-sync-state.json');
   const token = readToken(dataDir);
   const timeoutMs = Number(opts.timeoutMs) || 4000;
 
-  const listRes = listAntigravityConversations(agyRoot);
+  const listRes = listAntigravityConversations(agyRoots);
   const metaMap = new Map(listRes.conversations.map((c) => [c.conversationId, c]));
 
   let targets = [];
@@ -120,9 +123,13 @@ export async function syncAntigravity(opts = {}) {
   };
 
   for (const cid of targets) {
+    const meta = metaMap.get(cid);
+    const preferredRoots = meta?.agyRoot
+      ? [meta.agyRoot, ...agyRoots.filter((r) => r !== meta.agyRoot)]
+      : agyRoots;
     const src = resolveTranscriptSource(
       cid,
-      agyRoot,
+      preferredRoots,
       opts.conversation === cid ? opts.transcript : null,
       { allowCompact: !!opts.allowCompact }
     );
@@ -140,7 +147,6 @@ export async function syncAntigravity(opts = {}) {
 
     const prev = state.conversations[cid] || { lastStepIndex: -1 };
     const { records, badLines } = readAntigravityTranscript(tPath);
-    const meta = metaMap.get(cid);
     const { frames, maxStepIndex } = toAgyFrames(records, {
       sinceStepIndex: prev.lastStepIndex,
       title: meta?.title || undefined,

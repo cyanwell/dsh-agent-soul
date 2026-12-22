@@ -136,7 +136,16 @@ object StageMood {
     fun modulation(): AffectiveModulation = synchronized(lock) {
         catchUp()
         publishState()
-        director.currentModulation()
+        // 内核情绪当底色（FFI 21 §1.21 B）：静谧时不叠，和导演的静谧一致
+        EmotionBase.apply(director.currentModulation(), if (zen) null else tint)
+    }
+
+    /** 当前的情绪底色（灵境页、回合结束时更新；null = 还没拿到）。 */
+    val emotionTint: EmotionTint? get() = if (zen) null else tint
+
+    /** 更新情绪底色：回合结束时 TurnSummary.emotion 带回来的，或者打开灵境页、回到前台时 emotionState() 拉的。 */
+    fun setEmotion(t: EmotionTint?) {
+        tint = t
     }
 
     /** 推进到当前时刻（舞台每帧调）。 */
@@ -155,6 +164,7 @@ object StageMood {
     fun setZen(zen: Boolean) {
         synchronized(lock) {
             catchUp()
+            this.zen = zen
             act { setZenMode(zen) }
             publishState()
         }
@@ -178,6 +188,12 @@ object StageMood {
     internal var clock: () -> Long = { System.nanoTime() }
 
     private var director = AffectiveDirector()
+
+    @Volatile
+    private var tint: EmotionTint? = null
+
+    @Volatile
+    private var zen = false
     private var lastNanos = NO_TIME
     private var seq = 0L
 
@@ -378,6 +394,8 @@ object StageMood {
             lastAction = StageAction.Idle
             track = null
             lastFinishedId = null
+            tint = null
+            zen = false
             _state.value = AffectiveState.Idle
             _tts.value = false
         }

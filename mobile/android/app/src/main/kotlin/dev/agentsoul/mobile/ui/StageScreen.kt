@@ -69,6 +69,28 @@ class StageVm(app: Application) : EngineVm(app) {
             archived = e.listSessions(SessionFilter(archived = true)).size,
             coreVersion = e.info().coreVersion,
         )
+        pullEmotion(e)
+    }
+
+    // —— 情绪（K-21，FFI 21 §1.21 B）：底色和「性格」 ——
+
+    private val _emotion = MutableStateFlow<dev.agentsoul.mobile.core.EmotionStateView?>(null)
+    val emotion: StateFlow<dev.agentsoul.mobile.core.EmotionStateView?> = _emotion.asStateFlow()
+    private val _presets = MutableStateFlow<List<dev.agentsoul.mobile.core.EmotionPresetInfo>>(emptyList())
+    val presets: StateFlow<List<dev.agentsoul.mobile.core.EmotionPresetInfo>> = _presets.asStateFlow()
+
+    /** 打开灵境页、回到前台时拉一次（不轮询）；顺手更新舞台底色。 */
+    private fun pullEmotion(e: dev.agentsoul.mobile.core.SoulEngine) {
+        val s = e.emotionState()
+        _emotion.value = s
+        _presets.value = e.emotionPresets()
+        StageMood.setEmotion(dev.agentsoul.mobile.ui.stage.EmotionTint(s.valence.toFloat(), s.arousal.toFloat(), s.dominant))
+    }
+
+    /** 换「性格」：立即生效，当场再拉一次。 */
+    fun setPreset(code: String) = io { e ->
+        e.setEmotionPreset(code)
+        pullEmotion(e)
     }
 }
 
@@ -94,6 +116,9 @@ fun StageScreen(vm: StageVm = viewModel()) {
         StageSlot(Modifier.fillMaxWidth().height(stageH.dp), p)
         ErrorLine(err) { vm.dismissError() }
         t?.let { tel -> Telemetry(tel, doctor) }
+        val emotion by vm.emotion.collectAsStateWithLifecycle()
+        val presets by vm.presets.collectAsStateWithLifecycle()
+        emotion?.let { e -> PersonalityCard(e, presets) { vm.setPreset(it) } }
     }
 }
 
@@ -118,9 +143,6 @@ fun StageSlot(modifier: Modifier, palette: SoulPalette) {
         }
         // 静谧：动效关闭时情绪导演不发动作、调制全 0（电脑端 affective.rs set_zen_mode）
         LaunchedEffect(scale) { StageMood.setZen(scale == 0f) }
-        if (palette.id == dev.agentsoul.mobile.ui.theme.SoulThemeId.IonTide) {
-            dev.agentsoul.mobile.ui.theme.IonStageSky(Modifier.fillMaxSize())
-        }
         SoulStage(Modifier.fillMaxSize(), themeId = palette.id.slug, motionScale = scale, onWhisper = { text, holdMs -> whisper.show(text, holdMs) })
         StageWhisperBubble(whisper, Modifier.align(Alignment.TopCenter).padding(top = 12.dp, start = 16.dp, end = 16.dp))
     }
@@ -178,5 +200,26 @@ private fun Reading(label: String, value: String, color: Color) {
         Dot(color)
         Text(label, style = Soul.type.caption, modifier = Modifier.weight(0.38f))
         Text(value, style = Soul.type.body, modifier = Modifier.weight(0.62f))
+    }
+}
+
+/** 性格（K-21 的气质预设，FFI 21 §1.21 B）：五档，文字由内核给；上面一行是当前情绪。测试标签 stage_personality、stage_preset_<code>。 */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun PersonalityCard(e: dev.agentsoul.mobile.core.EmotionStateView, presets: List<dev.agentsoul.mobile.core.EmotionPresetInfo>, onPick: (String) -> Unit) {
+    val p = Soul.palette
+    SoulCard(Modifier.fillMaxWidth().testTag("stage_personality")) {
+        CardTitle("性格")
+        Text(
+            "现在：${e.dominantLabel} · 愉悦 ${"%.2f".format(java.util.Locale.ROOT, e.valence)} · 激活 ${"%.2f".format(java.util.Locale.ROOT, e.arousal)}",
+            style = Soul.type.caption,
+        )
+        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.s), verticalArrangement = Arrangement.spacedBy(SoulSpacing.s)) {
+            presets.forEach { pr ->
+                dev.agentsoul.mobile.ui.components.SoulChip(pr.label, selected = pr.current, onClick = { onPick(pr.code) }, modifier = Modifier.testTag("stage_preset_${pr.code}"))
+            }
+        }
+        presets.firstOrNull { it.current }?.let { Text(it.description, style = Soul.type.micro) }
+        Text("性格决定它的情绪起伏多快、多明显；灵境的笑意和红晕会带上一点当前情绪的底色。", style = Soul.type.micro.copy(color = p.textMuted))
     }
 }

@@ -81,14 +81,14 @@ fun RemoteConnectScreen(onConnected: () -> Unit = {}, onOpenPairing: () -> Unit 
     var url by rememberSaveable { mutableStateOf(saved?.url.orEmpty()) }
     var pin by rememberSaveable { mutableStateOf(saved?.pin.orEmpty()) }
     var header by rememberSaveable { mutableStateOf(saved?.header ?: RemoteEndpoint.DEFAULT_AUTH_HEADER) }
-    var prefix by rememberSaveable { mutableStateOf(saved?.prefix.orEmpty()) }
+    var prefix by rememberSaveable { mutableStateOf(saved?.prefix ?: RemoteEndpoint.DEFAULT_AUTH_PREFIX) }
     var source by rememberSaveable {
         // 「不带凭证」只给 debug 构建；release 里读到它就退回配对凭证
         mutableStateOf(saved?.source?.takeIf { it != RemoteEndpoint.AUTH_SOURCE_NONE || BuildConfig.DEBUG } ?: RemoteEndpoint.AUTH_SOURCE_DEVICE)
     }
     var advanced by rememberSaveable {
         mutableStateOf(
-            saved != null && (!saved.pin.isNullOrBlank() || saved.header != RemoteEndpoint.DEFAULT_AUTH_HEADER || saved.prefix.isNotEmpty() || saved.source != RemoteEndpoint.AUTH_SOURCE_DEVICE),
+            saved != null && (!saved.pin.isNullOrBlank() || saved.header != RemoteEndpoint.DEFAULT_AUTH_HEADER || saved.prefix != RemoteEndpoint.DEFAULT_AUTH_PREFIX || saved.source != RemoteEndpoint.AUTH_SOURCE_DEVICE),
         )
     }
     // 专用凭证的明文：不进可保存的界面状态，存完立刻清空，不回显
@@ -184,7 +184,7 @@ fun RemoteConnectScreen(onConnected: () -> Unit = {}, onOpenPairing: () -> Unit 
                 Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable { advanced = !advanced }.testTag("remote_advanced"),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("高级：证书指纹、鉴权", style = Soul.type.body.copy(fontWeight = FontWeight.Medium), modifier = Modifier.weight(1f))
+                Text("高级：证书指纹、鉴权、定时同步", style = Soul.type.body.copy(fontWeight = FontWeight.Medium), modifier = Modifier.weight(1f))
                 Icon(if (advanced) SoulIcons.ChevronDown else SoulIcons.ChevronRight, contentDescription = if (advanced) "收起高级设置" else "展开高级设置", tint = p.textMuted)
             }
             if (advanced) {
@@ -206,6 +206,8 @@ fun RemoteConnectScreen(onConnected: () -> Unit = {}, onOpenPairing: () -> Unit 
                     },
                     onClearToken = { store.setToken(null) { Toasts.show("专用凭证已清掉") } },
                 )
+                // 定时同步间隔（FFI 20 §1.20 E）
+                RemoteSyncIntervalRow()
             }
             Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m), verticalAlignment = Alignment.CenterVertically) {
                 Button(

@@ -97,6 +97,14 @@ impl RpcError {
     pub fn cancelled() -> Self {
         Self::new(code::REQUEST_CANCELLED, "Request cancelled")
     }
+
+    /// 电脑端（`src/acp-server`）放在 `data.code` 里的大写码，比如 `SESSION_BUSY`、`RUNTIME_UNAVAILABLE`、
+    /// `SESSION_NOT_FOUND`、`INVALID_REQUEST_ID`。只认 `[A-Z0-9_]`、1 到 64 个字符，别的（含第三方 agent 的 data）一律 `None`，
+    /// 上层再按 JSON-RPC 的 `code` 兜底。
+    pub fn data_code(&self) -> Option<&str> {
+        let c = self.data.as_ref()?.get("code")?.as_str()?;
+        (!c.is_empty() && c.len() <= 64 && c.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')).then_some(c)
+    }
 }
 
 impl fmt::Display for RpcError {
@@ -250,6 +258,18 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_code_reads_desktop_uppercase_codes_only() {
+        let e = |data: Value| RpcError { code: -32001, message: "x".into(), data: Some(data) };
+        // 电脑端联调实测过的几种（1e483d4）
+        assert_eq!(e(serde_json::json!({"code": "SESSION_BUSY"})).data_code(), Some("SESSION_BUSY"));
+        assert_eq!(e(serde_json::json!({"code": "RUNTIME_UNAVAILABLE", "hint": "…"})).data_code(), Some("RUNTIME_UNAVAILABLE"));
+        for bad in [serde_json::json!({"code": "sk-not-a-code"}), serde_json::json!({"code": 42}), serde_json::json!({"code": ""}), serde_json::json!("SESSION_BUSY"), serde_json::json!({"code": "A".repeat(65)})] {
+            assert_eq!(e(bad.clone()).data_code(), None, "{bad}");
+        }
+        assert_eq!(RpcError::new(-32601, "Method not found").data_code(), None);
+    }
 
     #[test]
     fn round_trips_all_three_kinds() {

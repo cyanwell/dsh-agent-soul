@@ -19,6 +19,8 @@ import {
   AskPrompt,
   AskReply,
   AskReplyKind,
+  ContextSlotsInfo,
+  EMPTY_SLOTS,
   ContextVitalsInfo,
   EndKind,
   EngineApi,
@@ -48,7 +50,9 @@ import {
   checkMaxSteps,
   describeError,
   endOf,
-  phaseOf
+  phaseOf,
+  RewindNoteInfo,
+  RewindOutcomeInfo
 } from '../engine/EngineApi';
 import { onTurnEnded, onTurnStarted } from '../engine/EngineBus';
 import { getEngine } from '../engine/EngineHolder';
@@ -66,6 +70,12 @@ import {
 } from '../common/chat/ChatText';
 import { PendingPic, decodeImage, pickImageUris, readPickedImage } from '../common/chat/Images';
 import { ChatOpenRequest, parseChatOpen } from '../common/chat/ChatJump';
+import {
+  sessionFoldLabel,
+  sessionHasFoldToggle,
+  sessionRelativeTime,
+  sessionVisibleCount
+} from '../common/chat/SessionListRules';
 import {
   RecallMark,
   anchorLooseRecalls,
@@ -95,12 +105,19 @@ import {
 import { Collapsible, ErrorLine, ToolGroup } from './Widgets';
 import { FrameThumb, ImageViewer, PicThumb } from './chat/ChatImages';
 import { LungBar } from './chat/LungBar';
+import { CheckpointTimeline } from './chat/CheckpointTimeline';
+import { CompilePanel, FocusPanel } from './ffi20/Ffi20Views';
+import { rewindDividerText, timelineError } from '../common/chat/TimelineText';
 import { MarkdownView } from './chat/MarkdownView';
 import { RecallCard } from './chat/RecallCard';
 import { SessionModelPanel } from './chat/SessionModelPanel';
 import { BODY_MIN_CHARS, SessionBodySearch } from './chat/SessionSearch';
 import { StepCapChip, StepLimitBanner } from './chat/TurnControls';
 import { EchoOpenSheet } from './echo/EchoOpenSheet';
+import { SoulModeSwitch } from './remote/SoulModeSwitch';
+import { CompanionStage } from '../stage/companion/CompanionStage';
+import { stageTurnInputOf } from '../stage/feed/StageFeed';
+import { StageMood } from '../stage/logic/StageMood';
 
 @Extend(Button)
 function primaryButton(p: Palette) {
@@ -174,7 +191,13 @@ function endMessage(end: TurnEnd | undefined): string {
 @Component
 export struct ChatView {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   goSettings: () => void = () => {};
+  /** 去「设置 → 远程灵魂」（顶上的本机 / 远程切换条切到远程、还没配地址时用；MainTabs 传进来）。 */
+  goRemote: () => void = () => {};
+  /** 远程灵魂（§1.18 H）：记过的远程地址（RemoteSoulStore 的 REMOTE_URL_KEY）和模式（REMOTE_MODE_KEY）。切换条只在记过地址或已在远程模式时出现。 */
+  @StorageProp('remoteUrl') remoteUrl: string = '';
+  @StorageProp('remoteMode') remoteOn: boolean = false;
 
   @State sessions: SessionItem[] = [];
   @State currentId: string = '';
@@ -216,6 +239,8 @@ export struct ChatView {
   // —— 肺活量和换气（G07） ——
   @State vitals: ContextVitalsInfo = EMPTY_VITALS;
   @State vitalsOn: boolean = false;
+  /** 上一轮的上下文统计（三段式肺活量、六槽）。 */
+  @State lungStats: ContextSlotsInfo = EMPTY_SLOTS;
   @State compacting: boolean = false;
   // —— 贴图（G06）：图的字节和缩略图放在 picStore（不进 @State），界面只绑 key 列表 ——
   @State visionOff: boolean = false;
@@ -249,6 +274,19 @@ export struct ChatView {
   @State modelPanelOn: boolean = false;
   // —— 会话列表的检索（F02） ——
   @State sessionQuery: string = '';
+  /** 会话超过 10 条时是否全部展开（默认折叠，U-07）。 */
+  @State sessionsShowAll: boolean = false;
+  // —— 检查点时间旅行（U-24） ——
+  @State timelineOn: boolean = false;
+  /** 聚焦面板、编译清单面板（FFI 20 §1.20 A、D），盖在对话页上。 */
+  @State focusOn: boolean = false;
+  @State compileOn: boolean = false;
+  /** 刚做完的一次回溯：底部给「撤销」；发了新消息、换了会话、撤销过就收起。 */
+  @State rewoundOn: boolean = false;
+  @State rewoundTitle: string = '';
+  @State rewoundHidden: number = 0;
+  private rewoundSid: string = '';
+  private rewoundSafety: string = '';
 
   private engine: EngineApi = getEngine();
   private scroller: Scroller = new Scroller();
@@ -277,9 +315,12 @@ export struct ChatView {
   private pendingOpen: ChatOpenRequest | null = null;
   private offStarted: () => void = () => {};
   private offEnded: () => void = () => {};
+  /** 灵境情绪喂入（stage/feed/StageFeed.ets）：这一次跟随用的回合键（空串 = 还没定），审批弹窗挂着的 id。 */
+  private stageTurnKey: string = '';
+  private stageApprovalId: string | null = null;
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {
@@ -417,6 +458,11 @@ export struct ChatView {
             this.vitals = v;
             this.vitalsOn = true;
           }
+          // 体征刷新的同时重读上一轮的上下文统计（三段式肺活量、六槽，U-01 / U-23）；拿不到就是一整段
+          const s = await this.engine.contextStats(sid);
+          if (sid === this.currentId) {
+            this.lungStats = s ?? EMPTY_SLOTS;
+          }
         } catch (e) {
           if (sid === this.currentId) {
             this.vitalsOn = false;
@@ -488,6 +534,7 @@ export struct ChatView {
       this.vitalsOn = false;
       // 到顶横幅、会话模型都跟着会话走：换了会话先收起（会话模型随后由 refreshHarness 重读）
       this.limitOn = false;
+      this.rewoundOn = false;
       this.setSessionModelState(null);
     }
     await this.loadFrames(false);
@@ -661,6 +708,12 @@ export struct ChatView {
       sessionTitle(s).toLowerCase().includes(q) || s.id.toLowerCase().includes(q));
   }
 
+  /** 会话列表实际显示的几条：超过 10 条时默认只列前 10 条（U-07）。 */
+  shownSessions(): SessionItem[] {
+    const all = this.filteredSessions();
+    return all.slice(0, sessionVisibleCount(all.length, this.sessionsShowAll, this.sessionQuery.trim().length > 0));
+  }
+
   /** 检索词够长了：会话列表下面再查正文。 */
   bodySearchOn(): boolean {
     return this.sessionQuery.trim().length >= BODY_MIN_CHARS;
@@ -789,6 +842,8 @@ export struct ChatView {
       if (this.limitSid === sessionId) {
         this.limitOn = false;
       }
+      // 发了新消息：回溯的「撤销」条收起（撤销仍可以在时间轴里对保护点再回溯）
+      this.rewoundOn = false;
       this.adopt(token, c);
     } catch (e) {
       const err = e as Error;
@@ -827,6 +882,8 @@ export struct ChatView {
     this.livePhase = phaseOf(PhaseKind.Queued, 0, '');
     this.askOn = false;
     this.liveOn = true;
+    this.stageTurnKey = '';
+    this.stageApprovalId = null;
     this.refreshRecalls();
     // 回合进行中切到后台：申请短时任务把这一轮跑完
     beginTurnBackground();
@@ -875,6 +932,7 @@ export struct ChatView {
       this.askText = '';
       this.askOn = true;
     } else if (u.kind === UpdateKind.Approval && u.approval !== undefined) {
+      this.stageApprovalId = (u.approval as ApprovalPrompt).id;
       this.showApproval(u.approval as ApprovalPrompt);
     } else if (u.kind === UpdateKind.Usage) {
       // 用量变了：借这个时机重取一次水位（契约 §1.10「刷新时机」）
@@ -883,6 +941,8 @@ export struct ChatView {
       this.onRecall(u.recall as MemoryRecallInfo, token);
     } else if (u.kind === UpdateKind.Finished) {
       const end = u.end;
+      // 灵境：回合结束（Finished 没带结果按没做完算，不庆祝）
+      this.feedStage(end !== undefined ? end : endOf(EndKind.Interrupted, ''));
       if (end !== undefined && end.kind === EndKind.StepLimit) {
         // 步数到顶（A33）：不当错误报，对话末尾给「继续执行」横幅
         this.error = '';
@@ -892,6 +952,23 @@ export struct ChatView {
       }
       this.finishLive(token);
     }
+    // 灵境情绪喂入：回合快照变了就喂一次（结束那一下在 Finished 里喂过）
+    if (u.kind === UpdateKind.Phase || u.kind === UpdateKind.Text || u.kind === UpdateKind.Reasoning ||
+      u.kind === UpdateKind.Tool || u.kind === UpdateKind.Ask || u.kind === UpdateKind.Approval) {
+      this.feedStage(null);
+    }
+  }
+
+  /**
+   * 把正在跟的回合喂给灵境情绪导演（照安卓 ChatViewModel.follow 里的 StageMood.feed(st)）。end 为 null 表示还没结束。
+   * 回合键：接回 / 续跑时开头就知道真回合 id 就用它；新开的回合拿到控制之前还不知道，用跟随号拼一个，同一次跟随里不换。
+   */
+  feedStage(end: TurnEnd | null): void {
+    if (this.stageTurnKey.length === 0) {
+      this.stageTurnKey = this.followTurnId.length > 0 ? this.followTurnId : `chat-follow-${this.followToken}`;
+    }
+    StageMood.feed(stageTurnInputOf(this.stageTurnKey, this.liveReasoning, this.liveText, this.liveTools,
+      this.askOn ? this.ask.id : null, this.stageApprovalId, end));
   }
 
   // —— 主动想起（FFI 17，契约 §1.17 C） ——
@@ -1169,6 +1246,8 @@ export struct ChatView {
     this.control = null;
     this.liveOn = false;
     this.askOn = false;
+    // 灵境：不再跟这个回合（已经喂过结束的就什么都不做；没开起来的按中止安静收尾）
+    StageMood.feed(null);
     // 没有该保活的回合了才归还短时任务（别的会话的回合可能还在跑）
     settleTurnBackground();
     await this.afterTurn();
@@ -1193,6 +1272,8 @@ export struct ChatView {
     this.control = null;
     this.liveOn = false;
     this.askOn = false;
+    // 灵境：放掉回合（同安卓 ChatViewModel.detach 里的 StageMood.feed(null)）
+    StageMood.feed(null);
     if (c !== null) {
       c.detach();
     }
@@ -1296,6 +1377,7 @@ export struct ChatView {
     if (this.liveOn) {
       if (e.turnId.length > 0 && e.turnId === this.followTurnId) {
         // 回合流没送来 Finished（比如在别处又接回了一次）：按结束处理
+        this.feedStage(endOf(e.outcome, e.detail));
         if (e.outcome === EndKind.StepLimit) {
           this.error = '';
           this.showStepLimit(e.sessionId, e.steps);
@@ -1415,6 +1497,10 @@ export struct ChatView {
 
   answer(r: AskReply): void {
     this.askOn = false;
+    if (this.liveOn) {
+      // 灵境：待回答解除
+      this.feedStage(null);
+    }
     if (this.control === null) {
       return;
     }
@@ -1426,6 +1512,13 @@ export struct ChatView {
   }
 
   approve(id: string, allow: boolean): void {
+    if (this.stageApprovalId === id) {
+      // 灵境：待批准解除
+      this.stageApprovalId = null;
+      if (this.liveOn) {
+        this.feedStage(null);
+      }
+    }
     if (this.control === null) {
       return;
     }
@@ -1439,7 +1532,8 @@ export struct ChatView {
   showApproval(a: ApprovalPrompt): void {
     AlertDialog.show({
       title: `需要你批准（${a.level}）`,
-      message: `工具：${a.tool}\n${a.argsPreview}\n${a.expiresInSec} 秒内有效；批准一次只对这一次调用有效。`,
+      // 原因（FFI 21 §1.21 C）放在最前面：先说为什么要批准，再说是哪个工具
+      message: (a.reason !== undefined && a.reason.length > 0 ? `${a.reason}\n\n` : '') + `工具：${a.tool}\n${a.argsPreview}\n${a.expiresInSec} 秒内有效；批准一次只对这一次调用有效。`,
       autoCancel: false,
       primaryButton: {
         value: '批准',
@@ -1582,7 +1676,104 @@ export struct ChatView {
       Collapsible({ title: `检查点 · 上下文换气整理（${f.text.length} 字）`, body: f.text })
     } else if (f.kind === 'event') {
       this.notice(eventLabel(f.subKind), f.text, this.p.info)
+    } else if (f.kind === 'rewind' && f.rewind !== undefined) {
+      this.rewindDivider(rewindDividerText((f.rewind as RewindNoteInfo).label, (f.rewind as RewindNoteInfo).hiddenFrames))
     }
+  }
+
+  /** 对话里的回溯分隔线（U-24，kind = rewind 的控制帧）。 */
+  @Builder
+  rewindDivider(text: string) {
+    Row({ space: 8 }) {
+      Divider().layoutWeight(1).color(this.p.warn).opacity(0.5)
+      Text(text)
+        .fontSize(11)
+        .fontColor(this.p.warn)
+      Divider().layoutWeight(1).color(this.p.warn).opacity(0.5)
+    }
+    .width('100%')
+    .padding({ top: 6, bottom: 6 })
+    .id('rewind_divider')
+  }
+
+  /** 回溯成功（时间轴弹层交回来）：关弹层、记下撤销要用的保护点、重读帧和水位。 */
+  async didRewind(title: string, r: RewindOutcomeInfo, hidden: number): Promise<void> {
+    const sid = this.currentId;
+    this.timelineOn = false;
+    this.rewoundSid = sid;
+    this.rewoundSafety = r.safetyCheckpointId;
+    this.rewoundTitle = title;
+    this.rewoundHidden = hidden;
+    this.rewoundOn = true;
+    promptAction.showToast({ message: `已回溯到「${title}」，跳过 ${hidden} 帧`, duration: 3000 });
+    if (sid === this.currentId) {
+      await this.loadFrames(true);
+      await this.refreshHarness();
+    }
+  }
+
+  /** 撤销刚才那次回溯：对它自动打的保护点再回溯一次（用户已经点了「撤销」，不再二次确认）。 */
+  async undoRewind(): Promise<void> {
+    const sid = this.rewoundSid;
+    if (!this.rewoundOn || sid.length === 0) {
+      return;
+    }
+    try {
+      const t = await this.engine.rewindPreview(sid, this.rewoundSafety);
+      await this.engine.rewindToCheckpoint(sid, t.checkpointId, t.confirmToken);
+      this.rewoundOn = false;
+      promptAction.showToast({ message: '已撤销回溯，回到回溯前的对话', duration: 3000 });
+      if (sid === this.currentId) {
+        await this.loadFrames(true);
+        await this.refreshHarness();
+      }
+    } catch (e) {
+      promptAction.showToast({ message: `没能撤销：${timelineError(e as Error)}`, duration: 3000 });
+    }
+  }
+
+  /** 换气时间轴弹层（U-24）。 */
+  @Builder
+  timelineSheet() {
+    CheckpointTimeline({
+      sessionId: this.currentId,
+      busy: this.liveOn || this.compacting,
+      onRewound: (title: string, r: RewindOutcomeInfo, hidden: number) => {
+        this.didRewind(title, r, hidden);
+      },
+      onClose: () => {
+        this.timelineOn = false;
+      }
+    })
+  }
+
+  /** 对话页底部：刚回溯过，给「撤销」。 */
+  @Builder
+  rewoundStrip() {
+    Row({ space: 8 }) {
+      Text(`已回溯到「${this.rewoundTitle}」，跳过 ${this.rewoundHidden} 帧（原话还在）`)
+        .fontSize(12)
+        .fontColor(this.p.textPrimary)
+        .maxLines(2)
+        .layoutWeight(1)
+      Button('撤销')
+        .plainButton(this.p)
+        .onClick(() => {
+          this.undoRewind();
+        })
+        .id('rewind_undo')
+      Text('知道了')
+        .fontSize(12)
+        .fontColor(this.p.textSecondary)
+        .onClick(() => {
+          this.rewoundOn = false;
+        })
+    }
+    .width('100%')
+    .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+    .backgroundColor(this.p.surface2)
+    .border({ width: { left: 3 }, color: this.p.warn })
+    .id('rewound_strip')
   }
 
   @Builder
@@ -1741,11 +1932,21 @@ export struct ChatView {
     Column({ space: 6 }) {
       Row({ space: 6 }) {
         Column({ space: 2 }) {
-          Text(sessionTitle(s))
-            .fontSize(15)
-            .fontColor(s.id === this.currentId ? this.p.accentPrimary : this.p.textPrimary)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Row({ space: 6 }) {
+            Text(sessionTitle(s))
+              .fontSize(15)
+              .fontColor(s.id === this.currentId ? this.p.accentPrimary : this.p.textPrimary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+            // 低饱和相对时间（U-07）：刚刚 / 5m / 7h / 2d
+            Text(sessionRelativeTime(s.updatedAt, Date.now()))
+              .fontSize(12)
+              .fontFamily('monospace')
+              .fontColor(this.p.textMuted)
+              .id(`session_when_${s.id}`)
+          }
+          .width('100%')
           Text(this.sessionMetaLine(s))
             .fontSize(12)
             .fontColor(this.p.textMuted)
@@ -1876,11 +2077,24 @@ export struct ChatView {
               .fontColor(this.p.textMuted)
           }
         }
-        ForEach(this.filteredSessions(), (s: SessionItem) => {
+        ForEach(this.shownSessions(), (s: SessionItem) => {
           ListItem() {
             this.sessionRow(s)
           }
         }, (s: SessionItem) => this.sessionKey(s))
+        // 超过 10 条：其余收进「展开更多」（U-07，同电脑端左栏）；搜索时全部列出
+        if (sessionHasFoldToggle(this.filteredSessions().length, this.sessionQuery.trim().length > 0)) {
+          ListItem() {
+            Text(sessionFoldLabel(this.filteredSessions().length, this.sessionsShowAll))
+              .fontSize(13)
+              .fontColor(this.p.accentPrimary)
+              .padding({ top: 6, bottom: 6 })
+              .onClick(() => {
+                this.sessionsShowAll = !this.sessionsShowAll;
+              })
+              .id('sessions_fold')
+          }
+        }
         if (this.bodySearchOn()) {
           ListItem() {
             SessionBodySearch({
@@ -1996,14 +2210,36 @@ export struct ChatView {
         .width('100%')
         .padding({ left: 12, right: 12, top: 8, bottom: 8 })
 
+        // 本机灵魂 / 远程灵魂的显式切换（UI-CONTRACT §1.18 H）：第一行已经放满，单独一窄行，不挤标题和按钮。
+        // 只在记过远程地址（连上过一次）或已在远程模式时出现：没用过远程灵魂的人不需要它，也不占对话页的高度
+        if (this.remoteUrl.trim().length > 0 || this.remoteOn) {
+          Row() {
+            SoulModeSwitch({ openConnect: this.goRemote })
+          }
+          .width('100%')
+          .padding({ left: 12, right: 12, bottom: 4 })
+        }
+
         // 肺活量（G07）：有窗口才显示
         if (this.vitalsOn && this.vitals.windowTokens > 0) {
           LungBar({
             vitals: this.vitals,
+            stats: this.lungStats,
             compacting: this.compacting,
             busy: this.liveOn,
             onCompact: (useModel: boolean) => {
               this.compact(useModel);
+            },
+            // 换气时间轴 · 检查点时间旅行（U-24）
+            onTimeline: () => {
+              this.timelineOn = true;
+            },
+            // FFI 20 §1.20 A、D
+            openFocus: () => {
+              this.focusOn = true;
+            },
+            openCompile: () => {
+              this.compileOn = true;
             }
           })
         }
@@ -2040,6 +2276,9 @@ export struct ChatView {
           this.resumeBanner()
         }
 
+        // 伴随灵境（D17，stage/companion/CompanionStage.ets）：横幅之下、消息列表之上的一条，能展开 / 全屏，外观里能关
+        CompanionStage()
+
         List({ scroller: this.scroller, space: 10 }) {
           if (this.showEarlier()) {
             ListItem() {
@@ -2071,7 +2310,9 @@ export struct ChatView {
             ListItem() {
               this.itemView(it)
             }
-          }, (it: ChatItem) => it.key)
+            // 被回溯跳过的帧（U-24）：照常显示、画灰，原话不删
+            .opacity(it.away === true ? 0.45 : 1)
+          }, (it: ChatItem) => `${it.key}|${it.away === true}`)
           if (this.liveOn) {
             ListItem() {
               this.liveView()
@@ -2111,6 +2352,10 @@ export struct ChatView {
             .width('100%')
             .padding({ left: 12, right: 12 })
             .id('chat_phase')
+        }
+        // 刚回溯过（U-24）：给「撤销」
+        if (this.rewoundOn && this.rewoundSid === this.currentId) {
+          this.rewoundStrip()
         }
         ErrorLine({
           text: this.error,
@@ -2187,6 +2432,26 @@ export struct ChatView {
 
       if (this.showSessions) {
         this.sessionsPanel()
+      }
+      // 换气时间轴 · 检查点时间旅行（U-24）：盖在对话页上面，「关闭」收起
+      if (this.timelineOn && this.currentId.length > 0) {
+        this.timelineSheet()
+      }
+      if (this.focusOn && this.currentId.length > 0) {
+        FocusPanel({
+          sessionId: this.currentId,
+          onClose: () => {
+            this.focusOn = false;
+          }
+        })
+      }
+      if (this.compileOn && this.currentId.length > 0) {
+        CompilePanel({
+          sessionId: this.currentId,
+          onClose: () => {
+            this.compileOn = false;
+          }
+        })
       }
       if (this.askOn) {
         this.askPanel()

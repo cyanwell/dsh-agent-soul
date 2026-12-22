@@ -64,8 +64,6 @@ import dev.agentsoul.mobile.ui.theme.MotionChannel
 import dev.agentsoul.mobile.ui.components.leftBar
 import dev.agentsoul.mobile.ui.theme.Soul
 import dev.agentsoul.mobile.ui.theme.SoulPalette
-import dev.agentsoul.mobile.ui.components.ionPanel
-import dev.agentsoul.mobile.ui.theme.SoulThemeId
 import dev.agentsoul.mobile.ui.theme.SoulSpring
 import dev.agentsoul.mobile.ui.theme.blockShape
 import dev.agentsoul.mobile.ui.theme.mix
@@ -100,8 +98,8 @@ sealed interface ChatItem {
         override val key get() = "f${frame.seq}"
     }
 
-    /** 连续的工具帧合成一组（电脑端 tool_group.rs:44-98）。 */
-    data class Tools(val firstSeq: ULong, val calls: List<ToolCallView>) : ChatItem {
+    /** 连续的工具帧合成一组（电脑端 tool_group.rs:44-98）。away：组里有帧被回溯跳过了（U-24），整组画灰。 */
+    data class Tools(val firstSeq: ULong, val calls: List<ToolCallView>, val away: Boolean = false) : ChatItem {
         override val key get() = "t$firstSeq"
     }
 }
@@ -119,6 +117,8 @@ fun shownFrame(f: FrameView): Boolean = when (f.kind) {
     // 换气（UI-CONTRACT §1.11）：压缩后写一个检查点 summary 帧和一行 event
     "summary" -> f.subKind == "native-checkpoint"
     "event" -> f.subKind == "step-limit" || f.subKind == "loop-repeat-break" || f.subKind == "huanqi-native-compact" || f.subKind == "huanqi-break"
+    // 回溯控制帧（U-24，§1.19 A）：画一条分隔线「回溯到 <label>（跳过 N 帧）」
+    "rewind" -> f.rewind != null
     else -> false
 }
 
@@ -164,9 +164,11 @@ fun groupFrames(frames: List<FrameView>): List<ChatItem> {
     var calls: MutableList<ToolCallView>? = null
     var first: ULong = 0u
     var thinking = StringBuilder()
+    var away = false
     fun close() {
-        calls?.let { if (it.isNotEmpty()) out += ChatItem.Tools(first, it.toList()) }
+        calls?.let { if (it.isNotEmpty()) out += ChatItem.Tools(first, it.toList(), away) }
         calls = null
+        away = false
     }
     for (f in frames) {
         // 用户开了新的一轮（插话不算）：上一轮没挂出去的思考丢掉
@@ -190,6 +192,7 @@ fun groupFrames(frames: List<FrameView>): List<ChatItem> {
             continue
         }
         val list = calls ?: mutableListOf<ToolCallView>().also { calls = it; first = f.seq }
+        if (f.rewoundAway) away = true
         val name = f.toolName ?: "?"
         if (f.kind == "tool_call") {
             list += ToolCallView(name, f.text, null, ToolStatus.Running, null, callSeq = f.seq)
@@ -258,12 +261,8 @@ fun UserBubble(text: String, steer: Boolean, time: String?, onQuote: ((String) -
         Column(
             Modifier
                 .widthIn(max = maxW)
-                .then(
-                    if (p.id == SoulThemeId.IonTide) Modifier.ionPanel(
-                        accent, RoundedCornerShape(19.dp, 19.dp, 6.dp, 19.dp), emphasis = .10f,
-                    ) else Modifier.clip(p.blockShape(13f))
-                        .background(mix(p.surface2, accent, if (p.isEditorial) 0.14f else 0.12f))
-                )
+                .clip(p.blockShape(13f))
+                .background(mix(p.surface2, accent, if (p.isEditorial) 0.14f else 0.12f))
                 .combinedClickable(onClick = {}, onLongClick = { menu = true })
                 .padding(horizontal = 13.dp, vertical = 9.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -364,12 +363,8 @@ fun AssistantBlock(
             Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 4.dp)
-                .then(
-                    if (p.id == SoulThemeId.IonTide) Modifier.ionPanel(
-                        role, RoundedCornerShape(6.dp, 20.dp, 20.dp, 20.dp), focused = streaming,
-                    ) else Modifier.clip(p.blockShape(13f))
-                        .background(mix(p.surface1, role, if (streaming) 0.06f else 0.025f))
-                )
+                .clip(p.blockShape(13f))
+                .background(mix(p.surface1, role, if (streaming) 0.06f else 0.025f))
                 .combinedClickable(enabled = !streaming, onClick = {}, onLongClick = { menu = true })
                 .padding(horizontal = 15.dp, vertical = 11.dp)
                 .testTag(if (streaming) "assistant_streaming" else "assistant_msg"),

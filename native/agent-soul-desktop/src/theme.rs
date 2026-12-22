@@ -253,7 +253,7 @@ pub enum ThemeId {
     )]
     GeminiStarcat,
 
-    /// 12 · 午夜电青 · P3R Reload（深钴午夜 + 冰电青 + 绯红印记 + 锐利战术斜切）
+    /// 12 · P3R ION · P3R Reload（深钴午夜 + 冰电青 + 星穹紫 + 安全明黄 + 绯红印记）
     #[serde(
         rename = "p3r-reload",
         alias = "p3r_reload",
@@ -695,7 +695,7 @@ impl ThemeId {
             ThemeId::AstrolabeLattice => "星象仪轨 · Astrolabe",
             ThemeId::GoldenDuskStudy => "暖暮书斋 · Dusk",
             ThemeId::GeminiStarcat => "Gemini 星语猫娘 · Starcat",
-            ThemeId::P3rReload => "午夜电青 · P3R Reload",
+            ThemeId::P3rReload => "P3R ION · Midnight Signal",
             ThemeId::HorizonPorcelain => "视界瓷白 · Horizon Porcelain",
             ThemeId::HorizonVoid => "事件视界 · Horizon Void",
             ThemeId::TideLetterR2 => "潮汐来信 · Tide R2",
@@ -714,7 +714,7 @@ impl ThemeId {
             ThemeId::AstrolabeLattice => "星象",
             ThemeId::GoldenDuskStudy => "暖暮",
             ThemeId::GeminiStarcat => "星语猫娘",
-            ThemeId::P3rReload => "P3R电青",
+            ThemeId::P3rReload => "P3R ION",
             ThemeId::HorizonPorcelain => "视界瓷白",
             ThemeId::HorizonVoid => "事件视界",
             ThemeId::TideLetterR2 => "潮汐来信",
@@ -733,7 +733,7 @@ impl ThemeId {
             ThemeId::AstrolabeLattice => "皇家深靛天球 · 香槟金双细线 · 6px菱形切角星轨",
             ThemeId::GoldenDuskStudy => "落日暖烟紫红 · 橘金逆光琥珀 · 暖金声波陪伴书斋",
             ThemeId::GeminiStarcat => "深午夜蓝星穹 · 异色瞳星辉金×蔷薇粉 · 极光双细线",
-            ThemeId::P3rReload => "深钴午夜基底 · 冰电青战术斜切 · 绯红印记与九角色4K壁纸",
+            ThemeId::P3rReload => "P3R 专属 ION 信号系统 · 冰电青回声 · 星穹紫记忆 · 安全明黄确认",
             ThemeId::HorizonPorcelain => "瓷白晴空液态玻璃 · 深渊钴蓝水墨 · 悬浮灵动岛与内棱镜",
             ThemeId::HorizonVoid => "深空黑洞引力视界 · 极光星环青紫 · 液态折射与内棱镜高光",
             ThemeId::TideLetterR2 => "海岸邮局 · 克莱因蓝与信纸纸面",
@@ -1415,7 +1415,7 @@ impl ThemeId {
                 ambient_screen: [0.03, 0.02, 0.06],
             },
 
-            // ── 12 · 午夜电青 · P3R Reload（深钴午夜 #050C1F + 冰电青 #49E6FF + 绯红印记 #E11D48 + 锐利战术斜切） ──
+            // ── 12 · P3R ION · P3R Reload（深钴午夜 #050C1F + 冰电青 #49E6FF + 星穹紫 #AE9DFF + 安全明黄 #FFE100 + 绯红印记 #E11D48） ──
             ThemeId::P3rReload => ThemePalette {
                 id: self,
                 surface_0: Color32::from_rgb(0x05, 0x0C, 0x1F),
@@ -1439,7 +1439,7 @@ impl ThemeId {
                 accent_primary: Color32::from_rgb(0x49, 0xE6, 0xFF), // 冰电青 (AAA)
                 accent_secondary: Color32::from_rgb(0xAE, 0x9D, 0xFF), // 星穹紫 (>= 5.2:1 on surface_4)
                 accent_highlight: Color32::from_rgb(0x7A, 0xF0, 0xFF), // 高能电光青
-                accent_warm: Color32::from_rgb(0xFF, 0x7A, 0xA8),      // 午夜绯粉
+                accent_warm: Color32::from_rgb(0xFF, 0xE1, 0x00),      // P3R 安全明黄完成与确认
                 semantic_ok: Color32::from_rgb(0x3B, 0xE8, 0xB0),
                 semantic_warn: Color32::from_rgb(0xFF, 0xBE, 0x55),
                 semantic_err: Color32::from_rgb(0xFF, 0x7C, 0x9A),

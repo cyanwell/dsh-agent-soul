@@ -5,9 +5,15 @@ import SwiftUI
 @MainActor
 struct ChatScreen: View {
     @EnvironmentObject private var app: AppModel
+    /// 远程灵魂（§1.18 H）：对话页按「本机 / 远程」分流。电脑离线也不落回本机灵魂，要用本机由用户自己点切换。
+    @AppStorage(RemoteSoulPrefs.Keys.mode) private var remoteMode = false
 
     var body: some View {
-        ChatContent(engine: app.engine)
+        if remoteMode {
+            RemoteChatScreen()
+        } else {
+            ChatContent(engine: app.engine)
+        }
     }
 }
 
@@ -27,6 +33,13 @@ struct ChatContent: View {
     @State private var echoTarget: ChatEchoTarget? = nil
     /// 已经处理过的跨页面跳转（ChatSessionJump）序号。
     @State private var jumpSerial = 0
+    /// 上一轮的上下文统计（三段式肺活量、六槽，U-01 / U-23）。
+    @State private var lungStats: ContextSlots? = nil
+    /// 换气时间轴弹层（U-24）。
+    @State private var showTimeline = false
+    /// 聚焦弹层、编译清单弹层（FFI 20 §1.20 A、D）。
+    @State private var showFocus = false
+    @State private var showCompile = false
 
     init(engine: EngineApi) {
         _model = StateObject(wrappedValue: ChatModel(engine: engine))
@@ -102,7 +115,11 @@ struct ChatContent: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                // 本机灵魂 / 远程灵魂的显式切换（§1.18 H）：只在记过远程地址或已在远程模式时出现
+                SoulModeStrip()
                 topBanners
+                // 伴随灵境（D17，Stage/Companion/CompanionStageView.swift）：横幅之下、消息列表之上的一条，能展开 / 全屏，外观里能关
+                CompanionStageView()
                 messages
                 bottomStrips
                 composer
@@ -189,6 +206,26 @@ struct ChatContent: View {
                 AskSheet(prompt: a) { reply in model.answer(a, reply) }
                     .soulThemed()
             }
+            // 聚焦 · 目标和约束、这一步怎么拼的（FFI 20 §1.20 A、D）：肺活量条展开后打开
+            .sheet(isPresented: $showFocus) {
+                if let sid = model.currentId {
+                    FocusSheet(engine: model.engine, sessionId: sid).soulThemed()
+                }
+            }
+            .sheet(isPresented: $showCompile) {
+                if let sid = model.currentId {
+                    CompileManifestsSheet(engine: model.engine, sessionId: sid).soulThemed()
+                }
+            }
+            // 换气时间轴 · 检查点时间旅行（U-24）：肺活量条展开后点「时间轴」打开
+            .sheet(isPresented: $showTimeline) {
+                if let sid = model.currentId {
+                    CheckpointTimelineSheet(engine: model.engine, sessionId: sid, busy: model.live != nil || model.compacting) { title, outcome, hidden in
+                        model.didRewind(sessionId: sid, title: title, outcome: outcome, hiddenFrames: hidden)
+                    }
+                    .soulThemed()
+                }
+            }
             .sheet(item: $viewing) { target in
                 ChatImageViewer(engine: model.engine, target: target)
                     .soulThemed()
@@ -198,7 +235,8 @@ struct ChatContent: View {
                     .accessibilityIdentifier("approve_button")
                 Button("拒绝", role: .cancel) { model.approve(req, false) }
             } message: { req in
-                Text("能力等级 \(req.level) · 工具：\(req.tool)\n\(req.argsPreview)\n\(req.expiresInSec) 秒内有效；批准一次只对这一次调用有效。")
+                // 审批原因（FFI 21 §1.21 C）：内核写好的中文说明，放在最前面
+                Text((req.reason.map { $0 + "\n" } ?? "") + "能力等级 \(req.level) · 工具：\(req.tool)\n\(req.argsPreview)\n\(req.expiresInSec) 秒内有效；批准一次只对这一次调用有效。")
             }
             .onChange(of: picked) { items in
                 guard !items.isEmpty else { return }
@@ -226,6 +264,9 @@ struct ChatContent: View {
             // 引擎重启过（方舟导回之后）：整页重载；正在看的会话还在就留在它上面
             .onChange(of: bus.generation) { _ in
                 showModelSheet = false
+                showTimeline = false
+                showFocus = false
+                showCompile = false
                 echoTarget = nil
                 Task { await model.engineRestarted() }
             }
@@ -248,8 +289,13 @@ struct ChatContent: View {
             )
         }
         if let v = model.vitals, v.windowTokens > 0 {
-            ChatLungBar(vitals: v, compacting: model.compacting, busy: model.live != nil) { useModel in
+            ChatLungBar(vitals: v, compacting: model.compacting, busy: model.live != nil, onCompact: { useModel in
                 model.compact(useModel: useModel)
+            }, stats: lungStats, onTimeline: { showTimeline = true }, onFocus: { showFocus = true }, onCompile: { showCompile = true })
+            // 体征一变（估算 token 变了、换了会话）就重读一次上一轮的上下文统计（三段式肺活量）
+            .task(id: "\(model.currentId ?? "")#\(v.estimatedTokens)") {
+                lungStats = nil
+                if let sid = model.currentId { lungStats = await app.engine.contextStats(sessionId: sid) }
             }
         }
     }
@@ -257,6 +303,10 @@ struct ChatContent: View {
     /// 列表和输入框之间：步数到顶横幅、回合状态、短提示、错误、视觉门禁、附件条。
     @ViewBuilder
     private var bottomStrips: some View {
+        // 刚回溯过（U-24）：给「撤销」
+        if let done = model.rewound, done.sessionId == model.currentId {
+            RewoundStrip(done: done, onUndo: { model.undoRewind() }, onDismiss: { model.dismissRewound() })
+        }
         // 步数到顶（A31）：回合跑完才给「继续执行」，放在输入框正上方，不会被列表滚走
         if model.live == nil, let hit = model.stepLimit, hit.sessionId == model.currentId {
             ChatStepLimitBanner(
@@ -327,6 +377,8 @@ struct ChatContent: View {
                             RoundedRectangle(cornerRadius: 8)
                                 .fill(model.flashItemId == item.id ? p.accentPrimary.opacity(0.12) : Color.clear)
                         )
+                        // 被回溯跳过的帧（U-24）：照常显示、画灰，原话不删
+                        .opacity(model.rewoundSeqs.contains(item.startSeq) ? 0.45 : 1)
                         .id(item.id)
                     }
                     if let l = model.live {
@@ -407,6 +459,8 @@ struct ChatContent: View {
                     .textFieldStyle(.roundedBorder)
                     .disabled(!ready)
                     .accessibilityIdentifier("chat_input")
+                // 语音输入（H-12，设置里打开了才显示）：识别出的文字追加进输入框，不自动发送
+                VoiceMicButton { model.input += $0 }
                 if isLive {
                     Button("停止") { model.stop() }
                         .buttonStyle(.bordered)
@@ -556,6 +610,10 @@ struct FrameRow: View {
             CheckpointCard(text: frame.text)
         case "event":
             NoticeCard(title: eventLabel(frame.subKind), text: frame.text, color: p.info)
+        case "rewind":
+            if let r = frame.rewind {
+                RewindDivider(label: r.label, hiddenFrames: r.hiddenFrames)
+            }
         default:
             EmptyView()
         }

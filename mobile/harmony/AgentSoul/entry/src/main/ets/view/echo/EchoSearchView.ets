@@ -8,6 +8,7 @@ import {
   ECHO_DEFAULT_LIMIT,
   ECHO_MAX_LIMIT,
   EchoHitItem,
+  EchoWhyInfo,
   EchoQueryInput,
   EchoResultInfo,
   EchoSurfaceKind,
@@ -17,12 +18,22 @@ import {
   describeError
 } from '../../engine/EngineApi';
 import { getEngine } from '../../engine/EngineHolder';
+import promptAction from '@ohos.promptAction';
 import { DEFAULT_LEDGER_NAME, ledgerTypeLabel } from '../../common/Logic';
 import { Palette, paletteFor } from '../../common/Theme';
 import { mixColor } from '../Widgets';
 import { MemBadge, MemChip } from '../ledger/MemWidgets';
 import { daysAgo, fmtShortTime, isValidDay } from '../usage/UsageFormat';
 import { EchoOpenSheet } from './EchoOpenSheet';
+import {
+  temporalWindowText,
+  verdictText,
+  whyChannels,
+  whyFormula,
+  whyMatchLine,
+  whyMissed,
+  whyTemporalReason
+} from '../../common/chat/TimelineText';
 
 const TRANSPARENT: string = '#00000000';
 
@@ -112,6 +123,29 @@ function docTitle(ptr: string): string {
 }
 
 /** 结果的来源：会话标题、账本第几行、书房文件。 */
+/** 命中的内容面（FFI 20）：dialogue 不打标签，injection「系统注入」，secondhand_transcript「转录」，认不出的原样。 */
+function contentClassLabel(c?: string): string | undefined {
+  if (c === undefined || c === '' || c === 'dialogue') {
+    return undefined;
+  }
+  if (c === 'injection') {
+    return '系统注入';
+  }
+  if (c === 'secondhand_transcript') {
+    return '转录';
+  }
+  return c;
+}
+
+/** 高亮用的词：有归因时用内核切的命中词（§1.19 B），否则用查询原文。 */
+function hitQuery(h: EchoHitItem, query: string): string {
+  const e = h.explain;
+  if (e !== undefined && e.matchedTermList.length > 0) {
+    return e.matchedTermList.join(' ');
+  }
+  return query;
+}
+
 function hitTitle(h: EchoHitItem, ledgerName: string): string {
   if (h.surface === EchoSurfaceKind.Ledger) {
     return h.row !== undefined ? `${ledgerName} 第 ${h.row} 行` : ledgerName;
@@ -260,6 +294,9 @@ class EchoRequest {
   since: string = '';
   until: string = '';
   limit: number = ECHO_DEFAULT_LIMIT;
+  /** 也查注入面 / 二手转录（FFI 20 §1.20 C），默认不查。 */
+  includeInjected: boolean = false;
+  includeTranscripts: boolean = false;
 
   copyWith(limit: number): EchoRequest {
     const r = new EchoRequest();
@@ -269,6 +306,8 @@ class EchoRequest {
     r.since = this.since;
     r.until = this.until;
     r.limit = limit;
+    r.includeInjected = this.includeInjected;
+    r.includeTranscripts = this.includeTranscripts;
     return r;
   }
 
@@ -280,7 +319,11 @@ class EchoRequest {
       since: this.since.length > 0 ? this.since : undefined,
       until: this.until.length > 0 ? this.until : undefined,
       limit: this.limit,
-      fresh: true
+      fresh: true,
+      // 白盒归因（U-20，§1.19 B）：每条命中带上 explain，「为什么命中」抽屉用
+      explain: true,
+      includeInjected: this.includeInjected,
+      includeTranscripts: this.includeTranscripts
     };
     return q;
   }
@@ -303,6 +346,7 @@ enum RangePreset {
 @Component
 export struct EchoSearchView {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** 引擎代数（EngineHolder.ENGINE_GENERATION_KEY，装饰器里写字面值）。 */
   @StorageProp('engineGeneration') @Watch('onEngineGeneration') engineGen: number = 0;
   @Prop ledgerName: string = DEFAULT_LEDGER_NAME;
@@ -314,6 +358,9 @@ export struct EchoSearchView {
   @State text: string = '';
   @State surfaces: EchoSurfaceKind[] = [];
   @State mode: SearchModeKind = SearchModeKind.All;
+  /** 也查注入面 / 二手转录（FFI 20 §1.20 C）。 */
+  @State includeInjected: boolean = false;
+  @State includeTranscripts: boolean = false;
   @State since: string = '';
   @State until: string = '';
   /** 本地查出来的日期错误（没发请求）。 */
@@ -336,6 +383,12 @@ export struct EchoSearchView {
   /** 索引状态（来自最近一次检索结果）。 */
   @State hasIndexInfo: boolean = false;
   @State indexedUnits: number = 0;
+  /** 白盒（U-20）：查询里解析出的时间窗、CRAG 裁决（这一版内核恒为 undefined）；空串不显示。 */
+  @State temporalLine: string = '';
+  @State verdictLine: string = '';
+  @State verdictColor: string = '';
+  /** 展开了归因抽屉的命中下标。 */
+  @State whyOpen: number[] = [];
   @State indexUpdatedAt: string = '';
   /** 每出一次结果加一：列表 key 带上它，同一门牌换了关键词也重画高亮。 */
   @State resultSeq: number = 0;
@@ -347,7 +400,7 @@ export struct EchoSearchView {
   private seq: number = 0;
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   get engine(): EngineApi {
@@ -403,6 +456,8 @@ export struct EchoSearchView {
     r.since = since;
     r.until = until;
     r.limit = limit;
+    r.includeInjected = this.includeInjected;
+    r.includeTranscripts = this.includeTranscripts;
     return r;
   }
 
@@ -427,6 +482,36 @@ export struct EchoSearchView {
     if (r !== null) {
       this.launch(r);
     }
+  }
+
+  /** 「别再用这条」（FFI 21 §1.21 A）：手动隔离这个门牌，原话不删，记忆页「整理」里能恢复；隔离完按原条件重查。 */
+  confirmQuarantine(ptr: string): void {
+    AlertDialog.show({
+      title: '别再用这条？',
+      message: '以后检索、主动想起、模型查资料都不再用它；原话一个字不删，在记忆页「整理」里随时能恢复。',
+      autoCancel: true,
+      primaryButton: {
+        value: '算了',
+        action: () => {
+        }
+      },
+      secondaryButton: {
+        value: '别再用',
+        action: () => {
+          this.quarantine(ptr);
+        }
+      }
+    });
+  }
+
+  async quarantine(ptr: string): Promise<void> {
+    try {
+      const n = await this.engine.hygieneQuarantine([ptr]);
+      promptAction.showToast({ message: n > 0 ? '以后不再用这条了，可以在「整理」里恢复' : '这条已经隔离过了' });
+    } catch (e) {
+      promptAction.showToast({ message: describeError(e as Error) });
+    }
+    this.retry();
   }
 
   retry(): void {
@@ -456,6 +541,12 @@ export struct EchoSearchView {
         return;
       }
       this.hits = res.hits;
+      this.whyOpen = [];
+      const tw = res.temporal;
+      this.temporalLine = tw !== undefined ? (temporalWindowText(tw.startMs, tw.endMs, tw.phrases) ?? '') : '';
+      const vt = verdictText(res.verdict);
+      this.verdictLine = vt !== undefined ? (`裁决：${vt}` + (res.verdictReason !== undefined ? `：${res.verdictReason}` : '')) : '';
+      this.verdictColor = res.verdict === 'correct' ? this.p.ok : (res.verdict === 'incorrect' ? this.p.err : this.p.warn);
       this.indexedUnits = res.indexedUnits;
       this.indexUpdatedAt = res.indexUpdatedAt !== undefined ? res.indexUpdatedAt : '';
       this.hasIndexInfo = true;
@@ -631,6 +722,30 @@ export struct EchoSearchView {
       }
       .width('100%')
 
+      // 内容面（FFI 20 §1.20 C）：默认屏蔽注入块和二手转录，免得检索被系统文字、别处转来的聊天淹没
+      this.caption('也查这些')
+      Flex({ wrap: FlexWrap.Wrap }) {
+        MemChip({
+          label: '系统注入',
+          selected: this.includeInjected,
+          chipId: 'echo_include_injected',
+          onTap: () => {
+            this.includeInjected = !this.includeInjected;
+            this.rerun();
+          }
+        })
+        MemChip({
+          label: '二手转录',
+          selected: this.includeTranscripts,
+          chipId: 'echo_include_transcripts',
+          onTap: () => {
+            this.includeTranscripts = !this.includeTranscripts;
+            this.rerun();
+          }
+        })
+      }
+      .width('100%')
+
       this.caption('时间（本地日期，含首尾两天）')
       Flex({ wrap: FlexWrap.Wrap }) {
         MemChip({
@@ -764,6 +879,18 @@ export struct EchoSearchView {
           .fontSize(12)
           .fontColor(this.p.textMuted)
           .id('echo_stats')
+        if (this.temporalLine.length > 0) {
+          Text(this.temporalLine)
+            .fontSize(12)
+            .fontColor(this.p.accentSecondary)
+            .id('echo_temporal')
+        }
+        if (this.verdictLine.length > 0) {
+          Text(this.verdictLine)
+            .fontSize(12)
+            .fontColor(this.verdictColor)
+            .id('echo_verdict')
+        }
       } else {
         Column({ space: 4 }) {
           Text('输入几个关键词，查会话原文、账本和书房。点结果能看门牌指的原文和前后文。')
@@ -842,6 +969,46 @@ export struct EchoSearchView {
     .id('echo_empty')
   }
 
+  /** 白盒归因抽屉：名次和匹配方式、命中的词和没中的个数、分数算式、时间加分的原因、检索路数。 */
+  @Builder
+  explainDrawer(e: EchoWhyInfo, score: number, color: string, i: number) {
+    Column({ space: 4 }) {
+      Text(`第 ${e.rank} 名 · ${whyMatchLine(e.matchKind, e.matchedTerms, e.totalTerms)}`)
+        .fontSize(12)
+        .fontColor(this.p.textPrimary)
+      if (e.matchedTermList.length > 0) {
+        Flex({ wrap: FlexWrap.Wrap }) {
+          ForEach(e.matchedTermList, (term: string, k: number) => {
+            MemBadge({ text: term, badgeColor: this.p.ok, badgeId: `echo_term_${i}_${k}` })
+          }, (term: string, k: number) => `${k}|${term}`)
+          if (whyMissed(e.matchedTerms, e.totalTerms) > 0) {
+            MemBadge({ text: `没中 ${whyMissed(e.matchedTerms, e.totalTerms)} 个`, badgeColor: this.p.textMuted, badgeId: `echo_missed_${i}` })
+          }
+        }
+        .width('100%')
+      }
+      Text(whyFormula(e.lexicalScore, e.temporalBoost, score))
+        .fontSize(12)
+        .fontFamily('monospace')
+        .fontColor(this.p.textSecondary)
+        .id(`echo_formula_${i}`)
+      if (whyTemporalReason(e.temporalReason) !== undefined) {
+        Text(`时间：${whyTemporalReason(e.temporalReason)}`)
+          .fontSize(12)
+          .fontColor(this.p.textSecondary)
+      }
+      Text(`检索路数：${whyChannels(e.channels)}（手机只有词面一路，没有向量和精排）`)
+        .fontSize(11)
+        .fontColor(this.p.textMuted)
+    }
+    .alignItems(HorizontalAlign.Start)
+    .width('100%')
+    .padding(8)
+    .borderRadius(8)
+    .backgroundColor(mixColor(this.p.surface1, color, this.p.isLight ? 0.06 : 0.10))
+    .id(`echo_explain_${i}`)
+  }
+
   /** 一条命中：面、来源、分值；第几帧、类型、时间；片段（命中词高亮）；归档、来源电脑。点开看原文。 */
   @Builder
   hitCard(h: EchoHitItem, i: number) {
@@ -866,7 +1033,8 @@ export struct EchoSearchView {
           .fontColor(this.p.textMuted)
       }
       Text() {
-        ForEach(highlightParts(h.snippet, this.shown.text), (s: HlPart) => {
+        // 有归因时按内核切的词高亮（§1.19 B：不要自己再切一遍）
+        ForEach(highlightParts(h.snippet, hitQuery(h, this.shown.text)), (s: HlPart) => {
           Span(s.text)
             .fontColor(s.on ? this.p.textPrimary : this.p.textSecondary)
             .fontWeight(s.on ? FontWeight.Bold : FontWeight.Normal)
@@ -882,7 +1050,7 @@ export struct EchoSearchView {
       .maxLines(6)
       .textOverflow({ overflow: TextOverflow.Ellipsis })
       .width('100%')
-      if (h.archived || h.origin !== undefined) {
+      if (h.archived || h.origin !== undefined || contentClassLabel(h.contentClass) !== undefined) {
         Flex({ wrap: FlexWrap.Wrap }) {
           if (h.archived) {
             MemBadge({ text: '已归档', badgeColor: this.p.warn, badgeId: `echo_hit_archived_${i}` })
@@ -890,8 +1058,37 @@ export struct EchoSearchView {
           if (h.origin !== undefined) {
             MemBadge({ text: h.origin ?? '', badgeColor: this.p.info, badgeId: `echo_hit_origin_${i}` })
           }
+          // 内容面（FFI 20）：开了「也查这些」才会出现
+          if (contentClassLabel(h.contentClass) !== undefined) {
+            MemBadge({ text: contentClassLabel(h.contentClass) ?? '', badgeColor: this.p.info, badgeId: `echo_class_${i}` })
+          }
         }
         .width('100%')
+      }
+      // 白盒归因抽屉（U-20）：为什么命中、各项分数怎么加出来的
+      if (h.explain !== undefined) {
+        Text(this.whyOpen.includes(i) ? '收起归因' : '为什么命中')
+          .fontSize(12)
+          .fontColor(this.p.accentPrimary)
+          .padding({ top: 2, bottom: 2 })
+          .onClick(() => {
+            this.whyOpen = this.whyOpen.includes(i) ? this.whyOpen.filter((x: number) => x !== i) : this.whyOpen.concat([i]);
+          })
+          .id(`echo_why_${i}`)
+        if (this.whyOpen.includes(i)) {
+          this.explainDrawer(h.explain as EchoWhyInfo, h.score, surfaceColor(h.surface, this.p), i)
+        }
+      }
+      // 书房的文档不归记忆隔离管
+      if (h.surface !== EchoSurfaceKind.Docs) {
+        Text('别再用这条')
+          .fontSize(12)
+          .fontColor(this.p.textMuted)
+          .padding({ top: 2, bottom: 2 })
+          .onClick(() => {
+            this.confirmQuarantine(h.ptr);
+          })
+          .id(`echo_quarantine_${i}`)
       }
     }
     .alignItems(HorizontalAlign.Start)

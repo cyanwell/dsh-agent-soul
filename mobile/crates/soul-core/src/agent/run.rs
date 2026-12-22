@@ -19,11 +19,12 @@
 //!   要自然结束时这一步仍停滞判「废轮」，提示经包尾进下一步、自动再走一步（每回合最多 1 次），落 `huanqi-stall-retry` 事件；
 //! - 主动想起（R-27，[`super::recall`]）：用户回合第 1 步按这句话查 2-gram 索引，够格就把一条旧记忆带门牌放进包尾的
 //!   hmm-chain 段，整轮冻结（同电脑端 `frozenProactiveMemoryBlock`），并经 [`TurnIo::memory_recall`] 告诉界面；
-//! - 长会话尾读（S-03）：每一步只按索引偏移读最后至多 [`CONTEXT_TAIL_FRAMES`] 帧，图片只原样读最新一条带图的 user 帧；
+//! - 长会话按索引读（S-03 / K-20）：每一步按索引偏移读活跃窗口（从最后一个压缩检查点起，至多 [`CONTEXT_MAX_FRAMES`] 帧），
+//!   图片只原样读最新一条带图的 user 帧；
 //! - 六槽位与缓存遥测：[`ContextSample`] 多了 persona / manual / index / tools 的估算、服务端缓存读写和前缀断开的原因；
 //! - 设置里的 `budgetRatio`、`checkpointModelFill`、`checkpointKeepRelational` 接进预算与回合内压缩。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -34,22 +35,25 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::backend::BackendFiller;
+use super::exec_journal;
 use super::backend::{LlmBackend, LlmDelta, LlmFailure, LlmRequest, LlmUsage, ToolCallReq};
 use super::budget::{MIN_BUDGET, SlotInputs, assemble};
 use super::context::{
     Fingerprint, canonical_json, drop_orphan_tool_results, estimate_tokens, frames_to_dialog_with, prefix_break_at, prefix_fingerprint, prefix_match,
     select_active_window, sha256_hex,
 };
-use super::fold::{TOOL_LOG_READ, TOOL_LOG_READ_MANUAL_NOTE, folded_arg_guard, project_turn_fold};
+use super::fold::{TOOL_LOG_READ, TOOL_LOG_READ_MANUAL_NOTE, folded_arg_guard, project_turn_fold_stats};
 use super::guard::{GuardVerdict, ProcessGuard};
-use super::io::{ApprovalAsk, ApprovalReply, Phase, ToolNote, ToolPhase, TurnIo};
-use super::recall::{self, Recaller, RemoteRecallConfig};
+use super::io::{ApprovalAsk, ApprovalReply, Phase, REASON_EXEC_DUPLICATE_SUSPECT, REASON_EXEC_DUPLICATE_SUSPECT_TEXT, ToolNote, ToolPhase, TurnIo};
+use super::recall::{self, Recaller};
 use super::runtime_tail::{TailSection, js_trim};
 use super::stall::{StallDetector, StallVerdict};
 use super::tail::{NoteSink, StepSections, TailProvider, TailQuery, collect_sections};
 use super::turn::{self, Resolution};
+use super::watchdog::{ToolObservation, Watchdog, WatchdogConfig, WatchdogStats, WatchdogVerdict};
 use super::window::{DEFAULT_MAX_OUTPUT, DEFAULT_WINDOW, Watermarks, effective_budget_with};
-use crate::capability::{Level, Origin, TicketGate, Verdict, evaluate, scope_hash};
+use crate::capability::{Level, Origin, TicketGate, Verdict, scope_hash};
+use crate::permission::{ActionCategory, PermissionMode, evaluate_mode};
 use crate::compact::{CompactOptions, TokenCalibrator, compact_session, compact_session_rules, is_context_overflow};
 use crate::session::store::ImagePolicy;
 use crate::session::{Frame, FrameType, IndexLine, SessionStore, frame::now_ms};
@@ -60,10 +64,13 @@ pub const HARD_SAFETY_CAP: u32 = 500;
 pub const DEFAULT_REPEAT_LIMIT: u32 = 4;
 /// 审批弹窗的有效期（同票据默认 60 秒）。
 pub const APPROVAL_EXPIRES_SEC: u32 = 60;
-/// 每一步组上下文最多读多少帧（S-03，同电脑端 context-manager 的 `fetchLimit` 默认 160）。
+/// 判中断、定锚时读的尾部帧数（S-03）。组上下文不再用它截断，见 [`CONTEXT_MAX_FRAMES`]。
 pub const CONTEXT_TAIL_FRAMES: usize = 160;
-/// 尾读的起点按多少帧对齐：会话超出 [`CONTEXT_TAIL_FRAMES`] 以后，起点每长这么多帧才往后挪一次
-/// （读 120–160 帧），中间各步的正文前缀不变，前缀缓存不至于每一步都断。
+/// 组上下文时活跃窗口（从最后一个压缩检查点起）最多读多少帧（K-20）。
+/// 电脑端 v4.1 去掉了固定 160 帧的硬滑窗（`fetchLimit` 不再截断活跃历史，否则前缀每回合都滑）；
+/// 手机照做，但留一道内存保险：活跃窗口超过这么多帧（长期不换气）时才退回按对齐起点截断。
+pub const CONTEXT_MAX_FRAMES: usize = 1200;
+/// 截断时起点按多少帧对齐：起点每长这么多帧才往后挪一次，中间各步的正文前缀不变，前缀缓存不至于每一步都断。
 pub const CONTEXT_TAIL_ALIGN: u64 = 40;
 /// 废轮（要自然结束时这一步仍停滞）每回合最多自动补走几次，防止死循环。
 pub const STALL_RETRY_MAX: u32 = 1;
@@ -133,6 +140,10 @@ pub struct LoopConfig {
     pub stall: StallConfig,
     /// 主动想起（电脑端 HMM 主动联想的 2-gram 降级版，FFI 17）。
     pub recall: RecallConfig,
+    /// 行为监督：模糊错误循环、无进展，轻推加冷却（电脑端 watchdog.mjs，差距清单 H-01）。
+    pub watchdog: WatchdogConfig,
+    /// 没单独设过档位的会话用这一档（H-02，见 [`crate::permission`]）。
+    pub permission_mode: PermissionMode,
 }
 
 /// 换气停滞检测的参数（UI-CONTRACT §1.17 B）。
@@ -161,13 +172,11 @@ pub struct RecallConfig {
     pub dwell_turns: u32,
     /// 同一条记忆放过以后，几轮之内不再放。
     pub cooldown_turns: u32,
-    /// 联网联邦召回配置（v4.3：联网且已配对时并行直查电脑主库，1.5s 短超时优雅降级本地）。
-    pub remote: RemoteRecallConfig,
 }
 
 impl Default for RecallConfig {
     fn default() -> Self {
-        Self { enabled: true, min_score: 0.60, dwell_turns: 2, cooldown_turns: 4, remote: RemoteRecallConfig::default() }
+        Self { enabled: true, min_score: 0.60, dwell_turns: 2, cooldown_turns: 4 }
     }
 }
 
@@ -193,6 +202,8 @@ impl Default for LoopConfig {
             checkpoint_keep_relational: true,
             stall: StallConfig::default(),
             recall: RecallConfig::default(),
+            watchdog: WatchdogConfig::default(),
+            permission_mode: crate::permission::DEFAULT_MOBILE_MODE,
         }
     }
 }
@@ -285,6 +296,27 @@ pub struct ContextSample {
     /// `window-slide`（长会话尾读的起点往后挪了）、`trimmed`（预算裁掉的老轮数变了）、`turn-fold`（新回合把上一回合的工具结果折叠了）。
     /// 没断开、第一次请求、判断不了都是 `None`。
     pub break_reason: Option<String>,
+    /// 前缀缓存锁死到第几条消息（FFI 19）：开头的 system，加上历史开头的检查点块（K-01 以后是 user 消息）。
+    pub prefix_cache_boundary: Option<u32>,
+    /// 这一次请求里步级遮蔽了几条工具结果、省了多少 token（K-02，FFI 19）。
+    pub step_masked_results: u32,
+    pub step_mask_saved_tokens: u64,
+    /// 包尾里 FocusState 那一段的估算（K-04；算在 `tail_tokens` 里）。
+    pub focus_tokens: u64,
+}
+
+/// 前缀缓存锁死区有几条消息：开头的 system，加上紧跟的检查点（老格式的 system，或 K-01 以后以标签开头的 user）。
+fn prefix_cache_boundary(messages: &[Value]) -> u32 {
+    let mut n = messages.iter().take_while(|m| m["role"] == "system").count();
+    if let Some(m) = messages.get(n)
+        && m["role"] == "user"
+    {
+        let text = m["content"].as_str().or_else(|| m["content"][0]["text"].as_str()).unwrap_or("");
+        if text.starts_with(super::context::CHECKPOINT_CONTEXT_TAG) {
+            n += 1;
+        }
+    }
+    n as u32
 }
 
 /// 某个会话上一次请求的前缀记录（只在内存里）：指纹，加上判断前缀为什么断开要用的几样。
@@ -385,6 +417,14 @@ pub struct AgentLoop {
     guard_breaks: AtomicU64,
     stall_breaks: AtomicU64,
     recall_pushes: AtomicU64,
+    /// 情绪状态（K-21）：引擎里一份，整体只读时只在内存里演化。
+    emotion: Mutex<crate::emotion::State>,
+    /// 会话的权限档位（H-02）：只在内存里，持久化归调用方（FFI 开会话时设回来）。没设过的用 `LoopConfig::permission_mode`。
+    perm_modes: Mutex<HashMap<String, PermissionMode>>,
+    /// 「本会话允许同类」（H-02）：只在内存里；换档、清空或重开引擎就没了。
+    perm_grants: Mutex<HashMap<String, HashSet<ActionCategory>>>,
+    /// 每个会话最近一个回合的行为监督数字（H-01 体征；只在内存里）。
+    watchdog_last: Mutex<HashMap<String, WatchdogStats>>,
 }
 
 /// 怎么取排队的插话。
@@ -441,7 +481,6 @@ impl AgentLoop {
             sessions,
             llm,
             tools,
-            env,
             providers,
             tickets,
             prompt: RwLock::new(prompt),
@@ -453,7 +492,107 @@ impl AgentLoop {
             guard_breaks: AtomicU64::new(0),
             stall_breaks: AtomicU64::new(0),
             recall_pushes: AtomicU64::new(0),
+            perm_modes: Mutex::new(HashMap::new()),
+            perm_grants: Mutex::new(HashMap::new()),
+            watchdog_last: Mutex::new(HashMap::new()),
+            emotion: Mutex::new(crate::emotion::load(&env.paths)),
+            env,
         }
+    }
+
+    /// 当前情绪（K-21），按时间衰减到此刻。
+    pub fn emotion_state(&self) -> crate::emotion::State {
+        self.emotion.lock().unwrap_or_else(|p| p.into_inner()).decayed(crate::session::frame::now_ms())
+    }
+
+    /// 换气质预设（K-21）；不认识的代码返回 false。整体只读时只改内存。
+    pub fn set_emotion_preset(&self, code: &str) -> bool {
+        if crate::emotion::preset(code).is_none() {
+            return false;
+        }
+        let mut e = self.emotion.lock().unwrap_or_else(|p| p.into_inner());
+        e.preset = code.to_string();
+        self.save_emotion(&e);
+        true
+    }
+
+    /// 情绪进提示词的开关（K-21，默认开）。整体只读时只改内存。
+    pub fn set_emotion_inject(&self, enabled: bool) {
+        let mut e = self.emotion.lock().unwrap_or_else(|p| p.into_inner());
+        e.inject = enabled;
+        self.save_emotion(&e);
+    }
+
+    /// 情绪的后台余韵（Echo Tick，MORPH Affect V4）：心跳时调，把衰减落实到状态里。
+    pub fn emotion_echo_tick(&self) {
+        let mut e = self.emotion.lock().unwrap_or_else(|p| p.into_inner());
+        if e.echo_tick(crate::session::frame::now_ms()) {
+            self.save_emotion(&e);
+        }
+    }
+
+    /// 公开场景标志（Safe-Projection）：打开时 Desire 置 0、对外的 Affection 降级。手机本机默认关（私密受控场景）。
+    pub fn set_emotion_public_scene(&self, public: bool) {
+        let mut e = self.emotion.lock().unwrap_or_else(|p| p.into_inner());
+        e.public_scene = public;
+        if public {
+            e.desire = 0.0;
+        }
+        self.save_emotion(&e);
+    }
+
+    fn save_emotion(&self, e: &crate::emotion::State) {
+        if !self.env.whole_read_only {
+            // 尽力而为：写不进去不影响回合
+            let _ = crate::emotion::save(&self.env.paths, e);
+        }
+    }
+
+    /// 这个会话最近一个回合的行为监督数字（回合开始时清零，每个工具步更新；没跑过回合是 `None`）。
+    pub fn watchdog_stats(&self, sid: &str) -> Option<WatchdogStats> {
+        self.watchdog_last.lock().unwrap_or_else(|p| p.into_inner()).get(sid).cloned()
+    }
+
+    fn record_watchdog(&self, sid: &str, w: &Watchdog) {
+        self.watchdog_last.lock().unwrap_or_else(|p| p.into_inner()).insert(sid.to_string(), w.stats());
+    }
+
+    /// 会话当前的权限档位（没单独设过就是配置里的默认档）。
+    pub fn permission_mode(&self, sid: &str) -> PermissionMode {
+        let explicit = self.perm_modes.lock().unwrap_or_else(|p| p.into_inner()).get(sid).copied();
+        explicit.unwrap_or_else(|| self.config().permission_mode)
+    }
+
+    /// 会话有没有单独设过档位。
+    pub fn permission_mode_explicit(&self, sid: &str) -> Option<PermissionMode> {
+        self.perm_modes.lock().unwrap_or_else(|p| p.into_inner()).get(sid).copied()
+    }
+
+    /// 设会话的档位；`None` 表示回到默认档。档位一变，「本会话允许同类」清空（同类许可是在旧档位下给的）。
+    /// 下一次工具调用就生效（回合中途换档也一样）。
+    pub fn set_permission_mode(&self, sid: &str, mode: Option<PermissionMode>) {
+        let mut modes = self.perm_modes.lock().unwrap_or_else(|p| p.into_inner());
+        let before = modes.get(sid).copied();
+        match mode {
+            Some(m) => modes.insert(sid.to_string(), m),
+            None => modes.remove(sid),
+        };
+        if before != mode {
+            self.perm_grants.lock().unwrap_or_else(|p| p.into_inner()).remove(sid);
+        }
+    }
+
+    /// 这个会话「本会话允许同类」过的类别。
+    pub fn session_grants(&self, sid: &str) -> Vec<ActionCategory> {
+        let g = self.perm_grants.lock().unwrap_or_else(|p| p.into_inner());
+        let mut v: Vec<ActionCategory> = g.get(sid).map(|s| s.iter().copied().collect()).unwrap_or_default();
+        v.sort_by_key(|c| c.as_str());
+        v
+    }
+
+    /// 清掉这个会话的同类许可（界面上的「收回」）。
+    pub fn clear_session_grants(&self, sid: &str) {
+        self.perm_grants.lock().unwrap_or_else(|p| p.into_inner()).remove(sid);
     }
 
     /// 当前回合配置的快照。
@@ -672,6 +811,31 @@ impl AgentLoop {
         }
     }
 
+    /// FocusState（K-04）：按活跃窗口最近 60 帧和会话待办做一次确定性同步，有变化就写回 `focus.json`（整体只读不写），
+    /// 返回包尾里那一段的正文（没东西可说时为 None）。任何读写失败都不影响回合。
+    fn focus_section(&self, sid: &str, frames: &[Frame]) -> Option<String> {
+        let dir = self.sessions.dir(sid).ok()?;
+        let window = select_active_window(frames);
+        let recent = &window[window.len().saturating_sub(super::focus::RECENT_FRAMES)..];
+        let todos: Vec<Value> = std::fs::read(dir.join(crate::tools::todo::TODO_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["todos"].as_array().cloned())
+            .unwrap_or_default();
+        let prev = super::focus::load(&dir, sid);
+        let state = super::focus::sync(prev.clone(), sid, recent, &todos, &crate::clock::now_local_iso());
+        let changed = {
+            let strip = |s: &super::focus::FocusState| super::focus::FocusState { updated_at: None, ..s.clone() };
+            strip(&state) != strip(&prev)
+        };
+        if changed && !self.env.whole_read_only && super::focus::worth_saving(&state) {
+            let _ = super::focus::save(&dir, &state);
+        }
+        let latest = Self::latest_user(frames).1;
+        let prior = recent.iter().filter(|f| f.kind == "user").count() > 1 || window.first().is_some_and(|f| f.kind == "summary");
+        super::focus::render(&state, &latest, prior)
+    }
+
     fn latest_user(frames: &[Frame]) -> (Option<u64>, String) {
         frames.iter().rev().find(|f| f.is(FrameType::User)).map(|f| (Some(f.seq), f.text().to_string())).unwrap_or((None, String::new()))
     }
@@ -684,22 +848,30 @@ impl AgentLoop {
     /// 回合开头定锚：最新一条 user 帧的索引行。先在尾读范围里找；找不到而且会话比尾读范围长（续跑时上一回合特别长）
     /// 再翻整份索引——只读索引，不读帧文件。
     fn anchor_line(&self, sid: &str) -> io::Result<Option<IndexLine>> {
-        let tail = self.sessions.index_tail(sid, CONTEXT_TAIL_FRAMES)?;
+        // 回溯过（FFI 19）就只在活跃视图里找
+        let tail = crate::session::timetravel::visible_tail_lines(&self.sessions, sid, CONTEXT_TAIL_FRAMES)?;
         if let Some(l) = tail.iter().rev().find(|l| l.kind == "user") {
             return Ok(Some(l.clone()));
         }
         if tail.len() < CONTEXT_TAIL_FRAMES || tail.first().is_some_and(|l| l.seq == 0) {
             return Ok(None);
         }
-        Ok(self.sessions.index(sid)?.into_iter().rev().find(|l| l.kind == "user"))
+        let rw = crate::session::timetravel::current(&self.sessions, sid);
+        Ok(self.sessions.index(sid)?.into_iter().rev().find(|l| l.kind == "user" && crate::session::timetravel::is_visible(rw.as_ref(), l.seq)))
     }
 
-    /// 这一步的上下文帧（S-03）：按索引偏移只读最后至多 [`CONTEXT_TAIL_FRAMES`] 帧（起点对齐、锚点钉住，见
-    /// [`pick_context_lines`]），图片只原样读最新一条带图的 user 帧。截断了就去掉调用在范围外的工具结果。
-    /// 活跃窗口照旧从最后一个压缩检查点算起；检查点早于尾读范围时按尾读范围算（同电脑端）。返回帧和尾读起点。
+    /// 这一步的上下文帧：按索引偏移读活跃窗口（从最后一个压缩检查点起，K-20，同电脑端 v4.1），不再先截 160 帧；
+    /// 图片只原样读最新一条带图的 user 帧（S-03）。活跃窗口超过 [`CONTEXT_MAX_FRAMES`] 时才截断（起点对齐、锚点钉住，见
+    /// [`pick_context_lines`]），截断了就去掉调用在范围外的工具结果。返回帧和截断起点（没截断为 None）。
     fn context_frames(&self, sid: &str, anchor: Option<&IndexLine>) -> io::Result<(Vec<Frame>, Option<u64>)> {
-        let tail = self.sessions.index_tail(sid, CONTEXT_TAIL_FRAMES)?;
-        let (lines, tail_start) = pick_context_lines(tail, anchor, CONTEXT_TAIL_FRAMES, CONTEXT_TAIL_ALIGN);
+        // 回溯过（FFI 19 时间旅行）就只取活跃视图里的帧；被跳过的那段在盘上，模型看不见
+        let epoch = crate::session::timetravel::active_epoch_lines(&self.sessions, sid)?;
+        let (lines, tail_start) = if epoch.len() <= CONTEXT_MAX_FRAMES {
+            (epoch, None)
+        } else {
+            let k = epoch.len() - CONTEXT_MAX_FRAMES;
+            pick_context_lines(epoch[k..].to_vec(), anchor, CONTEXT_MAX_FRAMES, CONTEXT_TAIL_ALIGN)
+        };
         let mut frames = self.sessions.read_frames(sid, &lines, ImagePolicy::LatestUser)?;
         if tail_start.is_some() {
             drop_orphan_tool_results(&mut frames);
@@ -768,11 +940,45 @@ impl AgentLoop {
         let (persona_tokens, manual_tokens, index_tokens) =
             (estimate_tokens(js_trim(&prompt.persona)), estimate_tokens(js_trim(&manual)), estimate_tokens(js_trim(&prompt.index)));
         let (persona_hash, manual_hash, index_hash) = (short_hash(&prompt.persona), short_hash(&manual), short_hash(&prompt.index));
+        // 编译清单（K-05）里记的系统前缀哈希
+        let system_prefix_hash = short_hash(&format!("{persona_hash}{manual_hash}{index_hash}"));
         // 换气停滞检测：每个回合一个判定器（关掉就完全不起作用）
         let mut stall = cfg.stall.enabled.then(|| StallDetector::new(&cfg.stall));
         let mut stall_retries = 0u32;
         // 主动想起：第 1 步定下，整轮冻结在包尾的 hmm-chain 段
         let mut recall_block: Option<String> = None;
+        // 情绪（K-21，按 MORPH Affect V4 对齐）：
+        // - 普通用户回合：用用户这句话按规则词表生成六维冲击 ΔS 并演化状态，再分级注入（L0 心境侧写每轮都带、L1 冲激强时给应对姿态、
+        //   L2 表达门控），只给自然语言、严禁裸数值；电脑端普通对话不注入，这里是使用者的决定；
+        // - 自主回合对应电脑端的主动搭话：挑一种情绪（同电脑端），侧写 + 这次的姿态。
+        // 都是瞬态：只拼进这一轮请求的包尾（不落帧、不进历史和索引），整轮各步一样，不进 system（保住前缀缓存）；
+        // 合计 ≤ 200 token，带护栏一句，开关关着就不放。
+        let emotion_cue: Option<String> = {
+            let now = crate::session::frame::now_ms();
+            let mut e = self.emotion.lock().unwrap_or_else(|p| p.into_inner());
+            match input.origin {
+                Origin::User => {
+                    // 久别重逢：距上一个用户回合（上次演化）至少 12 小时
+                    let reunion = e.updated_at_ms != 0 && now.saturating_sub(e.updated_at_ms) >= crate::emotion::REUNION_GAP_MS;
+                    if let Some(t) = input.user_text.as_deref().filter(|t| crate::echo::content_class::classify(t) == crate::echo::content_class::TextClass::Dialogue)
+                        && e.observe_turn(t, "", now)
+                    {
+                        self.save_emotion(&e);
+                    }
+                    // 分级注入（MORPH Affect V4）：L0 侧写每轮都带，L1 / L2 按冲激和门控；瞬态，只在这一轮的包尾里
+                    crate::emotion::conversation_cue(&e.decayed(now), reunion)
+                }
+                Origin::Autonomy => {
+                    // 抽样用的随机数取自当下的毫秒（不需要密码学随机）
+                    let roll = (now % 10_007) as f64 / 10_007.0;
+                    let pick = e.pick_for_autonomy(roll);
+                    e.record_emitted(crate::emotion::AUTONOMY_RULE_KEY, pick.emotion, now);
+                    self.save_emotion(&e);
+                    crate::emotion::autonomy_cue(&e, &pick)
+                }
+                Origin::Resume => None,
+            }
+        };
         // 并发工具的批次号（每回合内从 1 递增）
         let mut tool_batches = 0u32;
         let mut near_limit_notified = false;
@@ -781,11 +987,13 @@ impl AgentLoop {
         let mut repeat_streak = 0u32;
         let mut repeat_warned_for: Option<String> = None;
         let mut pending_repeat_hint: Option<String> = None;
+        // 行为监督（H-01）：一个回合一份
+        let mut watchdog = Watchdog::new(&cfg.watchdog);
+        self.record_watchdog(sid, &watchdog);
+        let mut pending_watchdog_hint: Option<String> = None;
         // 轮内思考回传：工具调用 id → 那一步的思考原文。只在本回合内存里；换了模型或挡位就清空。
         let mut turn_thinking: HashMap<String, Value> = HashMap::new();
         let mut thinking_key = String::new();
-        // P0-22：轮内临时工具可见内容（call_id -> model_content），绝不落盘，仅在当轮纯内存投影给模型。
-        let mut ephemeral_tool_results: HashMap<String, String> = HashMap::new();
         // 上一步的预算：本步变小（中途换了窗口更小的模型）且估算已经超过它，就算「换模型缩窗」，强制压缩
         let mut prev_step_budget: Option<u64> = None;
         // 防空压④：本回合上一次水位压缩在第几步、当时历史有多少 token
@@ -804,6 +1012,8 @@ impl AgentLoop {
                 Ok(f) => f,
                 Err(e) => return self.finish(acc, Outcome::Failed { code: "STORE_READ_FAILED".into(), detail: e.to_string() }),
             };
+            // 编译清单（K-05 / FFI 20）记这一步发请求时会话的最后一帧
+            let step_last_seq = frames.last().map(|f| f.seq);
             // 包尾提供者：只在第 1 步收集，只进第 1 步的包尾
             let providers = if step == 1 && !self.providers.is_empty() {
                 let q = TailQuery { session_id: sid.to_string(), latest_user_text: Self::latest_user(&frames).1 };
@@ -826,10 +1036,13 @@ impl AgentLoop {
                 let window_start = select_active_window(&frames).first().map(|f| f.seq);
                 let exclude_from =
                     [anchor, window_start, Some(next_seq.saturating_sub(recall::EXCLUDE_RECENT_FRAMES))].into_iter().flatten().min().unwrap_or(0);
-                if let Some(pick) = self.recaller.observe_federated(&cfg.recall, &self.env, sid, text, exclude_from, cancel).await {
+                if let Some(pick) = self.recaller.observe(&cfg.recall, &self.env, sid, text, exclude_from) {
                     self.recall_pushes.fetch_add(1, Ordering::Relaxed);
                     io.memory_recall(pick.note());
                     recall_block = Some(pick.tail_text());
+                } else if let Some(tip) = self.recaller.take_advisory(sid) {
+                    // 元认知盲区自检（K-14，同电脑端 formatReflexTailSection）：这一轮想不起来、而且这个主题之前就弃权过，提醒别编
+                    recall_block = Some(format!("[ECHO L1 认知盲区自检] {tip}"));
                 }
                 if cancel.is_cancelled() {
                     return self.aborted_with(sid, acc, "before-llm", abandon);
@@ -843,6 +1056,9 @@ impl AgentLoop {
             }
             if let Some(h) = pending_repeat_hint.take() {
                 alerts.push(format!("===== 执行策略提醒 =====\n{h}"));
+            }
+            if let Some(h) = pending_watchdog_hint.take() {
+                alerts.push(format!("===== 行为监督提醒 =====\n{h}"));
             }
 
             // 当前模型：每一步重取（回合中途换了模型，下一步就按新窗口算）
@@ -863,7 +1079,12 @@ impl AgentLoop {
             let calib_key = if profile_key.is_empty() { "default".to_string() } else { profile_key.clone() };
             let protocol = profile.as_ref().map(|p| p.protocol.clone()).unwrap_or_else(|| "openai".into());
             let window_tokens = profile.as_ref().map(|p| p.context_window).unwrap_or(DEFAULT_WINDOW);
+            // FocusState（K-04）：每一步同步一次，放在包尾最前面
+            let focus_text = self.focus_section(sid, &frames);
+            let focus_tokens = focus_text.as_deref().map(|t| super::context::estimate_tokens(&format!("===== {} =====\n{t}", super::focus::TITLE))).unwrap_or(0);
             let fixed_sections = StepSections {
+                focus: focus_text,
+                emotion: emotion_cue.clone(),
                 hmm_chain: recall_block.clone(),
                 questions: None,
                 providers,
@@ -881,18 +1102,7 @@ impl AgentLoop {
             // 一步之内最多两次重来：水位到了先压缩再装配；服务商回「上下文超长」时压缩后只重发一次
             let (reply, partial_reasoning, raw_estimate) = 'attempt: loop {
                 // turn-fold：过往回合的工具结果折成「摘要 + 门牌」，当前回合原文（超巨型照样截断）；纯内存投影
-                let mut window: Vec<Frame> = project_turn_fold(&select_active_window(&frames), sid, anchor, cfg.turn_fold);
-                // P0-22：把本回合带远端临时内容的 tool_result 在纯内存中恢复为模型可见正文，磁盘帧始终只有净化元信息
-                if !ephemeral_tool_results.is_empty() {
-                    for f in &mut window {
-                        if f.kind == "tool_result"
-                            && let Some(cid) = f.str_field("callId")
-                            && let Some(model_content) = ephemeral_tool_results.get(cid)
-                        {
-                            f.fields.insert("content".into(), Value::String(model_content.clone()));
-                        }
-                    }
-                }
+                let (window, mask_stats) = project_turn_fold_stats(&select_active_window(&frames), sid, anchor, cfg.turn_fold);
                 let (history, _) = frames_to_dialog_with(&window, anchor, (!turn_thinking.is_empty()).then_some(&turn_thinking));
                 let assembled = assemble(SlotInputs {
                     persona: prompt.persona.clone(),
@@ -991,6 +1201,10 @@ impl AgentLoop {
                     cache_read_tokens: None,
                     cache_write_tokens: None,
                     break_reason,
+                    prefix_cache_boundary: Some(prefix_cache_boundary(&assembled.messages)),
+                    step_masked_results: mask_stats.masked,
+                    step_mask_saved_tokens: mask_stats.saved_tokens,
+                    focus_tokens,
                 });
 
                 if cancel.is_cancelled() {
@@ -1119,6 +1333,27 @@ impl AgentLoop {
                     }
                 }
             }
+            // 上下文编译清单（K-05）：零正文，每一步一行；整体只读不写
+            if !self.env.whole_read_only
+                && let Some(s) = acc.sample.as_ref()
+                && let Ok(dir) = self.sessions.dir(sid)
+            {
+                let m = super::manifest::StepManifest {
+                    session_id: sid,
+                    step,
+                    anchor_seq: anchor,
+                    last_seq: step_last_seq,
+                    profile_key: &profile_key,
+                    protocol: &protocol,
+                    sample: s,
+                    usage: reply.usage.as_ref(),
+                    system_prefix_hash: &system_prefix_hash,
+                    at: crate::clock::now_local_iso(),
+                    manifest_id: format!("mf_{}_{step}", now_ms()),
+                };
+                // 尽力而为：诊断遥测写不进去（盘满之类）不影响回合
+                let _ = super::manifest::append(&dir, &super::manifest::record(&m));
+            }
             io.usage(acc.usage, acc.calls);
 
             let reasoning = if reply.reasoning.is_empty() { partial_reasoning } else { reply.reasoning.clone() };
@@ -1182,21 +1417,7 @@ impl AgentLoop {
                         turn_thinking.insert(c.id.clone(), p.clone());
                     }
                 }
-                let outs = match self
-                    .run_tools(
-                        sid,
-                        step,
-                        &calls,
-                        input.origin,
-                        io,
-                        &notes,
-                        cancel,
-                        cfg.parallel_readonly,
-                        &mut tool_batches,
-                        &mut ephemeral_tool_results,
-                    )
-                    .await
-                {
+                let outs = match self.run_tools(sid, step, &calls, input.origin, io, &notes, cancel, cfg.parallel_readonly, &mut tool_batches).await {
                     Ok(o) => o,
                     Err(stage) => return self.aborted_with(sid, acc, stage, abandon),
                 };
@@ -1252,6 +1473,41 @@ impl AgentLoop {
                             json!({"kind": "loop-repeat-warn", "step": step, "repeatCount": repeat_streak, "limit": limit, "tools": names}),
                         );
                     }
+                }
+
+                // 行为监督（H-01）：模糊错误循环、无进展；先轻推，满额以后还不收敛就停
+                let obs: Vec<ToolObservation<'_>> = calls
+                    .iter()
+                    .zip(&outs)
+                    .map(|(c, o)| ToolObservation {
+                        name: &c.name,
+                        args: &c.args,
+                        ok: o.ok,
+                        content: &o.content,
+                        is_write: self.tools.get(&c.name).is_some_and(|t| !t.read_only_ok(&c.args)),
+                    })
+                    .collect();
+                let verdict = watchdog.observe_step(&obs);
+                self.record_watchdog(sid, &watchdog);
+                match verdict {
+                    WatchdogVerdict::Nudge { count, max, signal, hint } => {
+                        pending_watchdog_hint = Some(hint);
+                        let _ = self.append(
+                            sid,
+                            FrameType::Event,
+                            json!({"kind": "watchdog-nudge", "step": step, "signal": signal.kind.as_str(), "summary": signal.summary, "nudgeCount": count, "maxNudges": max}),
+                        );
+                    }
+                    WatchdogVerdict::Break { count, signal, reason } => {
+                        self.keep_leftover_steers(sid, io, cancel);
+                        let _ = self.append(
+                            sid,
+                            FrameType::Event,
+                            json!({"kind": "watchdog-break", "step": step, "signal": signal.kind.as_str(), "summary": signal.summary, "nudgeCount": count, "reason": reason}),
+                        );
+                        return self.finish(acc, Outcome::LoopFused { reason });
+                    }
+                    WatchdogVerdict::Quiet { .. } => {}
                 }
                 continue;
             }
@@ -1316,7 +1572,6 @@ impl AgentLoop {
         cancel: &CancellationToken,
         parallel_readonly: bool,
         batches: &mut u32,
-        ephemeral_tool_results: &mut HashMap<String, String>,
     ) -> Result<Vec<ToolOutput>, &'static str> {
         let parallel = parallel_readonly && calls.len() > 1 && calls.iter().all(|c| self.tools.parallel_safe(&c.name, &c.args));
         let batch = if parallel {
@@ -1331,13 +1586,13 @@ impl AgentLoop {
             level: self.tools.required_level(&c.name, &c.args),
             phase,
             args_preview: args_preview(&c.args),
-            result_preview: out.map(|o| o.persisted_frame_content().chars().take(400).collect()),
+            result_preview: out.map(|o| o.frame_content().chars().take(400).collect()),
             duration_ms: ms,
             batch,
         };
         let write_call = |c: &ToolCallReq| self.append(sid, FrameType::ToolCall, json!({"callId": c.id, "name": c.name, "args": c.args}));
         let write_result = |c: &ToolCallReq, o: &ToolOutput| {
-            self.append(sid, FrameType::ToolResult, json!({"callId": c.id, "name": c.name, "content": o.persisted_frame_content()}))
+            self.append(sid, FrameType::ToolResult, json!({"callId": c.id, "name": c.name, "content": o.frame_content()}))
         };
         let mut outs = Vec::with_capacity(calls.len());
         if parallel {
@@ -1351,9 +1606,6 @@ impl AgentLoop {
             io.phase(Phase::RunningTool { step, tool: names.join("、") });
             let results = futures_util::future::join_all(calls.iter().map(|c| self.exec_one(sid, step, c, origin, io, notes, cancel))).await;
             for (c, (o, phase, ms)) in calls.iter().zip(results) {
-                if o.has_ephemeral_override() {
-                    ephemeral_tool_results.insert(c.id.clone(), o.frame_content());
-                }
                 if let Err(e) = write_result(c, &o) {
                     tracing::warn!("{e}");
                 }
@@ -1371,9 +1623,6 @@ impl AgentLoop {
                 io.tool(note(c, ToolPhase::Started, None, None));
                 io.phase(Phase::RunningTool { step, tool: c.name.clone() });
                 let (o, phase, ms) = self.exec_one(sid, step, c, origin, io, notes, cancel).await;
-                if o.has_ephemeral_override() {
-                    ephemeral_tool_results.insert(c.id.clone(), o.frame_content());
-                }
                 if let Err(e) = write_result(c, &o) {
                     tracing::warn!("{e}");
                 }
@@ -1412,10 +1661,29 @@ impl AgentLoop {
             return (ToolOutput::fail("UNAVAILABLE（SOUL_READONLY：整体只读，拒绝写操作）"), ToolPhase::Denied, ms(t0));
         }
         let mut approved = false;
-        match evaluate(Some(tool.level()), tool.call_level(&c.args), origin) {
+        // 执行日志（H-08）：只记不能重放的写操作；上次中断时结果不明的「同一工具 + 同样参数」算可疑
+        let journal = match (self.tools.effect(&c.name, &c.args).replay_safe, self.sessions.dir(sid)) {
+            (false, Ok(dir)) => Some((dir, exec_journal::args_hash(&c.args))),
+            _ => None,
+        };
+        let suspect = journal.as_ref().is_some_and(|(dir, h)| exec_journal::is_suspect(dir, &c.name, h));
+        // 能力闸 + 会话权限档（H-02）：档位和同类许可每次调用现取，回合中途换档下一次调用就生效
+        let mode = self.permission_mode(sid);
+        let grants = self.perm_grants.lock().unwrap_or_else(|p| p.into_inner()).get(sid).cloned().unwrap_or_default();
+        let verdict = match evaluate_mode(Some(tool.level()), tool.call_level(&c.args), origin, mode, &grants) {
+            // 防重复写入（H-08）：本来直接放行的，交互回合改成先问用户；自主回合不重做
+            Verdict::Allow { level } if suspect && origin.interactive() => Verdict::NeedsApproval { level },
+            Verdict::Allow { level } if suspect => Verdict::Deny {
+                level,
+                code: "EXEC_DUPLICATE_SUSPECT",
+                reason: "上次回合中断时，同样参数的这个写操作结果不明，可能已经执行过；自主回合不重做，等用户确认".into(),
+            },
+            v => v,
+        };
+        match verdict {
             Verdict::Allow { .. } => {}
             Verdict::Deny { code, reason, .. } => return (ToolOutput::fail(format!("{code}：{reason}")), ToolPhase::Denied, ms(t0)),
-            Verdict::NeedsApproval { level } => match self.approve(c, level, io, cancel).await {
+            Verdict::NeedsApproval { level } => match self.approve(sid, c, level, suspect, io, cancel).await {
                 Ok(()) => {
                     approved = true;
                     io.phase(Phase::RunningTool { step, tool: c.name.clone() });
@@ -1424,6 +1692,11 @@ impl AgentLoop {
             },
         }
         let ctx = ToolCtx { session_id: sid, call_id: &c.id, env: &self.env, io, notes, cancel, approved };
+        if let Some((dir, h)) = &journal
+            && let Err(e) = exec_journal::record_start(dir, sid, &c.id, &c.name, h)
+        {
+            tracing::warn!("执行日志写不进去（{}）：{e}", c.name);
+        }
         let fut = std::panic::AssertUnwindSafe(tool.run(&c.args, &ctx)).catch_unwind();
         let out = match tool.timeout() {
             Some(d) => match tokio::time::timeout(d, fut).await {
@@ -1433,12 +1706,23 @@ impl AgentLoop {
             None => fut.await,
         };
         let out = out.unwrap_or_else(|_| ToolOutput::fail("工具内部错误（已拦下，回合继续）"));
+        if let Some((dir, h)) = &journal {
+            if let Err(e) = exec_journal::record_done(dir, sid, &c.id, &c.name, h, out.ok, &out.frame_content()) {
+                tracing::warn!("执行日志写不进去（{}）：{e}", c.name);
+            }
+            // 用户确认过、真执行了：清掉可疑标记
+            if suspect && let Err(e) = exec_journal::record_cleared(dir, &c.name, h) {
+                tracing::warn!("执行日志写不进去（{}）：{e}", c.name);
+            }
+        }
         let phase = if out.ok { ToolPhase::Succeeded } else { ToolPhase::Failed };
         (out, phase, ms(t0))
     }
 
     /// 弹窗审批：用户批准后核销界面签好的票据（动作 = 工具名，范围 = 参数，等级 = 这次要求的等级）。
-    async fn approve(&self, c: &ToolCallReq, level: Level, io: &dyn TurnIo, cancel: &CancellationToken) -> Result<(), ToolOutput> {
+    /// `suspect`：上次中断时同样参数的写操作结果不明（H-08），审批卡带上原因，也不记「本会话允许同类」。
+    #[allow(clippy::too_many_arguments)]
+    async fn approve(&self, sid: &str, c: &ToolCallReq, level: Level, suspect: bool, io: &dyn TurnIo, cancel: &CancellationToken) -> Result<(), ToolOutput> {
         let request_id = format!("apr_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let ask = ApprovalAsk {
             request_id: request_id.clone(),
@@ -1448,6 +1732,8 @@ impl AgentLoop {
             args_preview: args_preview(&c.args),
             scope_hash: scope_hash(&c.args),
             expires_in_sec: APPROVAL_EXPIRES_SEC,
+            reason_code: suspect.then_some(REASON_EXEC_DUPLICATE_SUSPECT),
+            reason: suspect.then(|| REASON_EXEC_DUPLICATE_SUSPECT_TEXT.to_string()),
         };
         io.phase(Phase::WaitingApproval { request_id });
         let reply = tokio::select! {
@@ -1459,6 +1745,19 @@ impl AgentLoop {
             ApprovalReply::Approved { ticket_id } => {
                 let r = self.tickets.lock().unwrap_or_else(|p| p.into_inner()).consume(&ticket_id, &c.name, &c.args, level, now_ms());
                 r.map(|_| ()).map_err(|e| ToolOutput::fail(format!("{}：{}", e.code, e.reason)))
+            }
+            ApprovalReply::ApprovedForSession { ticket_id } => {
+                // 票据照常核销；核销成功才记同类许可（票据不对就当没批）
+                let r = self.tickets.lock().unwrap_or_else(|p| p.into_inner()).consume(&ticket_id, &c.name, &c.args, level, now_ms());
+                r.map_err(|e| ToolOutput::fail(format!("{}：{}", e.code, e.reason)))?;
+                let category = ActionCategory::of(level);
+                // 特权操作（L3）不记同类许可：每次都要人签，选了也只当「允许一次」；
+                // 带原因的审批（防重复写入）界面不给这个选项，万一回来了也只当「允许一次」
+                if category.grantable() && !suspect {
+                    self.perm_grants.lock().unwrap_or_else(|p| p.into_inner()).entry(sid.to_string()).or_default().insert(category);
+                    let _ = self.append(sid, FrameType::Event, json!({"kind": "permission-grant", "category": category.as_str(), "tool": c.name}));
+                }
+                Ok(())
             }
         }
     }
@@ -1481,12 +1780,25 @@ impl AgentLoop {
         // 真有待处理的才读整个会话找悬空的工具调用（图片只留占位，不读原文）
         let idx = self.sessions.index(sid).map_err(|e| e.to_string())?;
         let frames = self.sessions.read_frames(sid, &idx, ImagePolicy::Stub).map_err(|e| e.to_string())?;
+        let dir = self.sessions.dir(sid).ok();
         for (call_id, name) in dangling_tool_calls(&frames) {
-            self.append(
-                sid,
-                FrameType::ToolResult,
-                json!({"callId": call_id, "name": name, "content": "[失败] 回合中断：这次工具调用的结果没有保存下来（进程被结束了），需要的话请重新调用"}),
-            )?;
+            // 执行日志对账（H-08）：写操作做完了就补真实结果；开始了没结果就说明结果不明，并把同样的调用记成可疑
+            let rec = match dir.as_deref().map(|d| exec_journal::reconcile(d, &call_id)) {
+                Some(Ok(r)) => r,
+                Some(Err(e)) => {
+                    tracing::warn!("执行日志读写失败（{call_id}）：{e}");
+                    exec_journal::Reconciled::NotStarted
+                }
+                None => exec_journal::Reconciled::NotStarted,
+            };
+            let content = match rec {
+                exec_journal::Reconciled::Completed { content, .. } => format!("{content}\n（回合中断前这次调用已经执行完，结果是从执行日志补回来的，不用再调用）"),
+                exec_journal::Reconciled::Unknown => format!(
+                    "[失败] 回合中断：{name} 是写操作，进程被结束时可能已经执行了一部分或全部，结果不明。不要直接重做：先查看现状（读文件、查账本）确认；确实没做成再调用，同样参数的调用会先请用户确认"
+                ),
+                exec_journal::Reconciled::NotStarted => "[失败] 回合中断：这次工具调用的结果没有保存下来（进程被结束了），需要的话请重新调用".to_string(),
+            };
+            self.append(sid, FrameType::ToolResult, json!({"callId": call_id, "name": name, "content": content}))?;
         }
         self.sessions.append(sid, FrameType::System, turn::resolution_fields(&p, r, by)).map_err(|e| e.to_string())?;
         Ok(Some(p))

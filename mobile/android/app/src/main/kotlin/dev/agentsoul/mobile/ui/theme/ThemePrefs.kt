@@ -8,17 +8,27 @@ import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * 外观偏好：只存手机本地（SharedPreferences），不和电脑端同步（PARITY-PLAN 拍板 3）。
- * - 首次打开用月蝶星潮。用户主动选择跟随系统时 [themeId] 为 null（暗 → 深海鲸歌，亮 → 天青宋韵）。
+ * - [themeId] 为 null：用户没选过，跟随系统明暗（暗 → 深海鲸歌，亮 → 天青宋韵）。
  * - [motion] 为 null：用户没选过，跟随系统「移除动画」（动画缩放为 0 → Off，否则 Full）（拍板 1）。
  */
 data class AppearancePrefs(
-    val themeId: SoulThemeId? = SoulThemeId.DEFAULT,
+    val themeId: SoulThemeId? = null,
     val motion: MotionMode? = null,
     val fontScale: Float = 1f,
     /** 主题背景图（默认开；电脑端 BackdropMode::Image 是默认）。 */
     val backdrop: Boolean = true,
     /** 阅读场景自动降暗背景（2.6 reading_dim_backdrop，默认开）：对话、记忆、事件页背景图不透明度不高于 0.20，灵境和设置保持全画幅。 */
     val readingDim: Boolean = true,
+    /**
+     * 低功耗（U-05，照电脑端 3.1.0 纯白极简低功耗）：开着时动效按「关闭」、不画背景图、灵境和伴随条静止，0 帧空转。
+     * 只是盖在上面的一层：不改 [motion]、[backdrop] 本身，关掉后各项自动回到原来的设置。默认关。
+     */
+    val lowPower: Boolean = false,
+    /**
+     * 正在用的社区主题（U-14，导入的 .soultheme）的 id；null = 用旗舰主题（[themeId]）。
+     * 社区主题被删掉了或读不出来时，按 [themeId] 走（themeId 也是 null 就跟随系统）。
+     */
+    val communityId: String? = null,
 )
 
 class ThemePrefs private constructor(context: Context) {
@@ -27,12 +37,25 @@ class ThemePrefs private constructor(context: Context) {
     val state: StateFlow<AppearancePrefs> = _state.asStateFlow()
 
     private fun load() = AppearancePrefs(
-        themeId = readTheme(sp.getString(K_THEME, null)),
+        themeId = SoulThemeId.fromSlug(sp.getString(K_THEME, null)),
         motion = sp.getString(K_MOTION, null)?.let { v -> MotionMode.entries.firstOrNull { it.name == v } },
         fontScale = sp.getFloat(K_FONT, 1f).takeIf { it.isFinite() }?.coerceIn(FONT_SCALE_MIN, FONT_SCALE_MAX) ?: 1f,
         backdrop = sp.getBoolean(K_BACKDROP, true),
         readingDim = sp.getBoolean(K_READING_DIM, true),
+        lowPower = sp.getBoolean(K_LOW_POWER, false),
+        communityId = sp.getString(K_COMMUNITY, null),
     )
+
+    /** 用一套社区主题（U-14）；null = 不用社区主题，回到旗舰主题那一项。 */
+    fun setCommunity(id: String?) {
+        sp.edit().apply { if (id == null) remove(K_COMMUNITY) else putString(K_COMMUNITY, id) }.apply()
+        _state.value = _state.value.copy(communityId = id)
+    }
+
+    fun setLowPower(on: Boolean) {
+        sp.edit().putBoolean(K_LOW_POWER, on).apply()
+        _state.value = _state.value.copy(lowPower = on)
+    }
 
     fun setReadingDim(on: Boolean) {
         sp.edit().putBoolean(K_READING_DIM, on).apply()
@@ -44,9 +67,13 @@ class ThemePrefs private constructor(context: Context) {
         _state.value = _state.value.copy(backdrop = on)
     }
 
+    /** 选旗舰主题（或跟随系统）：同时不再用社区主题。 */
     fun setTheme(id: SoulThemeId?) {
-        sp.edit().putString(K_THEME, id?.slug ?: FOLLOW_SYSTEM).apply()
-        _state.value = _state.value.copy(themeId = id)
+        sp.edit().apply {
+            if (id == null) remove(K_THEME) else putString(K_THEME, id.slug)
+            remove(K_COMMUNITY)
+        }.apply()
+        _state.value = _state.value.copy(themeId = id, communityId = null)
     }
 
     fun setMotion(m: MotionMode?) {
@@ -63,15 +90,12 @@ class ThemePrefs private constructor(context: Context) {
     companion object {
         private const val FILE = "appearance"
         private const val K_THEME = "theme"
-        private const val FOLLOW_SYSTEM = "follow-system"
-
-        /** Missing preference means first launch. An explicit system choice survives restarts. */
-        internal fun readTheme(value: String?): SoulThemeId? =
-            if (value == FOLLOW_SYSTEM) null else SoulThemeId.fromSlug(value) ?: SoulThemeId.DEFAULT
         private const val K_MOTION = "motion"
         private const val K_FONT = "font_scale"
         private const val K_BACKDROP = "backdrop"
         private const val K_READING_DIM = "reading_dim"
+        private const val K_LOW_POWER = "low_power"
+        private const val K_COMMUNITY = "community_theme"
 
         /** 阅读页背景不透明度上限（电脑端 effective_backdrop_opacity，theme.rs:1495-1506 @5dad624）。 */
         const val READING_DIM_MAX = 0.20f
@@ -90,8 +114,12 @@ class ThemePrefs private constructor(context: Context) {
         fun systemAnimationsOff(context: Context): Boolean =
             Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
 
-        /** 实际生效的动效档：用户选过的优先，否则跟随系统。 */
-        fun effectiveMotion(p: AppearancePrefs, systemOff: Boolean): MotionMode = p.motion ?: if (systemOff) MotionMode.Off else MotionMode.Full
+        /** 实际生效的动效档：开着低功耗时一律关闭；否则用户选过的优先，再否则跟随系统。 */
+        fun effectiveMotion(p: AppearancePrefs, systemOff: Boolean): MotionMode =
+            if (p.lowPower) MotionMode.Off else p.motion ?: if (systemOff) MotionMode.Off else MotionMode.Full
+
+        /** 实际画不画背景图：开着低功耗时不画（不解码大图）；用社区主题时也不画（手机不加载主题包里的背景图，U-14）。 */
+        fun effectiveBackdrop(p: AppearancePrefs): Boolean = p.backdrop && !p.lowPower && p.communityId == null
 
         /** 实际生效的主题：用户选过的优先，否则跟随系统明暗。 */
         fun effectiveTheme(p: AppearancePrefs, systemDark: Boolean): SoulThemeId =
