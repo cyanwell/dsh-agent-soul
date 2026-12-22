@@ -22,6 +22,7 @@ import {
 } from '../db/index.mjs';
 import { echoHybridSearch } from '../db/echo-hybrid-search.mjs';
 import { supersedeLedgerEntry } from '../db/ledger-service.mjs';
+import { readonlyEnabled } from '../security/write-manifest.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -179,7 +180,20 @@ function resolveFixture(explicitPath = '') {
 async function buildSelfContainedEnv(fixture, embedder) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'echo-darwin-eval-'));
   const metaPath = path.join(tmpDir, 'meta.sqlite');
-  const store = openMetaStore({ path: metaPath, mode: 'readwrite' });
+  let store;
+  function cleanup() {
+    try { store?.close(); } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
+  }
+  try {
+    store = openMetaStore({ path: metaPath, mode: 'readwrite' });
+    return await populateBenchmark(store, fixture, embedder, cleanup);
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
+async function populateBenchmark(store, fixture, embedder, cleanup) {
   store.migrate();
   const db = store.db;
 
@@ -289,10 +303,7 @@ async function buildSelfContainedEnv(fixture, embedder) {
     wordOrdToDocId,
     ptrToDocId,
     moRowIdToDocId,
-    cleanup() {
-      try { store.close(); } catch {}
-      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
-    },
+    cleanup,
   };
 }
 
@@ -379,79 +390,13 @@ export async function createDefaultDarwinEvaluator({
   const env = await buildSelfContainedEnv(fixture, embedder);
   const { dev: devQueries, holdout: holdoutQueries } = splitQueriesDevHoldout(fixture.queries, holdoutRatio);
 
-  const cachedVectorHits = new Map();
-  async function fetchVectorHits(qText, vecLimit = 40) {
-    const qVec = await env.embedder.embedQuery(qText);
-    const vecRes = searchEchoSourceVectors(env.db, qVec, {
-      modelKey: env.modelKey,
-      echoSourceId: BENCH_SOURCE_ID,
-      limit: Math.max(20, vecLimit),
-      preferMetaOnly: true,
-    });
-    return (vecRes.results || []).map((hit) => {
-      const docId = env.ptrToDocId.get(hit.ptr);
-      const doc = docId ? env.docMap.get(docId) : null;
-      return {
-        echoSourceId: hit.echoSourceId || BENCH_SOURCE_ID,
-        wordOrd: doc ? doc.wordOrd : undefined,
-        ptr: hit.ptr,
-        score: hit.score,
-        text: doc ? doc.text : '',
-        t: doc ? doc.t : null,
-        session: doc ? doc.sessionId : null,
-      };
-    });
+  const { runSingleQuery, prewarm } = createBenchmarkSearch(env);
+  try {
+    await prewarm(fixture.queries);
+  } catch (error) {
+    env.cleanup();
+    throw error;
   }
-
-  for (const q of fixture.queries) {
-    cachedVectorHits.set(q.id, await fetchVectorHits(q.query, 40));
-  }
-
-  async function runSingleQuery(q, genome, { topK = 10 } = {}) {
-    const vectorSearchFn = async (qStr, ctx) => {
-      if (qStr === q.query && cachedVectorHits.has(q.id)) {
-        const cap = Math.max(20, Number(ctx?.limit) || 40);
-        return cachedVectorHits.get(q.id).slice(0, cap);
-      }
-      return fetchVectorHits(qStr, Math.max(20, Number(ctx?.limit) || 40));
-    };
-
-    const t0 = performance.now();
-    const out = await echoHybridSearch(env.db, q.query, {
-      limit: topK,
-      echoSourceId: BENCH_SOURCE_ID,
-      preferMetaOnly: true,
-      vectorSearchFn,
-      genome,
-    });
-    const latencyMs = performance.now() - t0;
-
-    const mapped = [];
-    const seen = new Set();
-    for (const item of (out?.results || [])) {
-      const docId = env.ptrToDocId.get(item.ptr)
-        || (item.wordOrd != null ? env.wordOrdToDocId.get(item.wordOrd) : null)
-        || (item.rowId != null ? env.moRowIdToDocId.get(item.rowId) : null)
-        || (item.moRowId != null ? env.moRowIdToDocId.get(item.moRowId) : null);
-      if (!docId || seen.has(docId)) continue;
-      seen.add(docId);
-      mapped.push({
-        docId,
-        ptr: item.ptr,
-        score: item.rrfScore ?? item.score ?? 0,
-        superseded: Boolean(item.superseded),
-        text: String(item.text || '').slice(0, 220),
-      });
-    }
-
-    return {
-      abstained: Boolean(out?.abstained) || out?.verdict === 'abstain',
-      abstainReason: out?.abstainReason || null,
-      results: mapped.slice(0, topK),
-      latencyMs,
-    };
-  }
-
   async function evaluateQueries(queryList, genome, evalOpts = {}) {
     const topK = Math.max(10, Number(evalOpts.topK) || 10);
     const perQuery = [];
@@ -613,6 +558,97 @@ export async function createDefaultDarwinEvaluator({
     selectJudgeCases,
     cleanup: env.cleanup,
   };
+}
+
+// G1 only reads the repository fixture. Never resolve user paths or prewarm withheld queries.
+export async function withGenesisDevelopmentFixture(run) {
+  if (readonlyEnabled()) throw Object.assign(new Error('Genesis disabled in read-only mode'), { code: 'READ_ONLY' });
+  const fixture = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'test/fixtures/echo-golden-benchmark.json'), 'utf8'));
+  const { dev } = splitQueriesDevHoldout(fixture.queries);
+  const env = await buildSelfContainedEnv(fixture, createSelfContainedEmbedder());
+  try {
+    const { runSingleQuery } = createBenchmarkSearch(env);
+    return await run(dev, fixture.corpus.words, (query, genome) => runSingleQuery({ query }, genome));
+  } finally {
+    env.cleanup();
+  }
+}
+
+function createBenchmarkSearch(env) {
+  const cachedVectorHits = new Map();
+  async function fetchVectorHits(qText, vecLimit = 40) {
+    const qVec = await env.embedder.embedQuery(qText);
+    const vecRes = searchEchoSourceVectors(env.db, qVec, {
+      modelKey: env.modelKey,
+      echoSourceId: BENCH_SOURCE_ID,
+      limit: Math.max(20, vecLimit),
+      preferMetaOnly: true,
+    });
+    return (vecRes.results || []).map((hit) => {
+      const docId = env.ptrToDocId.get(hit.ptr);
+      const doc = docId ? env.docMap.get(docId) : null;
+      return {
+        echoSourceId: hit.echoSourceId || BENCH_SOURCE_ID,
+        wordOrd: doc ? doc.wordOrd : undefined,
+        ptr: hit.ptr,
+        score: hit.score,
+        text: doc ? doc.text : '',
+        t: doc ? doc.t : null,
+        session: doc ? doc.sessionId : null,
+      };
+    });
+  }
+
+  async function prewarm(queries) {
+    for (const q of queries) cachedVectorHits.set(q.id, await fetchVectorHits(q.query, 40));
+  }
+
+  async function runSingleQuery(q, genome, { topK = 10 } = {}) {
+    const vectorSearchFn = async (qStr, ctx) => {
+      if (qStr === q.query && cachedVectorHits.has(q.id)) {
+        const cap = Math.max(20, Number(ctx?.limit) || 40);
+        return cachedVectorHits.get(q.id).slice(0, cap);
+      }
+      return fetchVectorHits(qStr, Math.max(20, Number(ctx?.limit) || 40));
+    };
+
+    const t0 = performance.now();
+    const out = await echoHybridSearch(env.db, q.query, {
+      limit: topK,
+      echoSourceId: BENCH_SOURCE_ID,
+      preferMetaOnly: true,
+      vectorSearchFn,
+      genome,
+    });
+    const latencyMs = performance.now() - t0;
+
+    const mapped = [];
+    const seen = new Set();
+    for (const item of (out?.results || [])) {
+      const docId = env.ptrToDocId.get(item.ptr)
+        || (item.wordOrd != null ? env.wordOrdToDocId.get(item.wordOrd) : null)
+        || (item.rowId != null ? env.moRowIdToDocId.get(item.rowId) : null)
+        || (item.moRowId != null ? env.moRowIdToDocId.get(item.moRowId) : null);
+      if (!docId || seen.has(docId)) continue;
+      seen.add(docId);
+      mapped.push({
+        docId,
+        ptr: item.ptr,
+        score: item.rrfScore ?? item.score ?? 0,
+        superseded: Boolean(item.superseded),
+        text: String(item.text || '').slice(0, 220),
+      });
+    }
+
+    return {
+      abstained: Boolean(out?.abstained) || out?.verdict === 'abstain',
+      abstainReason: out?.abstainReason || null,
+      results: mapped.slice(0, topK),
+      latencyMs,
+    };
+  }
+
+  return { runSingleQuery, prewarm };
 }
 
 export default { createDefaultDarwinEvaluator };

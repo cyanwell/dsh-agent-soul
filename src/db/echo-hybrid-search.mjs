@@ -246,6 +246,10 @@ const GENERIC_EN_TECH_TERMS = new Set([
   'ver', 'version', 'view', 'warn', 'web', 'work', 'write',
 ]);
 
+export function isGenericEnglishTechTerm(word) {
+  return GENERIC_EN_TECH_TERMS.has(word.toLowerCase());
+}
+
 // 显式多跳关系词（路 4 触发门控之一）
 export const MULTIHOP_REL_RE = /(?:指向|别名|代号|底层|依赖|驱动|负责|对应|映射|关联|所属|上游|下游|谁负责|属于哪个|挂载在|引用了|背后是|实际是|变更|演变|演进|历次|历程|起因|缘由|改名|更名|原名|回退|改回|撤销|废止|退役|并存|(?<!端口|地址|合并|文件|依赖|锁|键|命名|符号)冲突|为何|为什么|导致|引起|\b(?:both|all|how many|total|compare|across|mentioned|every|list|difference|combine|between|first and last|which sessions|in each session|across sessions|evolution|timeline|renamed|revoked|superseded|change history)\b|全部|都提到|多少次|总共|比较|跨会话|每次|分别|列出|差异|合并|先后)/iu;
 export const MULTI_SESSION_AGG_RE = /\b(?:both|all|how many|total|across|every|list|combine|between|first and last|which sessions|in each session|across sessions)\b|跨会话|所有会话|每次|分别|都提到|总共|列出/iu;
