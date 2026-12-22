@@ -72,8 +72,6 @@ class AutonomyWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
 object WorkScheduler {
     const val HEARTBEAT = "soul-heartbeat"
     const val AUTONOMY = "soul-autonomy"
-    const val MEMSYNC_AUTOPUSH = "soul-memsync-autopush"
-    const val MEMSYNC_AUTOPUSH_MINUTES = 30L
 
     fun schedule(context: Context, engine: SoulEngine) {
         val policy = engine.heartbeatPolicy()
@@ -83,16 +81,6 @@ object WorkScheduler {
             policy.flexMinutes.toLong(), TimeUnit.MINUTES,
         ).setConstraints(Constraints.Builder().setRequiresBatteryNotLow(true).setRequiresStorageNotLow(true).build()).build()
         wm.enqueueUniquePeriodicWork(HEARTBEAT, ExistingPeriodicWorkPolicy.UPDATE, beat)
-        // v4.3 定时静默上行同步：联网且电量不低时每 30 分钟增量推向电脑主库（未配对/无新增在 Rust 内快速短路）
-        val memsyncPush = PeriodicWorkRequestBuilder<MemorySyncWorker>(MEMSYNC_AUTOPUSH_MINUTES, TimeUnit.MINUTES)
-            .setConstraints(
-                Constraints.Builder()
-                    .setRequiredNetworkType(NetworkType.CONNECTED)
-                    .setRequiresBatteryNotLow(true)
-                    .build(),
-            )
-            .build()
-        wm.enqueueUniquePeriodicWork(MEMSYNC_AUTOPUSH, ExistingPeriodicWorkPolicy.UPDATE, memsyncPush)
         if (policy.autonomyEnabled) {
             val auto = PeriodicWorkRequestBuilder<AutonomyWorker>(policy.autonomyPeriodicMinutes.toLong(), TimeUnit.MINUTES)
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
