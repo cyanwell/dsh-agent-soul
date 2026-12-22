@@ -984,8 +984,9 @@ export async function evaluateLockedHoldoutOnce({
     throw makeCodedError('evaluator must be a function', 'INVALID_EVALUATOR', TypeError);
   }
 
-  const safeBase = validateCandidateParams(baselineParams, parameterSpecs);
-  const safeCand = validateCandidateParams(candidateParams, parameterSpecs);
+  gateOptions = structuredClone(gateOptions);
+  const safeBase = Object.freeze(validateCandidateParams(baselineParams, parameterSpecs));
+  const safeCand = Object.freeze(validateCandidateParams(candidateParams, parameterSpecs));
   const computedHash = sha256Hex(canonicalJson(safeCand));
   if (!candidateConfigHash || candidateConfigHash !== computedHash) {
     throw makeCodedError(
@@ -997,6 +998,9 @@ export async function evaluateLockedHoldoutOnce({
   if (!Array.isArray(lockedHoldout) || !lockedHoldout.length) {
     throw makeCodedError('Empty locked holdout', 'INSUFFICIENT_HOLDOUT');
   }
+  // Snapshot both inputs before the first await and before consuming the seal.
+  const baseItems = structuredClone(lockedHoldout);
+  const candidateItems = structuredClone(baseItems);
   // Keep both source identities and the partitioner's keys (which may use original indices).
   const sources = [...sourceClusters, ...lockedHoldout.map(defaultClusterKeyFn)];
   // Commit before exposing any samples to the evaluator. Never refund after a crash.
@@ -1004,12 +1008,12 @@ export async function evaluateLockedHoldoutOnce({
     candidateConfigHash: computedHash,
   }, sources);
 
-  const baseEval = await evaluator(safeBase, lockedHoldout, {
+  const baseEval = await evaluator(safeBase, baseItems, {
     split: 'lockedHoldout',
     isBaseline: true,
     holdoutSealId,
   });
-  const candEval = await evaluator(safeCand, lockedHoldout, {
+  const candEval = await evaluator(safeCand, candidateItems, {
     split: 'lockedHoldout',
     isBaseline: false,
     holdoutSealId,
@@ -1068,7 +1072,10 @@ export async function runSafeOfflineRsiSearch({
   assertSafeParameterSpecs(parameterSpecs);
 
   const safeIters = Math.max(2, Math.floor(Number(iterations) || 24));
-  const partition = splitByClusterDeterministic(dataset, {
+  // A deferred check must use the questions and thresholds from search start.
+  gateOptions = structuredClone(gateOptions);
+  parameterSpecs = structuredClone(parameterSpecs);
+  const partition = splitByClusterDeterministic(structuredClone(dataset), {
     devRatio,
     valRatio,
     seed,
