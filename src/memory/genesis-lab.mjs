@@ -62,7 +62,8 @@ export async function runGenesisLab(options = {}) {
         const outcome = classifyRanks(q, pair.before, pair.after);
         const counts = groups[group] ??= { bothCorrect: 0, bothWrong: 0, rescued: 0, regressed: 0, unscored: 0 };
         counts[outcome]++;
-        rows.push({ sourceId: q.id, group, outcome, ...pair, elapsedMs: performance.now() - start });
+        rows.push({ sourceId: q.id, group, query, expectedIds: q.expectedIds ?? [],
+          outcome, ...pair, elapsedMs: performance.now() - start });
       }
     }
     return { split: 'dev', promoted: false, sources: dev.length, groups, rows };

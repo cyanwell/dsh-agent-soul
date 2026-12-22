@@ -5914,6 +5914,7 @@ impl AgentSoulApp {
                     | ApiEvent::EchoV3ObservatorySnapshot(Ok(_))
                     | ApiEvent::EchoV3Recall(Ok(_))
                     | ApiEvent::EchoV3Action(Ok(_))
+                    | ApiEvent::GenesisReport(Ok(_))
                     | ApiEvent::EchoV31Overview(Ok(_))
                     | ApiEvent::EchoV31HygieneScan(Ok(_))
                     | ApiEvent::EchoV31HygienePurify(Ok(_))
@@ -6389,6 +6390,22 @@ impl AgentSoulApp {
                             self.panels.echo_v3.last_error = Some(e);
                         }
                     }
+                }
+                ApiEvent::GenesisReport(res) => {
+                    let lab = &mut self.panels.echo_v3;
+                    lab.genesis_busy = false;
+                    lab.genesis_message = match res {
+                        Ok(mut v) if v["ok"] == true && v["report"].is_object() => {
+                            lab.genesis_report = Some(v["report"].take());
+                            None
+                        }
+                        Ok(v) if v["ok"] == true && v["report"].is_null() => {
+                            lab.genesis_report = None;
+                            Some("暂无实验报告，请先运行一次对照。".into())
+                        }
+                        Ok(v) => Some(v["error"].as_str().unwrap_or("报告格式异常").to_owned()),
+                        Err(err) => Some(err),
+                    };
                 }
                 ApiEvent::EchoV3Action(res) => {
                     self.panels.echo_v3.action_busy = false;

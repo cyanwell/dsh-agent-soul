@@ -563,12 +563,11 @@ export async function createDefaultDarwinEvaluator({
 // G1 only reads the repository fixture. Never resolve user paths or prewarm withheld queries.
 export async function withGenesisDevelopmentFixture(run) {
   if (readonlyEnabled()) throw Object.assign(new Error('Genesis disabled in read-only mode'), { code: 'READ_ONLY' });
-  const fixture = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'test/fixtures/echo-golden-benchmark.json'), 'utf8'));
-  const { dev } = splitQueriesDevHoldout(fixture.queries);
+  const fixture = JSON.parse(fs.readFileSync(new URL('./genesis-dev.json', import.meta.url), 'utf8'));
   const env = await buildSelfContainedEnv(fixture, createSelfContainedEmbedder());
   try {
     const { runSingleQuery } = createBenchmarkSearch(env);
-    return await run(dev, fixture.corpus.words, (query, genome) => runSingleQuery({ query }, genome));
+    return await run(fixture.queries, fixture.corpus.words, (query, genome) => runSingleQuery({ query }, genome));
   } finally {
     env.cleanup();
   }

@@ -61,6 +61,73 @@ pub fn parse_condition_terms(raw: &str) -> Vec<String> {
     out
 }
 
+fn render_genesis_report(ui: &mut Ui, report: &Value) {
+    let tp = active_palette();
+    ui.separator();
+    ui.label(format!("{}  ·  {} 道源题，口述变体单列  ·  仅供研究",
+        report["createdAt"].as_str().unwrap_or("-"), report["sources"]));
+    let group_label = |key: &str| match key {
+        "exact_symbol" => "精确符号",
+        "spoken" => "口述变体",
+        "stale_fact_override" => "事实更新",
+        "negation_constraint" => "否定约束",
+        "multihop_2hop" => "多跳检索",
+        "abstain" => "应拒答",
+        _ => "其他",
+    };
+    if let Some(groups) = report["groups"].as_object() {
+        ScrollArea::horizontal().id_salt("genesis_counts").show(ui, |ui| {
+            egui::Grid::new("genesis_groups").striped(true).show(ui, |ui| {
+                for label in ["题组", "救回", "改错", "均对", "均错", "未评分"] {
+                    ui.strong(label);
+                }
+                ui.end_row();
+                for (key, counts) in groups {
+                    ui.label(group_label(key));
+                    for field in ["rescued", "regressed", "bothCorrect", "bothWrong", "unscored"] {
+                        let n = counts[field].as_u64().unwrap_or(0);
+                        let color = match (field, n > 0) {
+                            ("rescued", true) => tp.semantic_ok,
+                            ("regressed", true) => tp.semantic_warn,
+                            _ => tp.text_primary,
+                        };
+                        ui.colored_label(color, n.to_string());
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    }
+    if let Some(rows) = report["rows"].as_array() {
+        ui.collapsing("复查错题与救回记录", |ui| {
+            let mut shown = false;
+            for row in rows {
+                let outcome = match row["outcome"].as_str() {
+                    Some("bothCorrect") => continue,
+                    Some("regressed") => "改错",
+                    Some("rescued") => "救回",
+                    Some("bothWrong") => "均错",
+                    _ => "未评分",
+                };
+                shown = true;
+                ui.separator();
+                ui.strong(format!("{} · {} · {}", row["sourceId"].as_str().unwrap_or("-"),
+                    group_label(row["group"].as_str().unwrap_or("")), outcome));
+                ui.label(row["query"].as_str().unwrap_or("-"));
+                let first = |field: &str| row[field].get(0).and_then(Value::as_str).unwrap_or("无结果");
+                ui.label(format!("原首条 {}   扩展后 {}   预期 {}", first("before"), first("after"), row["expectedIds"]));
+                ui.label(format!("扩展符号 {}   耗时 {:.1} ms", row["symbols"], row["elapsedMs"].as_f64().unwrap_or_default()));
+                if let Some(reason) = row["reason"].as_str() {
+                    ui.label(format!("保留原检索 · {reason}"));
+                }
+            }
+            if !shown {
+                ui.label("所有题目两种检索都正确。");
+            }
+        });
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EchoV3ObservatoryState {
     pub loaded: bool,
@@ -74,6 +141,9 @@ pub struct EchoV3ObservatoryState {
     pub recall_result: Option<Value>,
     pub action_busy: bool,
     pub action_message: Option<String>,
+    pub genesis_busy: bool,
+    pub genesis_message: Option<String>,
+    pub genesis_report: Option<Value>,
     // ── ECHO v3.1 脏库治理与元认知状态 ──
     pub v31_loading: bool,
     pub v31_overview: Option<EchoV31OverviewResponse>,
@@ -114,6 +184,9 @@ impl Default for EchoV3ObservatoryState {
             recall_result: None,
             action_busy: false,
             action_message: None,
+            genesis_busy: false,
+            genesis_message: None,
+            genesis_report: None,
             v31_loading: false,
             v31_overview: None,
             v31_error: None,
@@ -519,6 +592,33 @@ pub fn render_echo_v3_observatory_subtab(
                 });
             });
 
+            ui.add_space(10.0);
+
+            themed_glass_card(ui, Some(tp.accent_primary), |ui| {
+                render_section_title(ui, IconKind::VitalPulse, "创生计划 · G1 检索实验室", tp.accent_primary, elapsed);
+                ui.label("仅用内置开发题对照原查询与符号扩展。不会读取个人记忆或启用新策略。");
+                ui.horizontal_wrapped(|ui| {
+                    if state.echo_v3.genesis_busy {
+                        ui.spinner();
+                        ui.label("正在获取实验报告…");
+                    } else {
+                        for (label, run) in [("运行对照实验", true), ("查看上次报告", false)] {
+                            if micro_pill_button(ui, label, tp.accent_primary, false).clicked() {
+                                state.echo_v3.genesis_busy = true;
+                                state.echo_v3.genesis_message = None;
+                                api.genesis_report(run);
+                                break;
+                            }
+                        }
+                    }
+                });
+                if let Some(msg) = &state.echo_v3.genesis_message {
+                    ui.colored_label(tp.semantic_warn, msg);
+                }
+                if let Some(report) = &state.echo_v3.genesis_report {
+                    render_genesis_report(ui, report);
+                }
+            });
             ui.add_space(10.0);
 
             // ── 4. Darwin-ECHO 权重竞争进化实验室 ──────────────────────────────

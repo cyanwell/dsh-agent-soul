@@ -80,6 +80,43 @@ export function renderRecallReceipt(d, esc) {
   }).join('')}`;
 }
 
+export function renderGenesisReport(report, esc) {
+  if (!report) return '暂无实验报告。点击「运行对照实验」生成第一份报告。';
+  const groups = new Map(Object.entries({
+    exact_symbol: '精确符号', stale_fact_override: '事实更新', negation_constraint: '否定约束',
+    multihop_2hop: '两跳检索', abstain: '应当拒答', spoken: '口述变体',
+  }));
+  const outcomes = new Map(Object.entries({
+    rescued: '救回', regressed: '改错', bothCorrect: '都正确', bothWrong: '都错误', unscored: '未评分',
+  }));
+  const list = (items, fallback = '无结果') => esc(items?.join('、') || fallback);
+  const cases = report.rows.filter(row => row.outcome !== 'bothCorrect');
+  const label = key => esc(groups.get(key) || key);
+  return `
+    <div style="margin:10px 0">最近实验 · ${esc(new Date(report.createdAt).toLocaleString())} · ${Number(report.sources)} 道原题，口述变体单列</div>
+    <div style="overflow:auto">
+      <table aria-label="创生计划分组结果" style="width:100%;text-align:center;white-space:nowrap;line-height:2;font-variant-numeric:tabular-nums">
+        <thead><tr><th scope="col">题组</th>${[...outcomes.values()].map(name => `<th scope="col">${name}</th>`).join('')}</tr></thead>
+        <tbody>${Object.entries(report.groups).map(([group, counts]) => `
+          <tr><th scope="row">${label(group)}</th>${[...outcomes.keys()].map(key => `<td>${Number(counts[key])}</td>`).join('')}</tr>
+        `).join('')}</tbody>
+      </table>
+    </div>
+    <div style="margin:8px 0;color:var(--text-muted)">救回指原先错误、扩展后正确。改错指原先正确、扩展后错误。</div>
+    <details style="overflow-wrap:anywhere">
+      <summary style="cursor:pointer;color:var(--text-primary)">错题与变化明细（${cases.length}）</summary>
+      ${cases.map(row => `
+        <div style="margin-top:8px;padding:10px;border:1px solid var(--border-subtle);border-radius:8px;line-height:1.8">
+          <strong>${esc(outcomes.get(row.outcome) || row.outcome)} · ${label(row.group)} · ${esc(row.sourceId)}</strong>
+          <div>${esc(row.query)}</div>
+          <div>扩展符号 · ${list(row.symbols, '未扩展')}${row.reason ? ' · ' + esc(row.reason) : ''}</div>
+          <div>预期 · ${list(row.expectedIds, '应当拒答')}</div>
+          <div>原查询首条 · ${list(row.before.slice(0, 1))}</div>
+          <div>并联后首条 · ${list(row.after.slice(0, 1))}</div>
+        </div>`).join('')}
+    </details>`;
+}
+
 export function mountEchoV3Observatory(rootEl, deps = {}) {
   if (!rootEl) return { refresh: async () => {} };
   const { apiGet, apiPost, toast, escapeHtml } = deps;
@@ -179,6 +216,19 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
             <div id="v3L2List" style="display:flex;flex-direction:column;gap:8px;max-height:240px;overflow-y:auto;font-size:12px"></div>
           </div>
         </div>
+
+        <section class="as-card" style="padding:14px 16px;min-width:0;font-size:12px;color:var(--text-secondary)">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+            <strong style="font-size:13px;color:var(--text-primary)">创生计划 G1 · 检索实验室</strong>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button id="genesisLoad" type="button" class="as-btn as-btn-ghost as-btn-sm">查看上次报告</button>
+              <button id="genesisRun" type="button" class="as-btn as-btn-primary as-btn-sm">运行对照实验</button>
+            </div>
+          </div>
+          <p>用内置开发题比较原查询和符号扩展。实验在临时库运行，不读取个人记忆，不更换现用参数。</p>
+          <div id="genesisStatus" role="status"></div>
+          <div id="genesisReport"></div>
+        </section>
 
         <!-- 3. Darwin-ECHO 权重竞争进化实验室 -->
         <div class="as-card" style="padding:14px 16px">
@@ -356,6 +406,28 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
         outEl.removeAttribute('aria-busy');
       }
     });
+
+    const genesisRun = rootEl.querySelector('#genesisRun');
+    const genesisLoad = rootEl.querySelector('#genesisLoad');
+    const genesisStatus = rootEl.querySelector('#genesisStatus');
+    async function showGenesis(run) {
+      if (genesisRun.disabled) return;
+      genesisRun.disabled = genesisLoad.disabled = true;
+      genesisStatus.textContent = run ? '正在运行隔离对照实验…' : '正在读取上次报告…';
+      try {
+        const response = run ? await apiPost('/api/echo/genesis/run', {}) : await apiGet('/api/echo/genesis/report');
+        const data = response?.data ?? response;
+        if (!data?.ok) throw new Error(data?.error || response?.error || '请求失败');
+        rootEl.querySelector('#genesisReport').innerHTML = renderGenesisReport(data.report, esc);
+        genesisStatus.textContent = run ? '实验已完成，仅供研究。' : '';
+      } catch (error) {
+        genesisStatus.textContent = (run ? '实验未完成，' : '读取失败，') + error.message;
+      } finally {
+        genesisRun.disabled = genesisLoad.disabled = false;
+      }
+    }
+    genesisRun.addEventListener('click', () => showGenesis(true));
+    genesisLoad.addEventListener('click', () => showGenesis(false));
 
     rootEl.querySelector('#v3DarwinWeeklyChk').addEventListener('change', async (e) => {
       const enabled = Boolean(e.target.checked);

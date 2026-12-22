@@ -440,6 +440,7 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/echo/kernel/recall': '交互式触发 ECHO v3 神经反射弧透视召回（L0/L1/L2，非只读态同步更新轨迹与盲区地图）',
   'POST /api/echo/kernel/fitness/action': '人工生态位干预：置顶 L0 金牌 (pin) / 唤醒 L2 休眠 (wake) / 手动降噪休眠 (dormant) 并落盘 echo-fitness.json',
   'POST /api/echo/darwin/evolve': '手动启动一轮 Darwin-ECHO 权重竞争进化并按双闸门落盘 echo-genome.json',
+  'POST /api/echo/genesis/run': '手动运行内置开发集并保存最近一次创生实验报告',
   'POST /api/echo/darwin/rollback': '将 Darwin-ECHO 参数基因组一键原子回滚至历史任意一代',
   'POST /api/echo/darwin/policy': '更新 Darwin-ECHO 每周空闲自动进化开关与单轮判官题数上限',
   // ★ v4.0 Wave 4：GeneVault 只追加版本仓受控激活与回滚写面
@@ -780,6 +781,7 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/echo/kernel/traces',
   '/api/echo/kernel/fitness',
   '/api/echo/darwin/status',
+  '/api/echo/genesis/report',
   '/api/echo/vault/status',
   '/api/echo/vault/history',
   '/api/echo/vault/proposals',
