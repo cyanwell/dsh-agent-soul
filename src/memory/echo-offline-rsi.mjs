@@ -1222,27 +1222,12 @@ export async function runSafeOfflineRsiSearch({
 
   // Step 4: 仅当显式 unlockHoldout === true 且 val 过门时，一次性解封 lockedHoldout
   let holdoutReport = null;
-  if (unlockHoldout === true && selected) {
-    holdoutReport = await evaluateLockedHoldoutOnce({
-      holdoutSealId: partition.holdoutSealId,
-      sourceClusters: partition.clusters.lockedHoldout,
-      lockedHoldout: partition.lockedHoldout,
-      baselineParams: baseParams,
-      candidateParams: selected.params,
-      candidateConfigHash: frozenConfigHash,
-      valGateResult: selected.gateResult,
-      evaluator,
-      parameterSpecs,
-      gateOptions,
-      holdoutLedger,
-    });
-  }
 
   const unsealHoldoutOnce = async () => {
     if (!selected) {
       throw makeCodedError('No candidate passed validation promotion gate', 'VAL_GATE_NOT_PASSED');
     }
-    return evaluateLockedHoldoutOnce({
+    const report = await evaluateLockedHoldoutOnce({
       holdoutSealId: partition.holdoutSealId,
       sourceClusters: partition.clusters.lockedHoldout,
       lockedHoldout: partition.lockedHoldout,
@@ -1255,7 +1240,11 @@ export async function runSafeOfflineRsiSearch({
       gateOptions,
       holdoutLedger,
     });
+    holdoutReport = Object.freeze(report);
+    return holdoutReport;
   };
+
+  if (unlockHoldout === true && selected) await unsealHoldoutOnce();
 
   return {
     seed,
@@ -1280,8 +1269,9 @@ export async function runSafeOfflineRsiSearch({
         valGateResult: selected.gateResult,
       }
       : null,
-    holdoutReport,
-    promoted: holdoutReport ? holdoutReport.promoted : Boolean(selected),
+    // 延后解封时，原搜索结果也应反映终检结论。验证入选仅见 selectedCandidate。
+    get holdoutReport() { return holdoutReport; },
+    get promoted() { return holdoutReport?.promoted === true; },
     unsealHoldoutOnce,
   };
 }
