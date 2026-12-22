@@ -1100,6 +1100,8 @@ pub struct ChatPanelState {
     pub selected_model: Option<String>,
     pub reasoning_effort: String,
     pub model_picker_open: bool,
+    /// 对标 DSH：在对话模型选择器点选任意内置/自定义模型时，是否同时设为全局默认（新会话自动沿用）
+    pub sync_model_to_global: bool,
     pub model_switching: bool,
     pub last_cache_telemetry: Option<CacheTelemetrySnapshot>,
     pub engine_snapshot: Option<SessionEngineSnapshot>,
@@ -1247,6 +1249,7 @@ impl Default for ChatPanelState {
             selected_model: None,
             reasoning_effort: "medium".to_string(),
             model_picker_open: false,
+            sync_model_to_global: true,
             model_switching: false,
             last_cache_telemetry: None,
             engine_snapshot: None,
@@ -7869,6 +7872,22 @@ fn render_model_picker_modal(
                         {
                             state.model_picker_open = false;
                         }
+                        if interactive_chip(
+                            ui,
+                            &tp,
+                            if state.sync_model_to_global {
+                                "同步全局默认: 开"
+                            } else {
+                                "同步全局默认: 关"
+                            },
+                            state.sync_model_to_global,
+                            tp.semantic_ok,
+                        )
+                        .on_hover_text("开启后，点选任意内置或自定义模型会同时设为全局默认，新会话自动沿用")
+                        .clicked()
+                        {
+                            state.sync_model_to_global = !state.sync_model_to_global;
+                        }
                     });
                 });
 
@@ -7948,6 +7967,14 @@ fn render_model_picker_modal(
                                                 m.supports_reasoning,
                                             );
                                             state.commit_session_model_change(api);
+                                            if state.sync_model_to_global
+                                                || state.selected_session_id.is_none()
+                                            {
+                                                api.save_config(serde_json::json!({
+                                                    "llm.provider": m.provider,
+                                                    "llm.model": m.model,
+                                                }));
+                                            }
                                             state.model_picker_open = false;
                                         } else {
                                             state.pending_open_settings = Some((

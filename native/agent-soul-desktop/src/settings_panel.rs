@@ -988,6 +988,8 @@ pub struct SettingsPanelState {
 
     // 模型与核心参数表单
     pub selected_provider: String,
+    pub active_global_provider: String,
+    pub active_global_model: String,
     pub protocol: String,
     pub base_url: String,
     pub model: String,
@@ -1137,6 +1139,8 @@ impl Default for SettingsPanelState {
             fed_workspaces: None,
             last_deliver_res: None,
             selected_provider: String::new(),
+            active_global_provider: String::new(),
+            active_global_model: String::new(),
             protocol: "openai".to_string(),
             base_url: String::new(),
             model: String::new(),
@@ -1867,7 +1871,12 @@ impl SettingsPanelState {
                                     patch.insert("llm.model".into(), json!(def_model));
                                 }
                                 if let Some(dpapi_ref) = suggest_dpapi_key_ref(&pid) {
+                                    patch.insert("llm.apiKeyRef".into(), json!(dpapi_ref));
                                     self.api_key_ref = dpapi_ref;
+                                }
+                                self.active_global_provider = pid.clone();
+                                if !def_model.trim().is_empty() {
+                                    self.active_global_model = def_model.clone();
                                 }
                                 self.pending_activate_patch = Some(patch);
                                 activated_id = Some(pid);
@@ -2312,8 +2321,9 @@ impl SettingsPanelState {
                         }
                     }
                     "llm.provider" => {
-                        if !skip_llm {
-                            if let Some(s) = field.value.as_str() {
+                        if let Some(s) = field.value.as_str() {
+                            self.active_global_provider = s.to_string();
+                            if !skip_llm {
                                 self.selected_provider = s.to_string();
                             }
                         }
@@ -2326,8 +2336,9 @@ impl SettingsPanelState {
                         }
                     }
                     "llm.model" => {
-                        if !skip_llm {
-                            if let Some(s) = field.value.as_str() {
+                        if let Some(s) = field.value.as_str() {
+                            self.active_global_model = s.to_string();
+                            if !skip_llm {
                                 self.model = s.to_string();
                             }
                         }
@@ -2662,6 +2673,8 @@ impl SettingsPanelState {
 
     fn submit_core_config(&mut self, api: &ApiHub) {
         self.saving_config = true;
+        self.active_global_provider = self.selected_provider.trim().to_string();
+        self.active_global_model = self.model.trim().to_string();
         let patch = self.build_core_config_patch();
         api.save_config(Value::Object(patch));
 
@@ -2685,6 +2698,26 @@ impl SettingsPanelState {
             }
             api.save_setup(Value::Object(setup_obj));
         }
+    }
+
+    /// 一键将当前供应商下的指定模型（含刚新增/探测的自定义模型）原子设为全局默认模型。
+    pub(crate) fn set_global_default_model(&mut self, api: &ApiHub, model_id: &str) {
+        let clean = model_id.trim();
+        if clean.is_empty() {
+            return;
+        }
+        self.model = clean.to_string();
+        self.llm_form_dirty = false;
+        self.submit_core_config(api);
+    }
+
+    pub(crate) fn is_global_default_model(&self, provider_id: &str, model_id: &str) -> bool {
+        !self.active_global_provider.trim().is_empty()
+            && !self.active_global_model.trim().is_empty()
+            && self
+                .active_global_provider
+                .eq_ignore_ascii_case(provider_id.trim())
+            && self.active_global_model.trim() == model_id.trim()
     }
 
     fn build_wizard_llm_payload(&self) -> Value {
@@ -3585,7 +3618,15 @@ fn render_custom_provider_modal(
             models.push(manual);
         }
         models.truncate(MAX_SYNCED_PROVIDER_MODELS);
-        let default_model = models.first().cloned().unwrap_or_default();
+        let existing_default = state
+            .editing_custom_id
+            .as_deref()
+            .and_then(|eid| state.providers.iter().find(|p| p.id == eid))
+            .map(|p| p.default_model.trim().to_string())
+            .filter(|dm| !dm.is_empty() && models.iter().any(|m| m == dm));
+        let default_model = existing_default
+            .or_else(|| models.first().cloned())
+            .unwrap_or_default();
 
         let err: Option<String> = if id.is_empty() {
             Some(
@@ -4483,16 +4524,30 @@ fn render_model_core_tab(ui: &mut Ui, api: &ApiHub, state: &mut SettingsPanelSta
                         .size(11.0)
                         .color(tp.text_muted),
                 );
-                for m in suggested_models.iter().take(12) {
+                for m in suggested_models.iter().take(48) {
                     if mini_chip(
                         ui,
                         m,
                         state.model == *m,
                         crate::theme::active_palette().semantic_ok,
                     )
+                    .on_hover_text("点击填入默认模型栏（再点右侧「设为全局默认」立即生效）")
                     .clicked()
                     {
                         state.model = m.clone();
+                        state.llm_form_dirty = true;
+                    }
+                }
+                if !state.model.trim().is_empty() {
+                    if state.is_global_default_model(&state.selected_provider, &state.model) {
+                        crate::ui_kit::semantic_badge(ui, &tp, "当前全局默认", tp.semantic_ok);
+                    } else if mini_chip(ui, "设为全局默认", false, tp.accent_primary)
+                        .on_hover_text("立即将该供应商与模型写入全局配置，对所有新会话生效")
+                        .clicked()
+                        && !state.saving_config
+                    {
+                        let target = state.model.clone();
+                        state.set_global_default_model(api, &target);
                     }
                 }
             });
@@ -5217,11 +5272,23 @@ fn render_provider_model_profiles_editor(
 
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                        let is_global_def =
+                            state.is_global_default_model(&state.selected_provider, mid);
                         if mini_chip(ui, mid, is_active_model, tp.semantic_ok)
-                            .on_hover_text("设为当前默认模型")
+                            .on_hover_text("填入上方模型框")
                             .clicked()
                         {
                             state.model = mid.clone();
+                            state.llm_form_dirty = true;
+                        }
+                        if is_global_def {
+                            crate::ui_kit::semantic_badge(ui, &tp, "全局默认", tp.semantic_ok);
+                        } else if mini_chip(ui, "设为全局默认", false, tp.accent_primary)
+                            .on_hover_text("立即将该模型设为全局默认，所有新会话自动使用")
+                            .clicked()
+                            && !state.saving_config
+                        {
+                            state.set_global_default_model(api, mid);
                         }
                         if vision_on {
                             crate::ui_kit::semantic_badge(ui, &tp, "视觉", tp.accent_highlight);
@@ -8364,6 +8431,13 @@ fn build_host_mcp_snippet(host_id: &str) -> String {
 
 fn collect_model_suggestions(state: &SettingsPanelState) -> Vec<String> {
     let mut out = Vec::new();
+    // 优先合并当前表单中刚新增/探测到的 managed_models，保证新增模型立刻可见、可一键全局选用
+    for m in &state.managed_models {
+        let clean = m.trim();
+        if is_clean_model_id(clean) && !out.iter().any(|x| x == clean) {
+            out.push(clean.to_string());
+        }
+    }
     if let Some(p) = state
         .providers
         .iter()
@@ -9748,5 +9822,48 @@ mod settings_p0_tests {
         st.model_profile_search.clear();
         st.model_profiles_expanded_all = true;
         assert_eq!(st.managed_models.len(), 32);
+    }
+
+    #[test]
+    fn newly_added_managed_models_appear_in_suggestions_and_global_default_match_works() {
+        let mut st = SettingsPanelState::default();
+        st.selected_provider = "ssll-relay".to_string();
+        st.managed_models = vec![
+            "my-new-custom-model".to_string(),
+            "claude-sonnet-4-5".to_string(),
+        ];
+        let suggestions = collect_model_suggestions(&st);
+        assert!(
+            suggestions.contains(&"my-new-custom-model".to_string()),
+            "newly added managed_models must appear in quick suggestions"
+        );
+
+        st.active_global_provider = "ssll-relay".to_string();
+        st.active_global_model = "my-new-custom-model".to_string();
+        assert!(st.is_global_default_model("ssll-relay", "my-new-custom-model"));
+        assert!(!st.is_global_default_model("deepseek", "my-new-custom-model"));
+        assert!(!st.is_global_default_model("ssll-relay", "claude-sonnet-4-5"));
+
+        // 验证自定义供应商保存自动激活时 patch 携带 llm.apiKeyRef，防止残留旧供应商凭据引用
+        st.pending_activate_custom_provider = Some((
+            "ssll-relay".to_string(),
+            "anthropic".to_string(),
+            "https://relay.example.com/v1".to_string(),
+            "my-new-custom-model".to_string(),
+        ));
+        let _ = st.apply_ext_event(&ApiExtEvent::CustomProviderSaved(Ok(json!({
+            "ok": true,
+            "action": "save"
+        }))));
+        let patch = st
+            .pending_activate_patch
+            .expect("auto-activate patch must be queued");
+        assert_eq!(patch.get("llm.provider"), Some(&json!("ssll-relay")));
+        assert_eq!(patch.get("llm.model"), Some(&json!("my-new-custom-model")));
+        assert_eq!(
+            patch.get("llm.apiKeyRef"),
+            Some(&json!("dpapi:ssll-relay")),
+            "auto-activate patch must include target provider apiKeyRef"
+        );
     }
 }

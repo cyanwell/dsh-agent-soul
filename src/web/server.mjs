@@ -4246,7 +4246,39 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
               : {};
             const hasExisting = Object.prototype.hasOwnProperty.call(pdict, activePid)
               && pdict[activePid] && typeof pdict[activePid] === 'object';
-            const isBuiltin = Boolean(resolveProviderPreset(activePid));
+            const preset = resolveProviderPreset(activePid);
+            const isBuiltin = Boolean(preset);
+            const explicitProtocol = Object.prototype.hasOwnProperty.call(clean, 'llm.protocol');
+            const explicitBaseUrl = Object.prototype.hasOwnProperty.call(clean, 'llm.baseUrl');
+            const explicitModel = Object.prototype.hasOwnProperty.call(clean, 'llm.model');
+            const explicitApiKeyRef = Object.prototype.hasOwnProperty.call(clean, 'llm.apiKeyRef');
+            const explicitApiKey = Object.prototype.hasOwnProperty.call(clean, 'llm.apiKey');
+
+            // ★ 跨供应商切换全局默认时，将目标供应商已存的 protocol / baseUrl / apiKeyRef 自动同步到顶层 next.llm，
+            //   彻底避免旧供应商的 baseUrl 或 apiKeyRef 残留在顶层导致串味（对标 DSH 全局模型选用）。
+            if (providerSwitched) {
+              const targetEntry = hasExisting ? pdict[activePid] : null;
+              if (!explicitProtocol) {
+                const targetProto = String((targetEntry && targetEntry.protocol) || (preset && preset.protocol) || '').trim().toLowerCase();
+                if (targetProto) next.llm.protocol = targetProto;
+              }
+              if (!explicitBaseUrl) {
+                const targetBaseUrl = String((targetEntry && targetEntry.baseUrl) || (preset && preset.baseUrl) || '').trim();
+                if (targetBaseUrl) next.llm.baseUrl = targetBaseUrl;
+              }
+              if (!explicitApiKeyRef) {
+                const targetKeyRef = String(
+                  (targetEntry && targetEntry.apiKeyRef)
+                  || (preset && preset.keyless ? '' : ('dpapi:' + activePid))
+                ).trim();
+                if (targetKeyRef) next.llm.apiKeyRef = targetKeyRef;
+                else delete next.llm.apiKeyRef;
+              }
+              if (!explicitApiKey && Object.prototype.hasOwnProperty.call(next.llm, 'apiKey')) {
+                delete next.llm.apiKey;
+              }
+            }
+
             if (hasExisting || !isBuiltin) {
               const prevEntry = hasExisting ? { ...pdict[activePid] } : {
                 provider: activePid,
@@ -4254,10 +4286,6 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
                 custom: !isBuiltin,
                 createdAt: Date.now(),
               };
-              const explicitProtocol = Object.prototype.hasOwnProperty.call(clean, 'llm.protocol');
-              const explicitBaseUrl = Object.prototype.hasOwnProperty.call(clean, 'llm.baseUrl');
-              const explicitModel = Object.prototype.hasOwnProperty.call(clean, 'llm.model');
-              const explicitApiKeyRef = Object.prototype.hasOwnProperty.call(clean, 'llm.apiKeyRef');
               if (next.llm.protocol && (explicitProtocol || (!providerSwitched && !prevEntry.protocol))) {
                 prevEntry.protocol = String(next.llm.protocol).trim().toLowerCase();
               }
@@ -4609,8 +4637,11 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         ));
 
         const isCurrentActive = String(next.llm.provider || '').trim() === providerId;
+        const requestedDefaultModel = (body && typeof body.defaultModel === 'string' && body.defaultModel.trim())
+          ? body.defaultModel.trim()
+          : '';
         const resolvedDefaultModel = String(
-          prev.defaultModel || prev.model || (isCurrentActive && next.llm.model ? next.llm.model : '')
+          requestedDefaultModel || prev.defaultModel || prev.model || (isCurrentActive && next.llm.model ? next.llm.model : '')
         ).trim();
         dict[providerId] = {
           ...prev,
@@ -4624,6 +4655,17 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           ...(prev.createdAt ? {} : { modelsUpdatedAt: Date.now() }),
         };
         next.llm.providers = dict;
+        if (body && body.setGlobalDefault === true && resolvedDefaultModel) {
+          const preset = resolveProviderPreset(providerId);
+          next.llm.provider = providerId;
+          next.llm.model = resolvedDefaultModel;
+          const targetProto = String(dict[providerId].protocol || (preset && preset.protocol) || '').trim().toLowerCase();
+          if (targetProto) next.llm.protocol = targetProto;
+          const targetBase = String(dict[providerId].baseUrl || (preset && preset.baseUrl) || '').trim();
+          if (targetBase) next.llm.baseUrl = targetBase;
+          const targetKeyRef = String(dict[providerId].apiKeyRef || (preset && preset.keyless ? '' : ('dpapi:' + providerId))).trim();
+          if (targetKeyRef) next.llm.apiKeyRef = targetKeyRef;
+        }
 
         try {
           await writeFileAtomic(before.file, JSON.stringify(next, null, 2) + '\n');
