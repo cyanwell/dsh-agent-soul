@@ -4,7 +4,26 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { SwarmBoard, extractMentions } from './board.mjs';
+import {
+  SwarmBoard,
+  extractMentions,
+  extractChannelMentions,
+  extractSeqRefs,
+  extractControlTags,
+} from './board.mjs';
+import { SwarmChannels, normalizeChannelName } from './channels.mjs';
+import { SwarmPlan } from './plan.mjs';
+import {
+  WORKSPACE_MODES,
+  normalizeWorkspaceMode,
+  isReadOnlyRole,
+  validateFileOwnershipList,
+  checkFileOwnershipConflicts,
+  assertMemberWriteAllowed,
+  getSwarmTemplate,
+  listSwarmTemplates,
+  buildVerifierPromptPrefix,
+} from './protocol.mjs';
 import { SwarmRoster, normalizeMemberName, VALID_HOSTS } from './roster.mjs';
 import { SwarmMonitor } from './monitor.mjs';
 import { ChatRoomStore } from './chat-room-store.mjs';
@@ -40,6 +59,7 @@ export class SwarmManager {
     stuckMs = 5 * 60 * 1000,
     clock = () => Date.now(),
     chatRoomDispatchFn = null,
+    modelPoolResolver = null,
   }) {
     this.dataDir = path.resolve(dataDir);
     this.swarmsDir = path.join(this.dataDir, 'swarms');
@@ -47,6 +67,7 @@ export class SwarmManager {
     this.chatRoomsDbPath = path.join(this.dataDir, 'chat-rooms.sqlite');
     this.chatRoomHostsPath = path.join(this.dataDir, 'chat-room-hosts.json');
     this._chatRoomDispatchFn = chatRoomDispatchFn;
+    this._modelPoolResolver = typeof modelPoolResolver === 'function' ? modelPoolResolver : null;
     this._chatRoomStore = null;
     this._chatRoomScheduler = null;
     this.controlHub = controlHub;
@@ -109,6 +130,46 @@ export class SwarmManager {
     const key = `${swarmId}\0${memberName}`;
     if (typeof factory === 'function') this._toolFactories.set(key, factory);
     else this._toolFactories.delete(key);
+  }
+
+  setModelPoolResolver(fn) {
+    this._modelPoolResolver = typeof fn === 'function' ? fn : null;
+  }
+
+  listTemplates() {
+    return listSwarmTemplates();
+  }
+
+  listModelPools() {
+    if (typeof this._modelPoolResolver === 'function') {
+      try {
+        const resolved = this._modelPoolResolver();
+        if (resolved && typeof resolved === 'object') return resolved;
+      } catch {}
+    }
+    return {
+      pools: {},
+      available: false,
+    };
+  }
+
+  _resolveModelSelection({ pool = null, provider = null, model = null } = {}) {
+    let outProvider = provider ? String(provider).trim() : null;
+    let outModel = model ? String(model).trim() : null;
+    const poolName = pool ? String(pool).trim().toLowerCase() : null;
+    if (poolName && typeof this._modelPoolResolver === 'function') {
+      try {
+        const info = this._modelPoolResolver(poolName);
+        const entry = info?.pools?.[poolName] || info?.providers?.[poolName] || (info && info.provider ? info : null);
+        if (entry && typeof entry === 'object') {
+          if (!outProvider) outProvider = entry.provider || poolName;
+          if (!outModel && entry.model) outModel = String(entry.model).trim();
+          if (!outModel && entry.defaultModel) outModel = String(entry.defaultModel).trim();
+        }
+      } catch {}
+    }
+    if (poolName && !outProvider) outProvider = poolName;
+    return { provider: outProvider, model: outModel, pool: poolName };
   }
 
   onBoardPost(fn) {
@@ -237,6 +298,8 @@ export class SwarmManager {
         if (meta.mode === 'chat_room') hasChatRoom = true;
         const inst = this._instantiateSwarm(meta);
         await inst.board.load();
+        await inst.channels.load();
+        await inst.plan.load();
         await inst.roster.load();
         if (meta.mode === 'chat_room') {
           // chat_room 冷启动：绝不凭旧花名册把工作中成员直接标为 stopped，改由事务库核对预留与 STOP_UNCONFIRMED
@@ -294,14 +357,46 @@ export class SwarmManager {
 
   _instantiateSwarm(meta) {
     const dir = path.join(this.swarmsDir, meta.id);
-    const board = new SwarmBoard(path.join(dir, 'board.jsonl'));
-    const roster = new SwarmRoster(path.join(dir, 'roster.json'));
+    const board = new SwarmBoard(path.join(dir, 'board.jsonl'), { clock: this.clock });
+    const channels = new SwarmChannels(path.join(dir, 'channels.json'));
+    const plan = new SwarmPlan(path.join(dir, 'plan.json'), {
+      title: meta.title || meta.id,
+      line: meta.goalLine || '',
+    });
+    const roster = new SwarmRoster(path.join(dir, 'roster.json'), { clock: this.clock });
     const monitor = new SwarmMonitor({
       swarmId: meta.id,
       roster,
       board,
+      plan,
+      coordinatorName: meta.owner || 'coordinator',
+      stallWatchdog: Boolean(meta.protocol?.stallWatchdog),
       stuckMs: meta.limits?.stuckMs || this.stuckMs,
+      stallMs: meta.limits?.stallMs || meta.limits?.stuckMs || this.stuckMs,
       clock: this.clock,
+      onStall: async (ev) => {
+        try {
+          return await this.post(meta.id, {
+            agent: 'stall-monitor',
+            channel: 'main',
+            mentions: [ev.coordinator],
+            tags: ['stall'],
+            kind: 'alert',
+            text: ev.text,
+            meta: {
+              event: 'stall_detected',
+              coordinator: ev.coordinator,
+              stalledMembers: ev.stalledMembers,
+              boardSilentMs: ev.boardSilentMs,
+              boardSeq: ev.boardSeq,
+              allIdleWithWork: ev.allIdleWithWork,
+            },
+            autoWake: true,
+          });
+        } catch {
+          return null;
+        }
+      },
       probeHostStatus: async (member) => {
         const ad = this.adapters[member.host];
         if (!ad || typeof ad.probeStatus !== 'function') return null;
@@ -406,6 +501,8 @@ export class SwarmManager {
       dir,
       meta,
       board,
+      channels,
+      plan,
       roster,
       monitor,
       /** @type {Array<object>} 并发槽满时的排队任务 */
@@ -418,6 +515,11 @@ export class SwarmManager {
     title = '',
     owner = null,
     mode = 'swarm',
+    template = null,
+    protocol = null,
+    plan = null,
+    goal = null,
+    channels = null,
     memberLimit = 8,
     sharedTurnLimit = 8,
     burstLimit = 0,
@@ -429,12 +531,32 @@ export class SwarmManager {
     maxTurnsPerAgent = DEFAULT_MAX_TURNS,
     maxTokensPerAgent = DEFAULT_MAX_TOKENS,
     stuckMs = null,
+    stallMs = null,
     meta: extraMeta = null,
   } = {}) {
     const swarmId = id ? String(id).trim() : makeSwarmId();
     if (this.swarms.has(swarmId)) {
       return { ok: false, code: 'DUPLICATE_SWARM', message: 'swarmId 已存在: ' + swarmId };
     }
+    let tpl = null;
+    if (template) {
+      tpl = getSwarmTemplate(template);
+      if (!tpl) {
+        return {
+          ok: false,
+          code: 'UNKNOWN_TEMPLATE',
+          message: `未知蜂群编排模板: ${template}（可用: ${listSwarmTemplates().map((t) => t.id).join(', ')}）`,
+        };
+      }
+    }
+    const mergedProtocol = {
+      enforceFileOwnership: true,
+      autoTriggerVerifier: true,
+      verifierReadOnly: true,
+      stallWatchdog: false,
+      ...(tpl ? tpl.protocol : {}),
+      ...(protocol && typeof protocol === 'object' ? protocol : {}),
+    };
     const normalizedMode = mode === 'chat_room' ? 'chat_room' : 'swarm';
     let chatRoom = null;
     if (normalizedMode === 'chat_room') {
@@ -455,12 +577,16 @@ export class SwarmManager {
     const maxConc = Math.max(1, Math.min(Number(maxConcurrentAgents) || DEFAULT_MAX_CONCURRENT, HARD_MAX_CONCURRENT));
     const maxDepth = Math.max(1, Math.min(Number(maxNestingDepth) || DEFAULT_MAX_DEPTH, 5));
     const now = new Date(this.clock()).toISOString();
+    const goalLine = String((goal && goal.line) || (plan && plan.goal && plan.goal.line) || '').trim().slice(0, 400);
     const swarmMeta = {
       id: swarmId,
       mode: normalizedMode,
       title: String(title || swarmId).slice(0, 120),
       owner: owner ? String(owner) : null,
       status: 'active',
+      ...(tpl ? { template: tpl.id } : {}),
+      protocol: mergedProtocol,
+      ...(goalLine ? { goalLine } : {}),
       createdAt: now,
       updatedAt: now,
       limits: {
@@ -469,6 +595,7 @@ export class SwarmManager {
         maxTurnsPerAgent: Math.max(1, Number(maxTurnsPerAgent) || DEFAULT_MAX_TURNS),
         maxTokensPerAgent: Math.max(1000, Number(maxTokensPerAgent) || DEFAULT_MAX_TOKENS),
         stuckMs: Number(stuckMs) > 0 ? Number(stuckMs) : this.stuckMs,
+        stallMs: Number(stallMs) > 0 ? Number(stallMs) : (Number(stuckMs) > 0 ? Number(stuckMs) : this.stuckMs),
       },
       ...(extraMeta && typeof extraMeta === 'object' ? { extra: extraMeta } : {}),
     };
@@ -476,14 +603,42 @@ export class SwarmManager {
     const inst = this._instantiateSwarm(swarmMeta);
     await mkdir(inst.dir, { recursive: true });
     await inst.roster.save();
+    if (Array.isArray(channels)) {
+      for (const chItem of channels) {
+        if (typeof chItem === 'string') {
+          await inst.channels.ensure(chItem, { createdBy: swarmMeta.owner || 'coordinator' });
+        } else if (chItem && typeof chItem === 'object' && (chItem.name || chItem.channel)) {
+          await inst.channels.ensure(chItem.name || chItem.channel, {
+            description: chItem.description || '',
+            createdBy: swarmMeta.owner || 'coordinator',
+            subscribers: chItem.subscribers || [],
+          });
+        }
+      }
+    }
+    await inst.channels.save();
+    if (plan && typeof plan === 'object') {
+      await inst.plan.update(plan);
+    } else if (goal && typeof goal === 'object') {
+      await inst.plan.setGoal(goal);
+    } else {
+      await inst.plan.save();
+    }
     this.swarms.set(swarmId, inst);
     await this._saveIndex();
 
     if (typeof this.emitEvent === 'function') {
-      try { this.emitEvent('swarm:created', { swarmId, mode: normalizedMode, title: swarmMeta.title, limits: swarmMeta.limits }); } catch {}
+      try { this.emitEvent('swarm:created', { swarmId, mode: normalizedMode, title: swarmMeta.title, template: swarmMeta.template || null, limits: swarmMeta.limits }); } catch {}
     }
     this._notifyStatus({ type: 'swarm_status', swarmId, mode: normalizedMode, status: swarmMeta.status, title: swarmMeta.title, reason: 'created' });
-    return { ok: true, swarmId, mode: normalizedMode, meta: swarmMeta, ...(chatRoom ? { chatRoom } : {}) };
+    return {
+      ok: true,
+      swarmId,
+      mode: normalizedMode,
+      meta: swarmMeta,
+      plan: inst.plan.snapshot(),
+      ...(chatRoom ? { chatRoom } : {}),
+    };
   }
 
   getSwarm(swarmId) {
@@ -569,8 +724,15 @@ export class SwarmManager {
       host: member.host,
       provider: member.provider,
       model: member.model,
+      modelPool: member.modelPool || null,
       preset: member.preset,
       sessionId: member.sessionId,
+      workspaceMode: member.workspaceMode || 'inherit',
+      mentionsOnly: member.mentionsOnly !== false,
+      subscribedChannels: Array.isArray(member.subscribedChannels) ? [...member.subscribedChannels] : ['main', 'general'],
+      fileOwnership: Array.isArray(member.fileOwnership) ? [...member.fileOwnership] : [],
+      readOnly: Boolean(member.readOnly),
+      away: Boolean(member.away || member.meta?.roundtableAway),
       status: member.status,
       killed: Boolean(member.killed),
       killedAt: member.killedAt || null,
@@ -582,6 +744,7 @@ export class SwarmManager {
       lastError: member.lastError || null,
       lastOutputSummary,
       lastOutputAt: lastPost ? lastPost.time : null,
+      lastModelSwitch: member.meta?.lastModelSwitch || null,
     };
     if (includeLogs) {
       view.recentLogs = this._buildWorkerLogs(sw, member, logLimit);
@@ -633,6 +796,9 @@ export class SwarmManager {
         queuedCount: s.spawnQueue.length,
         boardSeq: s.board.seq,
         openAttentions: s.monitor.list({ includeAcked: false }).length,
+        template: s.meta.template || null,
+        protocol: s.meta.protocol || null,
+        planSummary: s.plan ? s.plan.summary() : null,
         workers,
       };
     });
@@ -815,20 +981,71 @@ export class SwarmManager {
     }
 
     const sessionId = spec.sessionId || (`swarm-${sw.id}-${normName}-${Date.now().toString(36)}`);
+    const role = String(spec.role || 'worker').trim().slice(0, 64) || 'worker';
+    const readOnly = isReadOnlyRole(role, spec.readOnly);
+    const wsCheck = normalizeWorkspaceMode(spec.workspaceMode, {
+      strict: spec.workspaceMode !== undefined && spec.workspaceMode !== null && String(spec.workspaceMode).trim() !== '',
+      fallback: 'inherit',
+    });
+    if (!wsCheck.ok) {
+      return { ok: false, code: wsCheck.code, message: wsCheck.message };
+    }
+    const ownCheck = validateFileOwnershipList(spec.fileOwnership);
+    if (!ownCheck.ok) {
+      return { ok: false, code: ownCheck.code, message: ownCheck.message, invalid: ownCheck.invalid };
+    }
+    if (readOnly && ownCheck.patterns.length > 0) {
+      return {
+        ok: false,
+        code: 'VERIFIER_READONLY_VIOLATION',
+        message: `只读角色 @${normName} (${role}) 严禁声明写权限 fileOwnership`,
+      };
+    }
+    if (ownCheck.patterns.length > 0 && !spec.allowOwnershipOverlap && sw.meta.protocol?.enforceFileOwnership !== false) {
+      const conflictCheck = checkFileOwnershipConflicts(sw.roster.list({ includeKilled: false }), normName, ownCheck.patterns);
+      if (!conflictCheck.ok) {
+        return {
+          ok: false,
+          code: conflictCheck.code,
+          conflicts: conflictCheck.conflicts,
+          message: conflictCheck.message,
+        };
+      }
+    }
+
+    const initialCh = spec.channel ? normalizeChannelName(spec.channel) : null;
+    if (spec.channel && !initialCh) {
+      return { ok: false, code: 'BAD_CHANNEL_NAME', message: '非法频道名: ' + spec.channel };
+    }
+    const extraChannels = Array.isArray(spec.channels)
+      ? spec.channels.map((c) => normalizeChannelName(c)).filter(Boolean)
+      : [];
+    const subscribedChannels = [...new Set(['main', 'general', ...(initialCh ? [initialCh] : []), ...extraChannels])];
+    const resolvedModelSel = this._resolveModelSelection({
+      pool: spec.pool || spec.modelPool || null,
+      provider: spec.provider || null,
+      model: spec.model || null,
+    });
+
     let member;
     try {
       member = await sw.roster.add({
         name: normName,
-        role: spec.role || 'worker',
+        role,
         tier,
         parent: parentName,
         host,
         sessionId,
-        provider: spec.provider || null,
-        model: spec.model || null,
+        provider: resolvedModelSel.provider || null,
+        model: resolvedModelSel.model || null,
+        modelPool: resolvedModelSel.pool || null,
         preset: spec.preset || null,
         cwd: spec.cwd || null,
-        workspaceMode: spec.workspaceMode || 'shared',
+        workspaceMode: wsCheck.mode,
+        mentionsOnly: spec.mentionsOnly !== undefined ? Boolean(spec.mentionsOnly) : (spec.mentions_only !== undefined ? Boolean(spec.mentions_only) : true),
+        subscribedChannels,
+        fileOwnership: readOnly ? [] : ownCheck.patterns,
+        readOnly,
         lastReadSeq: sw.board.seq,
         status: host === 'external' ? 'waiting' : 'spawning',
         budget: { maxTurns, usedTurns: 0, maxTokens, usedTokens: 0 },
@@ -838,16 +1055,35 @@ export class SwarmManager {
       return { ok: false, code: (e && e.code) || 'ROSTER_ADD_FAILED', message: String((e && e.message) || e) };
     }
 
+    // 同步频道订阅关系
+    for (const chName of subscribedChannels) {
+      if (chName === 'general' && !sw.channels.get('general')) continue;
+      try { await sw.channels.subscribe(chName, normName); } catch {}
+    }
+
+    // 可选同步成员摘要到结构化作战总览 plan.json
+    if (spec.taskSummary) {
+      try { await sw.plan.setTask(normName, String(spec.taskSummary)); } catch {}
+    }
+
     // 写入任务指派板报（公开透明）
     const brief = String(spec.brief || spec.prompt || '').trim();
     if (brief) {
       await sw.board.post({
         agent: parentName || sw.meta.owner || 'coordinator',
-        channel: spec.channel || 'general',
+        channel: initialCh || 'general',
         mentions: [normName],
         kind: 'directive',
         text: `@${normName} ${brief}`,
-        meta: { event: 'spawn', role: member.role, tier: member.tier, host },
+        meta: {
+          event: 'spawn',
+          role: member.role,
+          tier: member.tier,
+          host,
+          workspaceMode: member.workspaceMode,
+          readOnly: member.readOnly,
+          ...(member.fileOwnership.length ? { fileOwnership: member.fileOwnership } : {}),
+        },
       });
     }
 
@@ -868,19 +1104,23 @@ export class SwarmManager {
     }
 
     const spawnTools = spec.tools || (typeof spec.toolFactory === 'function' ? spec.toolFactory(member, sessionId) : null);
+    const basePrompt = spec.prompt || (brief ? `[Swarm ${sw.id} | 你是 @${normName} (${member.role})]\n${brief}` : null);
+    const finalPrompt = basePrompt && readOnly && role.toLowerCase() === 'verifier'
+      ? `${buildVerifierPromptPrefix({ memberName: normName, swarmId: sw.id })}\n\n${basePrompt}`
+      : basePrompt;
     const spawnRes = await adapter.spawn({
       sessionId,
       cwd: spec.cwd || null,
       title: spec.title || `[Swarm/${normName}] ${sw.meta.title}`,
       preset: spec.preset || null,
-      provider: spec.provider || null,
-      model: spec.model || null,
+      provider: resolvedModelSel.provider || null,
+      model: resolvedModelSel.model || null,
       reasoningEffort: spec.reasoningEffort || null,
       maxTokens: spec.maxOutputTokens || null,
       tags: spec.tags || ['soul-swarm', sw.id],
       projectId: spec.projectId || null,
       tools: spawnTools || null,
-      prompt: spec.prompt || (brief ? `[Swarm ${sw.id} | 你是 @${normName} (${member.role})]\n${brief}` : null),
+      prompt: finalPrompt,
     });
 
     if (!spawnRes.ok) {
@@ -930,7 +1170,7 @@ export class SwarmManager {
   }
 
   /**
-   * 公共板发帖，并自动触发 @name 门铃唤醒处于 waiting 态的目标成员。
+   * 公共板发帖，并按门铃策略精准唤醒目标成员（@member / @all / @#channel / mentionsOnly=false 频道监听），支持 [done] 自动触发 Verifier 审计闭环。
    */
   async post(swarmId, {
     agent,
@@ -939,9 +1179,13 @@ export class SwarmManager {
     attachments = [],
     channel = 'general',
     mentions = [],
+    channelMentions = [],
+    refs = [],
+    tags = [],
     kind = 'post',
     meta = null,
     autoWake = true,
+    allowArchived = false,
     turnId = null,
     generation = 1,
     candidateArtifactId = null,
@@ -996,7 +1240,27 @@ export class SwarmManager {
       };
     }
 
-    const entry = await sw.board.post({ agent, text, channel, mentions, kind, meta });
+    const normCh = normalizeChannelName(channel || 'general') || 'general';
+    if (!allowArchived && sw.channels && sw.channels.isArchived(normCh)) {
+      return {
+        ok: false,
+        code: 'CHANNEL_ARCHIVED',
+        channel: normCh,
+        message: `频道 #${normCh} 已归档，禁止继续发帖`,
+      };
+    }
+
+    const entry = await sw.board.post({
+      agent,
+      text,
+      channel: normCh,
+      mentions,
+      channelMentions,
+      refs,
+      tags,
+      kind,
+      meta,
+    });
 
     // 更新发帖者活跃时间；若发帖者启用了以 swarm_post 为汇报信号的监督，自动重置监督窗口
     const author = sw.roster.get(entry.agent);
@@ -1015,6 +1279,9 @@ export class SwarmManager {
           channel: entry.channel,
           agent: entry.agent,
           mentions: entry.mentions,
+          channelMentions: entry.channelMentions || [],
+          refs: entry.refs || [],
+          tags: entry.tags || [],
           kind: entry.kind,
         });
       } catch {}
@@ -1024,29 +1291,136 @@ export class SwarmManager {
     }
 
     const woke = [];
-    if (autoWake && entry.mentions.length) {
-      for (const targetName of entry.mentions) {
-        if (targetName === entry.agent) continue;
+    let handoff = null;
+    if (autoWake) {
+      /** @type {Map<string, { explicit: boolean, reason: string }>} */
+      const targetReasons = new Map();
+      const activeRoster = sw.roster.list({ includeKilled: false });
+
+      const addTarget = (name, explicit, reason) => {
+        if (!name || name === entry.agent) return;
+        const m = sw.roster.get(name);
+        if (!m || m.killed) return;
+        const prev = targetReasons.get(name);
+        if (!prev || (explicit && !prev.explicit)) {
+          targetReasons.set(name, { explicit, reason });
+        }
+      };
+
+      // 1. 直接 @member 与 @all 门铃
+      for (const targetName of (Array.isArray(entry.mentions) ? entry.mentions : [])) {
+        if (targetName === 'all') {
+          for (const m of activeRoster) {
+            addTarget(m.name, true, 'mention_all');
+          }
+        } else {
+          addTarget(targetName, true, 'mention_direct');
+        }
+      }
+
+      // 2. @#channel 频道全员门铃（仅唤醒该频道订阅成员，不惊动无关频道成员）
+      for (const chMention of (Array.isArray(entry.channelMentions) ? entry.channelMentions : [])) {
+        const subs = new Set(sw.channels ? sw.channels.getSubscribers(chMention) : []);
+        for (const m of activeRoster) {
+          if (Array.isArray(m.subscribedChannels) && m.subscribedChannels.includes(chMention)) {
+            subs.add(m.name);
+          }
+        }
+        for (const subName of subs) {
+          addTarget(subName, true, `mention_channel:${chMention}`);
+        }
+      }
+
+      // 3. mentionsOnly=false 的空闲成员监听自己订阅的频道（非 system 帖）
+      if (entry.kind !== 'system') {
+        const chSubs = new Set(sw.channels ? sw.channels.getSubscribers(entry.channel) : []);
+        for (const m of activeRoster) {
+          if (m.name === entry.agent || m.status !== 'waiting' || m.mentionsOnly !== false) continue;
+          const subscribed = chSubs.has(m.name)
+            || (Array.isArray(m.subscribedChannels) && m.subscribedChannels.includes(entry.channel));
+          if (subscribed) {
+            addTarget(m.name, false, `channel_watch:${entry.channel}`);
+          }
+        }
+      }
+
+      const wokenNames = new Set();
+      for (const [targetName, info] of targetReasons.entries()) {
         const m = sw.roster.get(targetName);
         if (!m || m.killed) continue;
+        if (m.away || m.meta?.roundtableAway) {
+          woke.push({ name: m.name, ok: true, skipped: true, reason: 'member_away', trigger: info.reason });
+          continue;
+        }
         if (m.status === 'waiting') {
           const w = await this.wakeMember(sw.id, m.name, { triggerEntry: entry });
-          woke.push({ name: m.name, ...w });
+          woke.push({ name: m.name, trigger: info.reason, ...w });
+          if (w.ok) wokenNames.add(m.name);
+        } else if (m.status === 'stopped' && info.explicit) {
+          const w = await this.wakeMember(sw.id, m.name, { triggerEntry: entry, revive: true });
+          woke.push({ name: m.name, trigger: info.reason, revived: Boolean(w.ok), ...w });
+          if (w.ok) wokenNames.add(m.name);
         } else {
-          woke.push({ name: m.name, ok: true, skipped: true, reason: 'member_status_' + m.status });
+          woke.push({ name: m.name, ok: true, skipped: true, reason: 'member_status_' + m.status, trigger: info.reason });
+        }
+      }
+
+      // 4. 红队守门闭环：Author 发 [done] 自动交接触发只读 Verifier 审计
+      const hasDoneTag = Array.isArray(entry.tags) && entry.tags.includes('done');
+      const authorIsReadOnly = author ? isReadOnlyRole(author.role, author.readOnly) : false;
+      if (hasDoneTag && !authorIsReadOnly && sw.meta.protocol?.autoTriggerVerifier !== false) {
+        const verifiers = activeRoster.filter((m) =>
+          m.name !== entry.agent
+          && !m.away
+          && !m.meta?.roundtableAway
+          && String(m.role || '').toLowerCase() === 'verifier');
+        if (verifiers.length > 0) {
+          const triggeredVerifiers = [];
+          for (const v of verifiers) {
+            if (wokenNames.has(v.name)) {
+              triggeredVerifiers.push({ name: v.name, ok: true, alreadyWoken: true, sourceSeq: entry.seq });
+              continue;
+            }
+            if (v.status === 'waiting' || v.status === 'stopped') {
+              const w = await this.wakeMember(sw.id, v.name, {
+                triggerEntry: entry,
+                revive: v.status === 'stopped',
+                extraText: `[红队守门审计触发] 成员 @${entry.agent} 在 #${entry.seq} 发出 [done] 交接信号，请作为只读 Verifier 进行实测与代码审查。`,
+              });
+              woke.push({ name: v.name, trigger: 'done_verifier_handoff', ...w });
+              triggeredVerifiers.push({ name: v.name, sourceSeq: entry.seq, ...w });
+            } else {
+              triggeredVerifiers.push({ name: v.name, ok: true, skipped: true, reason: 'member_status_' + v.status, sourceSeq: entry.seq });
+            }
+          }
+          handoff = {
+            type: 'author_to_verifier',
+            from: entry.agent,
+            sourceSeq: entry.seq,
+            channel: entry.channel,
+            verifiers: triggeredVerifiers,
+          };
+          this._notifyStatus({
+            type: 'verifier_handoff',
+            swarmId: sw.id,
+            handoff,
+          });
         }
       }
     }
 
-    return { ok: true, swarmId: sw.id, entry, woke };
+    return { ok: true, swarmId: sw.id, entry, woke, ...(handoff ? { handoff } : {}) };
   }
 
-  async wakeMember(swarmId, memberName, { triggerEntry = null, extraText = '', metaPatch = null } = {}) {
+  async wakeMember(swarmId, memberName, { triggerEntry = null, extraText = '', metaPatch = null, revive = false } = {}) {
     const sw = this.getSwarm(swarmId);
     if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
     const m = sw.roster.get(memberName);
     if (!m) return { ok: false, code: 'MEMBER_NOT_FOUND', message: '找不到成员: ' + memberName };
     if (m.killed) return { ok: false, code: 'MEMBER_KILLED', message: '成员已终止: ' + memberName };
+    if (m.away || m.meta?.roundtableAway) {
+      return { ok: false, code: 'MEMBER_AWAY', message: `成员 ${memberName} 当前暂离（away），请先请回再唤醒` };
+    }
 
     // 预算硬检
     if (m.budget && m.budget.usedTurns >= m.budget.maxTurns) {
@@ -1061,21 +1435,32 @@ export class SwarmManager {
 
     const unread = sw.board.read({ sinceSeq: m.lastReadSeq || 0, limit: 20 });
     const lines = [
-      `[Swarm ${sw.id} 门铃唤醒 | @${m.name}]`,
+      `[Swarm ${sw.id} 门铃唤醒 | @${m.name}${revive ? ' · revived' : ''}]`,
       ...unread.entries.map((e) => `#${e.seq} [${e.channel}] ${e.agent}: ${e.text}`),
     ];
     if (extraText) lines.push(String(extraText));
     const wakeMsg = lines.join('\n');
 
     if (m.host === 'external') {
-      return { ok: true, delivered: false, mode: 'poll', unreadCount: unread.entries.length };
+      if (revive && m.status === 'stopped') {
+        await sw.roster.update(m.name, { status: 'waiting' });
+        const revivedMember = sw.roster.get(m.name);
+        this._notifyStatus({
+          type: 'worker_status',
+          swarmId: sw.id,
+          workerName: m.name,
+          status: 'waiting',
+          reason: 'revived_external',
+          worker: revivedMember ? this._buildWorkerView(sw, revivedMember, { includeLogs: false }) : null,
+        });
+      }
+      return { ok: true, delivered: false, mode: 'poll', unreadCount: unread.entries.length, ...(revive ? { revived: true } : {}) };
     }
 
     const adapter = this.adapters[m.host];
     if (!adapter) return { ok: false, code: 'UNKNOWN_HOST', message: '未知宿主: ' + m.host };
 
     if (!adapter.capabilities?.followup) {
-      // 例如 Antigravity：明确返回 unsupported，并给父级发一条 fyi/decision，不假装唤醒
       return {
         ok: false,
         unsupported: true,
@@ -1112,7 +1497,6 @@ export class SwarmManager {
       lastReadSeq: unread.latestSeq,
       budget: { usedTurns: (m.budget?.usedTurns || 0) + 1 },
     };
-    // 复用会话时同步刷新 meta（phase/round 等），修复看板停留在旧阶段的 Bug
     if (metaPatch && typeof metaPatch === 'object' && !Array.isArray(metaPatch)) {
       patch.meta = { ...(m.meta && typeof m.meta === 'object' ? m.meta : {}), ...metaPatch };
     }
@@ -1123,21 +1507,29 @@ export class SwarmManager {
       swarmId: sw.id,
       workerName: m.name,
       status: 'working',
-      reason: 'woken',
+      reason: revive ? 'revived' : 'woken',
       worker: updatedMember ? this._buildWorkerView(sw, updatedMember, { includeLogs: false }) : null,
     });
-    return { ok: true, delivered: true, latestSeq: unread.latestSeq, metaPatched: Boolean(patch.meta) };
+    return {
+      ok: true,
+      delivered: true,
+      latestSeq: unread.latestSeq,
+      metaPatched: Boolean(patch.meta),
+      ...(revive ? { revived: true } : {}),
+    };
   }
 
-  async markMemberWaiting(swarmId, memberName, { usedTokensDelta = 0 } = {}) {
+  async markMemberWaiting(swarmId, memberName, { usedTokensDelta = 0, mentionsOnly = undefined } = {}) {
     const sw = this.getSwarm(swarmId);
     if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND' };
     const m = sw.roster.get(memberName);
     if (!m || m.killed) return { ok: false, code: 'MEMBER_NOT_FOUND' };
-    await sw.roster.update(m.name, {
+    const patch = {
       status: 'waiting',
       budget: { usedTokens: (m.budget?.usedTokens || 0) + Math.max(0, Number(usedTokensDelta) || 0) },
-    });
+    };
+    if (mentionsOnly !== undefined) patch.mentionsOnly = Boolean(mentionsOnly);
+    await sw.roster.update(m.name, patch);
     const updatedMember = sw.roster.get(m.name);
     this._notifyStatus({
       type: 'worker_status',
@@ -1149,6 +1541,329 @@ export class SwarmManager {
     });
     await this._drainQueue(sw);
     return { ok: true, member: updatedMember };
+  }
+
+  async markMemberWorking(swarmId, memberName, { reason = 'marked_working' } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const m = sw.roster.get(memberName);
+    if (!m) return { ok: false, code: 'MEMBER_NOT_FOUND', message: '找不到成员: ' + memberName };
+    if (m.killed) return { ok: false, code: 'MEMBER_KILLED', message: '成员已终止: ' + memberName };
+    if (m.away || m.meta?.roundtableAway) {
+      return { ok: false, code: 'MEMBER_AWAY', message: '暂离成员请先请回再切为 working' };
+    }
+    await sw.roster.update(m.name, { status: 'working' });
+    const updatedMember = sw.roster.get(m.name);
+    this._notifyStatus({
+      type: 'worker_status',
+      swarmId: sw.id,
+      workerName: m.name,
+      status: 'working',
+      reason,
+      worker: updatedMember ? this._buildWorkerView(sw, updatedMember, { includeLogs: false }) : null,
+    });
+    return { ok: true, member: updatedMember };
+  }
+
+  async markMemberStopped(swarmId, memberName, { reason = 'stopped', actor = 'coordinator' } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const m = sw.roster.get(memberName);
+    if (!m) return { ok: false, code: 'MEMBER_NOT_FOUND', message: '找不到成员: ' + memberName };
+    if (m.killed) return { ok: false, code: 'MEMBER_KILLED', message: '成员已终止: ' + memberName };
+    await sw.roster.update(m.name, {
+      status: 'stopped',
+      meta: { stopReason: String(reason || 'stopped').slice(0, 200), stoppedBy: String(actor || 'coordinator').slice(0, 64) },
+    });
+    const updatedMember = sw.roster.get(m.name);
+    this._notifyStatus({
+      type: 'worker_status',
+      swarmId: sw.id,
+      workerName: m.name,
+      status: 'stopped',
+      reason,
+      worker: updatedMember ? this._buildWorkerView(sw, updatedMember, { includeLogs: false }) : null,
+    });
+    await this._drainQueue(sw);
+    return { ok: true, member: updatedMember };
+  }
+
+  async setMemberWaitPolicy(swarmId, memberName, { mentionsOnly = undefined, channels = null } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const m = sw.roster.get(memberName);
+    if (!m) return { ok: false, code: 'MEMBER_NOT_FOUND', message: '找不到成员: ' + memberName };
+    if (m.killed) return { ok: false, code: 'MEMBER_KILLED', message: '成员已终止: ' + memberName };
+
+    const patch = { keepActivityTime: true };
+    if (mentionsOnly !== undefined) patch.mentionsOnly = Boolean(mentionsOnly);
+    if (Array.isArray(channels)) {
+      const clean = [...new Set(channels.map((c) => normalizeChannelName(c)).filter(Boolean))];
+      patch.subscribedChannels = clean;
+      for (const ch of clean) {
+        await sw.channels.subscribe(ch, m.name);
+      }
+    }
+    const updated = await sw.roster.update(m.name, patch);
+    return { ok: true, swarmId: sw.id, member: updated };
+  }
+
+  /**
+   * 兼容 PR #69（roundtable-doorbell）暂离语义：将成员标记为暂离（roundtableAway=true / status='stopped'），
+   * 不再响应 @mention / @all / @#channel 门铃，直至通过 returnMember 请回。
+   */
+  async setMemberAway(swarmId, memberName, { reason = 'roundtable-away', actor = 'coordinator' } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const m = sw.roster.get(memberName);
+    if (!m) return { ok: false, code: 'MEMBER_NOT_FOUND', message: '找不到成员: ' + memberName };
+    if (m.killed && !m.meta?.roundtableAway) {
+      return { ok: false, code: 'MEMBER_KILLED', message: '成员已永久终止，无法暂离' };
+    }
+    const updated = await sw.roster.update(m.name, {
+      status: 'stopped',
+      away: true,
+      lastReadSeq: sw.board.seq,
+      meta: {
+        roundtableAway: true,
+        awayReason: String(reason || 'roundtable-away').slice(0, 200),
+        awayBy: String(actor || 'coordinator').slice(0, 64),
+      },
+    });
+    this._notifyStatus({
+      type: 'worker_status',
+      swarmId: sw.id,
+      workerName: m.name,
+      status: 'stopped',
+      away: true,
+      reason: 'member_away',
+      worker: this._buildWorkerView(sw, updated, { includeLogs: false }),
+    });
+    await this._drainQueue(sw);
+    return { ok: true, swarmId: sw.id, action: 'away', member: updated };
+  }
+
+  /**
+   * 兼容 PR #69（roundtable-doorbell）请回语义：清除暂离标记（兼容 legacy killed+roundtableAway），
+   * 置回 waiting 态，并可选立即定向敲门唤醒。
+   */
+  async returnMember(swarmId, memberName, { wake = false, actor = 'coordinator', text = '', channel = 'main' } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const m = sw.roster.get(memberName);
+    if (!m) return { ok: false, code: 'MEMBER_NOT_FOUND', message: '找不到成员: ' + memberName };
+    const wasAway = Boolean(m.away || m.meta?.roundtableAway);
+    if (m.killed && !wasAway) {
+      return { ok: false, code: 'MEMBER_KILLED', message: '成员已永久终止，不可请回' };
+    }
+    const updated = await sw.roster.update(m.name, {
+      killed: false,
+      killedAt: null,
+      away: false,
+      status: 'waiting',
+      lastReadSeq: sw.board.seq,
+      meta: {
+        roundtableAway: false,
+        killReason: null,
+        returnedBy: String(actor || 'coordinator').slice(0, 64),
+        returnedAt: new Date(this.clock()).toISOString(),
+      },
+    });
+    this._notifyStatus({
+      type: 'worker_status',
+      swarmId: sw.id,
+      workerName: m.name,
+      status: 'waiting',
+      away: false,
+      reason: 'member_returned',
+      worker: this._buildWorkerView(sw, updated, { includeLogs: false }),
+    });
+    let knockResult = null;
+    if (wake) {
+      knockResult = await this.knockMembers(sw.id, {
+        targets: [m.name],
+        text: text || '已请你回到当前蜂群/圆桌，请简短确认到席。',
+        channel,
+        sender: actor,
+        wake: true,
+      });
+    }
+    return { ok: true, swarmId: sw.id, action: wake ? 'wake' : 'return', member: sw.roster.get(m.name), ...(knockResult ? { knockResult } : {}) };
+  }
+
+  /**
+   * 兼容 PR #69 定向敲门（/to alice bob. 正文）：精准点名指定活跃非暂离成员并投递门铃唤醒。
+   */
+  async knockMembers(swarmId, { targets = [], all = false, text = '', channel = 'general', sender = 'coordinator', wake = true } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const active = sw.roster.list({ includeKilled: false }).filter((m) => !m.away && !m.meta?.roundtableAway);
+    let chosen;
+    if (all) {
+      chosen = active.map((m) => m.name).filter((n) => n !== sender);
+    } else {
+      const requested = [...new Set((Array.isArray(targets) ? targets : [targets]).map((x) => String(x || '').replace(/^@+/, '').trim()).filter(Boolean))];
+      if (requested.length === 0) {
+        return { ok: false, code: 'EMPTY_TARGETS', message: '定向敲门必须至少指定 1 名成员或 all=true' };
+      }
+      const missing = [];
+      const awayList = [];
+      for (const name of requested) {
+        const m = sw.roster.get(name);
+        if (!m || m.killed) missing.push(name);
+        else if (m.away || m.meta?.roundtableAway) awayList.push(name);
+      }
+      if (missing.length || awayList.length) {
+        return {
+          ok: false,
+          code: awayList.length ? 'TARGET_AWAY' : 'MEMBER_NOT_FOUND',
+          missing,
+          away: awayList,
+          message: awayList.length
+            ? `成员 ${awayList.join('、')} 当前暂离，请先请回再敲门`
+            : `未找到可用成员: ${missing.join('、')}`,
+        };
+      }
+      chosen = requested;
+    }
+    const body = String(text || '').trim() || '仅敲门，请简短确认收到，不必再点名。';
+    const prefix = all ? '@all' : chosen.map((n) => `@${n}`).join(' ');
+    const postRes = await this.post(sw.id, {
+      agent: String(sender || 'coordinator').trim() || 'coordinator',
+      channel: channel || 'general',
+      mentions: all ? ['all'] : chosen,
+      kind: 'directive',
+      text: `${prefix} ${body}`,
+      meta: {
+        event: all ? 'mission_control_broadcast' : (chosen.length === 1 ? 'mission_control_steer' : 'mission_control_multicast'),
+        targets: chosen,
+        wake: wake !== false,
+      },
+      autoWake: wake !== false,
+    });
+    return {
+      ...postRes,
+      mode: all ? 'broadcast' : (chosen.length === 1 ? 'single' : 'multi'),
+      targets: chosen,
+    };
+  }
+
+  // ── 多频道隔离 API ──────────────────────────────────────────────────────────
+
+  async createChannel(swarmId, { channel, name, description = '', createdBy = 'coordinator', subscribers = [] } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const chName = channel || name;
+    const res = await sw.channels.ensure(chName, { description, createdBy, subscribers });
+    if (!res.ok) return res;
+    for (const sub of res.channel.subscribers) {
+      const m = sw.roster.get(sub);
+      if (m && !m.killed && !m.subscribedChannels.includes(res.channel.name)) {
+        await sw.roster.update(m.name, { subscribedChannels: [...m.subscribedChannels, res.channel.name], keepActivityTime: true });
+      }
+    }
+    this._notifyStatus({ type: 'channel_update', swarmId: sw.id, action: res.created ? 'created' : 'updated', channel: res.channel });
+    return { ok: true, swarmId: sw.id, ...res };
+  }
+
+  async subscribeChannel(swarmId, channel, memberName) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const m = sw.roster.get(memberName);
+    if (!m || m.killed) return { ok: false, code: 'MEMBER_NOT_FOUND', message: '找不到活跃成员: ' + memberName };
+    const res = await sw.channels.subscribe(channel, m.name);
+    if (!res.ok) return res;
+    if (!m.subscribedChannels.includes(res.channel.name)) {
+      await sw.roster.update(m.name, { subscribedChannels: [...m.subscribedChannels, res.channel.name], keepActivityTime: true });
+    }
+    this._notifyStatus({ type: 'channel_update', swarmId: sw.id, action: 'subscribed', channel: res.channel, member: m.name });
+    return { ok: true, swarmId: sw.id, member: m.name, channel: res.channel };
+  }
+
+  async unsubscribeChannel(swarmId, channel, memberName) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const normMember = String(memberName || '').trim();
+    const res = await sw.channels.unsubscribe(channel, normMember);
+    if (!res.ok) return res;
+    const m = sw.roster.get(normMember);
+    if (m && !m.killed) {
+      await sw.roster.update(m.name, {
+        subscribedChannels: m.subscribedChannels.filter((c) => c !== res.channel.name),
+        keepActivityTime: true,
+      });
+    }
+    this._notifyStatus({ type: 'channel_update', swarmId: sw.id, action: 'unsubscribed', channel: res.channel, member: normMember });
+    return { ok: true, swarmId: sw.id, member: normMember, channel: res.channel };
+  }
+
+  async archiveChannel(swarmId, channel, { archived = true, actor = 'coordinator' } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const res = await sw.channels.archive(channel, { archived, actor });
+    if (!res.ok) return res;
+    this._notifyStatus({ type: 'channel_update', swarmId: sw.id, action: archived ? 'archived' : 'unarchived', channel: res.channel });
+    return { ok: true, swarmId: sw.id, channel: res.channel };
+  }
+
+  listChannels(swarmId, { includeArchived = false } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    return {
+      ok: true,
+      swarmId: sw.id,
+      channels: sw.channels.list({ includeArchived, boardChannels: sw.board.channels() }),
+    };
+  }
+
+  // ── 结构化 plan.json 作战总览 API ──────────────────────────────────────────
+
+  getPlan(swarmId) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    return {
+      ok: true,
+      swarmId: sw.id,
+      plan: sw.plan.snapshot(),
+      summary: sw.plan.summary(),
+    };
+  }
+
+  async updatePlan(swarmId, patch = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const updated = await sw.plan.update(patch);
+    sw.meta.updatedAt = updated.updatedAt;
+    if (typeof this.emitEvent === 'function') {
+      try { this.emitEvent('swarm:plan-updated', { swarmId: sw.id, revision: updated.revision, plan: updated }); } catch {}
+    }
+    this._notifyStatus({
+      type: 'plan_update',
+      swarmId: sw.id,
+      plan: updated,
+    });
+    return {
+      ok: true,
+      swarmId: sw.id,
+      plan: updated,
+      summary: sw.plan.summary(),
+    };
+  }
+
+  // ── 红队守门闭环校验 API ────────────────────────────────────────────────────
+
+  checkMemberWrite(swarmId, memberName, targetPath) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const m = sw.roster.get(memberName);
+    return assertMemberWriteAllowed(m, targetPath);
+  }
+
+  async checkStall(swarmId, { force = false, stallMs = null } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const res = await sw.monitor.checkStall({ force, stallMs });
+    return { ok: true, swarmId: sw.id, ...res };
   }
 
   async _drainQueue(sw) {
@@ -1185,11 +1900,12 @@ export class SwarmManager {
     }
   }
 
-  async readBoard(swarmId, { sinceSeq = 0, channel = null, agent = null, limit = 50, reader = null } = {}) {
+  async readBoard(swarmId, { since = null, sinceSeq = 0, seqs = null, channel = null, agent = null, limit = 50, reader = null } = {}) {
     const sw = this.getSwarm(swarmId);
     if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const effectiveSince = since !== null && since !== undefined ? Number(since) : Number(sinceSeq || 0);
     if (sw.meta.mode === 'chat_room') {
-      const entries = this.chatRoomStore.readMessages(sw.id, { sinceSeq, channel, limit });
+      const entries = this.chatRoomStore.readMessages(sw.id, { sinceSeq: effectiveSince, channel, limit });
       const room = this.chatRoomStore.getRoom(sw.id);
       const reviewSummary = this.chatRoomStore.evaluateReviewStatus(sw.id);
       return {
@@ -1202,14 +1918,19 @@ export class SwarmManager {
         reviewSummary,
       };
     }
-    const res = sw.board.read({ sinceSeq, channel, agent, limit });
+    const res = sw.board.read({ since: effectiveSince, sinceSeq: effectiveSince, seqs, channel, agent, limit });
     if (reader) {
       const m = sw.roster.get(reader);
       if (m && !m.killed && res.latestSeq > (m.lastReadSeq || 0)) {
         await sw.roster.update(m.name, { lastReadSeq: res.latestSeq, keepActivityTime: true });
       }
     }
-    return { ok: true, swarmId: sw.id, ...res, channels: sw.board.channels() };
+    return {
+      ok: true,
+      swarmId: sw.id,
+      ...res,
+      channels: sw.channels.list({ boardChannels: sw.board.channels() }),
+    };
   }
 
   async steerMember(swarmId, memberName, text) {
@@ -1263,13 +1984,38 @@ export class SwarmManager {
     const ch = String(channel || 'general').trim().slice(0, 80) || 'general';
     const author = String(sender || 'mission-control').trim().slice(0, 64) || 'mission-control';
 
+    // 无缝兼容 PR #69（roundtable-doorbell）原生指令：/to alice bob. 正文 与 /wake
+    const toCmd = /^\/to\s+([^.]+)\.([\s\S]*)$/i.exec(body);
+    if (toCmd) {
+      const names = [...new Set(toCmd[1].trim().split(/\s+/).filter(Boolean))];
+      const allFlag = names.length === 1 && names[0].toLowerCase() === 'all';
+      return this.knockMembers(sw.id, {
+        targets: allFlag ? [] : names,
+        all: allFlag,
+        text: toCmd[2].trim(),
+        channel: ch,
+        sender: author,
+        wake,
+      });
+    }
+    if (/^\/wake\.?\s*$/i.test(body) && rawTarget && !isBroadcast) {
+      return this.returnMember(sw.id, rawTarget, {
+        wake: true,
+        actor: author,
+        channel: ch,
+      });
+    }
+
     let targetMembers = [];
     if (isBroadcast) {
-      targetMembers = sw.roster.list({ includeKilled: false });
+      targetMembers = sw.roster.list({ includeKilled: false }).filter((m) => !m.away && !m.meta?.roundtableAway);
     } else {
       const m = sw.roster.get(rawTarget);
       if (!m) return { ok: false, code: 'MEMBER_NOT_FOUND', message: '找不到成员: ' + rawTarget };
       if (m.killed) return { ok: false, code: 'MEMBER_KILLED', message: '成员已终止: ' + rawTarget };
+      if (m.away || m.meta?.roundtableAway) {
+        return { ok: false, code: 'MEMBER_AWAY', message: `成员 ${rawTarget} 当前暂离，请先使用 /wake 或 return 请回` };
+      }
       targetMembers = [m];
     }
 
@@ -1389,9 +2135,17 @@ export class SwarmManager {
   }
 
   /**
-   * 换模型/换供应商续跑（针对配额耗尽或能力升级，不崩单会话缓存：DSH 上关闭旧句柄并带板报摘要开新续接会话）。
+   * 保留上下文的模型热切换协议（支持多池模型配置与原 sessionId 无损续跑；跨宿主或需要 DSH scopedTools 重绑时优雅回退交接）。
    */
-  async switchModel(swarmId, memberName, { provider, model, host = null, reason = '' } = {}) {
+  async switchModel(swarmId, memberName, {
+    provider = null,
+    model = null,
+    pool = null,
+    host = null,
+    reason = '',
+    preserveContext = true,
+    resume = true,
+  } = {}) {
     const sw = this.getSwarm(swarmId);
     if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
     const m = sw.roster.get(memberName);
@@ -1407,11 +2161,124 @@ export class SwarmManager {
         message: `当前策略仅允许切换至 AgentSoul v4 原生分身（${enabledNames}），已拦截宿主 ${newHost}`,
       };
     }
-    const newProvider = provider ? String(provider).trim() : m.provider;
-    const newModel = model ? String(model).trim() : m.model;
-    if (!newModel) return { ok: false, code: 'BAD_MODEL', message: '必须提供新 model' };
 
-    // 先释放旧会话句柄（保留名册记录与历史 board）
+    const resolved = this._resolveModelSelection({ pool, provider, model });
+    const newProvider = resolved.provider || m.provider;
+    const newModel = resolved.model || m.model;
+    const newPool = resolved.pool || m.modelPool || null;
+    if (!newModel) return { ok: false, code: 'BAD_MODEL', message: '必须提供新 model 或可解析的 pool' };
+
+    const newAdapter = this.adapters[newHost];
+    if (!newAdapter) return { ok: false, code: 'UNKNOWN_HOST', message: '未知新宿主: ' + newHost };
+
+    const factory = this._toolFactories.get(`${sw.id}\0${m.name}`);
+    const hasScopedToolFactory = Boolean(newAdapter.capabilities?.scopedTools && typeof factory === 'function');
+    const prevModelDesc = `${m.provider || '-'}/${m.model || '-'}`;
+    const nextModelDesc = `${newProvider || '-'}/${newModel}`;
+    const switchAt = new Date(this.clock()).toISOString();
+    const prevHistory = Array.isArray(m.meta?.modelSwitchHistory) ? m.meta.modelSwitchHistory : [];
+
+    // 路径 A：同宿主保留上下文热切换（绝不 kill / dispose，原 sessionId 与会话历史帧 100% 保留）
+    if (newHost === m.host && preserveContext !== false && !hasScopedToolFactory) {
+      let delivered = false;
+      let resumedVia = 'in_place_metadata';
+
+      if (m.host !== 'external' && m.sessionId) {
+        const notice = [
+          `[Swarm ${sw.id} 模型热切换 · 上下文已完整保留 | @${m.name}]`,
+          `原模型: ${prevModelDesc} -> 新模型: ${nextModelDesc}${newPool ? ` (pool=${newPool})` : ''}`,
+          reason ? `切换原因: ${reason}` : '',
+          '你的完整历史会话帧均已保留，请无缝承接未完成工作继续推进。',
+        ].filter(Boolean).join('\n');
+
+        if (typeof newAdapter.switchModel === 'function') {
+          const swr = await newAdapter.switchModel({
+            sessionId: m.sessionId,
+            provider: newProvider,
+            model: newModel,
+            pool: newPool,
+            reason,
+            extraInstruction: notice,
+          });
+          if (!swr || !swr.ok) {
+            return swr || { ok: false, code: 'SWITCH_MODEL_FAILED', message: '宿主热切换失败' };
+          }
+          delivered = swr.delivered !== false;
+          resumedVia = 'adapter_switch_model';
+        } else if (resume !== false && newAdapter.capabilities?.followup) {
+          const fu = await newAdapter.followup({
+            sessionId: m.sessionId,
+            text: notice,
+            provider: newProvider,
+            model: newModel,
+          });
+          if (!fu || !fu.ok) {
+            await sw.roster.update(m.name, { lastError: (fu && (fu.message || fu.code)) || 'switch followup failed' });
+            return fu || { ok: false, code: 'SWITCH_FOLLOWUP_FAILED', message: '热切换续跑投递失败' };
+          }
+          delivered = fu.delivered !== false;
+          resumedVia = 'adapter_followup';
+        }
+      }
+
+      const switchRecord = {
+        from: prevModelDesc,
+        to: nextModelDesc,
+        pool: newPool,
+        reason: String(reason || '').slice(0, 200),
+        contextPreserved: true,
+        resumedVia,
+        sessionId: m.sessionId,
+        at: switchAt,
+      };
+      const nextStatus = m.host === 'external'
+        ? (m.status === 'stopped' ? 'waiting' : m.status)
+        : (delivered ? 'working' : (m.status === 'stopped' ? 'waiting' : m.status));
+
+      const updated = await sw.roster.update(m.name, {
+        provider: newProvider,
+        model: newModel,
+        modelPool: newPool,
+        status: nextStatus,
+        lastError: null,
+        budget: { maxTurns: (m.budget?.maxTurns || DEFAULT_MAX_TURNS) + 10 },
+        meta: {
+          lastModelSwitch: switchRecord,
+          modelSwitchHistory: [...prevHistory.slice(-19), switchRecord],
+        },
+      });
+
+      await sw.board.post({
+        agent: m.parent || sw.meta.owner || 'coordinator',
+        channel: 'main',
+        mentions: [m.name],
+        kind: 'system',
+        text: `已为 @${m.name} 保留上下文热切换模型至 ${newHost}:${nextModelDesc}（${reason || '热切换'}，sessionId 保持不变）`,
+        meta: { event: 'model_switched', contextPreserved: true, switchRecord },
+      });
+
+      this._notifyStatus({
+        type: 'model_switch',
+        swarmId: sw.id,
+        workerName: m.name,
+        contextPreserved: true,
+        switchRecord,
+        worker: this._buildWorkerView(sw, updated, { includeLogs: false }),
+      });
+
+      return {
+        ok: true,
+        swarmId: sw.id,
+        contextPreserved: true,
+        sessionId: updated.sessionId,
+        previousModel: prevModelDesc,
+        currentModel: nextModelDesc,
+        switchRecord,
+        member: updated,
+      };
+    }
+
+    // 路径 B：跨宿主切换 / DSH scopedTools 重绑 / 显式 preserveContext=false —— 带公共板摘要续接
     const oldAdapter = this.adapters[m.host];
     if (oldAdapter && m.host !== 'external' && m.sessionId) {
       try { await oldAdapter.dispose({ sessionId: m.sessionId, cancelReason: 'model switched: ' + (reason || newModel), archive: false }); } catch {}
@@ -1420,18 +2287,15 @@ export class SwarmManager {
     const recent = sw.board.read({ sinceSeq: Math.max(0, sw.board.seq - 15), limit: 15 }).entries;
     const handoff = [
       `[Swarm ${sw.id} 模型切换续跑 | @${m.name} (${m.role})]`,
-      `原模型: ${m.provider || '-'}/${m.model || '-'} -> 新模型: ${newProvider || '-'}/${newModel}`,
+      `原模型: ${prevModelDesc} -> 新模型: ${nextModelDesc}`,
       reason ? `切换原因: ${reason}` : '',
       '--- 最近公共板摘录 ---',
       ...recent.map((e) => `#${e.seq} [${e.channel}] ${e.agent}: ${e.text}`),
       '请承接以上上下文继续推进你的职责。',
     ].filter(Boolean).join('\n');
 
-    const newAdapter = this.adapters[newHost];
-    if (!newAdapter) return { ok: false, code: 'UNKNOWN_HOST', message: '未知新宿主: ' + newHost };
     const newSid = `swarm-${sw.id}-${m.name}-m${Date.now().toString(36)}`;
-    const factory = this._toolFactories.get(`${sw.id}\0${m.name}`);
-    const reboundTools = (newAdapter.capabilities?.scopedTools && typeof factory === 'function')
+    const reboundTools = hasScopedToolFactory
       ? await Promise.resolve(factory(m, newSid))
       : null;
     const spawnRes = await newAdapter.spawn({
@@ -1449,15 +2313,31 @@ export class SwarmManager {
       return spawnRes;
     }
 
+    const switchRecord = {
+      from: prevModelDesc,
+      to: nextModelDesc,
+      pool: newPool,
+      reason: String(reason || '').slice(0, 200),
+      contextPreserved: false,
+      resumedVia: 'handoff_spawn',
+      previousSessionId: m.sessionId,
+      sessionId: spawnRes.sessionId || newSid,
+      at: switchAt,
+    };
+
     const updated = await sw.roster.update(m.name, {
       host: newHost,
       provider: newProvider,
       model: newModel,
+      modelPool: newPool,
       sessionId: spawnRes.sessionId || newSid,
       status: spawnRes.delivered ? 'working' : 'waiting',
       lastError: null,
       budget: { maxTurns: (m.budget?.maxTurns || DEFAULT_MAX_TURNS) + 10 },
-      meta: { lastModelSwitch: { from: `${m.provider || '-'}/${m.model || '-'}`, to: `${newProvider || '-'}/${newModel}`, reason, at: new Date(this.clock()).toISOString() } },
+      meta: {
+        lastModelSwitch: switchRecord,
+        modelSwitchHistory: [...prevHistory.slice(-19), switchRecord],
+      },
     });
 
     await sw.board.post({
@@ -1465,10 +2345,20 @@ export class SwarmManager {
       channel: 'general',
       mentions: [m.name],
       kind: 'system',
-      text: `已为 @${m.name} 切换模型至 ${newHost}:${newProvider || '-'}/${newModel}（${reason || '手动切换'}）`,
+      text: `已为 @${m.name} 切换模型至 ${newHost}:${nextModelDesc}（${reason || '手动切换'}）`,
+      meta: { event: 'model_switched', contextPreserved: false, switchRecord },
     });
 
-    return { ok: true, swarmId: sw.id, member: updated };
+    return {
+      ok: true,
+      swarmId: sw.id,
+      contextPreserved: false,
+      sessionId: updated.sessionId,
+      previousModel: prevModelDesc,
+      currentModel: nextModelDesc,
+      switchRecord,
+      member: updated,
+    };
   }
 
   async killMember(swarmId, memberName, { reason = 'killed by coordinator', archive = false, cascade = true, actor = 'coordinator', _skipAudit = false } = {}) {
@@ -1698,7 +2588,10 @@ export class SwarmManager {
         meta: q.meta && typeof q.meta === 'object' ? { ...q.meta } : {},
       })),
       attentions: sw.monitor.list({ includeAcked }),
-      channels: sw.board.channels(),
+      channels: sw.channels.list({ boardChannels: sw.board.channels() }),
+      plan: sw.plan ? sw.plan.snapshot() : null,
+      protocol: sw.meta.protocol || null,
+      template: sw.meta.template || null,
       recentBoard: sw.board.read({ sinceSeq: Math.max(0, sw.board.seq - recentBoard), limit: recentBoard }).entries,
     };
   }

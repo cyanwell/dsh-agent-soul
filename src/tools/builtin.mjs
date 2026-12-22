@@ -8,6 +8,7 @@ import { decodeOutput } from '../util/decode.mjs';
 import { runChildProcess } from '../harness/child-process.mjs';
 import { DEFAULT_SKIP_DIRS, DEFAULT_SCAN_TIMEOUT_MS, isSensitivePath } from '../harness/coder-tools.mjs';
 import { summarizeWriteFileArg, summarizeEditDeltaArg } from './digest-protocol.mjs';
+import { isBlockedExternalPath, assertShellCommandNoSensitiveReadLeak } from '../security/granted-read-paths.mjs';
 
 const SCAN_YIELD_EVERY = 24;
 const MAX_SCAN_TIMEOUT_MS = 60_000;
@@ -117,7 +118,7 @@ export function globToRegex(pattern) {
   return new RegExp('^' + re + '$', 'i');
 }
 
-export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, notify = null }) {
+export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, notify = null, checkGrantedReadPath = null }) {
   const WS = path.resolve(workspace);
 
   function resolveWs(ctx) {
@@ -127,13 +128,33 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
     return WS;
   }
 
-  /** 把用户给的相对路径解析成工作区内的绝对路径；越界直接抛 */
+  /** 把用户给的相对路径解析成工作区内的绝对路径；越界直接抛（写工具 write_file / edit_file 永远只用此函数） */
   function inside(p, ctx = null) {
     const root = resolveWs(ctx);
     const abs = path.resolve(root, String(p || '.'));
     const rel = path.relative(root, abs);
     if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('路径越界: ' + p);
     return { abs, root };
+  }
+
+  /** 只读工具路径守卫：工作区内保持 inside(p, ctx) 行为；工作区外仅当会话已获只读授权且未命中黑名单时放行 */
+  function insideForRead(p, ctx = null) {
+    const raw = String(p || '.');
+    const root = resolveWs(ctx);
+    const abs = path.resolve(root, raw);
+    const rel = path.relative(root, abs);
+    if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+      return { abs, root, external: false };
+    }
+    if (typeof checkGrantedReadPath === 'function' && ctx && ctx.sessionId) {
+      const res = checkGrantedReadPath(ctx.sessionId, raw);
+      if (res && res.allowed === true && typeof res.realPath === 'string' && res.realPath) {
+        if (!isBlockedExternalPath(res.realPath)) {
+          return { abs: res.realPath, root, external: true };
+        }
+      }
+    }
+    throw new Error('路径越界: ' + p);
   }
 
   function assertWriteAllowed(abs, ctx = null) {
@@ -163,11 +184,11 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
     effect: 'read',
     concurrentSafe: true,
     replaySafe: true,
-    description: '读一个文本文件（相对工作区）。可选 offset/limit 按行取。',
+    description: '读一个文本文件（相对工作区，或当前会话已授权的只读外部路径）。可选 offset/limit 按行取。',
     parameters: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: '相对工作区的路径' },
+        path: { type: 'string', description: '相对工作区的路径，或当前会话已授权的只读外部绝对路径' },
         offset: { type: 'integer', description: '起始行（1 基）' },
         limit: { type: 'integer', description: '最多读多少行' },
       },
@@ -179,7 +200,7 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       foldPolicy: 'turn-end',
     },
     handler: ({ path: p, offset, limit }, ctx) => {
-      const { abs } = inside(p, ctx);
+      const { abs } = insideForRead(p, ctx);
       const text = fs.readFileSync(abs, 'utf8');
       if (offset == null && limit == null) return text;
       const lines = text.split('\n');
@@ -223,7 +244,7 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
     effect: 'read',
     concurrentSafe: true,
     replaySafe: true,
-    description: '列一个目录（相对工作区）。',
+    description: '列一个目录（相对工作区，或当前会话已授权的只读外部目录）。',
     parameters: {
       type: 'object',
       properties: { path: { type: 'string', description: '默认 .' } },
@@ -234,12 +255,26 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       foldPolicy: 'turn-end',
     },
     handler: ({ path: p }, ctx) => {
-      const { abs } = inside(p || '.', ctx);
-      const items = fs.readdirSync(abs, { withFileTypes: true }).map(e => {
-        if (e.isDirectory()) return e.name + '/';
-        try { return e.name + '  (' + fs.statSync(path.join(abs, e.name)).size + 'B)'; }
-        catch { return e.name; }
-      });
+      const { abs, external } = insideForRead(p || '.', ctx);
+      const items = [];
+      for (const e of fs.readdirSync(abs, { withFileTypes: true })) {
+        const full = path.join(abs, e.name);
+        if (external) {
+          if (/\.lnk$/i.test(e.name)) continue;
+          if (isBlockedExternalPath(full) || isSensitivePath(full)) continue;
+          const subChk = checkGrantedReadPath(ctx.sessionId, full);
+          if (!subChk || subChk.allowed !== true || !subChk.realPath) continue;
+          if (!isWithinWs(subChk.realPath, abs) || isBlockedExternalPath(subChk.realPath) || isSensitivePath(subChk.realPath)) continue;
+          let st;
+          try { st = fs.statSync(subChk.realPath); } catch { continue; }
+          if (st.isDirectory()) items.push(e.name + '/');
+          else items.push(e.name + '  (' + st.size + 'B)');
+          continue;
+        }
+        if (e.isDirectory()) { items.push(e.name + '/'); continue; }
+        try { items.push(e.name + '  (' + fs.statSync(full).size + 'B)'); }
+        catch { items.push(e.name); }
+      }
       return items.join('\n');
     },
   });
@@ -272,10 +307,10 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       foldPolicy: 'turn-end',
     },
     handler: async ({ pattern, path: p, limit, timeoutMs }, ctx) => {
-      const { abs: root, root: wsRoot } = inside(p || '.', ctx);
+      const { abs: root, root: wsRoot, external } = insideForRead(p || '.', ctx);
       const wsReal = await tryRealpathAsync(wsRoot);
       const rootReal = await tryRealpathAsync(root);
-      if (!isWithinWs(rootReal, wsReal)) throw new Error('符号链接路径越界: ' + (p || '.'));
+      if (!external && !isWithinWs(rootReal, wsReal)) throw new Error('符号链接路径越界: ' + (p || '.'));
       const max = Math.max(1, Math.min(Number(limit) || 100, 500));
       const effectiveTimeoutMs = normalizeScanTimeoutMs(timeoutMs);
       const deadline = Date.now() + effectiveTimeoutMs;
@@ -305,6 +340,38 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
           if (out.length >= max || scanned >= 20000 || checkTimeout()) break;
           const full = path.join(dir, e.name);
           if (isSensitivePath(full)) continue;
+
+          if (external) {
+            if (DEFAULT_SKIP_DIRS.has(e.name)) continue;
+            if (/\.lnk$/i.test(e.name)) continue;
+            if (isBlockedExternalPath(full)) continue;
+            const subChk = checkGrantedReadPath(ctx.sessionId, full);
+            if (!subChk || subChk.allowed !== true || !subChk.realPath) continue;
+            if (!isWithinWs(subChk.realPath, rootReal) || isBlockedExternalPath(subChk.realPath) || isSensitivePath(subChk.realPath)) continue;
+            let st;
+            try { st = await fs.promises.stat(subChk.realPath); } catch { continue; }
+            scanned++;
+            opsSinceYield++;
+            if (st.isDirectory()) {
+              const dk = normCmpPath(subChk.realPath);
+              if (!visitedDirs.has(dk)) {
+                visitedDirs.add(dk);
+                stack.push(full);
+              }
+            } else if (st.isFile()) {
+              scannedFiles++;
+              const relFromRoot = path.relative(root, full).split(path.sep).join('/');
+              if (re.test(relFromRoot) || (matchBasename && re.test(e.name))) {
+                out.push(relFromRoot);
+              }
+            }
+            if (opsSinceYield >= SCAN_YIELD_EVERY) {
+              opsSinceYield = 0;
+              await yieldEventLoop();
+              if (checkTimeout()) break;
+            }
+            continue;
+          }
 
           let isDir = e.isDirectory();
           let isFile = e.isFile();
@@ -387,11 +454,13 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       foldPolicy: 'turn-end',
     },
     handler: async ({ pattern, path: p, include, limit, timeoutMs }, ctx) => {
-      const { abs: target, root: wsRoot } = inside(p || '.', ctx);
+      const { abs: target, root: wsRoot, external } = insideForRead(p || '.', ctx);
       const wsReal = await tryRealpathAsync(wsRoot);
       const targetReal = await tryRealpathAsync(target);
-      if (!isWithinWs(targetReal, wsReal)) throw new Error('符号链接路径越界：' + (p || '.'));
-      if (isSensitivePath(target) || isSensitivePath(targetReal)) throw new Error('拒绝访问敏感文件：' + (p || '.'));
+      if (!external && !isWithinWs(targetReal, wsReal)) throw new Error('符号链接路径越界：' + (p || '.'));
+      if (isSensitivePath(target) || isSensitivePath(targetReal) || (external && isBlockedExternalPath(targetReal))) {
+        throw new Error('拒绝访问敏感文件：' + (p || '.'));
+      }
 
       const max = Math.max(1, Math.min(Number(limit) || 50, 300));
       const effectiveTimeoutMs = normalizeScanTimeoutMs(timeoutMs);
@@ -405,6 +474,7 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
 
       let st0;
       try { st0 = await fs.promises.stat(target); } catch { throw new Error('路径不存在：' + (p || '.')); }
+      const isSingleFile = st0.isFile();
 
       const out = [];
       let scannedFiles = 0;
@@ -417,9 +487,11 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
         return false;
       };
 
-      const scanFile = async (full, stIn = null) => {
+      const scanFile = async (full, stIn = null, readTarget = full) => {
         if (out.length >= max || checkTimeout()) return;
-        const rel = path.relative(wsRoot, full).split(path.sep).join('/');
+        const rel = external
+          ? (isSingleFile ? path.basename(full) : (path.relative(target, full).split(path.sep).join('/') || path.basename(full)))
+          : path.relative(wsRoot, full).split(path.sep).join('/');
         if (incRe) {
           const ok = incMatchBasename
             ? (incRe.test(path.basename(full)) || incRe.test(rel))
@@ -428,13 +500,13 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
         }
         let st = stIn;
         if (!st) {
-          try { st = await fs.promises.stat(full); } catch { return; }
+          try { st = await fs.promises.stat(readTarget); } catch { return; }
         }
         if (!st.isFile() || st.size > MAX_GREP_FILE_BYTES) return;
-        if (await isBinaryHeadAsync(full)) return;
+        if (await isBinaryHeadAsync(readTarget)) return;
         if (checkTimeout()) return;
         let text;
-        try { text = await fs.promises.readFile(full, 'utf8'); } catch { return; }
+        try { text = await fs.promises.readFile(readTarget, 'utf8'); } catch { return; }
         if (text.includes('\u0000')) return;              // 二进制
         scannedFiles++;
         const lines = text.split(/\r?\n/);
@@ -449,8 +521,8 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
         }
       };
 
-      if (st0.isFile()) {
-        await scanFile(target, st0);
+      if (isSingleFile) {
+        await scanFile(target, st0, target);
       } else {
         const visitedDirs = new Set([normCmpPath(targetReal)]);
         const stack = [target];
@@ -463,6 +535,34 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
             if (out.length >= max || scannedEntries >= 30000 || checkTimeout()) break;
             const full = path.join(dir, e.name);
             if (isSensitivePath(full)) continue;
+
+            if (external) {
+              if (DEFAULT_SKIP_DIRS.has(e.name)) continue;
+              if (/\.lnk$/i.test(e.name)) continue;
+              if (isBlockedExternalPath(full)) continue;
+              const subChk = checkGrantedReadPath(ctx.sessionId, full);
+              if (!subChk || subChk.allowed !== true || !subChk.realPath) continue;
+              if (!isWithinWs(subChk.realPath, targetReal) || isBlockedExternalPath(subChk.realPath) || isSensitivePath(subChk.realPath)) continue;
+              let st;
+              try { st = await fs.promises.stat(subChk.realPath); } catch { continue; }
+              scannedEntries++;
+              opsSinceYield++;
+              if (st.isDirectory()) {
+                const dk = normCmpPath(subChk.realPath);
+                if (!visitedDirs.has(dk)) {
+                  visitedDirs.add(dk);
+                  stack.push(full);
+                }
+              } else if (st.isFile()) {
+                await scanFile(full, st, subChk.realPath);
+              }
+              if (opsSinceYield >= SCAN_YIELD_EVERY) {
+                opsSinceYield = 0;
+                await yieldEventLoop();
+                if (checkTimeout()) break;
+              }
+              continue;
+            }
 
             let st = null;
             let isDir = e.isDirectory();
@@ -585,6 +685,7 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       foldPolicy: 'turn-end',
     },
     handler: async ({ command, shell = 'cmd', timeoutMs }, ctx) => {
+      assertShellCommandNoSensitiveReadLeak(command);
       const shellKind = shell == null || shell === '' ? 'cmd' : String(shell).trim().toLowerCase();
       if (shellKind !== 'cmd' && shellKind !== 'powershell') {
         throw new Error(`不支持的 shell 参数: ${shell}（仅支持 cmd 或 powershell）`);

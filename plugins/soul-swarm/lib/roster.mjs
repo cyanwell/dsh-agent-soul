@@ -1,10 +1,18 @@
-// roster.json 花名册状态机：成员登记、层级/预算追踪、免费挂起状态转换、原子持久化与冷启动对账。
+// roster.json 花名册状态机：成员登记、四态生命周期（waiting/working/stopped/killed）、mentions_only 门铃策略、workspaceMode 契约、fileOwnership 独占域、只读角色红线、原子持久化与冷启动对账。
 import fs from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import {
+  WORKSPACE_MODES,
+  normalizeWorkspaceMode,
+  isReadOnlyRole,
+  validateFileOwnershipList,
+} from './protocol.mjs';
 
+export { WORKSPACE_MODES };
 export const MEMBER_STATUSES = Object.freeze(['spawning', 'working', 'waiting', 'stopped', 'killed']);
-export const VALID_HOSTS = Object.freeze(['dsh', 'antigravity', 'soul', 'external']);
+export const CANONICAL_STATUSES = Object.freeze(['waiting', 'working', 'stopped', 'killed']);
+export const VALID_HOSTS = Object.freeze(['dsh', 'antigravity', 'soul', 'codex', 'external']);
 export const MEMBER_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/;
 
 export function normalizeMemberName(name) {
@@ -14,9 +22,30 @@ export function normalizeMemberName(name) {
   return s;
 }
 
+function hydrateMemberRecord(raw) {
+  if (!raw || typeof raw !== 'object') return raw;
+  const ws = normalizeWorkspaceMode(raw.workspaceMode, { strict: false, fallback: 'inherit' });
+  const readOnly = isReadOnlyRole(raw.role, raw.readOnly);
+  const owned = Array.isArray(raw.fileOwnership) ? raw.fileOwnership.map((x) => String(x || '').trim()).filter(Boolean) : [];
+  const subs = Array.isArray(raw.subscribedChannels)
+    ? [...new Set(raw.subscribedChannels.map((x) => String(x || '').replace(/^#+/, '').trim()).filter(Boolean))]
+    : ['main', 'general'];
+  return {
+    ...raw,
+    workspaceMode: ws.mode,
+    mentionsOnly: raw.mentionsOnly !== false,
+    subscribedChannels: subs,
+    fileOwnership: readOnly ? [] : owned,
+    readOnly,
+    away: Boolean(raw.away || raw.meta?.roundtableAway),
+    modelPool: raw.modelPool || null,
+  };
+}
+
 export class SwarmRoster {
-  constructor(rosterPath) {
+  constructor(rosterPath, { clock = () => Date.now() } = {}) {
     this.rosterPath = path.resolve(rosterPath);
+    this.clock = typeof clock === 'function' ? clock : () => Date.now();
     this.members = new Map();
     this._writeTail = Promise.resolve();
     this._loaded = false;
@@ -30,7 +59,7 @@ export class SwarmRoster {
       const parsed = JSON.parse(raw);
       const list = Array.isArray(parsed && parsed.members) ? parsed.members : [];
       for (const m of list) {
-        if (m && m.name) this.members.set(String(m.name), m);
+        if (m && m.name) this.members.set(String(m.name), hydrateMemberRecord(m));
       }
     } catch {
       // 文件不存在视为空花名册
@@ -46,7 +75,7 @@ export class SwarmRoster {
       const parsed = JSON.parse(fs.readFileSync(this.rosterPath, 'utf8'));
       const list = Array.isArray(parsed && parsed.members) ? parsed.members : [];
       for (const m of list) {
-        if (m && m.name) this.members.set(String(m.name), m);
+        if (m && m.name) this.members.set(String(m.name), hydrateMemberRecord(m));
       }
     } catch {}
     return this;
@@ -54,7 +83,7 @@ export class SwarmRoster {
 
   async save() {
     const payload = JSON.stringify({
-      version: 1,
+      version: 2,
       updatedAt: new Date().toISOString(),
       members: [...this.members.values()],
     }, null, 2);
@@ -94,13 +123,14 @@ export class SwarmRoster {
     return null;
   }
 
-  list({ includeKilled = true, role = null, parent = null, tier = null } = {}) {
+  list({ includeKilled = true, role = null, parent = null, tier = null, status = null } = {}) {
     const out = [];
     for (const m of this.members.values()) {
       if (!includeKilled && m.killed) continue;
       if (role && m.role !== role) continue;
       if (parent !== null && parent !== undefined && m.parent !== parent) continue;
       if (tier !== null && tier !== undefined && m.tier !== tier) continue;
+      if (status && m.status !== status) continue;
       out.push(m);
     }
     return out;
@@ -143,20 +173,51 @@ export class SwarmRoster {
         throw err;
       }
     }
-    const now = new Date().toISOString();
+    const now = new Date(this.clock()).toISOString();
+    const role = String(member.role || 'worker').trim().slice(0, 64);
+    const readOnly = isReadOnlyRole(role, member.readOnly);
+    const wsCheck = normalizeWorkspaceMode(member.workspaceMode, {
+      strict: member.workspaceMode !== undefined && member.workspaceMode !== null && String(member.workspaceMode).trim() !== '',
+      fallback: 'inherit',
+    });
+    if (!wsCheck.ok) {
+      const err = new Error(wsCheck.message);
+      err.code = wsCheck.code;
+      throw err;
+    }
+    const ownCheck = validateFileOwnershipList(member.fileOwnership);
+    if (!ownCheck.ok) {
+      const err = new Error(ownCheck.message);
+      err.code = ownCheck.code;
+      throw err;
+    }
+
+    const subsRaw = Array.isArray(member.subscribedChannels)
+      ? member.subscribedChannels
+      : ['main', 'general'];
+    const subscribedChannels = [...new Set(
+      subsRaw.map((c) => String(c || '').replace(/^#+/, '').trim()).filter(Boolean),
+    )];
+
     const record = {
       name,
-      role: String(member.role || 'worker').trim().slice(0, 64),
+      role,
       tier: Number.isInteger(member.tier) && member.tier >= 1 ? member.tier : this.depthOf(member.parent),
       parent: member.parent ? String(member.parent).trim() : null,
       host: VALID_HOSTS.includes(member.host) ? member.host : 'dsh',
       sessionId: member.sessionId ? String(member.sessionId).trim() : null,
       provider: member.provider ? String(member.provider).trim() : null,
       model: member.model ? String(member.model).trim() : null,
+      modelPool: member.modelPool ? String(member.modelPool).trim() : null,
       preset: member.preset ? String(member.preset).trim() : null,
       cwd: member.cwd ? String(member.cwd).trim() : null,
-      workspaceMode: member.workspaceMode || 'shared',
-      wakeMode: member.wakeMode || (member.host === 'dsh' || member.host === 'soul' ? 'followup' : (member.host === 'antigravity' ? 'one-shot' : 'poll')),
+      workspaceMode: wsCheck.mode,
+      wakeMode: member.wakeMode || (member.host === 'dsh' || member.host === 'soul' || member.host === 'codex' ? 'followup' : (member.host === 'antigravity' ? 'one-shot' : 'poll')),
+      mentionsOnly: member.mentionsOnly !== false,
+      subscribedChannels,
+      fileOwnership: readOnly ? [] : ownCheck.patterns,
+      readOnly,
+      away: Boolean(member.away || member.meta?.roundtableAway),
       lastReadSeq: Number.isInteger(member.lastReadSeq) ? member.lastReadSeq : 0,
       status: MEMBER_STATUSES.includes(member.status) ? member.status : 'spawning',
       budget: {
@@ -182,17 +243,25 @@ export class SwarmRoster {
     if (!rec) return null;
     if (patch && typeof patch === 'object') {
       for (const [k, v] of Object.entries(patch)) {
-        if (k === 'name') continue;
+        if (k === 'name' || k === 'keepActivityTime') continue;
         if (k === 'budget' && v && typeof v === 'object') {
           rec.budget = { ...rec.budget, ...v };
         } else if (k === 'meta' && v && typeof v === 'object') {
           rec.meta = { ...rec.meta, ...v };
+          if (Object.prototype.hasOwnProperty.call(v, 'roundtableAway')) {
+            rec.away = Boolean(v.roundtableAway);
+          }
+        } else if (k === 'workspaceMode') {
+          const ws = normalizeWorkspaceMode(v, { strict: false, fallback: rec.workspaceMode || 'inherit' });
+          rec.workspaceMode = ws.mode;
+        } else if (k === 'subscribedChannels' && Array.isArray(v)) {
+          rec.subscribedChannels = [...new Set(v.map((c) => String(c || '').replace(/^#+/, '').trim()).filter(Boolean))];
         } else {
           rec[k] = v;
         }
       }
       if (!patch.keepActivityTime) {
-        rec.lastActivityAt = new Date().toISOString();
+        rec.lastActivityAt = new Date(this.clock()).toISOString();
       }
     }
     await this.save();
@@ -204,7 +273,7 @@ export class SwarmRoster {
     if (!rec) return null;
     rec.status = 'killed';
     rec.killed = true;
-    rec.killedAt = new Date().toISOString();
+    rec.killedAt = new Date(this.clock()).toISOString();
     rec.lastActivityAt = rec.killedAt;
     if (reason) rec.meta = { ...rec.meta, killReason: String(reason).slice(0, 200) };
     await this.save();

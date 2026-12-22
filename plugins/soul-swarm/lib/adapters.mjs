@@ -697,6 +697,22 @@ export function createCodexAdapter({ teamHub = null, codexEngine = null, log = (
       }
     },
 
+    async switchModel({ sessionId, provider, pool, extraInstruction = '' }) {
+      const engine = resolveEngine();
+      if (!engine || typeof engine.switchAgentProvider !== 'function') {
+        return { ok: false, code: 'CODEX_UNAVAILABLE', message: 'Codex 专家台引擎不支持热切换池' };
+      }
+      try {
+        const targetProvider = String(pool || provider || '').trim();
+        const agent = engine.switchAgentProvider(String(sessionId), targetProvider, {
+          extraInstruction: String(extraInstruction || ''),
+        });
+        return { ok: true, delivered: true, data: agent };
+      } catch (e) {
+        return { ok: false, code: (e && e.code) || 'SWITCH_MODEL_FAILED', message: String((e && e.message) || e) };
+      }
+    },
+
     async cancel({ sessionId }) {
       const engine = resolveEngine();
       if (!engine) {

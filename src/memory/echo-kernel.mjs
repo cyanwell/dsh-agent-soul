@@ -12,6 +12,7 @@ import { reviewDelivery, explainDeliveryGap, describeAnswerCaution } from './ech
 import { createPulseReview } from './echo-pulse-review.mjs';
 import { createTurnRecheck } from './echo-recheck.mjs';
 import { proofKey } from './echo-proof.mjs';
+import { eventDiagnosticsForRecall } from './echo-event-sidecar.mjs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { openMetaStore } from '../db/index.mjs';
@@ -85,6 +86,16 @@ import {
   parseBoundPtr,
   verifyPtrEpochBinding,
 } from '../vctx/corpus-ptr.mjs';
+
+export const ECHO_ASIDE_MARKER = '<!-- memory-system:echo-aside -->';
+
+export function isEchoAsideText(text) {
+  const raw = String(text ?? '');
+  if (!raw.trim()) return false;
+  if (raw.includes(ECHO_ASIDE_MARKER)) return true;
+  if (/\[ECHO\s+(?:L[012]|ASIDE)\b/i.test(raw)) return true;
+  return isInjectedText(raw);
+}
 
 export { stripPromptWrappers, classifyEchoText, isInjectedText, isSecondhandTranscript };
 
@@ -269,8 +280,10 @@ function compactForOverlap(text) {
  */
 function repetitionKind(item, queryText) {
   if (!item) return null;
+  if (item.echoAside === true || item.autoInjected === true) return 'protected';
   const raw = String(item.snippet || item.text || '').trim();
   if (!raw) return null;
+  if (raw.includes(ECHO_ASIDE_MARKER) || /\[ECHO\s+ASIDE\b/i.test(raw)) return 'protected';
 
   const ptr = normalizePtr(item.ptr || item.key);
   const isLedger = /^(?:墨:|mo:|ledger:)/i.test(ptr) || item.source === 'ledger' || item.kind === 'mo_ledger';
@@ -441,12 +454,16 @@ export function isMemoryCitedInReply(item, replyText, replyTokens = null, queryT
  */
 export function formatReflexTailSection(recallResult, opts = {}) {
   if (!recallResult) return null;
+  const naturalAside = opts?.naturalAside === true || recallResult.naturalAside === true || recallResult.stage === 'ASIDE';
   if (recallResult.abstained) {
-    if (recallResult.blindspotAdvisory) {
+    if (!naturalAside && recallResult.blindspotAdvisory) {
       return {
         id: 'echo-reflex-kernel',
         title: 'ECHO v3.1 认知盲区自检',
-        text: `[ECHO L1 认知盲区自检 · ${Number(recallResult.ms || 0)}ms] ${String(recallResult.blindspotAdvisory)}`,
+        echoAside: true,
+        autoInjected: true,
+        marker: ECHO_ASIDE_MARKER,
+        text: `[ECHO L1 认知盲区自检 · ${Number(recallResult.ms || 0)}ms] ${String(recallResult.blindspotAdvisory)}\n${ECHO_ASIDE_MARKER}`,
       };
     }
     return null;
@@ -464,6 +481,38 @@ export function formatReflexTailSection(recallResult, opts = {}) {
   }
   const stage = recallResult.stage || 'L1';
   const verdict = recallResult.verdict || 'high';
+
+  // P0-B 宁返 null：自然联想/旁注置信度不足或 Top-2 分差过近时静默返回 null，绝不硬凑旁注。
+  // 注意：Top-2 分差门控仅在 naturalAside 或显式传入 minMargin/minMarginRatio/enforceMargin===true 时启用，
+  // 避免在默认 L1/high 主路径上误杀合法的 RRF（如 1/61 vs 1/62 相对分差仅 1.61%）高置信多条命中。
+  if (stage !== 'L0') {
+    const hasConfidence = Number.isFinite(Number(recallResult.confidence)) && recallResult.confidence !== null && recallResult.confidence !== undefined;
+    const minConfidence = opts?.minConfidence != null
+      ? Number(opts.minConfidence)
+      : (naturalAside ? 0.62 : 0.35);
+    if (naturalAside && verdict === 'ambiguous') return null;
+    if (hasConfidence && (naturalAside || verdict === 'high' || opts?.minConfidence != null)) {
+      if (Number(recallResult.confidence) < minConfidence) return null;
+    } else if (naturalAside && !hasConfidence) {
+      return null;
+    }
+    const explicitMarginGate = opts?.enforceMargin === true || opts?.minMargin != null || opts?.minMarginRatio != null;
+    const enforceMargin = opts?.enforceMargin !== false && (naturalAside || explicitMarginGate);
+    if (enforceMargin && eligibleResults.length >= 2) {
+      const s1 = Number(eligibleResults[0]?.score);
+      const s2 = Number(eligibleResults[1]?.score);
+      if (Number.isFinite(s1) && Number.isFinite(s2) && s1 > 0 && s2 >= 0) {
+        const absGap = s1 - s2;
+        const relGap = absGap / s1;
+        if (opts?.minMargin != null && absGap < Number(opts.minMargin)) return null;
+        const minMarginRatio = opts?.minMarginRatio != null
+          ? Number(opts.minMarginRatio)
+          : (naturalAside ? 0.05 : 0.02);
+        if (relGap < minMarginRatio) return null;
+      }
+    }
+  }
+
   const topItems = eligibleResults.slice(0, verdict === 'ambiguous' ? 2 : 3);
   const lines = [];
   if (stage === 'L0') {
@@ -509,12 +558,45 @@ export function formatReflexTailSection(recallResult, opts = {}) {
   if (Array.isArray(recallResult.supersededWarnings) && recallResult.supersededWarnings.length > 0) {
     lines.push('  ⚠ 废止告警：' + recallResult.supersededWarnings.slice(0, 2).join('；'));
   }
+  lines.push(ECHO_ASIDE_MARKER);
 
   return {
     id: 'echo-reflex-kernel',
     title: 'ECHO v3 神经记忆反射',
+    echoAside: true,
+    autoInjected: true,
+    marker: ECHO_ASIDE_MARKER,
     text: lines.join('\n'),
   };
+}
+
+/**
+ * P0-B 自然联想/旁注门控：过滤自回声与同源副本，置信度不足或 Top-2 分差过近时返回 null。
+ */
+export function selectNaturalAside(recallResult, opts = {}) {
+  if (!recallResult || recallResult.abstained) return null;
+  const queryText = String(opts?.query ?? recallResult.query ?? '');
+  const raw = Array.isArray(recallResult.results) ? recallResult.results : [];
+  const seenOrigin = new Set();
+  const clean = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    if (isSelfEchoMemory(item, queryText)) continue;
+    const src = String(item.echoSourceId || item.sourceId || '').trim();
+    const body = String(item.snippet || item.text || '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
+    const ptrKey = exactPtrKey(item.ptr || item.key);
+    const originPtr = src && ptrKey ? `${src}\u0000p:${ptrKey}` : '';
+    const originBody = src && body.length >= 16 ? `${src}\u0000b:${body}` : '';
+    if ((originPtr && seenOrigin.has(originPtr)) || (originBody && seenOrigin.has(originBody))) continue;
+    if (originPtr) seenOrigin.add(originPtr);
+    if (originBody) seenOrigin.add(originBody);
+    clean.push(item);
+  }
+  if (clean.length === 0) return null;
+  return formatReflexTailSection(
+    { ...recallResult, results: clean },
+    { minConfidence: 0.62, minMarginRatio: 0.05, ...opts, naturalAside: true },
+  );
 }
 
 /**
@@ -1824,6 +1906,7 @@ export function createEchoMemoryKernel(options = {}) {
       let coldIns = 0;
       let dupInTurn = 0;
       const seenDeliveredPtr = new Set();
+      const seenOriginBody = new Set();
       const filtered = [];
       const stagedPageIns = [];
       const rejectedColdPageIns = [];
@@ -1839,7 +1922,10 @@ export function createEchoMemoryKernel(options = {}) {
           continue;
         }
         const identity = evidenceIdentity(item);
-        if (exactP && seenDeliveredPtr.has(identity)) {
+        const srcId = String(item?.echoSourceId || item?.sourceId || '').trim();
+        const normBody = String(item.text || item.snippet || '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
+        const originBodyKey = srcId && normBody.length >= 16 ? `${srcId}\u0000${normBody}` : '';
+        if ((exactP && seenDeliveredPtr.has(identity)) || (originBodyKey && seenOriginBody.has(originBodyKey))) {
           dupInTurn += 1;
           continue;
         }
@@ -1941,6 +2027,7 @@ export function createEchoMemoryKernel(options = {}) {
         }
 
         if (exactP) seenDeliveredPtr.add(identity);
+        if (originBodyKey) seenOriginBody.add(originBodyKey);
         const tokenReservation = Math.max(1, estimateTokens(rawBody || String(item.ptr || '')));
         if (pagedInFromCold && verifiedBinding) {
           coldIns += 1;
@@ -2276,6 +2363,7 @@ export function createEchoMemoryKernel(options = {}) {
         reranker: resolvedReranker,
         recallSnapshot: trace.recallSnapshot,
         results: abstained ? [] : filtered,
+        ...eventDiagnosticsForRecall({ results: abstained ? [] : filtered }),
         trace,
         ms,
       };
@@ -3349,6 +3437,9 @@ export function createEchoMemoryKernel(options = {}) {
 export default {
   createEchoMemoryKernel,
   formatReflexTailSection,
+  selectNaturalAside,
+  ECHO_ASIDE_MARKER,
+  isEchoAsideText,
   isMemoryCitedInReply,
   isSelfEchoMemory,
   stripPromptWrappers,

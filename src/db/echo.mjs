@@ -51,7 +51,8 @@ import {
   listEchoSources,
 } from '../../tools/echo-index-import.mjs';
 import { ECHO_PTR_NAMESPACES, ECHO_SUMMARY_PTR_PREFIX } from './schema.mjs';
-import { buildQueryPlan, containsNeedle } from './search.mjs';
+import { buildQueryPlan, buildSearchText, containsNeedle } from './search.mjs';
+import { expandChineseLexical, extractChineseExpansionGrams, lexicalExpandEnabled } from './echo-lexical-expansion.mjs';
 import { makePtr } from './ptr.mjs';
 import { fail, CODES } from './errors.mjs';
 import {
@@ -745,6 +746,101 @@ export function searchEchoSurface(db, surface, terms, options) {
   ) {
     scanSurfaceSoftOr(db, spec, softTerms, filters, limit, out, ctx, deadlineAt);
   }
+
+  // ── 阶段三（P0-A 实验开关，默认关闭保 4.4 基线 0 回归）：中文长问句词法放宽防凑数 ──
+  // 仅当显式开启 lexicalExpand 或 AGENT_SOUL_ECHO_LEXICAL_EXPAND=1，且精确命中不足 5 条并有剩余槽位时触发；
+  // 追加限量候选严格排在原有精确命中之后，绝不挤出或重排原有精确命中。
+  const wantLexicalExpand = lexicalExpandEnabled(o.lexicalExpand);
+  if (wantLexicalExpand && !out.timedOut && norm.length > 0 && out.results.length < 5 && out.results.length < limit) {
+    const fullQuery = norm.join(' ');
+    const { grams, entities, hasChinese } = extractChineseExpansionGrams(fullQuery);
+    const budgetOk = deadlineAt <= 0 || Date.now() < deadlineAt;
+    if (hasChinese && [...fullQuery].length >= 3 && grams.length > 0 && budgetOk) {
+      const exactBefore = out.results.length;
+      const seenKeys = new Set(out.results.map((r) => (
+        spec.surface === 'words'
+          ? r.echoSourceId + '|w:' + r.wordOrd
+          : r.echoSourceId + '|s:' + r.cmpId
+      )));
+      const candidateDocs = [];
+      const seenRids = new Set();
+      const flt = filterSql(spec.alias, filters);
+      const tail = flt.sql === '' ? '' : ' ' + flt.sql;
+      const audienceCols = optionalAudienceSelectCols(db, spec.table, spec.alias);
+      const rowSqlBase = spec.rowSql.replace('%AUDIENCE_COLS%', audienceCols);
+      const ftsClauses = [];
+      const seenClause = new Set();
+      for (const token of [...entities, ...grams].slice(0, 24)) {
+        const built = buildSearchText(token);
+        const toks = built.tokens.map((x) => '"' + String(x.t).replace(/"/g, '""') + '"');
+        const clause = toks.length === 1 ? toks[0] : (toks.length >= 2 ? '(' + toks.join(' AND ') + ')' : '');
+        if (clause && !seenClause.has(clause)) {
+          seenClause.add(clause);
+          ftsClauses.push(clause);
+        }
+      }
+      if (ftsClauses.length > 0) {
+        try {
+          const keyStmt = prepareFtsKeyStmt(db, spec);
+          const keys = keyStmt.all(ftsClauses.join(' OR '), ECHO_SEARCH_BATCH, 0);
+          if (keys.length > 0) {
+            const rids = keys.map((k) => Number(k.rid));
+            const scoreByRid = new Map(keys.map((k) => [Number(k.rid), k.score]));
+            const bodyStmt = db.prepare(rowSqlBase.replace('%RIDS%', rids.map(() => '?').join(',')) + tail);
+            const bodyRows = bodyStmt.all.apply(bodyStmt, rids.concat(flt.params));
+            for (const row of bodyRows) {
+              const rid = Number(row.rid);
+              if (seenRids.has(rid)) continue;
+              seenRids.add(rid);
+              if (spec.surface === 'words' && !filters.includeNonDialogue && row.content_class !== 'dialogue') continue;
+              if (!allowed(resolveRowPolicy(row, spec.surface, ctx), ctx.viewer)) continue;
+              const dedupKey = spec.surface === 'words'
+                ? row.echo_source_id + '|w:' + Number(row.word_ord)
+                : row.echo_source_id + '|s:' + String(row.cmp_id);
+              if (seenKeys.has(dedupKey)) continue;
+              candidateDocs.push({
+                id: dedupKey,
+                text: String(row.raw_text || ''),
+                row,
+                score: scoreByRid.get(rid) ?? null,
+              });
+            }
+          }
+        } catch { /* FTS prefetch error degrades cleanly without touching exact hits */ }
+      }
+      const maxAdd = Math.min(10, Math.max(0, limit - exactBefore));
+      const expanded = expandChineseLexical(fullQuery, candidateDocs, {
+        enabled: true,
+        exactTermCount: exactBefore,
+        minExactTerms: 5,
+        maxAdd,
+      });
+      const expandCtx = Object.assign({}, ctx, { matchMode: 'lexical_expand' });
+      for (const entry of expanded.added) {
+        if (out.results.length >= limit) break;
+        const doc = entry.document;
+        if (!doc || !doc.row || seenKeys.has(doc.id)) continue;
+        seenKeys.add(doc.id);
+        out.results.push(Object.assign(
+          mapHit(spec, doc.row, expandCtx, doc.score),
+          {
+            lexicalExpanded: true,
+            lexicalExpansionCoverage: entry.coverage,
+            lexicalExpansionScore: entry.score,
+          },
+        ));
+      }
+      out.lexicalExpansion = {
+        enabled: true,
+        triggered: true,
+        exactBefore,
+        added: out.results.length - exactBefore,
+        coverage: expanded.coverage,
+      };
+    } else {
+      out.lexicalExpansion = { enabled: true, triggered: false, exactBefore: out.results.length, added: 0, coverage: 0 };
+    }
+  }
   return out;
 }
 
@@ -771,6 +867,7 @@ export function searchEcho(db, options) {
     recordAudienceResolver: o.recordAudienceResolver,
     budgetMs,
     enableSoftOrFallback: o.enableSoftOrFallback,
+    lexicalExpand: o.lexicalExpand,
   };
   if (surface === 'both') {
     // 参数校验前置：保持与单面路径一致的 INVALID_INPUT 语义（例如空 sources 数组）。
@@ -781,10 +878,14 @@ export function searchEcho(db, options) {
     try {
       // ★ v4.3.2 性能修复：both 路径只做一次对齐预检并复用 index / sources / authorities 到双面，
       //   且在对齐预检完成后才开始计算 FTS 扫描预算 deadline，防止预检耗时挤占实际检索预算。
+      // ★ v4.5.0 根治：generation 是 per-source 各自递增的 build 计数，多来源下必然不同；
+      //   每个来源内部一致性已由 state='committed' + assertEchoAligned + SAVEPOINT 事务快照保障，
+      //   不再错误要求所有选中源共享同一 generation。
       const alignedIndex = assertEchoAligned(db);
       const sources = sourceIndex(db, snapshotId);
       const authorities = selectedAuthorities(db, parsedFilters.sources, snapshotId, sources);
       const generations = Array.from(new Set(authorities.map((a) => a.generation)));
+      const generationsBySource = Object.fromEntries(authorities.map((a) => [a.sourceId, a.generation]));
       const _deadlineAt = budgetMs > 0 ? Date.now() + budgetMs : 0;
       const faceOpts = Object.assign({}, opts, {
         snapshotId,
@@ -802,25 +903,11 @@ export function searchEcho(db, options) {
       const fallback = fallbackUsed
         ? buildFallbackMeta(true, 'strict_and', 'soft_or', 'zero_hits_multi_term', totalMatched, !timedOut)
         : buildFallbackMeta(false, 'strict_and', null, timedOut ? 'timeout' : null, totalMatched, !timedOut);
-      if (generations.length !== 1) {
-        words.results = [];
-        summaries.results = [];
-        return {
-          ok: false,
-          surface: 'both',
-          inconsistent: true,
-          reason: 'generation-mismatch',
-          timedOut,
-          matchCountComplete: false,
-          fallback,
-          words,
-          summaries,
-        };
-      }
       return {
         ok: true,
         surface: 'both',
-        sharedGeneration: generations[0],
+        sharedGeneration: generations.length === 1 ? generations[0] : null,
+        generationsBySource,
         timedOut,
         matchCountComplete,
         fallback,

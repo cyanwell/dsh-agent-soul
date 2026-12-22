@@ -10,6 +10,7 @@
 //   · 多供应商档案（config.llm.providers）+ 单次调用动态覆盖 provider / model；
 //   · 未知协议直接报错，不做「猜一个继续跑」的降级。
 
+import crypto from 'node:crypto';
 import {
   DEFAULT_BASE as PRESET_DEFAULT_BASE,
   PROVIDER_PRESETS,
@@ -289,27 +290,364 @@ export function toOpenAIMessages(messages, { stripReasoningContent = false } = {
   return out;
 }
 
+/** 线上报文里的缓存边界诊断元数据挂在这个 Symbol 上（不可枚举 → 不会被 JSON.stringify 发出去）。 */
+export const CACHE_BOUNDARY_META = Symbol.for('agent-soul.cacheBoundary');
+
+function markCacheBoundary(target, meta) {
+  if (!target || typeof target !== 'object' || !meta) return target;
+  try {
+    Object.defineProperty(target, CACHE_BOUNDARY_META, {
+      value: Object.freeze({ ...meta }),
+      enumerable: false,
+      configurable: true,
+    });
+  } catch { /* ignore */ }
+  return target;
+}
+
+/** 读取线上报文上挂载的缓存边界诊断元数据（无正文、无密钥）；未挂载时返回 null。 */
+export function readCacheBoundaryMeta(target) {
+  return (target && typeof target === 'object' && target[CACHE_BOUNDARY_META]) || null;
+}
+
+function sha256Short16(val) {
+  return crypto.createHash('sha256').update(typeof val === 'string' ? val : JSON.stringify(val ?? null), 'utf8').digest('hex').slice(0, 16);
+}
+
+function estimatePayloadChars(val) {
+  if (val == null) return 0;
+  if (typeof val === 'string') return val.length;
+  try { return JSON.stringify(val).length; } catch { return 0; }
+}
+
+function normalizeTailBoundaryMode(opts = {}) {
+  const rawMode = typeof opts.tailBoundaryMode === 'string' ? opts.tailBoundaryMode.trim().toLowerCase() : '';
+  if (rawMode === 'separate-message' || rawMode === 'separate' || rawMode === 'message' || rawMode === 'boundary-message') {
+    return 'separate-message';
+  }
+  if (rawMode === 'part' || rawMode === 'boundary-part' || rawMode === 'content-part') {
+    return 'part';
+  }
+  if (rawMode === 'default' || rawMode === 'merge-user') {
+    return 'default';
+  }
+  const preserve = opts.preserveStablePrefixBoundary;
+  if (preserve === true) return 'separate-message';
+  if (typeof preserve === 'string') {
+    const s = preserve.trim().toLowerCase();
+    if (s === 'part' || s === 'boundary-part' || s === 'content-part') return 'part';
+    if (s === 'separate-message' || s === 'separate' || s === 'message' || s === 'boundary-message') return 'separate-message';
+  }
+  return 'default';
+}
+
+function longestCommonPrefixLength(prevList, curList) {
+  if (!Array.isArray(prevList) || !Array.isArray(curList)) return 0;
+  const lim = Math.min(prevList.length, curList.length);
+  let k = 0;
+  while (k < lim && prevList[k] === curList[k]) k++;
+  return k;
+}
+
+function extractWireMessagesForProtocol(body, protocol) {
+  if (!body || typeof body !== 'object') return [];
+  if (protocol === 'gemini') {
+    const list = [];
+    if (body.systemInstruction) list.push({ role: 'system', content: body.systemInstruction });
+    if (Array.isArray(body.contents)) {
+      for (const c of body.contents) list.push({ role: (c && c.role) || 'user', content: c && c.parts });
+    }
+    return list;
+  }
+  if (protocol === 'anthropic') {
+    const list = [];
+    if (body.system) list.push({ role: 'system', content: body.system });
+    if (Array.isArray(body.messages)) {
+      for (const m of body.messages) list.push(m);
+    }
+    return list;
+  }
+  return Array.isArray(body.messages) ? body.messages : [];
+}
+
+/**
+ * 计算无正文、无密钥泄露的结构化缓存边界诊断统计（Issue #80）：
+ *   - 仅输出角色序列、包尾位置元数据、稳定正文前缀指纹/最长一致前缀统计，以及与 cached_tokens 对照字段；
+ *   - 绝不包含任何用户/助手/工具正文、包尾文本、API 密钥或凭据。
+ */
+export function computeCacheBoundaryDiagnostics(body, {
+  protocol = 'openai',
+  stableBodyMessages = null,
+  tools = null,
+  previous = null,
+  usage = null,
+  model = null,
+  provider = null,
+} = {}) {
+  const wireMessages = extractWireMessagesForProtocol(body, protocol);
+  const tailMeta = readRuntimeTailMeta(body);
+  const hasRuntimeTail = Boolean(tailMeta);
+  const mode = tailMeta ? String(tailMeta.mode || 'message') : null;
+
+  let stableMsgs;
+  if (Array.isArray(stableBodyMessages)) {
+    stableMsgs = stableBodyMessages;
+  } else if (!hasRuntimeTail) {
+    stableMsgs = wireMessages;
+  } else if (mode === 'message' || mode === 'boundary-message') {
+    stableMsgs = wireMessages.slice(0, Math.max(0, wireMessages.length - 1));
+  } else {
+    stableMsgs = wireMessages.slice(0, Math.max(0, wireMessages.length - 1));
+  }
+
+  const roleSequence = wireMessages.map((m) => String((m && m.role) || 'unknown'));
+  const stableRoleSequence = stableMsgs.map((m) => String((m && m.role) || 'unknown'));
+  const stableMessageFingerprints = stableMsgs.map((m) => sha256Short16(m));
+  const wireMessageFingerprints = wireMessages.map((m) => sha256Short16(m));
+  const toolsList = Array.isArray(tools) ? tools : (Array.isArray(body && body.tools) ? body.tools : []);
+  const toolsFingerprint = toolsList.length ? sha256Short16(toolsList) : null;
+  const prefixFingerprint = sha256Short16({ tools: toolsFingerprint, stable: stableMessageFingerprints });
+
+  const mutatesLastBodyMessage = Boolean(
+    hasRuntimeTail && (
+      mode === 'merged-text'
+      || mode === 'merged-part'
+      || mode === 'merged-block'
+      || mode === 'merged-tool'
+      || mode === 'merged-tool-part'
+      || mode === 'boundary-part'
+    )
+  );
+  const tailSeparatedFromBodyText = Boolean(
+    !hasRuntimeTail
+    || mode === 'message'
+    || mode === 'boundary-message'
+    || mode === 'boundary-part'
+    || mode === 'merged-part'
+    || mode === 'merged-block'
+    || mode === 'merged-tool-part'
+  );
+  const tailSeparatedAsMessage = Boolean(
+    !hasRuntimeTail || mode === 'message' || mode === 'boundary-message'
+  );
+
+  const boundaryIndex = tailMeta && Number.isInteger(tailMeta.stablePrefixEndIndex)
+    ? tailMeta.stablePrefixEndIndex
+    : (stableMsgs.length - 1);
+  const boundaryPartIndex = tailMeta && Number.isInteger(tailMeta.stablePrefixPartIndex)
+    ? tailMeta.stablePrefixPartIndex
+    : (hasRuntimeTail && Number.isInteger(tailMeta.partIndex) && tailMeta.partIndex > 0 ? tailMeta.partIndex - 1 : null);
+
+  const prevStableFps = previous && previous.stablePrefix && Array.isArray(previous.stablePrefix.messageFingerprints)
+    ? previous.stablePrefix.messageFingerprints
+    : null;
+  const prevWireFps = previous && previous.stablePrefix && Array.isArray(previous.stablePrefix.wireMessageFingerprints)
+    ? previous.stablePrefix.wireMessageFingerprints
+    : null;
+  const hasPrevious = Boolean(prevStableFps && prevWireFps);
+  const toolsMatched = hasPrevious
+    ? ((previous.stablePrefix.toolsFingerprint || null) === toolsFingerprint)
+    : null;
+  const lcpStable = hasPrevious && toolsMatched !== false
+    ? longestCommonPrefixLength(prevStableFps, stableMessageFingerprints)
+    : 0;
+  const lcpWire = hasPrevious && toolsMatched !== false
+    ? longestCommonPrefixLength(prevWireFps, wireMessageFingerprints)
+    : 0;
+  const prevStableCount = prevStableFps ? prevStableFps.length : 0;
+  const prevWireCount = prevWireFps ? prevWireFps.length : 0;
+  const stablePrefixMatchRatio = prevStableCount > 0 ? Number((lcpStable / prevStableCount).toFixed(4)) : 0;
+  const wirePrefixMatchRatio = prevWireCount > 0 ? Number((lcpWire / prevWireCount).toFixed(4)) : 0;
+  const stablePrefixExactMatch = Boolean(hasPrevious && toolsMatched !== false && lcpStable === prevStableCount);
+  const tailDisruptedWirePrefix = Boolean(hasPrevious && lcpWire < lcpStable);
+
+  const cachedTokens = usage && Number.isFinite(Number(usage.cacheReadTokens))
+    ? Number(usage.cacheReadTokens)
+    : null;
+  const promptTokens = usage && Number.isFinite(Number(usage.promptTokens ?? usage.inputTokens))
+    ? Number(usage.promptTokens ?? usage.inputTokens)
+    : null;
+
+  return {
+    protocol,
+    provider: provider || null,
+    model: model || (body && body.model) || null,
+    at: new Date().toISOString(),
+    messageCount: wireMessages.length,
+    roleSequence,
+    hasRuntimeTail,
+    tailPlacement: tailMeta
+      ? {
+          mode,
+          tailStart: Number.isInteger(tailMeta.tailStart) ? tailMeta.tailStart : null,
+          wireIndex: Number.isInteger(tailMeta.wireIndex) ? tailMeta.wireIndex : null,
+          partIndex: Number.isInteger(tailMeta.partIndex) ? tailMeta.partIndex : null,
+          blockIndex: Number.isInteger(tailMeta.blockIndex) ? tailMeta.blockIndex : null,
+          charOffset: Number.isInteger(tailMeta.charOffset) ? tailMeta.charOffset : null,
+          chars: Number.isFinite(Number(tailMeta.chars)) ? Number(tailMeta.chars) : 0,
+          sectionIds: Array.isArray(tailMeta.sections) ? tailMeta.sections.slice() : [],
+          boundaryProtected: Boolean(tailMeta.boundaryProtected),
+          boundaryMode: tailMeta.boundaryMode || 'default',
+        }
+      : null,
+    stablePrefix: {
+      messageCount: stableMsgs.length,
+      roleSequence: stableRoleSequence,
+      boundaryIndex,
+      boundaryPartIndex,
+      mutatesLastBodyMessage,
+      tailSeparatedFromBodyText,
+      tailSeparatedAsMessage,
+      toolsFingerprint,
+      prefixFingerprint,
+      messageFingerprints: stableMessageFingerprints,
+      wireMessageFingerprints,
+      estimatedChars: stableMsgs.reduce((acc, m) => acc + estimatePayloadChars(m), 0),
+    },
+    prefixContinuity: {
+      hasPrevious,
+      toolsMatched,
+      stablePrefixExactMatch,
+      longestCommonStableMessages: lcpStable,
+      longestCommonWireMessages: lcpWire,
+      previousStableMessages: prevStableCount,
+      previousWireMessages: prevWireCount,
+      stablePrefixMatchRatio,
+      wirePrefixMatchRatio,
+      tailDisruptedWirePrefix,
+    },
+    cacheUsage: usage
+      ? {
+          status: 'available',
+          promptTokens,
+          cachedTokens,
+          cacheReadTokens: cachedTokens,
+          cacheWriteTokens: Number.isFinite(Number(usage.cacheWriteTokens)) ? Number(usage.cacheWriteTokens) : 0,
+          cacheMissTokens: Number.isFinite(Number(usage.cacheMissTokens)) ? Number(usage.cacheMissTokens) : null,
+          cacheHitRatio: Number.isFinite(Number(usage.cacheHitRatio)) ? Number(usage.cacheHitRatio) : null,
+        }
+      : {
+          status: 'pending',
+          promptTokens: null,
+          cachedTokens: null,
+          cacheReadTokens: null,
+          cacheWriteTokens: null,
+          cacheMissTokens: null,
+          cacheHitRatio: null,
+        },
+  };
+}
+
 /**
  * 包尾（OpenAI / DeepSeek 形状）：把包尾接在已转换好的正文消息最后。
- * ★ 正文最后一条是 user 时并进这一条（字符串内容追加在原文之后、多模态内容追加一个 text 块），
+ * ★ 默认模式（'default'）：正文最后一条是 user 时并进这一条（字符串内容追加在原文之后、多模态内容追加一个 text 块），
  *   不产生连续两条 user（DeepSeek reasoner / 严格模板会拒）；其余情况（tool / assistant / system）
  *   追加一条独立 user —— 工具结果之后的包尾就落在工具结果后面。原消息对象一律不改，只换成新对象。
- * @returns {{ wireIndex:number, mode:'message'|'merged-text'|'merged-part', charOffset?:number, partIndex?:number }}
+ * ★ 稳定前缀边界保护选项（Issue #80）：
+ *   · `preserveStablePrefixBoundary: true` 或 `tailBoundaryMode: 'separate-message'`：
+ *     始终将临时包尾作为独立末尾 user 帧追加（mode='boundary-message'），绝不修改任何历史正文消息，
+ *     使 OpenAI / Responses 适配层可直接把稳定正文末尾作为隐式缓存断点，跨步逐字节复用前缀；
+ *   · `tailBoundaryMode: 'part'` 或 `preserveStablePrefixBoundary: 'part'`：
+ *     正文末为 user 时保留原正文为独立前置 text 块、临时包尾作为末尾独立 text 块（mode='boundary-part'），
+ *     既不产生连续两条 user，也让稳定正文块与临时包尾块边界清晰可辨。
+ * @returns {{ wireIndex:number, mode:'message'|'merged-text'|'merged-part'|'boundary-message'|'boundary-part', charOffset?:number, partIndex?:number, boundaryProtected:boolean, boundaryMode:string, stablePrefixEndIndex:number, stablePrefixPartIndex:number|null }}
  */
-function appendTailToOpenAIMessages(out, tailText) {
+export function appendTailToOpenAIMessages(out, tailText, opts = {}) {
+  const boundaryMode = normalizeTailBoundaryMode(opts);
   const last = out.length ? out[out.length - 1] : null;
+
+  if (boundaryMode === 'separate-message') {
+    const stablePrefixEndIndex = out.length - 1;
+    out.push({ role: 'user', content: tailText });
+    return {
+      wireIndex: out.length - 1,
+      mode: 'boundary-message',
+      boundaryProtected: true,
+      boundaryMode: 'separate-message',
+      stablePrefixEndIndex,
+      stablePrefixPartIndex: null,
+    };
+  }
+
+  if (boundaryMode === 'part') {
+    if (last && last.role === 'user') {
+      if (Array.isArray(last.content)) {
+        const partIndex = last.content.length;
+        out[out.length - 1] = { ...last, content: [...last.content, { type: 'text', text: tailText }] };
+        return {
+          wireIndex: out.length - 1,
+          mode: 'boundary-part',
+          partIndex,
+          boundaryProtected: true,
+          boundaryMode: 'part',
+          stablePrefixEndIndex: out.length - 1,
+          stablePrefixPartIndex: partIndex > 0 ? partIndex - 1 : null,
+        };
+      }
+      const base = String(last.content == null ? '' : last.content);
+      const parts = base
+        ? [{ type: 'text', text: base }, { type: 'text', text: tailText }]
+        : [{ type: 'text', text: tailText }];
+      out[out.length - 1] = { ...last, content: parts };
+      return {
+        wireIndex: out.length - 1,
+        mode: 'boundary-part',
+        partIndex: parts.length - 1,
+        boundaryProtected: true,
+        boundaryMode: 'part',
+        stablePrefixEndIndex: base ? out.length - 1 : out.length - 2,
+        stablePrefixPartIndex: base ? 0 : null,
+      };
+    }
+    const stablePrefixEndIndex = out.length - 1;
+    out.push({ role: 'user', content: tailText });
+    return {
+      wireIndex: out.length - 1,
+      mode: 'boundary-message',
+      boundaryProtected: true,
+      boundaryMode: 'part',
+      stablePrefixEndIndex,
+      stablePrefixPartIndex: null,
+    };
+  }
+
   if (last && last.role === 'user') {
     if (Array.isArray(last.content)) {
+      const partIndex = last.content.length;
       out[out.length - 1] = { ...last, content: [...last.content, { type: 'text', text: tailText }] };
-      return { wireIndex: out.length - 1, mode: 'merged-part', partIndex: last.content.length };
+      return {
+        wireIndex: out.length - 1,
+        mode: 'merged-part',
+        partIndex,
+        boundaryProtected: false,
+        boundaryMode: 'default',
+        stablePrefixEndIndex: out.length - 1,
+        stablePrefixPartIndex: partIndex > 0 ? partIndex - 1 : null,
+      };
     }
     const base = String(last.content == null ? '' : last.content);
     const sep = base ? '\n\n' : '';
     out[out.length - 1] = { ...last, content: base + sep + tailText };
-    return { wireIndex: out.length - 1, mode: 'merged-text', charOffset: base.length + sep.length };
+    return {
+      wireIndex: out.length - 1,
+      mode: 'merged-text',
+      charOffset: base.length + sep.length,
+      boundaryProtected: false,
+      boundaryMode: 'default',
+      stablePrefixEndIndex: out.length - 2,
+      stablePrefixPartIndex: null,
+    };
   }
+  const stablePrefixEndIndex = out.length - 1;
   out.push({ role: 'user', content: tailText });
-  return { wireIndex: out.length - 1, mode: 'message' };
+  return {
+    wireIndex: out.length - 1,
+    mode: 'message',
+    boundaryProtected: false,
+    boundaryMode: 'default',
+    stablePrefixEndIndex,
+    stablePrefixPartIndex: null,
+  };
 }
 
 /**
@@ -334,7 +672,7 @@ function strictTemplateKey(prof) {
  */
 function mergeTailIntoToolResult(body) {
   const meta = readRuntimeTailMeta(body);
-  if (!meta || meta.protocol !== 'openai' || meta.mode !== 'message') return null;
+  if (!meta || meta.protocol !== 'openai' || (meta.mode !== 'message' && meta.mode !== 'boundary-message')) return null;
   const msgs = Array.isArray(body.messages) ? body.messages : [];
   const ti = meta.wireIndex;
   const tool = msgs[ti - 1];
@@ -344,15 +682,36 @@ function mergeTailIntoToolResult(body) {
   let placement;
   if (Array.isArray(tool.content)) {
     merged = { ...tool, content: [...tool.content, { type: 'text', text: tailMsg.content }] };
-    placement = { mode: 'merged-tool-part', partIndex: tool.content.length };
+    placement = {
+      mode: 'merged-tool-part',
+      partIndex: tool.content.length,
+      boundaryProtected: false,
+      stablePrefixEndIndex: ti - 1,
+      stablePrefixPartIndex: tool.content.length - 1,
+    };
   } else {
     const base = String(tool.content == null ? '' : tool.content);
     const sep = base ? '\n\n' : '';
     merged = { ...tool, content: base + sep + tailMsg.content };
-    placement = { mode: 'merged-tool', charOffset: base.length + sep.length };
+    placement = {
+      mode: 'merged-tool',
+      charOffset: base.length + sep.length,
+      boundaryProtected: false,
+      stablePrefixEndIndex: ti - 2,
+      stablePrefixPartIndex: null,
+    };
   }
   const next = { ...body, messages: [...msgs.slice(0, ti - 1), merged] };
   markRuntimeTail(next, { ...meta, wireIndex: ti - 1, ...placement });
+  const prevBoundary = readCacheBoundaryMeta(body);
+  const stableBody = msgs.slice(0, ti);
+  markCacheBoundary(next, computeCacheBoundaryDiagnostics(next, {
+    protocol: 'openai',
+    stableBodyMessages: stableBody,
+    tools: next.tools,
+    model: next.model,
+    provider: prevBoundary ? prevBoundary.provider : null,
+  }));
   return next;
 }
 
@@ -645,6 +1004,19 @@ export function toGeminiRequest(messages, tools, opts = {}) {
       sections: composed.tail.sections.map((s) => s.id),
     });
   }
+  const geminiStableMsgs = composed.tail
+    ? (() => {
+        const plain = toGeminiRequest(cutRuntimeTail(composed.messages, composed.tailStart), tools, { ...opts, runtimeTail: null });
+        return extractWireMessagesForProtocol(plain, 'gemini');
+      })()
+    : extractWireMessagesForProtocol(req, 'gemini');
+  markCacheBoundary(req, computeCacheBoundaryDiagnostics(req, {
+    protocol: 'gemini',
+    stableBodyMessages: geminiStableMsgs,
+    tools: req.tools,
+    model: opts.model || null,
+    provider: opts.provider || null,
+  }));
   return req;
 }
 
@@ -723,6 +1095,7 @@ export class LlmClient {
       lastErrorAt: null,
       usage: null,
       usageSeq: 0,
+      cacheBoundary: null,
     };
     this.reconfigure(opts);
   }
@@ -756,6 +1129,14 @@ export class LlmClient {
     const nextPromptCacheKey = o.promptCacheKey !== undefined
       ? String(o.promptCacheKey || '').trim()
       : (this.promptCacheKey || '');
+    const nextPreserveStablePrefixBoundary = o.preserveStablePrefixBoundary !== undefined
+      ? o.preserveStablePrefixBoundary
+      : (this.preserveStablePrefixBoundary !== undefined ? this.preserveStablePrefixBoundary : false);
+    const nextTailBoundaryMode = o.tailBoundaryMode !== undefined
+      ? normalizeTailBoundaryMode({ tailBoundaryMode: o.tailBoundaryMode })
+      : (o.preserveStablePrefixBoundary !== undefined
+        ? normalizeTailBoundaryMode({ preserveStablePrefixBoundary: nextPreserveStablePrefixBoundary })
+        : (this.tailBoundaryMode || normalizeTailBoundaryMode({ preserveStablePrefixBoundary: nextPreserveStablePrefixBoundary })));
     // ★ 2026-12-02 P1 修复：仅显式传了 authStyle 时才跨协议透传；否则按协议选默认值（Anthropic → 'x-api-key'）
     const nextExplicitAuthStyle = o.authStyle != null && String(o.authStyle).trim()
       ? String(o.authStyle).trim().toLowerCase()
@@ -834,6 +1215,8 @@ export class LlmClient {
     this.reasoningEffort = nextReasoningEffort;
     this.promptCache = nextPromptCache;
     this.promptCacheKey = nextPromptCacheKey;
+    this.preserveStablePrefixBoundary = nextPreserveStablePrefixBoundary;
+    this.tailBoundaryMode = nextTailBoundaryMode;
     this._explicitAuthStyle = nextExplicitAuthStyle;
     this.authStyle = nextAuthStyle;
     this.stream = nextStream;
@@ -862,6 +1245,100 @@ export class LlmClient {
   #offThinkingModes = new Map();
   /** 拒收 Gemini thinkingConfig(thinkingBudget:0) 的端点；记住后直接省略不吃 400。 */
   #noGeminiThinkingOff = new Set();
+  /** 按「协议 + 地址 + 模型 + promptCacheKey」记录最近一次无正文缓存边界诊断，用于计算跨步最长一致前缀。 */
+  #cacheBoundaryHistory = new Map();
+
+  #cacheBoundaryHistoryKey(prof) {
+    return [
+      String((prof && prof.protocol) || this.protocol || 'openai'),
+      String((prof && prof.baseUrl) || this.baseUrl || ''),
+      String((prof && prof.model) || this.model || ''),
+      String((prof && prof.promptCacheKey) || ''),
+    ].join('\n');
+  }
+
+  #finalizeCacheBoundary(body, prof, usage = null) {
+    if (!body || typeof body !== 'object') return null;
+    const baseMeta = readCacheBoundaryMeta(body);
+    const key = this.#cacheBoundaryHistoryKey(prof);
+    const prev = this.#cacheBoundaryHistory.get(key) || null;
+    let diag;
+    if (baseMeta && baseMeta.stablePrefix && Array.isArray(baseMeta.stablePrefix.messageFingerprints)) {
+      const prevStableFps = prev && prev.stablePrefix && Array.isArray(prev.stablePrefix.messageFingerprints)
+        ? prev.stablePrefix.messageFingerprints
+        : null;
+      const prevWireFps = prev && prev.stablePrefix && Array.isArray(prev.stablePrefix.wireMessageFingerprints)
+        ? prev.stablePrefix.wireMessageFingerprints
+        : null;
+      const hasPrevious = Boolean(prevStableFps && prevWireFps);
+      const toolsMatched = hasPrevious
+        ? ((prev.stablePrefix.toolsFingerprint || null) === (baseMeta.stablePrefix.toolsFingerprint || null))
+        : null;
+      const lcpStable = hasPrevious && toolsMatched !== false
+        ? longestCommonPrefixLength(prevStableFps, baseMeta.stablePrefix.messageFingerprints)
+        : 0;
+      const lcpWire = hasPrevious && toolsMatched !== false
+        ? longestCommonPrefixLength(prevWireFps, baseMeta.stablePrefix.wireMessageFingerprints)
+        : 0;
+      const prevStableCount = prevStableFps ? prevStableFps.length : 0;
+      const prevWireCount = prevWireFps ? prevWireFps.length : 0;
+      const cachedTokens = usage && Number.isFinite(Number(usage.cacheReadTokens))
+        ? Number(usage.cacheReadTokens)
+        : null;
+      const promptTokens = usage && Number.isFinite(Number(usage.promptTokens ?? usage.inputTokens))
+        ? Number(usage.promptTokens ?? usage.inputTokens)
+        : null;
+      diag = {
+        ...baseMeta,
+        provider: (prof && prof.id) || baseMeta.provider || this.provider || null,
+        model: (prof && prof.model) || baseMeta.model || body.model || null,
+        at: new Date().toISOString(),
+        prefixContinuity: {
+          hasPrevious,
+          toolsMatched,
+          stablePrefixExactMatch: Boolean(hasPrevious && toolsMatched !== false && lcpStable === prevStableCount),
+          longestCommonStableMessages: lcpStable,
+          longestCommonWireMessages: lcpWire,
+          previousStableMessages: prevStableCount,
+          previousWireMessages: prevWireCount,
+          stablePrefixMatchRatio: prevStableCount > 0 ? Number((lcpStable / prevStableCount).toFixed(4)) : 0,
+          wirePrefixMatchRatio: prevWireCount > 0 ? Number((lcpWire / prevWireCount).toFixed(4)) : 0,
+          tailDisruptedWirePrefix: Boolean(hasPrevious && lcpWire < lcpStable),
+        },
+        cacheUsage: usage
+          ? {
+              status: 'available',
+              promptTokens,
+              cachedTokens,
+              cacheReadTokens: cachedTokens,
+              cacheWriteTokens: Number.isFinite(Number(usage.cacheWriteTokens)) ? Number(usage.cacheWriteTokens) : 0,
+              cacheMissTokens: Number.isFinite(Number(usage.cacheMissTokens)) ? Number(usage.cacheMissTokens) : null,
+              cacheHitRatio: Number.isFinite(Number(usage.cacheHitRatio)) ? Number(usage.cacheHitRatio) : null,
+            }
+          : baseMeta.cacheUsage,
+      };
+    } else {
+      diag = computeCacheBoundaryDiagnostics(body, {
+        protocol: (prof && prof.protocol) || 'openai',
+        tools: body.tools,
+        previous: prev,
+        usage,
+        model: (prof && prof.model) || body.model || null,
+        provider: (prof && prof.id) || this.provider || null,
+      });
+    }
+    if (this.#cacheBoundaryHistory.size >= 64 && !this.#cacheBoundaryHistory.has(key)) {
+      this.#cacheBoundaryHistory.clear();
+    }
+    this.#cacheBoundaryHistory.set(key, diag);
+    this.stat.cacheBoundary = diag;
+    return diag;
+  }
+
+  /** 返回最近一次调用的缓存边界诊断统计（无正文、无密钥）。 */
+  getCacheBoundaryDiagnostics() {
+    return this.stat.cacheBoundary || null;
+  }
 
   #rememberOffThinkingMode(prof, mode) {
     const key = strictTemplateKey(prof);
@@ -969,6 +1446,14 @@ export class LlmClient {
       strictNoThinking: resolvedStrictNoThinking,
       promptCache: c.promptCache !== undefined ? Boolean(c.promptCache) : this.promptCache,
       promptCacheKey: resolvedCacheKey,
+      preserveStablePrefixBoundary: c.preserveStablePrefixBoundary !== undefined
+        ? c.preserveStablePrefixBoundary
+        : (this.preserveStablePrefixBoundary !== undefined ? this.preserveStablePrefixBoundary : false),
+      tailBoundaryMode: c.tailBoundaryMode !== undefined
+        ? normalizeTailBoundaryMode({ tailBoundaryMode: c.tailBoundaryMode })
+        : (c.preserveStablePrefixBoundary !== undefined
+          ? normalizeTailBoundaryMode({ preserveStablePrefixBoundary: c.preserveStablePrefixBoundary })
+          : (this.tailBoundaryMode || 'default')),
       authStyle: resolvedAuthStyle,
       signal: c.signal || null,
       // ★ 包尾（agent/runtime-tail.mjs）：只随单次调用走，由各协议的报文组装接在正文最后
@@ -1314,6 +1799,7 @@ export class LlmClient {
             at: u.at,
           }
         : { status: 'unavailable', reason: '还没有拿到过 usage（协议没回这个字段）' },
+      cacheBoundary: this.stat.cacheBoundary || null,
     };
   }
 
@@ -1477,6 +1963,9 @@ export class LlmClient {
           }
         : null;
       tap.ok(usage);
+      if (usageAcc.requestBody) {
+        this.#finalizeCacheBoundary(usageAcc.requestBody, prof, usage);
+      }
       return { ...r, usage };
     } catch (e) {
       this.stat.failures++;
@@ -1494,8 +1983,14 @@ export class LlmClient {
     // ★ 包尾：请求 = 正文 + 包尾，按记下的包尾起点一次切开 —— 正文原样转换，包尾单独接在最后
     const req = attachRuntimeTail(messages, prof.runtimeTail);
     const stripReasoningContent = this.#noInputReasoningContent.has(strictTemplateKey(prof));
-    const wireMessages = toOpenAIMessages(cutRuntimeTail(req.messages, req.tailStart), { stripReasoningContent });
-    const tailPlacement = req.tail ? appendTailToOpenAIMessages(wireMessages, req.tail.text) : null;
+    const wireBodyMessages = toOpenAIMessages(cutRuntimeTail(req.messages, req.tailStart), { stripReasoningContent });
+    const wireMessages = wireBodyMessages.slice();
+    const tailPlacement = req.tail
+      ? appendTailToOpenAIMessages(wireMessages, req.tail.text, {
+          preserveStablePrefixBoundary: prof.preserveStablePrefixBoundary,
+          tailBoundaryMode: prof.tailBoundaryMode,
+        })
+      : null;
     const body = {
       model: prof.model,
       messages: wireMessages,
@@ -1574,6 +2069,14 @@ export class LlmClient {
       body.tools = canonTools;
       body.tool_choice = 'auto';
     }
+    const boundaryDiag = computeCacheBoundaryDiagnostics(body, {
+      protocol: 'openai',
+      stableBodyMessages: wireBodyMessages,
+      tools: body.tools,
+      model: prof.model,
+      provider: prof.id || this.provider,
+    });
+    markCacheBoundary(body, boundaryDiag);
     // ★ 这个端点之前明确拒收过「工具结果 → user」：包尾直接并进最后一条工具结果（见 #chatOpenAI 的严格模板兜底）
     if (tailPlacement && this.#strictTailTemplates.has(strictTemplateKey(prof))) {
       return mergeTailIntoToolResult(body) || body;
@@ -1583,6 +2086,7 @@ export class LlmClient {
 
   async #chatOpenAI(messages, tools, onDelta, prof, usageAcc = null) {
     let body = this.buildOpenAIBody(messages, tools, prof);
+    if (usageAcc) usageAcc.requestBody = body;
     const url = this.endpoint(prof);
     const headers = this.headers(prof);
     const fetchOpts = (b) => ({
@@ -1603,6 +2107,7 @@ export class LlmClient {
         const errText = await resp.text().catch(() => '');
         if (STRICT_TEMPLATE_REJECT_RE.test(errText)) {
           body = merged;
+          if (usageAcc) usageAcc.requestBody = body;
           resp = await fetch(url, fetchOpts(body));
           if (resp.ok) {
             if (this.#strictTailTemplates.size >= 64) this.#strictTailTemplates.clear();
@@ -1925,11 +2430,24 @@ export class LlmClient {
         sections: req.tail.sections.map((s) => s.id),
       });
     }
+    const stableAnthropic = toAnthropicMessages(cutRuntimeTail(req.messages, req.tailStart), { includeThinking: eff !== 'off' });
+    const stableAnthropicList = [
+      ...(stableAnthropic.system ? [{ role: 'system', content: stableAnthropic.system }] : []),
+      ...stableAnthropic.messages,
+    ];
+    markCacheBoundary(b, computeCacheBoundaryDiagnostics(b, {
+      protocol: 'anthropic',
+      stableBodyMessages: stableAnthropicList,
+      tools: b.tools,
+      model: b.model,
+      provider: prof.id || this.provider,
+    }));
     return b;
   }
 
   async #chatAnthropic(messages, tools, onDelta, prof, usageAcc = null) {
     let body = this.body(messages, tools, prof);
+    if (usageAcc) usageAcc.requestBody = body;
     const url = this.endpoint(prof);
     const headers = this.headers(prof);
     const send = (b) => fetch(url, {
@@ -1944,6 +2462,7 @@ export class LlmClient {
       const errText = await resp.text().catch(() => '');
       if (/cache_control/i.test(errText)) {
         body = this.body(messages, tools, { ...prof, promptCache: false });
+        if (usageAcc) usageAcc.requestBody = body;
         resp = await send(body);
       } else {
         throw new Error('LLM HTTP 400: ' + providerErrorExcerpt(errText));
@@ -2082,6 +2601,7 @@ export class LlmClient {
       reasoningEffort: effectiveEffort,
       runtimeTail: prof.runtimeTail,
     });
+    if (usageAcc) usageAcc.requestBody = body;
     const sendGemini = (b) => fetch(this.endpoint(prof), {
       method: 'POST',
       headers: this.headers(prof),

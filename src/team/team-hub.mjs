@@ -480,11 +480,46 @@ export function createTeamHub(deps = {}) {
     try { return pluginHost.getService(name) || null; } catch { return null; }
   }
 
+  function resolveModelPoolInfo(poolName = null) {
+    const cx = getCodexEngine();
+    const status = cx && typeof cx.getPoolStatus === 'function' ? cx.getPoolStatus() : buildDefaultCodexPool();
+    const pools = {
+      official: {
+        provider: 'official',
+        model: 'gpt-5.4',
+        ready: Boolean(status?.providers?.official?.ready),
+        coolingDown: Boolean(status?.providers?.official?.coolingDown),
+      },
+      ssll: {
+        provider: 'ssll',
+        model: 'gpt-5.4',
+        ready: Boolean(status?.providers?.ssll?.ready),
+      },
+      deepseek: {
+        provider: 'deepseek',
+        model: 'deepseek-v4.1-flash',
+        ready: Boolean(status?.providers?.deepseek?.ready),
+      },
+    };
+    if (poolName) {
+      const key = String(poolName).trim().toLowerCase();
+      return pools[key] || null;
+    }
+    return { available: Boolean(cx), pools, providers: status.providers || {} };
+  }
+
+  function wireSwarmModelPoolResolver(sw) {
+    if (sw && typeof sw.setModelPoolResolver === 'function' && !sw._modelPoolResolver) {
+      sw.setModelPoolResolver((poolName) => resolveModelPoolInfo(poolName));
+    }
+    return sw;
+  }
+
   function getSwarm() {
-    if (swarmManager) return swarmManager;
+    if (swarmManager) return wireSwarmModelPoolResolver(swarmManager);
     const fromPlugin = resolvePluginService('swarm');
-    if (fromPlugin) return fromPlugin;
-    return ownedSwarm;
+    if (fromPlugin) return wireSwarmModelPoolResolver(fromPlugin);
+    return wireSwarmModelPoolResolver(ownedSwarm);
   }
 
   function getCommittee() {
@@ -1018,6 +1053,9 @@ export function createTeamHub(deps = {}) {
       boardSeq: Number(s.boardSeq) || 0,
       swarmId: s.id,
       linkedCommitteeId: (restriction && restriction.committeeId) || null,
+      template: restricted ? null : (s.template || null),
+      protocol: restricted ? null : (s.protocol || null),
+      planSummary: restricted ? null : (s.planSummary || null),
       dagSummary: null,
       elapsedMs: Number(s.elapsedMs) || safeElapsedMs(s.createdAt, s.terminatedAt),
       createdAt: s.createdAt || null,
@@ -1505,7 +1543,8 @@ export function createTeamHub(deps = {}) {
           board: safeBoard,
           messages: safeBoard,
           attentions: safeAttentions,
-          channels: detail.channels || [],
+          channels: (detail.channels || []).map((c) => ({ channel: c.channel || c.name, count: c.count || 0, lastSeq: c.lastSeq || 0, archived: Boolean(c.archived) })),
+          plan: null,
           recentLogs: [],
           instance: detail.swarm ? {
             id: detail.swarm.id,
@@ -1548,6 +1587,9 @@ export function createTeamHub(deps = {}) {
         messages: board,
         attentions: detail.attentions || [],
         channels: detail.channels || [],
+        plan: detail.plan || null,
+        protocol: detail.protocol || null,
+        template: detail.template || null,
         recentLogs,
         instance: detail.swarm || null,
       };
@@ -2220,6 +2262,171 @@ export function createTeamHub(deps = {}) {
     };
   }
 
+  // ── Swarm v2 深度融合一等 API（有序板 / 多频道 / plan.json / 门铃席位 / 热切模型 / 模板 / 看门狗） ──
+
+  async function listSwarmTemplates() {
+    const sw = await ensureSwarmEngine();
+    if (sw && typeof sw.listTemplates === 'function') {
+      return { ok: true, templates: sw.listTemplates() };
+    }
+    return { ok: true, templates: [] };
+  }
+
+  async function readSwarmBoard(swarmId, opts = {}) {
+    await ensureReady();
+    const sw = getSwarm();
+    const cm = getCommittee();
+    if (!sw) return { ok: false, status: 503, code: 'SWARM_UNAVAILABLE', message: 'Swarm 引擎尚未就绪' };
+    const sid = String(swarmId || '').trim();
+    const restriction = getCommitteeRestrictionForSwarm(cm, sw, sid);
+    if (restriction.restricted) {
+      return { ok: false, status: 403, code: 'COMMITTEE_SEALED', message: '密封/未揭示身份委员会禁止直读原始消息板' };
+    }
+    const r = await sw.readBoard(sid, opts);
+    if (!r.ok) return { ...r, status: r.code === 'SWARM_NOT_FOUND' ? 404 : 400 };
+    return r;
+  }
+
+  async function postSwarmBoard(swarmId, body = {}) {
+    if (readonly) return { ok: false, status: 403, code: 'SOUL_READONLY', message: '只读模式下禁止写消息板' };
+    await ensureReady();
+    const check = checkSwarmMutable(swarmId);
+    if (!check.ok) return check;
+    const sw = getSwarm();
+    const r = await sw.post(String(swarmId).trim(), body);
+    if (!r.ok) {
+      const status = r.code === 'SWARM_NOT_FOUND' ? 404 : (r.code === 'CHANNEL_ARCHIVED' ? 409 : 400);
+      return { ...r, status };
+    }
+    return r;
+  }
+
+  async function getSwarmPlan(swarmId) {
+    await ensureReady();
+    const sw = getSwarm();
+    const cm = getCommittee();
+    if (!sw) return { ok: false, status: 503, code: 'SWARM_UNAVAILABLE', message: 'Swarm 引擎尚未就绪' };
+    const sid = String(swarmId || '').trim();
+    const restriction = getCommitteeRestrictionForSwarm(cm, sw, sid);
+    if (restriction.restricted) {
+      return { ok: false, status: 403, code: 'COMMITTEE_SEALED', message: '密封/未揭示身份委员会禁止直读作战总览' };
+    }
+    if (typeof sw.getPlan !== 'function') {
+      return { ok: false, status: 501, code: 'PLAN_UNSUPPORTED', message: '当前 Swarm 引擎不支持 plan.json' };
+    }
+    const r = sw.getPlan(sid);
+    if (!r.ok) return { ...r, status: r.code === 'SWARM_NOT_FOUND' ? 404 : 400 };
+    return r;
+  }
+
+  async function updateSwarmPlan(swarmId, patch = {}) {
+    if (readonly) return { ok: false, status: 403, code: 'SOUL_READONLY', message: '只读模式下禁止修改作战总览' };
+    await ensureReady();
+    const check = checkSwarmMutable(swarmId);
+    if (!check.ok) return check;
+    const sw = getSwarm();
+    if (typeof sw.updatePlan !== 'function') {
+      return { ok: false, status: 501, code: 'PLAN_UNSUPPORTED', message: '当前 Swarm 引擎不支持 plan.json' };
+    }
+    const r = await sw.updatePlan(String(swarmId).trim(), patch);
+    if (!r.ok) return { ...r, status: r.code === 'SWARM_NOT_FOUND' ? 404 : 400 };
+    emitLocal({ type: 'plan_update', kind: 'swarm', id: String(swarmId).trim(), swarmId: String(swarmId).trim(), plan: r.plan });
+    return r;
+  }
+
+  async function listSwarmChannels(swarmId, { includeArchived = false } = {}) {
+    await ensureReady();
+    const sw = getSwarm();
+    const cm = getCommittee();
+    if (!sw) return { ok: false, status: 503, code: 'SWARM_UNAVAILABLE', message: 'Swarm 引擎尚未就绪' };
+    const sid = String(swarmId || '').trim();
+    const r = sw.listChannels(sid, { includeArchived });
+    if (!r.ok) return { ...r, status: r.code === 'SWARM_NOT_FOUND' ? 404 : 400 };
+    const restriction = getCommitteeRestrictionForSwarm(cm, sw, sid);
+    if (restriction.restricted) {
+      return {
+        ok: true,
+        swarmId: sid,
+        channels: r.channels.map((c) => ({ channel: c.channel, count: c.count, lastSeq: c.lastSeq, archived: c.archived })),
+      };
+    }
+    return r;
+  }
+
+  async function manageSwarmChannel(swarmId, body = {}) {
+    if (readonly) return { ok: false, status: 403, code: 'SOUL_READONLY', message: '只读模式下禁止管理频道' };
+    await ensureReady();
+    const check = checkSwarmMutable(swarmId);
+    if (!check.ok) return check;
+    const sw = getSwarm();
+    const sid = String(swarmId).trim();
+    const action = String(body.action || 'create').trim().toLowerCase();
+    let r;
+    if (action === 'subscribe') r = await sw.subscribeChannel(sid, body.channel || body.name, body.member);
+    else if (action === 'unsubscribe') r = await sw.unsubscribeChannel(sid, body.channel || body.name, body.member);
+    else if (action === 'archive' || action === 'unarchive') {
+      r = await sw.archiveChannel(sid, body.channel || body.name, { archived: action === 'archive', actor: body.actor || 'team-mission-control' });
+    } else {
+      r = await sw.createChannel(sid, body);
+    }
+    if (!r.ok) return { ...r, status: r.code === 'SWARM_NOT_FOUND' || r.code === 'MEMBER_NOT_FOUND' ? 404 : 400 };
+    return r;
+  }
+
+  async function switchSwarmMemberModel(swarmId, memberName, body = {}) {
+    if (readonly) return { ok: false, status: 403, code: 'SOUL_READONLY', message: '只读模式下禁止热切模型' };
+    await ensureReady();
+    const check = checkSwarmMutable(swarmId);
+    if (!check.ok) return check;
+    const sw = getSwarm();
+    const r = await sw.switchModel(String(swarmId).trim(), String(memberName || '').trim(), body);
+    if (!r.ok) return { ...r, status: r.code === 'SWARM_NOT_FOUND' || r.code === 'MEMBER_NOT_FOUND' ? 404 : 400 };
+    return r;
+  }
+
+  async function manageSwarmMemberSeat(swarmId, memberName, body = {}) {
+    if (readonly) return { ok: false, status: 403, code: 'SOUL_READONLY', message: '只读模式下禁止修改成员席位状态' };
+    await ensureReady();
+    const check = checkSwarmMutable(swarmId);
+    if (!check.ok) return check;
+    const sw = getSwarm();
+    const sid = String(swarmId).trim();
+    const name = String(memberName || '').trim();
+    const action = String(body.action || '').trim().toLowerCase();
+    let r;
+    if (action === 'waiting') r = await sw.markMemberWaiting(sid, name, { mentionsOnly: body.mentionsOnly });
+    else if (action === 'working') r = await sw.markMemberWorking(sid, name, body);
+    else if (action === 'stopped') r = await sw.markMemberStopped(sid, name, body);
+    else if (action === 'away') r = await sw.setMemberAway(sid, name, body);
+    else if (action === 'return' || action === 'wake') r = await sw.returnMember(sid, name, { ...body, wake: action === 'wake' || Boolean(body.wake) });
+    else if (action === 'policy') r = await sw.setMemberWaitPolicy(sid, name, body);
+    else r = { ok: false, code: 'BAD_SEAT_ACTION', message: '不支持的席位动作: ' + action };
+    if (!r.ok) return { ...r, status: r.code === 'SWARM_NOT_FOUND' || r.code === 'MEMBER_NOT_FOUND' ? 404 : 400 };
+    return r;
+  }
+
+  async function knockSwarmMembers(swarmId, body = {}) {
+    if (readonly) return { ok: false, status: 403, code: 'SOUL_READONLY', message: '只读模式下禁止定向敲门' };
+    await ensureReady();
+    const check = checkSwarmMutable(swarmId);
+    if (!check.ok) return check;
+    const sw = getSwarm();
+    const r = await sw.knockMembers(String(swarmId).trim(), body);
+    if (!r.ok) return { ...r, status: r.code === 'SWARM_NOT_FOUND' || r.code === 'MEMBER_NOT_FOUND' ? 404 : 400 };
+    return r;
+  }
+
+  async function checkSwarmStall(swarmId, body = {}) {
+    if (readonly) return { ok: false, status: 403, code: 'SOUL_READONLY', message: '只读模式下禁止触发破僵看门狗' };
+    await ensureReady();
+    const check = checkSwarmMutable(swarmId);
+    if (!check.ok) return check;
+    const sw = getSwarm();
+    const r = await sw.checkStall(String(swarmId || '').trim(), body);
+    if (!r.ok) return { ...r, status: r.code === 'SWARM_NOT_FOUND' ? 404 : 400 };
+    return r;
+  }
+
   async function dispose() {
     localListeners.clear();
     if (codexEngine && typeof codexEngine.dispose === 'function') {
@@ -2255,6 +2462,17 @@ export function createTeamHub(deps = {}) {
     steerInstance,
     killInstance,
     subscribeStream,
+    listSwarmTemplates,
+    readSwarmBoard,
+    postSwarmBoard,
+    getSwarmPlan,
+    updateSwarmPlan,
+    listSwarmChannels,
+    manageSwarmChannel,
+    switchSwarmMemberModel,
+    manageSwarmMemberSeat,
+    knockSwarmMembers,
+    checkSwarmStall,
     dispose,
   };
 }

@@ -1937,6 +1937,89 @@ function scheduleContextVitals(delayMs = 220) {
   }, delayMs);
 }
 
+const HUANQI_FIDELITY_REASON_LABELS = {
+  condition_missing: '关键条件原文缺失',
+  critical_units_require_exact_restore: '关键信息需精确还原',
+  conflicts_detected: '摘要与原文存在冲突',
+  retention_below_threshold: '保留度低于阈值',
+  critical_retention_below_threshold: '关键信息保留度不足',
+  unresolved_binding: '存在未消解的值冲突',
+  reverse_binding_conflict: '摘要出现已作废或冲突值',
+  retired_decision: '摘要复述了已撤回决策',
+  withdrawal_missing: '缺少撤回/更正记录',
+  origin_unavailable: '原话帧不可读取',
+  origin_changed: '原话帧摘要校验不一致',
+  origin_budget: '原话引用超出预算',
+  empty_summary: '候选摘要为空',
+};
+
+function formatHuanqiCompactFeedback(r) {
+  if (!r || r.ok === false) {
+    const errMsg = (r && (r.error || r.message || r.reason)) || '换气整理未执行';
+    return { kind: 'warn', text: '换气整理提示：' + errMsg, duration: 4200, shouldReloadSession: false };
+  }
+  const skippedReason = r.skippedReason || (r.compacted === false && r.reason && r.reason !== 'manual-lung-huanqi' ? r.reason : '');
+  const notCompacted = r.compacted === false || r.skipped === true || Boolean(skippedReason);
+  if (notCompacted) {
+    if (skippedReason === 'fidelity-blocked') {
+      const rawReasons = (r.fidelityBlockDetails && Array.isArray(r.fidelityBlockDetails.reasons) && r.fidelityBlockDetails.reasons.length)
+        ? r.fidelityBlockDetails.reasons
+        : (r.fidelity && Array.isArray(r.fidelity.reasons) ? r.fidelity.reasons : []);
+      const labels = Array.from(new Set(rawReasons.map((code) => HUANQI_FIDELITY_REASON_LABELS[code] || String(code)))).slice(0, 4);
+      const why = labels.length ? labels.join('、') : '保真度未达标';
+      return {
+        kind: 'warn',
+        text: '换气未保存：保真保护拦截（' + why + '），本次释放 0 tokens',
+        duration: 6000,
+        shouldReloadSession: false,
+      };
+    }
+    if (skippedReason === 'below-min-frames') {
+      return {
+        kind: 'info',
+        text: '换气未保存：当前对话帧数较少，无需整理，本次释放 0 tokens',
+        duration: 4200,
+        shouldReloadSession: false,
+      };
+    }
+    if (skippedReason === 'low-savings') {
+      return {
+        kind: 'info',
+        text: '换气未保存：预计可释放空间过小（low-savings），本次释放 0 tokens',
+        duration: 4200,
+        shouldReloadSession: false,
+      };
+    }
+    if (skippedReason === 'no-safe-cut-point') {
+      return {
+        kind: 'warn',
+        text: '换气未保存：未找到安全切点（保护工具调用配对），本次释放 0 tokens',
+        duration: 4800,
+        shouldReloadSession: false,
+      };
+    }
+    return {
+      kind: 'warn',
+      text: '换气未保存（原因：' + (skippedReason || r.reason || '未执行压缩') + '），本次释放 0 tokens',
+      duration: 4800,
+      shouldReloadSession: false,
+    };
+  }
+  const folded = Number(r.foldedFrames ?? r.compactedFrames ?? r.folded ?? 0);
+  const kept = Number(r.keptTailFrames ?? r.keptFrames ?? r.kept ?? 0);
+  const saved = Math.max(0, Number(r.savedTokens ?? ((Number(r.beforeTokens || 0) - Number(r.afterTokens || 0)) || 0)));
+  const parts = [];
+  if (folded > 0) parts.push('折叠 ' + formatNum(folded) + ' 帧');
+  if (kept > 0) parts.push('保留 ' + formatNum(kept) + ' 帧');
+  if (saved > 0) parts.push('释放约 ' + fmtCompactTokens(saved) + ' tok');
+  return {
+    kind: 'ok',
+    text: parts.length ? ('换气整理完成：' + parts.join(' · ')) : '换气整理完成，上下文已刷新',
+    duration: 4200,
+    shouldReloadSession: true,
+  };
+}
+
 async function triggerHuanqiCompact() {
   if (S.huanqiBusy) return;
   if (!S.sid) {
@@ -1959,24 +2042,13 @@ async function triggerHuanqiCompact() {
       reason: 'manual-lung-huanqi',
       force: true,
     }, { timeoutMs: 15000 });
-    if (!r || r.ok === false) {
-      const errMsg = (r && (r.error || r.message || r.reason)) || '换气整理未执行';
-      toast('换气整理提示：' + errMsg, 'warn', 4200);
-      return;
-    }
-    const folded = Number(r.foldedFrames ?? r.compactedFrames ?? r.folded ?? 0);
-    const kept = Number(r.keptFrames ?? r.kept ?? 0);
-    const saved = Number(r.savedTokens ?? ((Number(r.beforeTokens || 0) - Number(r.afterTokens || 0)) || 0));
-    const parts = [];
-    if (folded > 0) parts.push('折叠 ' + formatNum(folded) + ' 帧');
-    if (kept > 0) parts.push('保留 ' + formatNum(kept) + ' 帧');
-    if (saved > 0) parts.push('释放约 ' + fmtCompactTokens(saved) + ' tok');
-    const msg = r.skipped
-      ? ('当前上下文已足够轻盈（' + (r.reason || '无需压缩') + '）')
-      : (parts.length ? ('换气整理完成：' + parts.join(' · ')) : '换气整理完成，上下文已刷新');
-    toast(msg, r.skipped ? 'info' : 'ok', 4200);
+    const fb = formatHuanqiCompactFeedback(r);
+    toast(fb.text, fb.kind, fb.duration);
+    if (!r || r.ok === false) return;
     await Promise.all([loadContextVitals(), loadVitals()]);
-    await openSession(S.sid);
+    if (fb.shouldReloadSession) {
+      await openSession(S.sid);
+    }
   } catch (e) {
     toast('换气整理失败：' + ((e && e.message) || e), 'bad');
   } finally {

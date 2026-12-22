@@ -21,6 +21,12 @@ import { openDatabase } from '../db/engine.mjs';
 import { resolveVectorsDbForMetaDb, openVectorsStore } from '../db/vectors-store.mjs';
 import { queryFtsInWorker } from '../db/echo-query-worker.mjs';
 import { getActiveKernel } from '../native/kernel-client.mjs';
+import { createHash } from 'node:crypto';
+import { diagnoseEventSidecar } from '../memory/echo-event-sidecar.mjs';
+import { buildTopicCardFromLedger } from '../memory/echo-topic-card.mjs';
+import { ECHO_ASIDE_MARKER } from '../memory/echo-kernel.mjs';
+import { allowed, isPrivilegedViewer, redactForViewer, resolveViewerOrDefault } from '../security/audience-policy.mjs';
+import { getSupersededMap } from '../db/ledger-service.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../..');
@@ -153,7 +159,14 @@ export function closeStore() {
 //   参数里的时间/来源只是**过滤条件**，不是身份；谁在调不影响结果。
 // ★ 2026-11-18：加了第 5 个 —— 句子级窗口检索（第二套向量层）。
 //   它是唯一真源：callTool 的 ECHO 分派只查这张表，不另列名字。
-export const ECHO_TOOL_NAMES = Object.freeze(['soul_echo_search', 'soul_echo_graph', 'soul_echo_open', 'soul_echo_stats', 'soul_echo_semantic_search', 'soul_echo_window_search']);
+export const ECHO_TOOL_NAMES = Object.freeze(['soul_echo_search', 'soul_echo_graph', 'soul_echo_open', 'soul_echo_stats', 'soul_echo_semantic_search', 'soul_echo_window_search', 'soul_echo_event_diagnose', 'soul_echo_topic_card']);
+
+export function ledgerSessionIdForContext(raw) {
+  const value = String(raw ?? '').trim();
+  if (!/^s_[0-9a-f]{16}$/iu.test(value)) return value || undefined;
+  const hex = createHash('sha256').update('agentsoul-ledger-session\0').update(value).digest('hex').slice(0, 32);
+  return `${hex.slice(0,8)}-${hex.slice(8,12)}-5${hex.slice(13,16)}-a${hex.slice(17,20)}-${hex.slice(20,32)}`;
+}
 
 const SEMANTIC_MODEL_FINGERPRINT = Object.freeze({
   modelId:'BAAI/bge-small-zh-v1.5', modelRevision:'local-bundled-unpinned', transformersVersion:'4.3.2',
@@ -532,7 +545,7 @@ export async function warmEchoWindowMatrix(dbPathOverride) {
   return { rows: matrix.n, modelKey: model.modelKey, ms: Date.now() - t0 };
 }
 
-async function runEchoTool(name, args) {
+async function runEchoTool(name, args, ctx = {}) {
   const cfg = echoConfig();
   const dbPath = metaDbPath(cfg);
   if (!fs.existsSync(dbPath)) {
@@ -555,6 +568,59 @@ async function runEchoTool(name, args) {
     }, null, 2);
   }
   try {
+    if (name === 'soul_echo_topic_card') {
+      const a = args && typeof args === 'object' ? args : {};
+      // Fail-closed: 服务端 ctx.authorized === false 绝不可被调用方 args.authorized = true 覆盖绕过。
+      if ((ctx && ctx.authorized === false) || a.authorized === false) {
+        return JSON.stringify(Object.assign({ db: dbPath }, buildTopicCardFromLedger([], { authorized: false, topic: a.topic || null })), null, 2);
+      }
+      // 服务端 ctx.viewer 永远优先于调用方 args.viewer，防止非 owner 传 args.viewer={role:'owner'} 提权窃读私密条目。
+      const hasCtxViewer = Boolean(ctx && Object.prototype.hasOwnProperty.call(ctx, 'viewer') && ctx.viewer !== undefined);
+      const hasArgViewer = Object.prototype.hasOwnProperty.call(a, 'viewer') && a.viewer !== undefined;
+      const hasExplicitViewer = hasCtxViewer || hasArgViewer;
+      const rawViewer = hasCtxViewer ? ctx.viewer : a.viewer;
+      const viewer = resolveViewerOrDefault(rawViewer);
+      const nonOwner = hasExplicitViewer && !isPrivilegedViewer(viewer);
+      const limit = Number.isFinite(Number(a.limit)) ? Math.max(1, Math.min(1000, Math.floor(Number(a.limit)))) : 500;
+      const hasLedger = Boolean(st.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='mo_ledger'").get());
+      if (!hasLedger) {
+        return JSON.stringify({
+          ok: true,
+          source: 'mo_ledger',
+          readOnly: true,
+          db: dbPath,
+          counts: { active: 0, proposed: 0, withdrawn: 0, unresolved: 0, conflict: 0 },
+          items: [],
+        }, null, 2);
+      }
+      const hasVis = Boolean(st.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='mo_ledger_visibility'").get());
+      // 取最新 limit 条后再按 row_id 升序排列，避免账本超过 500 条时截断丢弃最新行。
+      const sql = hasVis
+        ? 'SELECT m.row_id, m.t, m.type, m.text, m.by, m.ref, m.feel, v.audience, v.scene FROM mo_ledger m LEFT JOIN mo_ledger_visibility v ON v.row_id = m.row_id ORDER BY m.row_id DESC LIMIT ?'
+        : 'SELECT m.row_id, m.t, m.type, m.text, m.by, m.ref, m.feel FROM mo_ledger m ORDER BY m.row_id DESC LIMIT ?';
+      const rawRows = st.db.prepare(sql).all(limit).reverse();
+      const authorizedRows = [];
+      for (const r of rawRows) {
+        const policyRow = { audience: r.audience || 'self', scene: r.scene || 'direct' };
+        if (hasExplicitViewer && !allowed(policyRow, viewer)) continue;
+        authorizedRows.push({
+          rowId: Number(r.row_id),
+          t: r.t,
+          type: r.type,
+          text: nonOwner ? redactForViewer(r.text, viewer) : r.text,
+          ref: nonOwner && typeof r.ref === 'string' && r.ref.startsWith('file:') ? redactForViewer(r.ref, viewer) : r.ref,
+          feel: nonOwner && r.feel != null ? redactForViewer(r.feel, viewer) : r.feel,
+        });
+      }
+      const supersededMap = getSupersededMap(st.db);
+      const card = buildTopicCardFromLedger(authorizedRows, {
+        authorized: true,
+        topic: a.topic || null,
+        supersededMap,
+      });
+      return JSON.stringify(Object.assign({ db: dbPath }, card), null, 2);
+    }
+
     if (name === 'soul_echo_stats') {
       const deep = args && args.deep === true;
       const includeCursorJson = Boolean(args && args.includeCursorJson === true);
@@ -847,6 +913,7 @@ async function runEchoTool(name, args) {
           evidenceRoute,
           ...(!useVectors ? {preferMetaOnly:true} : {}),
           relationalMode: args.relationalMode,
+          ...(args.lexicalExpand !== undefined ? { lexicalExpand: args.lexicalExpand === true } : {}),
           embedder,
           ...(useVectors && hasWinModels
             ? {
@@ -940,8 +1007,11 @@ async function runEchoTool(name, args) {
         echoSourceId: args.echoSourceId === undefined || args.echoSourceId === null || args.echoSourceId === ''
           ? null
           : String(args.echoSourceId),
+        dataDir: (cfg && cfg.dataDir) || null,
       });
       const out = { ok: true, db: dbPath, readonly: true, status: r.status, kind: r.kind, ptr: r.ptr, source: r.source };
+      if (r.fallback) out.fallback = r.fallback;
+      if (r.context) out.context = r.context;
       if (r.kind === 'summary') {
         out.summary = Object.assign({}, r.summary);
         delete out.summary.fullJson;
@@ -1213,6 +1283,7 @@ export const TOOLS = [
         enableVector: { type:'boolean', description:'仅 mode=hybrid。传 false 跳过向量底座和句窗查询。' },
         evidenceRoute: { type:'string',enum:['adaptive','proposal','lexical','hybrid'],description:'仅 mode=hybrid。adaptive 按原文证据分流，proposal 仅用语义找候选，lexical 禁用向量，hybrid 允许语义参与排序。' },
         relationalMode: { type: 'string', enum: ['off', 'shadow', 'on'], description: '仅 mode=hybrid：ECHO v4.3 自驱动关系重排灰度模式（默认 off）。' },
+        lexicalExpand: { type: 'boolean', description: '可选实验开关（默认关闭）：true 时在中文长问句精确词面不足时启用词法放宽防凑数，绝不挤出原精确命中。' },
       },
       required: ['query'],
     },
@@ -1251,6 +1322,28 @@ export const TOOLS = [
         includeNonDialogue: { type:'boolean', description:'可选：true 时包含非对话（injection / other）句窗；默认 false 仅搜对话句窗。' },
       },
       required:['query','echoSourceId'],
+    },
+  },
+  {
+    name: 'soul_echo_event_diagnose',
+    description: '只读事件身份、时间与因果边界诊断。输入必须已完成权限裁决的旁注，不返回或改写正文，不影响召回排序。',
+    inputSchema: { type: 'object', properties: {
+      mentions: { type: 'array', description: '已授权的结构化事件提及' },
+      requests: { type: 'array', description: '要比较的 mention id 对' },
+      worldOptions: { type: 'object', description: '可选钟差与穷举界' },
+    } },
+  },
+  {
+    name: 'soul_echo_topic_card',
+    description: '只读主题现状卡投影：直读授权 SQLite mo_ledger（含 mo_ledger_visibility 与 mo_ledger_supersede），输出 active / proposed / withdrawn / unresolved 状态与门牌指针，不建第二真相源、冲突不按时间强裁。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        topic: { type: 'string', description: '可选：仅投影指定主题' },
+        limit: { type: 'integer', description: '可选：最多读取多少条授权账本行（默认 500，上限 1000）' },
+        authorized: { type: 'boolean', description: '可选：显式传 false 时 fail-closed 返回 AUTH_REQUIRED' },
+        viewer: { type: 'object', description: '可选：受众策略裁决用的查看者身份' },
+      },
     },
   },
   {
@@ -1963,6 +2056,10 @@ export async function callTool(name, args, ctx = {}) {
 }
 
 async function callToolCore(name, args, ctx = {}) {
+  if (name === 'soul_echo_event_diagnose') {
+    const a = args && typeof args === 'object' ? args : {};
+    return JSON.stringify(diagnoseEventSidecar(a.mentions, a.requests, { worldOptions: a.worldOptions }), null, 2);
+  }
   // ★★ QQ 只读工具**在 store() 之前**分派 —— 这是判断，不是顺手：
   //   store() 会 loadConfig + new SessionStore()（构造函数里有 mkdirSync）。
   //   让「读另一个进程的 QQ」先去开本进程的会话存储，等于给它加了一条无关且会失败的依赖：
@@ -1999,7 +2096,7 @@ async function callToolCore(name, args, ctx = {}) {
   //   判据与上面 qq_ 一致：读 ECHO 不需要开本进程的会话存储（store() 会 mkdirSync，
   //   只读进程里那本身就是一次写盘）。★ 名字只认 ECHO_TOOL_NAMES 这张表。
   if (typeof name === 'string' && ECHO_TOOL_NAMES.includes(name)) {
-    return runEchoTool(name, args || {});
+    return runEchoTool(name, args || {}, ctx);
   }
   // ★★ soul_ledger 必须在 store() 之前分派写闸门与非法 action 拒绝：
   //   store() 会 loadConfig() 并 mkdirSync(data/sessions)。写拒绝 / 非法动作
@@ -2058,9 +2155,9 @@ async function callToolCore(name, args, ctx = {}) {
       const res = await svc.append({
         type: a.type,
         text: a.text,
-        ref: a.ref,
         feel: a.feel,
-        sessionId: a.sessionId || (ctx && ctx.sessionId) || undefined,
+        sessionId: a.sessionId || ledgerSessionIdForContext(ctx && ctx.sessionId),
+        ref: a.ref || ((ctx && ctx.sessionId) ? `session:${String(ctx.sessionId)}` : undefined),
         byUser: a.byUser === true,
         allowPromise: a.allowPromise === true,
       });
@@ -2303,6 +2400,13 @@ async function callToolCore(name, args, ctx = {}) {
 
   if (name === 'soul_index') {
     const sid = String(a.session);
+    const isAutoEchoAsideFrame = (type, text, meta) => {
+      if (meta && (meta.echoAside === true || meta.autoInjected === true)) return true;
+      const t = String(type || '').toLowerCase();
+      if (t !== 'user') return false;
+      const raw = String(text ?? '');
+      return raw.includes(ECHO_ASIDE_MARKER) || /^\s*\[ECHO\s+(?:L[012]|ASIDE)\b/i.test(raw);
+    };
     // ★ 直接用宿主给的 id 建容器 —— 不复制、不改名，失败时不会留垃圾目录
     if (!s.load(sid)) s.create(cfg.dataDir, null, { id: sid });
 
@@ -2310,17 +2414,26 @@ async function callToolCore(name, args, ctx = {}) {
     if (Array.isArray(a.frames)) {
       if (!a.frames.length) return '没给帧';
       const seqs = [];
+      let skippedAsides = 0;
       for (const f of a.frames) {
         if (!f || !f.type || f.text == null) continue;
+        if (isAutoEchoAsideFrame(f.type, f.text, f.meta)) {
+          skippedAsides += 1;
+          continue;
+        }
         const got = s.append(sid, String(f.type), { text: String(f.text), ...(f.meta ? { meta: f.meta } : {}) });
         seqs.push(got.seq);
       }
-      if (!seqs.length) return '没有合法帧（每帧都要有 type 和 text）';
-      return '已索引 ' + sid + ' 共 ' + seqs.length + ' 帧，seq ' + seqs[0] + '..' + seqs[seqs.length - 1];
+      if (!seqs.length) return skippedAsides > 0 ? '已跳过自动注入的 ECHO 旁注（不二次入库成用户断言）' : '没有合法帧（每帧都要有 type 和 text）';
+      return '已索引 ' + sid + ' 共 ' + seqs.length + ' 帧，seq ' + seqs[0] + '..' + seqs[seqs.length - 1]
+        + (skippedAsides > 0 ? '（已跳过 ' + skippedAsides + ' 条 ECHO 旁注）' : '');
     }
 
     // 单帧模式
     if (!a.type || a.text == null) return '单帧模式要给 type 和 text；批量请用 frames 数组';
+    if (isAutoEchoAsideFrame(a.type, a.text, a.meta)) {
+      return '已跳过自动注入的 ECHO 旁注（不二次入库成用户断言）';
+    }
     const f = s.append(sid, String(a.type), { text: String(a.text), ...(a.meta ? { meta: a.meta } : {}) });
     return '已索引 ' + sid + '#' + f.seq;
   }

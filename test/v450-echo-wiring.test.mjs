@@ -1,0 +1,705 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+
+import { openMetaStore } from '../src/db/index.mjs';
+import { searchEcho } from '../src/db/echo.mjs';
+import { buildSearchText } from '../src/db/search.mjs';
+import {
+  echoHybridSearch,
+  fuseHybridCandidates,
+  dedupeSameOriginCandidates,
+  classifyQueryIntent,
+} from '../src/db/echo-hybrid-search.mjs';
+import { queryFtsInWorker, disposeFtsWorkerPool } from '../src/db/echo-query-worker.mjs';
+import {
+  ECHO_ASIDE_MARKER,
+  isEchoAsideText,
+  isSelfEchoMemory,
+  formatReflexTailSection,
+  selectNaturalAside,
+} from '../src/memory/echo-kernel.mjs';
+import {
+  createOutbox,
+  classifyExternalDelivery,
+  filterSpokenByDefault,
+} from '../src/adapters/outbox.mjs';
+import {
+  TOOLS,
+  ECHO_TOOL_NAMES,
+  callTool,
+  closeEchoReaders,
+} from '../src/adapters/mcp-tools.mjs';
+import {
+  DEPRECATED_NOTICE,
+  resolveVectorizeCliOptions,
+  buildUnifiedVectorSpec,
+} from '../tools/echo-vectorize.mjs';
+
+const sha256 = (s) => createHash('sha256').update(String(s), 'utf8').digest('hex');
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function seedEchoSource(db, {
+  echoSourceId,
+  namespace = 'log',
+  generation = 1,
+  state = 'committed',
+  words = [],
+  summaries = [],
+}) {
+  const now = '2026-12-20T12:00:00.000Z';
+  const totalSrcSeqs = summaries.reduce((acc, s) => acc + (Array.isArray(s.srcSeqs) ? s.srcSeqs.length : 0), 0);
+  db.prepare([
+    'INSERT INTO echo_index_sources (',
+    '  echo_source_id, source_path, source_version, namespace, generation, state,',
+    '  cursor_seq, cursor_json, words_count, summaries_count, src_seq_count,',
+    '  source_sha256, source_bytes, built_at, imported_at, importer',
+    ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+  ].join(' ')).run(
+    echoSourceId,
+    '/synthetic/echo/' + echoSourceId,
+    'echo-index/1',
+    namespace,
+    generation,
+    state,
+    words.length,
+    JSON.stringify({ seq: words.length }),
+    words.length,
+    summaries.length,
+    totalSrcSeqs,
+    sha256(echoSourceId + ':' + generation),
+    1024,
+    now,
+    now,
+    'test-seeder',
+  );
+  db.prepare([
+    'INSERT INTO echo_source_builds (',
+    '  echo_source_id, generation, source_sha256, source_bytes, words_count, summaries_count,',
+    '  src_seq_count, cursor_seq, cursor_json, built_at, imported_at, importer',
+    ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+  ].join(' ')).run(
+    echoSourceId,
+    generation,
+    sha256(echoSourceId + ':' + generation),
+    1024,
+    words.length,
+    summaries.length,
+    totalSrcSeqs,
+    words.length,
+    JSON.stringify({ seq: words.length }),
+    now,
+    now,
+    'test-seeder',
+  );
+
+  const insWord = db.prepare([
+    'INSERT INTO echo_words (',
+    '  echo_source_id, word_ord, src_line, t, session, ws, seq, turn, log, role, kind, len, truncated, text, content_hash, content_class',
+    ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+  ].join(' '));
+  const insWordFts = db.prepare(
+    'INSERT INTO echo_words_fts (rowid, search_text, echo_source_id, word_ord, session, seq) VALUES (?,?,?,?,?,?)',
+  );
+  words.forEach((w, idx) => {
+    const wordOrd = w.wordOrd ?? (idx + 1);
+    const seq = w.seq ?? (idx + 1);
+    const session = w.session || ('sess-' + echoSourceId);
+    const text = String(w.text || '');
+    const r = insWord.run(
+      echoSourceId,
+      wordOrd,
+      idx + 1,
+      w.t || now,
+      session,
+      w.ws || null,
+      seq,
+      idx + 1,
+      null,
+      w.role || 'user',
+      w.kind || 'user',
+      text.length,
+      0,
+      text,
+      w.contentHash || sha256(text),
+      w.contentClass || 'dialogue',
+    );
+    const built = buildSearchText(text);
+    insWordFts.run(Number(r.lastInsertRowid), built.searchText, echoSourceId, wordOrd, session, seq);
+  });
+
+  const insSum = db.prepare([
+    'INSERT INTO echo_summaries (',
+    '  echo_source_id, cmp_id, ord, src_line, t, session, ws, log, shadowed_tokens, shadowed_chars, provider, model, status, summary, full_json, src_seq_count, content_hash',
+    ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+  ].join(' '));
+  const insSumFts = db.prepare(
+    'INSERT INTO echo_summaries_fts (rowid, search_text, echo_source_id, cmp_id) VALUES (?,?,?,?)',
+  );
+  const insSeq = db.prepare(
+    'INSERT INTO echo_summary_src_seqs (echo_source_id, cmp_id, ord, seq) VALUES (?,?,?,?)',
+  );
+  summaries.forEach((s, sIdx) => {
+    const seqs = Array.isArray(s.srcSeqs) ? s.srcSeqs : [];
+    const text = String(s.summary || '');
+    const r = insSum.run(
+      echoSourceId,
+      s.cmpId,
+      s.ord ?? sIdx,
+      s.srcLine ?? (sIdx + 1),
+      s.t || now,
+      s.session || ('sess-' + echoSourceId),
+      null,
+      null,
+      100,
+      text.length,
+      'test',
+      'test',
+      s.status || 'active',
+      text,
+      JSON.stringify({ summary: text }),
+      seqs.length,
+      sha256(text),
+    );
+    const built = buildSearchText(text);
+    insSumFts.run(Number(r.lastInsertRowid), built.searchText, echoSourceId, s.cmpId);
+    seqs.forEach((sq, ord) => insSeq.run(echoSourceId, s.cmpId, ord, sq));
+  });
+}
+
+test('1. multi-source searchEcho(both) succeeds across different per-source generations and preserves fail-closed', async () => {
+  const dir = makeTempDir('as-v450-multigen-');
+  const dbPath = path.join(dir, 'meta.sqlite');
+  const store = openMetaStore({ path: dbPath, mode: 'readwrite', migrateOnOpen: true });
+  try {
+    seedEchoSource(store.db, {
+      echoSourceId: 'echo-log-primary',
+      namespace: 'log',
+      generation: 3891,
+      words: [{ seq: 10, text: '部署校验记录：主干日志里的核心配置已确认' }],
+      summaries: [{ cmpId: 'cmp-log-1', summary: '部署校验摘要：三源对齐核查完成', srcSeqs: [10] }],
+    });
+    seedEchoSource(store.db, {
+      echoSourceId: 'echo-v4-ab',
+      namespace: 'v4log',
+      generation: 111,
+      words: [{ seq: 20, text: '部署校验记录：v4log 第二来源会话命中' }],
+      summaries: [],
+    });
+    seedEchoSource(store.db, {
+      echoSourceId: 'echo-v4-s',
+      namespace: 'v4log',
+      generation: 39,
+      words: [{ seq: 30, text: '部署校验记录：v4log 第三来源实时增量命中' }],
+      summaries: [{ cmpId: 'cmp-v4-1', summary: '部署校验增量摘要：实时增量确认', srcSeqs: [30] }],
+    });
+
+    // 默认 surface='both'、不带 sources/echoSourceId，多代 committed 源必须 ok:true 且双面出结果
+    const multi = searchEcho(store.db, { terms: ['部署校验'] });
+    assert.equal(multi.ok, true);
+    assert.equal(multi.surface, 'both');
+    assert.equal(multi.sharedGeneration, null);
+    assert.deepEqual(multi.generationsBySource, {
+      'echo-log-primary': 3891,
+      'echo-v4-ab': 111,
+      'echo-v4-s': 39,
+    });
+    assert.equal(multi.words.results.length, 3);
+    assert.equal(multi.summaries.results.length, 2);
+
+    // 单来源查询保留 sharedGeneration 数值
+    const single = searchEcho(store.db, { terms: ['部署校验'], sources: ['echo-log-primary'] });
+    assert.equal(single.ok, true);
+    assert.equal(single.sharedGeneration, 3891);
+    assert.deepEqual(single.generationsBySource, { 'echo-log-primary': 3891 });
+
+    // Worker FTS 路径（soul_echo_search 默认入口）同样零报错返回 words + summaries
+    const wRes = await queryFtsInWorker({ dbPath, query: '部署校验', limit: 20 });
+    assert.equal(wRes.ok, true, JSON.stringify(wRes));
+    assert.equal(wRes.surface, 'both');
+    assert.equal(wRes.counts.words, 3);
+    assert.equal(wRes.counts.summaries, 2);
+
+    // fail-closed：显式指定未提交来源仍必须拒查
+    store.db.prepare("UPDATE echo_index_sources SET state='pending' WHERE echo_source_id='echo-v4-s'").run();
+    assert.throws(
+      () => searchEcho(store.db, { terms: ['部署校验'], sources: ['echo-v4-s'] }),
+      (err) => err && err.code === 'ECHO_SOURCE_NOT_COMMITTED',
+    );
+    store.db.prepare("UPDATE echo_index_sources SET state='committed' WHERE echo_source_id='echo-v4-s'").run();
+  } finally {
+    disposeFtsWorkerPool();
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('2. P0-A Chinese lexical expansion stays off by default, resists filler padding, and never evicts exact hits', async () => {
+  const dir = makeTempDir('as-v450-p0a-');
+  const dbPath = path.join(dir, 'meta.sqlite');
+  const store = openMetaStore({ path: dbPath, mode: 'readwrite', migrateOnOpen: true });
+  const prevEnv = process.env.AGENT_SOUL_ECHO_LEXICAL_EXPAND;
+  delete process.env.AGENT_SOUL_ECHO_LEXICAL_EXPAND;
+  try {
+    seedEchoSource(store.db, {
+      echoSourceId: 'echo-lex-src',
+      namespace: 'log',
+      generation: 7,
+      words: [
+        { seq: 1, text: '蚂蚁项目小时候的记录和预算变化，含完整台账对照' },
+        { seq: 2, text: '小时候记得很多往事和日常闲聊' },
+        { seq: 3, text: '精确锚点问句：请问库里无蚂蚁的记录是否和小时候预算变化有关（原句1）' },
+        { seq: 4, text: '精确锚点问句：请问库里无蚂蚁的记录是否和小时候预算变化有关（原句2）' },
+      ],
+    });
+
+    const longQuery = '请问库里无蚂蚁的记录是否和小时候预算变化有关';
+
+    // 默认关闭：仅返回 2 条精确子串命中，绝不触发放宽
+    const offRes = searchEcho(store.db, { terms: [longQuery], surface: 'words', limit: 10 });
+    assert.equal(offRes.ok, true);
+    assert.equal(offRes.words.results.length, 2);
+    assert.equal(offRes.words.lexicalExpansion, undefined);
+
+    // 显式开启 lexicalExpand：原 2 条精确命中严格占前两位（绝不挤出或重排），追加真相关候选，拒绝凑数噪音
+    const onRes = searchEcho(store.db, { terms: [longQuery], surface: 'words', limit: 10, lexicalExpand: true });
+    assert.equal(onRes.ok, true);
+    assert.equal(onRes.words.results.length, 3);
+    assert.equal(onRes.words.results[0].seq, 3);
+    assert.equal(onRes.words.results[1].seq, 4);
+    assert.equal(onRes.words.results[2].seq, 1);
+    assert.equal(onRes.words.results[2].lexicalExpanded, true);
+    assert.ok(!onRes.words.results.some((r) => r.seq === 2), 'filler doc must be rejected');
+
+    // limit=2 时槽位已满，放宽绝不挤出任何一条精确命中
+    const tightRes = searchEcho(store.db, { terms: [longQuery], surface: 'words', limit: 2, lexicalExpand: true });
+    assert.equal(tightRes.words.results.length, 2);
+    assert.deepEqual(tightRes.words.results.map((r) => r.seq), [3, 4]);
+
+    // 环境变量 AGENT_SOUL_ECHO_LEXICAL_EXPAND=1 在 hybrid 路径生效且可被 lexicalExpand:false 显式覆盖
+    process.env.AGENT_SOUL_ECHO_LEXICAL_EXPAND = '1';
+    const hybridOn = await echoHybridSearch(store.db, '请问星港档案库里无蚂蚁的记录是否和小时候预算变化有关', {
+      enableVector: false,
+      limit: 5,
+    });
+    assert.equal(hybridOn.channels.fts.lexicalExpansion?.enabled, true);
+
+    const hybridForcedOff = await echoHybridSearch(store.db, '请问星港档案库里无蚂蚁的记录是否和小时候预算变化有关', {
+      enableVector: false,
+      lexicalExpand: false,
+      limit: 5,
+    });
+    assert.equal(hybridForcedOff.channels.fts.lexicalExpansion, undefined);
+
+    // 防凑数：无真实实体命中时即便开启开关也不凑数
+    const noEntityRes = searchEcho(store.db, {
+      terms: ['库里无海豚不能靠小时候凑过线'],
+      surface: 'words',
+      limit: 10,
+      lexicalExpand: true,
+    });
+    assert.equal(noEntityRes.words.results.length, 0);
+  } finally {
+    if (prevEnv === undefined) delete process.env.AGENT_SOUL_ECHO_LEXICAL_EXPAND;
+    else process.env.AGENT_SOUL_ECHO_LEXICAL_EXPAND = prevEnv;
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('3. P0-B anti-echo marker blocks re-ingestion, same-origin dedup adds zero votes, low confidence/margin returns null', () => {
+  const dir = makeTempDir('as-v450-p0b-');
+  const dbPath = path.join(dir, 'meta.sqlite');
+  const store = openMetaStore({ path: dbPath, mode: 'readwrite', migrateOnOpen: true });
+  try {
+    // 3a. 自动注入 ECHO 旁注带标记，防二次入库成用户断言，也防自回声召回
+    const aside = formatReflexTailSection({
+      stage: 'L1',
+      verdict: 'high',
+      ms: 8,
+      confidence: 0.91,
+      results: [
+        { ptr: 'log:sess-1#seq=1', echoSourceId: 'src-a', score: 0.92, snippet: '港口网关默认监听 7310 端口。' },
+      ],
+    });
+    assert.ok(aside);
+    assert.equal(aside.echoAside, true);
+    assert.equal(aside.autoInjected, true);
+    assert.equal(aside.marker, ECHO_ASIDE_MARKER);
+    assert.ok(aside.text.includes(ECHO_ASIDE_MARKER));
+    assert.equal(isEchoAsideText(aside.text), true);
+    assert.equal(isSelfEchoMemory({ ptr: 'log:sess-2#seq=9', snippet: aside.text }, '港口端口'), true);
+
+    // 禁止二次入库为 mo_ledger 断言
+    assert.throws(
+      () => store.appendLedger({ type: 'fact', text: aside.text }, { sessionId: '123e4567-e89b-12d3-a456-426614174000' }),
+      (err) => err && err.code === 'INVALID_INPUT',
+    );
+
+    // 禁止二次入库为 frame_index 用户帧
+    const ingestRes = store.ingest({
+      source: { sourceId: 'v4-local', kind: 'v4-session', namespace: 'v4log', authority: 'mirror', rawPath: path.join(dir, 'sessions') },
+      session: { sessionId: 's_aside_test' },
+      frame: { seq: 1, frameOrdinal: 0, rawPath: path.join(dir, 'sessions', 's_aside_test', 'frames.jsonl'), type: 'user', text: aside.text },
+    });
+    assert.equal(ingestRes.status, 'skipped');
+    assert.equal(ingestRes.skipped, true);
+    assert.equal(store.countFrames({}), 0);
+
+    // 3b. 同出处副本按源去重不增票；不同来源保持独立
+    const body = '核心网关启动前必须校验端口占用与签名证书状态。';
+    const intent = classifyQueryIntent('核心网关端口校验');
+    const dupInput = [
+      { key: 'w:src-1:1', echoSourceId: 'src-1', ptr: 'log:s1#seq=1', text: body, channelScore: 2.0 },
+      { key: 'w:src-1:2', echoSourceId: 'src-1', ptr: 'log:s1#seq=2', text: body, channelScore: 2.0 },
+      { key: 'w:src-2:1', echoSourceId: 'src-2', ptr: 'log:s1#seq=1', text: body, channelScore: 2.0 },
+    ];
+    const deduped = dedupeSameOriginCandidates(dupInput);
+    assert.equal(deduped.length, 2, 'same-source copy collapses; distinct source remains');
+
+    const fusedSingle = fuseHybridCandidates({
+      ftsItems: [dupInput[0]],
+      intent,
+      query: '核心网关端口校验',
+      adaptiveFusion: false,
+      disableDirectedInheritance: true,
+    });
+    const fusedWithDup = fuseHybridCandidates({
+      ftsItems: [dupInput[0], dupInput[1]],
+      intent,
+      query: '核心网关端口校验',
+      adaptiveFusion: false,
+      disableDirectedInheritance: true,
+    });
+    assert.equal(fusedWithDup.length, 1);
+    assert.equal(fusedWithDup[0].score, fusedSingle[0].score, 'duplicate copy from same source must not add votes');
+
+    // 3c. 自然联想/旁注置信度不足或 Top-2 分差过近返回 null
+    assert.equal(
+      selectNaturalAside({
+        stage: 'L1',
+        verdict: 'high',
+        confidence: 0.45,
+        results: [{ ptr: 'log:s1#seq=1', echoSourceId: 'src-1', score: 0.9, snippet: body }],
+      }),
+      null,
+      'low confidence must return null',
+    );
+    assert.equal(
+      selectNaturalAside({
+        stage: 'L1',
+        verdict: 'high',
+        confidence: 0.85,
+        results: [
+          { ptr: 'log:s1#seq=1', echoSourceId: 'src-1', score: 0.81, snippet: '候选一：方案定为周五上午发布。' },
+          { ptr: 'log:s2#seq=2', echoSourceId: 'src-2', score: 0.80, snippet: '候选二：方案定为周六下午发布。' },
+        ],
+      }),
+      null,
+      'narrow top-2 score margin must return null',
+    );
+    assert.equal(
+      selectNaturalAside({
+        stage: 'L1',
+        verdict: 'ambiguous',
+        confidence: 0.85,
+        results: [{ ptr: 'log:s1#seq=1', echoSourceId: 'src-1', score: 0.9, snippet: body }],
+      }),
+      null,
+      'ambiguous verdict must return null for natural aside',
+    );
+    const strongAside = selectNaturalAside({
+      stage: 'L1',
+      verdict: 'high',
+      confidence: 0.88,
+      results: [
+        { ptr: 'log:s1#seq=1', echoSourceId: 'src-1', score: 0.92, snippet: body },
+        { ptr: 'log:s2#seq=2', echoSourceId: 'src-2', score: 0.50, snippet: '次相关背景说明文本。' },
+      ],
+    });
+    assert.ok(strongAside && strongAside.echoAside === true && strongAside.text.includes(ECHO_ASIDE_MARKER));
+
+    // 3d. L1 主路径正常 RRF 高置信结果（1/61 vs 1/62 相对分差 1.61%）绝不被 formatReflexTailSection 误杀，
+    //     而自然联想 selectNaturalAside 仍严格返 null。
+    const rrfRecall = {
+      stage: 'L1',
+      verdict: 'high',
+      confidence: 0.92,
+      ms: 5,
+      results: [
+        { ptr: 'log:s1#seq=1', echoSourceId: 'src-1', score: 1 / 61, snippet: '主路径 RRF 第一条高置信命中。' },
+        { ptr: 'log:s1#seq=2', echoSourceId: 'src-1', score: 1 / 62, snippet: '主路径 RRF 第二条高置信命中。' },
+      ],
+    };
+    const rrfTail = formatReflexTailSection(rrfRecall);
+    assert.ok(rrfTail && rrfTail.text.includes('主路径 RRF 第一条高置信命中'), 'default L1 high-confidence RRF must not be dropped');
+    assert.equal(selectNaturalAside(rrfRecall), null, 'selectNaturalAside must still return null on 1/61 vs 1/62 narrow margin');
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('4. P1-A read-only MCP soul_echo_topic_card projects authorized mo_ledger with conflicts preserved', async () => {
+  assert.ok(ECHO_TOOL_NAMES.includes('soul_echo_topic_card'));
+  assert.ok(TOOLS.some((t) => t.name === 'soul_echo_topic_card'));
+
+  const dir = makeTempDir('as-v450-topic-card-');
+  const dbPath = path.join(dir, 'meta.sqlite');
+  const store = openMetaStore({ path: dbPath, mode: 'readwrite', migrateOnOpen: true });
+  const prevMetaEnv = process.env.AGENT_SOUL_META_DB;
+  try {
+    const sid = '123e4567-e89b-12d3-a456-426614174000';
+    const rActive = store.appendLedger({ type: 'fact', text: '监听端口: 7310', ref: 'v4log:s_cfg#seq=1', t: '2026-12-20T01:00:00.000Z' }, { sessionId: sid });
+    const rProp = store.appendLedger({ type: 'fact', text: '拟启用双层缓存: 待灰度确认', ref: 'v4log:s_cfg#seq=2', t: '2026-12-20T02:00:00.000Z' }, { sessionId: sid });
+    const rWithdrawn = store.appendLedger({ type: 'shelved', text: '旧方案: 暂停旧索引迁移', ref: 'v4log:s_cfg#seq=3', t: '2026-12-20T03:00:00.000Z' }, { sessionId: sid });
+    const rUnres = store.appendLedger({ type: 'fact', text: '待定排期: 尚未拍板', ref: 'v4log:s_cfg#seq=4', t: '2026-12-20T03:30:00.000Z' }, { sessionId: sid });
+    const rC1 = store.appendLedger({ type: 'fact', text: '发布窗口: 周五 20:00', ref: 'v4log:s_rel#seq=1', t: '2026-12-20T04:00:00.000Z' }, { sessionId: sid });
+    const rC2 = store.appendLedger({ type: 'fact', text: '发布窗口: 周六 10:00', ref: 'v4log:s_rel#seq=2', t: '2026-12-20T05:00:00.000Z' }, { sessionId: sid });
+    const rPrivate = store.appendLedger({ type: 'fact', text: '私密备注: 仅本人可见内容', ref: 'v4log:s_priv#seq=1', t: '2026-12-20T06:00:00.000Z' }, { sessionId: sid });
+
+    store.db.exec('CREATE TABLE IF NOT EXISTS mo_ledger_visibility (row_id INTEGER PRIMARY KEY, audience TEXT NOT NULL DEFAULT \'self\', scene TEXT NOT NULL DEFAULT \'direct\')');
+    const insVis = store.db.prepare('INSERT OR REPLACE INTO mo_ledger_visibility (row_id, audience, scene) VALUES (?,?,?)');
+    for (const r of [rActive, rProp, rWithdrawn, rUnres, rC1, rC2]) insVis.run(r.rowId, 'public', 'direct');
+    insVis.run(rPrivate.rowId, 'self', 'direct');
+
+    process.env.AGENT_SOUL_META_DB = dbPath;
+    closeEchoReaders();
+
+    // 未授权 fail-closed
+    const denied = JSON.parse(await callTool('soul_echo_topic_card', { authorized: false }));
+    assert.equal(denied.ok, false);
+    assert.equal(denied.code, 'AUTH_REQUIRED');
+
+    // 授权读取全量投影：含 active / proposed / withdrawn / unresolved / conflict + 门牌指针，冲突绝不按时间强裁
+    const card = JSON.parse(await callTool('soul_echo_topic_card', {}));
+    assert.equal(card.ok, true);
+    assert.equal(card.source, 'mo_ledger');
+    assert.equal(card.readOnly, true);
+
+    const byTopic = new Map(card.items.map((x) => [x.topic, x]));
+    assert.equal(byTopic.get('监听端口')?.state, 'active');
+    assert.ok(byTopic.get('监听端口')?.pointers.includes('v4log:s_cfg#seq=1'));
+    assert.ok(byTopic.get('监听端口')?.pointers.includes('墨:' + rActive.rowId));
+
+    assert.equal(byTopic.get('拟启用双层缓存')?.state, 'proposed');
+    assert.equal(byTopic.get('旧方案')?.state, 'withdrawn');
+    assert.equal(byTopic.get('待定排期')?.state, 'conflict');
+    assert.equal(byTopic.get('待定排期')?.byStatus.unresolved.length, 1);
+    assert.equal(byTopic.get('发布窗口')?.state, 'conflict');
+    assert.deepEqual(byTopic.get('发布窗口')?.values.sort(), ['周五 20:00', '周六 10:00'].sort());
+    assert.ok(byTopic.get('发布窗口')?.pointers.includes('v4log:s_rel#seq=1'));
+    assert.ok(byTopic.get('发布窗口')?.pointers.includes('v4log:s_rel#seq=2'));
+
+    // 按非 owner public viewer 裁决时，自动隐藏 audience='self' 的私密主题
+    const publicCard = JSON.parse(await callTool('soul_echo_topic_card', {
+      viewer: { role: 'public', scene: 'direct' },
+    }));
+    assert.equal(publicCard.ok, true);
+    assert.ok(!publicCard.items.some((x) => x.topic === '私密备注'));
+    assert.ok(publicCard.items.some((x) => x.topic === '监听端口'));
+
+    // 安全防提权：ctx.authorized===false 不可被 args.authorized=true 绕过
+    const bypassAuth = JSON.parse(await callTool('soul_echo_topic_card', { authorized: true }, { authorized: false }));
+    assert.equal(bypassAuth.ok, false);
+    assert.equal(bypassAuth.code, 'AUTH_REQUIRED');
+
+    // 安全防提权：服务端受限 ctx.viewer 永远优先于 args.viewer={role:'owner'}
+    const escalateViewer = JSON.parse(await callTool(
+      'soul_echo_topic_card',
+      { viewer: { role: 'owner', scene: 'direct' } },
+      { viewer: { role: 'public', scene: 'direct' } },
+    ));
+    assert.equal(escalateViewer.ok, true);
+    assert.ok(!escalateViewer.items.some((x) => x.topic === '私密备注'), 'args.viewer must never override ctx.viewer');
+
+    // 最新窗口分页：limit=2 应覆盖最新插入的行而不是截断丢弃最新行
+    const latestWindow = JSON.parse(await callTool('soul_echo_topic_card', { limit: 2 }));
+    assert.equal(latestWindow.ok, true);
+    assert.ok(latestWindow.items.some((x) => x.topic === '私密备注'), 'limit must take latest rows instead of dropping newest');
+  } finally {
+    closeEchoReaders();
+    if (prevMetaEnv === undefined) delete process.env.AGENT_SOUL_META_DB;
+    else process.env.AGENT_SOUL_META_DB = prevMetaEnv;
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('5. P1-B outbox classifies spoken vs attempt receipts and excludes attempts from default projection & fusion', async () => {
+  let step = 0;
+  const outbox = createOutbox({
+    mode: 'onebot-http',
+    baseUrl: 'http://127.0.0.1:5700',
+    register: false,
+    fetchImpl: async () => {
+      step += 1;
+      if (step === 1) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'ok', retcode: 0, data: { message_id: 9001 } }) };
+      }
+      if (step === 2) {
+        return { ok: false, status: 500, text: async () => JSON.stringify({ status: 'failed', retcode: 500, wording: 'gateway down' }) };
+      }
+      if (step === 3) {
+        const err = new Error('request timed out');
+        err.code = 'ETIMEDOUT';
+        throw err;
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'ok', retcode: 0, data: {} }) };
+    },
+  });
+
+  try {
+    const rSpoken = await outbox.send('group:90000001', '已送达的一手话语');
+    assert.equal(rSpoken.ok, true);
+    assert.equal(rSpoken.messageId, 9001);
+    assert.equal(rSpoken.speechState, 'spoken');
+    assert.equal(rSpoken.searchableByDefault, true);
+
+    const rFailed = await outbox.send('group:90000001', '失败草稿不应进默认话语');
+    assert.equal(rFailed.ok, false);
+    assert.equal(rFailed.speechState, 'attempt');
+    assert.equal(rFailed.searchableByDefault, false);
+
+    const rUnc = await outbox.send('group:90000001', '超时未确认不应进默认话语');
+    assert.equal(rUnc.ok, false);
+    assert.equal(rUnc.unconfirmed, true);
+    assert.equal(rUnc.speechState, 'attempt');
+    assert.equal(rUnc.searchableByDefault, false);
+
+    const rNoMid = await outbox.send('group:90000001', '缺 message_id 不算 spoken');
+    assert.equal(rNoMid.ok, true);
+    assert.equal(rNoMid.messageId, null);
+    assert.equal(rNoMid.speechState, 'attempt');
+    assert.equal(rNoMid.searchableByDefault, false);
+
+    const v = outbox.view(20);
+    assert.equal(v.recent.length, 4);
+    assert.equal(v.spoken.length, 1);
+    assert.equal(v.spoken[0].messageId, 9001);
+    assert.equal(v.spoken[0].speechState, 'spoken');
+    assert.equal(v.stats.spoken, 1);
+    assert.equal(v.stats.attempts, 3);
+
+    const defaultProj = outbox.projectUtterances();
+    assert.equal(defaultProj.length, 1);
+    assert.equal(defaultProj[0].messageId, 9001);
+    assert.equal(outbox.projectUtterances({ includeAttempts: true }).length, 4);
+    assert.equal(filterSpokenByDefault(v.recent).length, 1);
+
+    // 人工核对 unconfirmed -> confirmed 后，recent/view().spoken/stats.spoken 同步一致且重复核对不重复计数
+    const recRes = outbox.reconcileUnconfirmed(rUnc.unconfirmedId, { resolution: 'confirmed', messageId: 9002 });
+    assert.equal(recRes.ok, true);
+    const vAfter = outbox.view(20);
+    assert.equal(vAfter.spoken.length, 2);
+    assert.ok(vAfter.spoken.some((x) => x.messageId === 9002 && x.speechState === 'spoken'));
+    assert.equal(vAfter.stats.spoken, 2);
+    assert.equal(vAfter.stats.attempts, 2);
+    assert.equal(outbox.projectUtterances().length, 2);
+    outbox.reconcileUnconfirmed(rUnc.unconfirmedId, { resolution: 'confirmed', messageId: 9002 });
+    assert.equal(outbox.stats().spoken, 2, 're-reconciling must not double-count spoken');
+
+    // 确认 filterSpokenByDefault 直接对更新后的 recent 生效且 hybrid fusion 默认排除 attempt
+    assert.equal(filterSpokenByDefault(vAfter.recent).length, 2);
+    const intent = classifyQueryIntent('已送达话语');
+    const fusedDefault = fuseHybridCandidates({
+      ftsItems: [
+        { key: 'out:1', echoSourceId: 'outbox', ptr: 'v4log:ob#seq=1', text: '已送达话语确认版本', delivery: rSpoken.delivery, channelScore: 2 },
+        { key: 'out:2', echoSourceId: 'outbox', ptr: 'v4log:ob#seq=2', text: '已送达话语失败草稿', delivery: rFailed.delivery, channelScore: 3 },
+      ],
+      intent,
+      query: '已送达话语',
+      adaptiveFusion: false,
+      disableDirectedInheritance: true,
+    });
+    assert.equal(fusedDefault.length, 1);
+    assert.equal(fusedDefault[0].key, 'out:1');
+    assert.equal(classifyExternalDelivery(rSpoken.delivery).state, 'spoken');
+    assert.equal(classifyExternalDelivery(rFailed.delivery).state, 'attempt');
+  } finally {
+    outbox.close();
+  }
+});
+
+test('6. Issue #38 store.echoOpen v4log fallback resolves unindexed frames safely & Issue #33 echo-vectorize unified', () => {
+  const dir = makeTempDir('as-v450-i38-');
+  const dbPath = path.join(dir, 'meta.sqlite');
+  const sessionsDir = path.join(dir, 'sessions');
+  const sessDir = path.join(sessionsDir, 's_v4_only_01');
+  fs.mkdirSync(sessDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(sessDir, 'frames.jsonl'),
+    [
+      JSON.stringify({ type: 'session', cwd: '/synthetic/workspace', seq: 0, t: '2026-12-20T10:00:00.000Z' }),
+      JSON.stringify({ type: 'user', seq: 1, t: '2026-12-20T10:01:00.000Z', text: '上一帧上下文' }),
+      JSON.stringify({ type: 'assistant', seq: 2, t: '2026-12-20T10:02:00.000Z', text: 'Issue #38 回退原文：尚未导入 echo_words 的 v4 帧' }),
+      JSON.stringify({ type: 'user', seq: 3, t: '2026-12-20T10:03:00.000Z', text: '下一帧上下文' }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+
+  const store = openMetaStore({ path: dbPath, mode: 'readwrite', migrateOnOpen: true });
+  try {
+    // 规范门牌 v4log:<sid>#seq=<n> 未入 echo_words 时不再 404
+    const opened = store.echoOpen('v4log:s_v4_only_01#seq=2', { sessionsDir, contextRadius: 1 });
+    assert.equal(opened.status, 'ok');
+    assert.equal(opened.namespace, 'v4log');
+    assert.equal(opened.fallback, 'session_store');
+    assert.equal(opened.word.text, 'Issue #38 回退原文：尚未导入 echo_words 的 v4 帧');
+    assert.equal(opened.context.before.length, 1);
+    assert.equal(opened.context.after.length, 1);
+
+    // 简写门牌 v4log:<sid>:<n> 同样正常回退
+    const shortOpened = store.echoOpen('v4log:s_v4_only_01:2', { sessionsDir });
+    assert.equal(shortOpened.status, 'ok');
+    assert.equal(shortOpened.ptr, 'v4log:s_v4_only_01#seq=2');
+
+    // log: 命名空间绝不借本地 v4 SessionStore 冒充
+    assert.throws(
+      () => store.echoOpen('log:s_v4_only_01#seq=2', { sessionsDir }),
+      (err) => err && err.code === 'ECHO_PTR_NOT_FOUND',
+    );
+
+    // 路径穿越严禁放行
+    assert.throws(
+      () => store.echoOpen('v4log:../outside#seq=1', { sessionsDir }),
+      (err) => err && err.code === 'ECHO_PTR_MALFORMED',
+    );
+
+    // Issue #33: tools/echo-vectorize.mjs 无写死 <RepoRoot> 占位、统一生产护栏与 spec
+    const vecSrc = fs.readFileSync(new URL('../tools/echo-vectorize.mjs', import.meta.url), 'utf8');
+    assert.ok(!vecSrc.includes('<RepoRoot>'), 'must not retain hardcoded <RepoRoot> placeholders');
+    assert.match(DEPRECATED_NOTICE, /echo-vectorize-production\.mjs/);
+    const refused = resolveVectorizeCliOptions(['--db=/synthetic/prod/meta.sqlite'], {});
+    assert.equal(refused.allowedTarget, false);
+    const allowedTmp = resolveVectorizeCliOptions([path.join(os.tmpdir(), 'copy-meta.sqlite')], {});
+    assert.equal(allowedTmp.allowedTarget, true);
+    const allowedProd = resolveVectorizeCliOptions(['--db=/synthetic/prod/meta.sqlite', '--yes-production'], {});
+    assert.equal(allowedProd.allowedTarget, true);
+    const spec = buildUnifiedVectorSpec({
+      modelId: 'BAAI/bge-small-zh-v1.5',
+      modelRevision: 'local',
+      modelSha256: 'a'.repeat(64),
+      tokenizerSha256: 'b'.repeat(64),
+      configSha256: 'c'.repeat(64),
+      queryPrefix: 'q:',
+      documentPrefix: '',
+      maxInputChars: 1000,
+      truncation: 'slice',
+      pooling: 'mean',
+      dtype: 'q8',
+      normalized: true,
+      dimension: 512,
+    });
+    assert.equal(JSON.parse(spec.preprocessSpec).skipInjected, true);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -24,6 +24,7 @@ const sseIpCounts = new Map();
 export const TEAM_READ_ROUTES = Object.freeze([
   '/api/team/overview',
   '/api/team/instances',
+  '/api/team/swarm/templates',
   '/api/team/codex/overview',
   '/api/team/codex/pool',
   '/api/team/codex/sessions',
@@ -232,6 +233,19 @@ export async function handleTeamHttp(req, res, url, deps = {}) {
       }
       const r = await hub.spawnDualBatchTeam(body);
       sendJson(res, r.ok ? 200 : (r.status || 400), r);
+      return true;
+    }
+
+    // 2.4 GET /api/team/swarm/templates —— 列出内置红队守门与多路蜂群编排模板
+    if (p === '/api/team/swarm/templates') {
+      if (!isGetOrHead) {
+        sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' });
+        return true;
+      }
+      const data = typeof hub.listSwarmTemplates === 'function'
+        ? await hub.listSwarmTemplates()
+        : { ok: true, templates: [] };
+      sendJson(res, 200, data, isHead);
       return true;
     }
 
@@ -526,6 +540,148 @@ export async function handleTeamHttp(req, res, url, deps = {}) {
 
       sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: '未知 Codex 专家台路由: ' + p }, isHead);
       return true;
+    }
+
+    // 2.8 Swarm v2 深度融合子路由 /api/team/instances/swarm/:id/(board|plan|channels|knock|stall-check|members/:name/(model|seat))
+    const swMemberMatch = /^\/api\/team\/instances\/swarm\/([^/]+)\/members\/([^/]+)\/(model|seat)$/.exec(p);
+    if (swMemberMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' });
+        return true;
+      }
+      if (!checkWriteAuth(req, res, url, deps)) return true;
+      if (isReadonlyMode(deps)) {
+        sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: 'readonly', message: '只读模式下禁止操作蜂群成员' });
+        return true;
+      }
+      let swarmId = '';
+      let memberName = '';
+      try {
+        swarmId = decodeURIComponent(swMemberMatch[1]);
+        memberName = decodeURIComponent(swMemberMatch[2]);
+      } catch {
+        sendJson(res, 400, { ok: false, code: 'BAD_URI_ENCODING', error: '非法路径参数编码' });
+        return true;
+      }
+      let body;
+      try { body = await readJsonBody(req); }
+      catch (e) { sendJson(res, 400, { ok: false, code: 'BAD_JSON', error: String(e.message || e) }); return true; }
+      const sub = swMemberMatch[3];
+      const r = sub === 'model'
+        ? await hub.switchSwarmMemberModel(swarmId, memberName, body)
+        : await hub.manageSwarmMemberSeat(swarmId, memberName, body);
+      sendJson(res, r.ok ? 200 : (r.status || 400), r);
+      return true;
+    }
+
+    const swSubMatch = /^\/api\/team\/instances\/swarm\/([^/]+)\/(board|plan|channels|knock|stall-check)$/.exec(p);
+    if (swSubMatch) {
+      let swarmId = '';
+      try { swarmId = decodeURIComponent(swSubMatch[1]); }
+      catch {
+        sendJson(res, 400, { ok: false, code: 'BAD_URI_ENCODING', error: '非法路径参数编码' }, isHead);
+        return true;
+      }
+      const sub = swSubMatch[2];
+
+      if (sub === 'board') {
+        if (isGetOrHead) {
+          const sinceRaw = url.searchParams.get('since') ?? url.searchParams.get('sinceSeq');
+          const r = await hub.readSwarmBoard(swarmId, {
+            since: sinceRaw !== null ? Number(sinceRaw) : 0,
+            seqs: url.searchParams.get('seqs') || null,
+            channel: url.searchParams.get('channel') || null,
+            agent: url.searchParams.get('agent') || null,
+            reader: url.searchParams.get('reader') || null,
+            limit: Number(url.searchParams.get('limit')) || 50,
+          });
+          sendJson(res, r.ok ? 200 : (r.status || 400), r, isHead);
+          return true;
+        }
+        if (method !== 'POST') {
+          sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '仅支持 GET 或 POST' });
+          return true;
+        }
+        if (!checkWriteAuth(req, res, url, deps)) return true;
+        if (isReadonlyMode(deps)) {
+          sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: 'readonly', message: '只读模式下禁止写消息板' });
+          return true;
+        }
+        let body;
+        try { body = await readJsonBody(req); }
+        catch (e) { sendJson(res, 400, { ok: false, code: 'BAD_JSON', error: String(e.message || e) }); return true; }
+        const r = await hub.postSwarmBoard(swarmId, body);
+        sendJson(res, r.ok ? 200 : (r.status || 400), r);
+        return true;
+      }
+
+      if (sub === 'plan') {
+        if (isGetOrHead) {
+          const r = await hub.getSwarmPlan(swarmId);
+          sendJson(res, r.ok ? 200 : (r.status || 400), r, isHead);
+          return true;
+        }
+        if (method !== 'POST' && method !== 'PUT') {
+          sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '仅支持 GET、POST 或 PUT' });
+          return true;
+        }
+        if (!checkWriteAuth(req, res, url, deps)) return true;
+        if (isReadonlyMode(deps)) {
+          sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: 'readonly', message: '只读模式下禁止修改作战总览' });
+          return true;
+        }
+        let body;
+        try { body = await readJsonBody(req); }
+        catch (e) { sendJson(res, 400, { ok: false, code: 'BAD_JSON', error: String(e.message || e) }); return true; }
+        const r = await hub.updateSwarmPlan(swarmId, body);
+        sendJson(res, r.ok ? 200 : (r.status || 400), r);
+        return true;
+      }
+
+      if (sub === 'channels') {
+        if (isGetOrHead) {
+          const r = await hub.listSwarmChannels(swarmId, {
+            includeArchived: parseBoolParam(url.searchParams.get('includeArchived'), false),
+          });
+          sendJson(res, r.ok ? 200 : (r.status || 400), r, isHead);
+          return true;
+        }
+        if (method !== 'POST') {
+          sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '仅支持 GET 或 POST' });
+          return true;
+        }
+        if (!checkWriteAuth(req, res, url, deps)) return true;
+        if (isReadonlyMode(deps)) {
+          sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: 'readonly', message: '只读模式下禁止管理频道' });
+          return true;
+        }
+        let body;
+        try { body = await readJsonBody(req); }
+        catch (e) { sendJson(res, 400, { ok: false, code: 'BAD_JSON', error: String(e.message || e) }); return true; }
+        const r = await hub.manageSwarmChannel(swarmId, body);
+        sendJson(res, r.ok ? 200 : (r.status || 400), r);
+        return true;
+      }
+
+      if (sub === 'knock' || sub === 'stall-check') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' });
+          return true;
+        }
+        if (!checkWriteAuth(req, res, url, deps)) return true;
+        if (isReadonlyMode(deps)) {
+          sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: 'readonly', message: '只读模式下禁止触发敲门或破僵看门狗' });
+          return true;
+        }
+        let body;
+        try { body = await readJsonBody(req); }
+        catch (e) { sendJson(res, 400, { ok: false, code: 'BAD_JSON', error: String(e.message || e) }); return true; }
+        const r = sub === 'knock'
+          ? await hub.knockSwarmMembers(swarmId, body)
+          : await hub.checkSwarmStall(swarmId, body);
+        sendJson(res, r.ok ? 200 : (r.status || 400), r);
+        return true;
+      }
     }
 
     // 匹配 /api/team/instances/:kind/:id[/steer|/kill|/stream]

@@ -66,6 +66,8 @@ import { makePtr } from './ptr.mjs';
 import { isMainThread } from 'node:worker_threads';
 import { awaitEchoAbortable, emptyEchoRecall, isEchoReadLocked, queryHybridInWorker, withShortEchoReadTimeout } from './echo-query-worker.mjs';
 import { classifyEchoText } from './echo-injection-guard.mjs';
+import { expandChineseLexical, extractChineseExpansionGrams, lexicalExpandEnabled } from './echo-lexical-expansion.mjs';
+import { classifyExternalDelivery } from '../adapters/outbox.mjs';
 import {
   isToolFrame,
   lookupToolSymbolFollowupDialogue,
@@ -1144,6 +1146,127 @@ function searchFtsChannel(db, query, intent, units, opts, viewerCtx, hygieneCtx)
     if (a.bm25 !== b.bm25) return a.bm25 - b.bm25;
     return String(b.t || '').localeCompare(String(a.t || ''));
   });
+
+  // 1c. P0-A 可控实验开关（默认关闭保 4.4 基线 0 回归）：精确词面不足时调用 echo-lexical-expansion.mjs
+  //     追加限量中文长问句候选，严格追加在原精确命中之后且绝不挤出或重排原有精确命中。
+  const wantLexicalExpand = lexicalExpandEnabled(opts.lexicalExpand);
+  if (wantLexicalExpand && results.length < 5) {
+    const exactBefore = results.length;
+    const { grams, entities, hasChinese } = extractChineseExpansionGrams(query);
+    if (hasChinese && [...String(query)].length >= 3 && grams.length > 0) {
+      const expClauses = [];
+      const seenExpClause = new Set();
+      for (const token of [...entities, ...grams].slice(0, 24)) {
+        const built = buildSearchText(token);
+        const toks = built.tokens.map((x) => quoteFtsToken(x.t));
+        const clause = toks.length === 1 ? toks[0] : (toks.length >= 2 ? '(' + toks.join(' AND ') + ')' : '');
+        if (clause && !seenExpClause.has(clause)) {
+          seenExpClause.add(clause);
+          expClauses.push(clause);
+        }
+      }
+      const candidateDocs = [];
+      if (expClauses.length > 0) {
+        const expExpr = expClauses.join(' OR ');
+        try {
+          const expFtsRows = scopedFtsRows(db, true, expExpr, candCap, opts);
+          if (expFtsRows.length > 0) {
+            const rids = expFtsRows.map((r) => Number(r.rid));
+            const bm25ByRid = new Map(expFtsRows.map((r) => [Number(r.rid), Number(r.bm25_score)]));
+            const audCols = optionalAudienceCols(db, 'echo_words', 'w');
+            const where = ['w.rowid IN (' + rids.map(() => '?').join(',') + ')'];
+            const params = [...rids];
+            if (opts.echoSourceId) { where.push('w.echo_source_id = ?'); params.push(opts.echoSourceId); }
+            if (opts.since) { where.push('julianday(w.t) >= julianday(?)'); params.push(opts.since); }
+            if (opts.until) { where.push('julianday(w.t) <= julianday(?)'); params.push(opts.until); }
+            const rows = db.prepare([
+              'SELECT w.rowid AS rid, w.echo_source_id, w.word_ord, w.session, w.ws, w.seq, w.t, w.role, w.kind,',
+              '       w.content_class, w.text' + audCols,
+              'FROM echo_words w',
+              'WHERE ' + where.join(' AND '),
+            ].join(' ')).all(...params);
+            for (const row of rows) {
+              const src = sources.get(row.echo_source_id);
+              if (!src) continue;
+              if (!opts.includeNonDialogue && row.content_class && row.content_class !== 'dialogue') continue;
+              if (viewerCtx.hasExplicitViewer && !allowed(inferAudienceFromStorageRow(row), viewerCtx.viewer)) continue;
+              const rawText = String(row.text || '');
+              const ptr = makePtr(src.namespace, row.session, Number(row.seq));
+              if (!shouldKeepByHygiene(ptr, rawText, hygieneCtx)) continue;
+              const key = 'w:' + row.echo_source_id + ':' + Number(row.word_ord);
+              if (seenKeys.has(key)) continue;
+              candidateDocs.push({
+                id: key,
+                text: rawText,
+                row,
+                src,
+                ptr,
+                bm25: bm25ByRid.get(Number(row.rid)) ?? 0,
+              });
+            }
+          }
+        } catch { /* lexical expansion prefetch degrades silently without touching exact hits */ }
+      }
+      const maxAdd = Math.min(10, Math.max(0, candCap - exactBefore));
+      const expanded = expandChineseLexical(query, candidateDocs, {
+        enabled: true,
+        exactTermCount: exactBefore,
+        minExactTerms: 5,
+        maxAdd,
+      });
+      const minExactScore = exactBefore > 0
+        ? results.reduce((m, r) => Math.min(m, Number(r.channelScore) || 0), Infinity)
+        : null;
+      for (const entry of expanded.added) {
+        const doc = entry.document;
+        if (!doc || seenKeys.has(doc.id)) continue;
+        seenKeys.add(doc.id);
+        const safeText = viewerCtx.nonOwner ? redactForViewer(doc.text, viewerCtx.viewer) : doc.text;
+        const overlap = evaluateTextOverlap(doc.text, intent, units);
+        const rawScore = (overlap.exactSymbolCoverage * 4.0)
+          + ((overlap.weakSymbolCoverage || 0) * 1.1)
+          + (overlap.lexicalCoverage * 2.0)
+          + (entry.score * 0.8);
+        const boundedScore = minExactScore !== null && Number.isFinite(minExactScore)
+          ? Math.min(rawScore, Math.max(0.01, minExactScore * 0.85))
+          : rawScore;
+        results.push({
+          key: doc.id,
+          kind: 'echo_word',
+          surface: 'words',
+          ptr: doc.ptr,
+          echoSourceId: doc.row.echo_source_id,
+          namespace: doc.src.namespace,
+          wordOrd: Number(doc.row.word_ord),
+          session: doc.row.session,
+          seq: Number(doc.row.seq),
+          t: doc.row.t,
+          role: doc.row.role || null,
+          text: safeText,
+          snippet: safeText.length > 280 ? safeText.slice(0, 280) + '…' : safeText,
+          authority: 'echo_word',
+          superseded: false,
+          supersededBy: null,
+          validUntil: null,
+          bm25: doc.bm25,
+          overlap,
+          channelScore: boundedScore,
+          lexicalExpanded: true,
+          lexicalExpansionCoverage: entry.coverage,
+          lexicalExpansionScore: entry.score,
+        });
+      }
+      status.lexicalExpansion = {
+        enabled: true,
+        triggered: true,
+        exactBefore,
+        added: results.length - exactBefore,
+        coverage: expanded.coverage,
+      };
+    } else {
+      status.lexicalExpansion = { enabled: true, triggered: false, exactBefore, added: 0, coverage: 0 };
+    }
+  }
 
   status.count = results.length;
   return { items: results.slice(0, candCap), status };
@@ -3709,6 +3832,68 @@ function searchBridgeTwoHopChannel(db, query, intent, units, seedItems, opts, vi
   return { items: results.slice(0, 12), status };
 }
 
+function originPtrKey(item) {
+  const ptr = String(item?.ptr || '').trim();
+  if (!ptr) return '';
+  const idx = ptr.indexOf(':');
+  return idx > 0 ? ptr.slice(0, idx).toLowerCase() + ptr.slice(idx) : ptr;
+}
+
+function originContentFingerprint(item) {
+  if (!item || typeof item !== 'object') return '';
+  if (typeof item.contentHash === 'string' && item.contentHash.trim()) {
+    return 'h:' + item.contentHash.trim().toLowerCase();
+  }
+  const raw = String(item.text ?? item.snippet ?? item.hitWindowText ?? '')
+    .normalize('NFKC')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  return raw.length >= 16 ? 't:' + raw : '';
+}
+
+function isExcludedExternalAttempt(item, includeAttempts = false) {
+  if (includeAttempts === true || !item || typeof item !== 'object') return false;
+  if (item.speechState === 'attempt') return true;
+  if (item.delivery && typeof item.delivery === 'object') {
+    return !classifyExternalDelivery(item.delivery).searchableByDefault;
+  }
+  return false;
+}
+
+/**
+ * P0-B 同出处副本按源去重不增票：
+ * 同一 echoSourceId 下的相同门牌或相同正文副本仅保留首位，不产生额外排名票数；
+ * 不同 echoSourceId 的独立来源记录原样保留，绝不跨源合并。
+ */
+export function dedupeSameOriginCandidates(candidates, { includeAttempts = false } = {}) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  if (list.length === 0) return [];
+  const out = [];
+  const seenPtrBySource = new Set();
+  const seenContentBySource = new Set();
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.echoAside === true || item.autoInjected === true) continue;
+    if (isExcludedExternalAttempt(item, includeAttempts)) continue;
+    const src = String(item.echoSourceId || item.sourceId || '').trim();
+    if (!src) {
+      out.push(item);
+      continue;
+    }
+    const ptrK = originPtrKey(item);
+    const bodyK = originContentFingerprint(item);
+    const fullPtrKey = ptrK ? src + '\u0000p:' + ptrK : '';
+    const fullBodyKey = bodyK ? src + '\u0000b:' + bodyK : '';
+    if (fullPtrKey && seenPtrBySource.has(fullPtrKey)) continue;
+    if (fullBodyKey && seenContentBySource.has(fullBodyKey)) continue;
+    if (fullPtrKey) seenPtrBySource.add(fullPtrKey);
+    if (fullBodyKey) seenContentBySource.add(fullBodyKey);
+    out.push(item);
+  }
+  return out;
+}
+
 // ── 五路动态权重 RRF 融合（FTS5 + Vector + Ledger + Bridge-2Hop + Hopfield灰度, k = 60）───────
 export function fuseHybridCandidates({
   ftsItems = [],
@@ -3739,7 +3924,14 @@ export function fuseHybridCandidates({
   directedInheritanceOpts = null,
   directedInheritanceSummaryOut = null,
   evidencePlan = null,
+  includeAttempts = false,
 }) {
+  // P0-B / P1-B: 同源副本按源去重不增票，并默认排除外部未确认 attempt 与自动旁注。
+  ftsItems = dedupeSameOriginCandidates(ftsItems, { includeAttempts });
+  vectorItems = dedupeSameOriginCandidates(vectorItems, { includeAttempts });
+  ledgerItems = dedupeSameOriginCandidates(ledgerItems, { includeAttempts });
+  bridgeItems = dedupeSameOriginCandidates(bridgeItems, { includeAttempts });
+  hopfieldItems = dedupeSameOriginCandidates(hopfieldItems, { includeAttempts });
   // In proposal mode geometry can open a door to a missing document but
   // cannot vote for its truth, supply a margin or count twice as a channel.
   const proposals = evidencePlan?.role === 'proposal' ? vectorItems : [];
@@ -3789,9 +3981,37 @@ export function fuseHybridCandidates({
   const effectiveBridgeWeight = bridgeWeight;
   const effectiveHopfieldWeight = hopfieldWeight;
   const map = new Map();
+  const originKeyMap = new Map();
+
+  const resolveCanonicalEntryKey = (item) => {
+    if (map.has(item.key)) return item.key;
+    const src = String(item?.echoSourceId || item?.sourceId || '').trim();
+    if (!src) return item.key;
+    const ptrK = originPtrKey(item);
+    if (ptrK) {
+      const pk = src + '\u0000p:' + ptrK;
+      if (originKeyMap.has(pk)) return originKeyMap.get(pk);
+    }
+    const bodyK = originContentFingerprint(item);
+    if (bodyK) {
+      const bk = src + '\u0000b:' + bodyK;
+      if (originKeyMap.has(bk)) return originKeyMap.get(bk);
+    }
+    return item.key;
+  };
+
+  const registerOriginKeys = (item, canonicalKey) => {
+    const src = String(item?.echoSourceId || item?.sourceId || '').trim();
+    if (!src) return;
+    const ptrK = originPtrKey(item);
+    if (ptrK) originKeyMap.set(src + '\u0000p:' + ptrK, canonicalKey);
+    const bodyK = originContentFingerprint(item);
+    if (bodyK) originKeyMap.set(src + '\u0000b:' + bodyK, canonicalKey);
+  };
 
   const touch = (item, channelName, rank) => {
-    let entry = map.get(item.key);
+    const entryKey = resolveCanonicalEntryKey(item);
+    let entry = map.get(entryKey);
     if (!entry) {
       entry = {
         ...item,
@@ -3803,7 +4023,8 @@ export function fuseHybridCandidates({
         bm25: item.bm25 !== undefined ? item.bm25 : null,
         ledgerScore: item.ledgerScore !== undefined ? item.ledgerScore : null,
       };
-      map.set(item.key, entry);
+      map.set(entryKey, entry);
+      registerOriginKeys(item, entryKey);
     } else {
       if (item.vectorScore !== undefined && item.vectorScore !== null) {
         if (channelName === 'vector' || entry.vectorScore === null) {
@@ -6865,6 +7086,7 @@ async function searchHybridOnConnection(db, q, options) {
     directedInheritanceOpts: opts.directedInheritanceOpts || null,
     directedInheritanceSummaryOut: directedInheritanceSummary,
     evidencePlan,
+    includeAttempts: opts.includeAttempts === true,
   });
 
   const priors = !nonOwner && Array.isArray(opts.l0Hits) ? opts.l0Hits : [];

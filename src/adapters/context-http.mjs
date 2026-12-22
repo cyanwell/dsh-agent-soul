@@ -539,11 +539,15 @@ export async function autoHuanqi (input) {
   //
   //   判据：成功的唯一定义是 `ok === true`。其余（ok:false / 有 error / 无 ok 字段）都不算。
   const cleaned = acted.filter((a) => a && a.ok === true)
+  const viaBridge = !!(scanRes && scanRes.viaBridge)
+  const bridgeDisconnectedOrEmpty = !viaBridge && list.length === 0
   // ★ 2026-11-18：先算一次「为什么没动」，返回值和落盘**用同一个值** ——
   //   两处各算一次必然分叉，而分叉的症状是「面板说没动、日志说动了」这种最难查的错。
   const noAction = cleaned.length > 0
     ? null
-    : (hot.length === 0
+    : (bridgeDisconnectedOrEmpty
+      ? 'bridge-disconnected-or-empty：桥接未连/未扫到会话（viaBridge=false, scanned=0）'
+      : (hot.length === 0
       ? 'no-hot：没有会话到 warn/intervene 档'
       : (!_intervene ? 'no-actor：到档了但干预器没接上（真故障）'
         : (cooled.length === hot.length
@@ -558,14 +562,14 @@ export async function autoHuanqi (input) {
                 const why = first.error || (first.stage ? 'stage=' + first.stage : '')
                 return why ? '（首个原因：' + String(why).slice(0, 100) + '）' : ''
               })()
-            : 'unknown：到档了但没动，且不在已知原因里（要查）'))))
+            : 'unknown：到档了但没动，且不在已知原因里（要查）')))))
   const out = {
     ok: true, dryRun,
     activeMinutes,
     scanned: list.length,
     // ★ 2026-11-13：透传「这一轮扫描走的是哪条路」—— file（v4 直读 DSH 目录）或 bridge。
     //   不加这一行，调用方只能靠耗时猜 —— 而猜出来的东西不能当验收证据。
-    viaBridge: !!(scanRes && scanRes.viaBridge),
+    viaBridge,
     timings: (scanRes && scanRes.timings) || null,
     byLevel: (scanRes && scanRes.byLevel) || null,
     unknownReasons,
@@ -578,7 +582,9 @@ export async function autoHuanqi (input) {
     cooledCount: cooled.length,
     cooled,
     ms: Date.now() - t0,
-    note: hot.length === 0 ? '没有到该干预的会话 —— 这是正常结果' : null,
+    note: bridgeDisconnectedOrEmpty
+      ? '桥接未连/未扫到会话（viaBridge=false, scanned=0），请确认宿主桥接已连接或存在活跃会话'
+      : (hot.length === 0 ? '没有到该干预的会话 —— 这是正常结果' : null),
     // ★ 三种「没动」分开说（no-hot / no-actor / cooldown / unknown），
     //   不然「什么都没发生」和「整条链路断了」在事后分不出来。
     noAction,

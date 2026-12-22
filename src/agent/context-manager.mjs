@@ -1210,10 +1210,55 @@ const DIALOG_FRAME_TYPES = new Set([
   SUMMARY_FRAME_TYPE,
 ]);
 
+export const DELEGATED_TASK_CLOSED_EVENT = 'delegated_task_closed';
+export const COMPANION_BUS_NOTE_EVENT = 'companion_bus_note';
+export const MAX_PROJECTED_BUS_NOTES_PER_USER = 4;
+export const MAX_BUS_NOTE_CHARS = 120;
+
+function isProjectedClosedEvent(frame) {
+  return Boolean(
+    frame
+    && frame.type === FRAME.EVENT
+    && frame.eventType === DELEGATED_TASK_CLOSED_EVENT
+    && frame.projectedIntoNextUser === true
+    && typeof frame.projectedNote === 'string'
+    && frame.projectedNote.trim().length > 0
+  );
+}
+
+function isProjectedBusNoteEvent(frame) {
+  return Boolean(
+    frame
+    && frame.type === FRAME.EVENT
+    && frame.eventType === COMPANION_BUS_NOTE_EVENT
+    && frame.projectedIntoNextUser === true
+    && typeof frame.projectedNote === 'string'
+    && frame.projectedNote.trim().length > 0
+  );
+}
+
+function clipBusProjectedNote(raw) {
+  const s = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  if (s.length <= MAX_BUS_NOTE_CHARS) return s;
+  return s.slice(0, MAX_BUS_NOTE_CHARS - 1) + '…';
+}
+
+function isDialogEligibleFrame(frame) {
+  return Boolean(
+    frame && (
+      DIALOG_FRAME_TYPES.has(frame.type)
+      || isProjectedClosedEvent(frame)
+      || isProjectedBusNoteEvent(frame)
+    )
+  );
+}
+
 /**
  * 选出从最近检查点 summary 帧开始的活跃窗口帧。
  * - 支持 append-only 检查点格式（带有 coveredToSeq：把检查点放在首部，后接 seq > coveredToSeq 的全部热尾与后续新帧）；
  * - 兼容内联老式 summary 帧（无 coveredToSeq：从该 summary 帧位置往后全部保留）。
+ * - 显式放行 `FRAME.EVENT(eventType='delegated_task_closed'|'companion_bus_note', projectedIntoNextUser=true)`，遵守 `seq > coveredToSeq` 且绝不触发 summary 截断。
  * - 保证返回窗口不以孤立的 TOOL_RESULT 开头（防 API 400）。
  */
 export function selectActiveWindowFrames(frames) {
@@ -1234,7 +1279,7 @@ export function selectActiveWindowFrames(frames) {
   let skippedBeforeCheckpoint = 0;
 
   if (lastSummaryIdx < 0) {
-    selected = list.filter((f) => DIALOG_FRAME_TYPES.has(f.type));
+    selected = list.filter(isDialogEligibleFrame);
   } else {
     checkpoint = list[lastSummaryIdx];
     const coveredToSeq = Number(checkpoint.coveredToSeq);
@@ -1247,10 +1292,10 @@ export function selectActiveWindowFrames(frames) {
           continue;
         }
         if (Number.isFinite(Number(f.seq)) && Number(f.seq) <= coveredToSeq) {
-          if (DIALOG_FRAME_TYPES.has(f.type)) skippedBeforeCheckpoint += 1;
+          if (isDialogEligibleFrame(f)) skippedBeforeCheckpoint += 1;
           continue;
         }
-        if (DIALOG_FRAME_TYPES.has(f.type)) after.push(f);
+        if (isDialogEligibleFrame(f)) after.push(f);
       }
       // 剔除开头可能残留的孤立 TOOL_RESULT（无对应前置 TOOL_CALL）
       while (after.length && after[0].type === FRAME.TOOL_RESULT) {
@@ -1258,8 +1303,8 @@ export function selectActiveWindowFrames(frames) {
       }
       selected = [checkpoint, ...after];
     } else {
-      skippedBeforeCheckpoint = list.slice(0, lastSummaryIdx).filter((f) => DIALOG_FRAME_TYPES.has(f.type)).length;
-      const after = list.slice(lastSummaryIdx + 1).filter((f) => DIALOG_FRAME_TYPES.has(f.type));
+      skippedBeforeCheckpoint = list.slice(0, lastSummaryIdx).filter(isDialogEligibleFrame).length;
+      const after = list.slice(lastSummaryIdx + 1).filter(isDialogEligibleFrame);
       while (after.length && after[0].type === FRAME.TOOL_RESULT) {
         after.shift();
       }
@@ -1326,7 +1371,7 @@ function readActiveFramesPaged(store, sessionId) {
       else if (checkpoint) skippedBeforeCheckpoint += 1;
       return;
     }
-    if (!DIALOG_FRAME_TYPES.has(frame.type)) return;
+    if (!isDialogEligibleFrame(frame)) return;
     if (checkpoint && frame.seq === checkpoint.seq) { selected.push(frame); return; }
     if (Number.isFinite(Number(frame.seq)) && (Number(frame.seq) > boundary || referenced.has(frame.seq))) selected.push(frame);
     else if (checkpoint) skippedBeforeCheckpoint += 1;
@@ -1460,32 +1505,92 @@ export function buildCheckpointSummaryText({
 }
 
 /**
- * 调整切点：禁止把一对 TOOL_CALL 和它的 TOOL_RESULT 拆散，确保热尾开头不是孤立 TOOL_RESULT。
+ * 校验给定切点 cut 是否完整保护了工具调用配对：
+ *   - 热尾首帧不得为 TOOL_RESULT；
+ *   - 被压缩段内任意带 callId 的 TOOL_CALL 不得在热尾留下其对应 TOOL_RESULT；
+ *   - 热尾内任意带 callId 的 TOOL_RESULT 不得对应被压缩段内的 TOOL_CALL。
+ */
+function hasBalancedToolPairsAtCut(activeFrames, cut) {
+  const n = Array.isArray(activeFrames) ? activeFrames.length : 0;
+  if (!Number.isInteger(cut) || cut <= 0 || cut >= n) return false;
+  if (activeFrames[cut] && activeFrames[cut].type === FRAME.TOOL_RESULT) return false;
+  if (activeFrames[cut - 1] && activeFrames[cut - 1].type === FRAME.TOOL_CALL) {
+    // 若压缩段尾帧就是 TOOL_CALL，但热尾中存在 TOOL_RESULT，则大概率把工具调用与回执拆开了
+    const tailCallId = activeFrames[cut - 1].callId;
+    if (tailCallId) {
+      for (let i = cut; i < n; i++) {
+        if (activeFrames[i] && activeFrames[i].type === FRAME.TOOL_RESULT && activeFrames[i].callId === tailCallId) {
+          return false;
+        }
+      }
+    }
+  }
+  const headCallIds = new Set();
+  for (let i = 0; i < cut; i++) {
+    const f = activeFrames[i];
+    if (f && f.type === FRAME.TOOL_CALL && f.callId) headCallIds.add(f.callId);
+  }
+  if (headCallIds.size > 0) {
+    for (let i = cut; i < n; i++) {
+      const f = activeFrames[i];
+      if (f && f.type === FRAME.TOOL_RESULT && f.callId && headCallIds.has(f.callId)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * 调整切点：禁止把一对 TOOL_CALL 和它的 TOOL_RESULT 拆散，确保热尾开头不是孤立 TOOL_RESULT，
+ * 且同一组并行 TOOL_CALL/TOOL_RESULT 不会被跨边界截断。
  */
 function findSafeCutIndex(activeFrames, targetCut, minTail) {
   const n = activeFrames.length;
-  let cut = clamp(Math.floor(targetCut), 1, Math.max(1, n - minTail));
+  const maxCut = Math.max(1, n - minTail);
+  let cut = clamp(Math.floor(targetCut), 1, maxCut);
 
-  // 如果热尾第一帧是 TOOL_RESULT，往前找对应的 TOOL_CALL 一并划入热尾（若退到 0 则改为往后跳过这批 TOOL_RESULT）
-  if (cut < n && activeFrames[cut] && activeFrames[cut].type === FRAME.TOOL_RESULT) {
-    let back = cut;
-    while (back > 0 && (activeFrames[back].type === FRAME.TOOL_RESULT || activeFrames[back].type === FRAME.TOOL_CALL)) {
-      back--;
-    }
-    if (back > 0) {
-      // back 停在 TOOL_CALL 之前的最后一帧，于是新切点为 back + 1（把整组 TOOL_CALL+TOOL_RESULT 留给热尾）
-      const cand = back + 1;
-      if (cand >= 1 && cand <= n - 1 && activeFrames[cand].type !== FRAME.TOOL_RESULT) {
-        return cand;
+  const adjustToSafeBoundary = (startCut) => {
+    let c = startCut;
+    // 如果热尾第一帧是 TOOL_RESULT，或者切点两侧存在跨界 callId 配对，先往前回退到整组 TOOL_CALL 之前
+    if (c < n && (!hasBalancedToolPairsAtCut(activeFrames, c))) {
+      const tailResultCallIds = new Set();
+      for (let i = c; i < n; i++) {
+        const f = activeFrames[i];
+        if (f && f.type === FRAME.TOOL_RESULT && f.callId) tailResultCallIds.add(f.callId);
       }
+      let earliestCrossingCall = c;
+      for (let i = 0; i < c; i++) {
+        const f = activeFrames[i];
+        if (f && f.type === FRAME.TOOL_CALL && f.callId && tailResultCallIds.has(f.callId)) {
+          earliestCrossingCall = Math.min(earliestCrossingCall, i);
+          break;
+        }
+      }
+      let back = Math.min(c, earliestCrossingCall);
+      while (back > 0 && activeFrames[back] && (activeFrames[back].type === FRAME.TOOL_RESULT || activeFrames[back].type === FRAME.TOOL_CALL)) {
+        back--;
+      }
+      const backLandedOnSafeFrame = back > 0
+        || (back === 0 && activeFrames[0] && activeFrames[0].type !== FRAME.TOOL_CALL && activeFrames[0].type !== FRAME.TOOL_RESULT);
+      if (backLandedOnSafeFrame) {
+        const cand = back + 1;
+        if (cand >= 1 && cand <= n - 1 && hasBalancedToolPairsAtCut(activeFrames, cand)) {
+          return cand;
+        }
+      }
+      // 回退不到安全切点时，尝试向后跳过整段连续 TOOL_CALL / TOOL_RESULT 组
+      let fwd = c;
+      while (fwd < n && !hasBalancedToolPairsAtCut(activeFrames, fwd)) {
+        fwd++;
+      }
+      if (fwd < n && hasBalancedToolPairsAtCut(activeFrames, fwd)) return fwd;
+      return -1;
     }
-    let fwd = cut;
-    while (fwd < n && activeFrames[fwd].type === FRAME.TOOL_RESULT) {
-      fwd++;
-    }
-    if (fwd < n) return fwd;
-  }
-  return cut;
+    return c;
+  };
+
+  return adjustToSafeBoundary(cut);
 }
 
 /**
@@ -2003,9 +2108,12 @@ function planNativeCompaction({
       result: {
         ok: true,
         compacted: false,
+        wouldCommit: false,
         dryRun: Boolean(dryRun),
         sessionId: sid,
         reason: 'below-min-frames',
+        skippedReason: 'below-min-frames',
+        fidelityBlockDetails: null,
         activeFrames: totalActive,
         keepTailFrames: keepTail,
         savedTokens: 0,
@@ -2022,9 +2130,12 @@ function planNativeCompaction({
       result: {
         ok: true,
         compacted: false,
+        wouldCommit: false,
         dryRun: Boolean(dryRun),
         sessionId: sid,
         reason: 'no-safe-cut-point',
+        skippedReason: 'no-safe-cut-point',
+        fidelityBlockDetails: null,
         activeFrames: totalActive,
         keepTailFrames: keepTail,
         savedTokens: 0,
@@ -2032,9 +2143,6 @@ function planNativeCompaction({
     };
   }
 
-  const toCompact = active.slice(0, cut);
-  const tailKept = active.slice(cut);
-  const toCompactTokens = toCompact.reduce((acc, f) => acc + frameTokens(f), 0);
   const normReason = String(reason || 'manual');
   const autoGuard = !force && !dryRun && normReason === 'watermark';
   const bTok = Number(budgetTokens);
@@ -2048,24 +2156,57 @@ function planNativeCompaction({
     ? Math.max(0, Math.floor(Number(minSavedTokens)))
     : (autoGuard ? defaultMinSaved : 0);
 
-  if (!force && !dryRun && effMinCompactTokens > 0 && toCompactTokens < effMinCompactTokens) {
+  const built = buildCompactionSlicePlan({
+    sid,
+    rawFrames,
+    active,
+    cut,
+    keepTail,
+    reason: normReason,
+    force: Boolean(force),
+    dryRun: Boolean(dryRun),
+    minCompactTokens: effMinCompactTokens,
+    minSavedTokens: effMinSavedTokens,
+  });
+
+  if (!force && !dryRun && effMinCompactTokens > 0 && built.toCompactTokens < effMinCompactTokens) {
     return {
       done: true,
       result: {
         ok: true,
         compacted: false,
+        wouldCommit: false,
         dryRun: false,
         sessionId: sid,
         reason: normReason,
         skippedReason: 'low-savings',
+        fidelityBlockDetails: null,
         activeFrames: totalActive,
         keepTailFrames: keepTail,
-        toCompactTokens,
+        toCompactTokens: built.toCompactTokens,
         savedTokens: 0,
       },
     };
   }
 
+  return built;
+}
+
+function buildCompactionSlicePlan({
+  sid,
+  rawFrames,
+  active,
+  cut,
+  keepTail,
+  reason,
+  force,
+  dryRun,
+  minCompactTokens = 0,
+  minSavedTokens = 0,
+}) {
+  const toCompact = active.slice(0, cut);
+  const tailKept = active.slice(cut);
+  const toCompactTokens = toCompact.reduce((acc, f) => acc + frameTokens(f), 0);
   const firstFrame = toCompact[0];
   const lastFrame = toCompact[toCompact.length - 1];
   const coveredFromSeq = (firstFrame && firstFrame.type === SUMMARY_FRAME_TYPE && Number.isFinite(Number(firstFrame.coveredFromSeq)))
@@ -2077,53 +2218,276 @@ function planNativeCompaction({
   const tailStartSeq = tailKept.length && Number.isFinite(Number(tailKept[0].seq))
     ? Number(tailKept[0].seq)
     : null;
-
+  const beforeTokens = active.reduce((acc, f) => acc + frameTokens(f), 0);
+  const tailTokens = tailKept.reduce((acc, f) => acc + frameTokens(f), 0);
   return {
     done: false,
     sid,
     rawFrames,
     active,
+    cut,
+    keepTail,
     toCompact,
     tailKept,
     toCompactTokens,
     coveredFromSeq,
     coveredToSeq,
     tailStartSeq,
-    beforeTokens: active.reduce((acc, f) => acc + frameTokens(f), 0),
-    tailTokens: tailKept.reduce((acc, f) => acc + frameTokens(f), 0),
-    reason: normReason,
+    beforeTokens,
+    tailTokens,
+    reason,
     force: Boolean(force),
     dryRun: Boolean(dryRun),
-    minSavedTokens: effMinSavedTokens,
+    minCompactTokens,
+    minSavedTokens,
   };
 }
 
-function commitNativeCompaction(store, plan, { summaryText, timelineState, workingThreadState, now, checkpointOpts = {} }) {
+const UNRECOVERABLE_ORIGIN_REASONS = new Set([
+  'origin_unavailable',
+  'origin_changed',
+  'invalid_origin_manifest',
+  'invalid_origin',
+  'ambiguous_origin',
+]);
+
+function buildFidelityBlockDetails(fidelity, plan, proposedAfterTokens = null, adaptiveFallback = null) {
+  if (!fidelity || !fidelity.enabled || fidelity.pass) return null;
+  return {
+    blocked: true,
+    reasons: Array.isArray(fidelity.reasons) ? fidelity.reasons.slice() : [],
+    retention: fidelity.retention ?? null,
+    preRetention: fidelity.preRetention ?? null,
+    criticalRetention: fidelity.criticalRetention ?? null,
+    preCriticalRetention: fidelity.preCriticalRetention ?? null,
+    conflictCount: Number(fidelity.conflictCount || 0),
+    missingCriticalCount: Number(fidelity.missingCriticalCount || 0),
+    restoredAnchors: Number(fidelity.restoredAnchors || 0),
+    restoreBudget: Number(fidelity.restoreBudget || 0),
+    proposedCompactFrames: Array.isArray(plan?.toCompact) ? plan.toCompact.length : 0,
+    proposedBeforeTokens: Number(plan?.beforeTokens || 0),
+    proposedAfterTokens: Number.isFinite(Number(proposedAfterTokens)) ? Number(proposedAfterTokens) : null,
+    ...(adaptiveFallback ? { adaptiveFallback } : {}),
+  };
+}
+
+function buildCompactionCandidate(store, plan, { summaryText, timelineState, workingThreadState, checkpointOpts = {} }) {
   const gateOut = applyHuanqiCompactionFidelityGate({
     frames: plan.toCompact,
     summaryText,
     sessionId: plan.sid,
     coveredFromSeq: plan.coveredFromSeq,
     coveredToSeq: plan.coveredToSeq,
-    opts: {...checkpointOpts, originFrames:plan.rawFrames, canReadOrigin:store.canReadOrigin?.bind(store) ?? checkpointOpts.canReadOrigin},
+    opts: { ...checkpointOpts, originFrames: plan.rawFrames, canReadOrigin: store.canReadOrigin?.bind(store) ?? checkpointOpts.canReadOrigin },
   });
   const finalSummaryText = gateOut.summaryText;
   const fidelity = gateOut.fidelity;
-
   const summaryTokens = estimateTokens(finalSummaryText);
   const afterTokens = summaryTokens + plan.tailTokens;
-  const savedTokens = Math.max(0, plan.beforeTokens - afterTokens);
+  const rawSavedTokens = Math.max(0, plan.beforeTokens - afterTokens);
   const ptr = `v4log:${plan.sid}#seq=${plan.coveredFromSeq}-${plan.coveredToSeq}`;
+  const fidelityBlocked = Boolean(fidelity.enabled && !fidelity.pass);
+  const lowSavingsBlocked = Boolean(!fidelityBlocked && !plan.force && Number(plan.minSavedTokens) > 0 && rawSavedTokens < Number(plan.minSavedTokens));
+  const wouldCommit = !fidelityBlocked && !lowSavingsBlocked;
+  return {
+    plan,
+    summaryText,
+    finalSummaryText,
+    timelineState,
+    workingThreadState,
+    fidelity,
+    summaryTokens,
+    afterTokens,
+    rawSavedTokens,
+    ptr,
+    fidelityBlocked,
+    lowSavingsBlocked,
+    wouldCommit,
+  };
+}
+
+function buildDeterministicCandidateForPlan(store, plan, { threadState, now, checkpointOpts = {} }) {
+  const skeleton = buildTimelineSkeleton({
+    sessionId: plan.sid,
+    toCompact: plan.toCompact,
+    coveredFromSeq: plan.coveredFromSeq,
+    coveredToSeq: plan.coveredToSeq,
+    tailStartSeq: plan.tailStartSeq,
+    reason: plan.reason,
+    threadState,
+    generatedAtMs: now.getTime(),
+    opts: checkpointOpts,
+  });
+  const timelineState = finalizeTimelineState(skeleton, checkpointOpts);
+  const summaryText = renderTimelineCheckpoint(timelineState, checkpointOpts);
+  return buildCompactionCandidate(store, plan, {
+    summaryText,
+    timelineState,
+    workingThreadState: skeleton.workingThreadState,
+    checkpointOpts,
+  });
+}
+
+/**
+ * 当整批（如 50%）保真检查未通过时，按安全边界（工具调用配对 + 最小批尺寸）自动缩小批次分段尝试：
+ *   - 绝不绕过保真检查、条件原文、纠正记录或工具调用配对；
+ *   - 缩小后的候选批次必须同时满足：wouldCommit === true && fidelity.pass === true && rawSavedTokens > 0
+ *     （避免退化成 0 收益或反而膨胀上下文的伪压缩）；
+ *   - 找到首个通过的安全小批次后，最多做 2 步二分上探以尽量多回收可安全释放的 tokens；
+ *   - 若全部缩小批次均未通过，返回原拦截结果，绝不落盘。
+ */
+function tryAdaptiveSafeBatchFallback(store, initialCandidate, { threadState, now, checkpointOpts = {} }) {
+  if (!initialCandidate || !initialCandidate.fidelityBlocked) {
+    return { candidate: initialCandidate, adaptiveFallback: null };
+  }
+  if (checkpointOpts && checkpointOpts.adaptiveBatchFallback === false) {
+    return { candidate: initialCandidate, adaptiveFallback: null };
+  }
+  const initReasons = Array.isArray(initialCandidate.fidelity?.reasons) ? initialCandidate.fidelity.reasons : [];
+  if (initReasons.length > 0 && initReasons.every((r) => UNRECOVERABLE_ORIGIN_REASONS.has(r))) {
+    return { candidate: initialCandidate, adaptiveFallback: null };
+  }
+
+  const basePlan = initialCandidate.plan;
+  const active = basePlan.active;
+  const initialCut = basePlan.cut;
+  const leadingSummary = Boolean(active[0] && active[0].type === SUMMARY_FRAME_TYPE);
+  const minBatchFrames = leadingSummary ? 2 : 1;
+  if (initialCut <= minBatchFrames) {
+    return { candidate: initialCandidate, adaptiveFallback: null };
+  }
+
+  const maxAttempts = Number.isFinite(Number(checkpointOpts?.maxAdaptiveFallbackAttempts))
+    ? Math.max(1, Math.min(16, Math.floor(Number(checkpointOpts.maxAdaptiveFallbackAttempts))))
+    : 8;
+
+  const triedCuts = new Set([initialCut]);
+  const attempts = [];
+  let bestPass = null;
+  let lowestFailedCut = initialCut;
+
+  const evalCut = (targetCut) => {
+    const safeCut = findSafeCutIndex(active, targetCut, Math.max(basePlan.keepTail, active.length - targetCut));
+    if (safeCut < minBatchFrames || safeCut >= initialCut || triedCuts.has(safeCut)) return null;
+    if (!hasBalancedToolPairsAtCut(active, safeCut)) return null;
+    triedCuts.add(safeCut);
+    const subPlan = buildCompactionSlicePlan({
+      sid: basePlan.sid,
+      rawFrames: basePlan.rawFrames,
+      active,
+      cut: safeCut,
+      keepTail: basePlan.keepTail,
+      reason: basePlan.reason,
+      force: basePlan.force,
+      dryRun: basePlan.dryRun,
+      minCompactTokens: basePlan.minCompactTokens,
+      minSavedTokens: basePlan.minSavedTokens,
+    });
+    const cand = buildDeterministicCandidateForPlan(store, subPlan, { threadState, now, checkpointOpts });
+    const positiveSavings = cand.rawSavedTokens > 0;
+    const minCompactOk = basePlan.force || basePlan.dryRun || !(basePlan.minCompactTokens > 0) || subPlan.toCompactTokens >= basePlan.minCompactTokens;
+    const accepted = Boolean(cand.wouldCommit && (!cand.fidelity.enabled || cand.fidelity.pass) && positiveSavings && minCompactOk);
+    attempts.push({
+      cut: safeCut,
+      frames: subPlan.toCompact.length,
+      wouldCommit: cand.wouldCommit,
+      fidelityPass: Boolean(!cand.fidelity.enabled || cand.fidelity.pass),
+      savedTokens: accepted ? cand.rawSavedTokens : 0,
+      proposedSavedTokens: cand.rawSavedTokens,
+      accepted,
+      reasons: Array.isArray(cand.fidelity?.reasons) ? cand.fidelity.reasons.slice(0, 6) : [],
+    });
+    return { cand, accepted, safeCut };
+  };
+
+  // Phase 1: 几何递减探测，快速定位可安全保真通过的批量规模
+  let cursor = initialCut;
+  while (attempts.length < maxAttempts && cursor > minBatchFrames) {
+    const nextTarget = Math.max(minBatchFrames, Math.floor(cursor * 0.5));
+    const stepTarget = nextTarget === cursor ? cursor - 1 : nextTarget;
+    cursor = stepTarget;
+    const probed = evalCut(stepTarget);
+    if (!probed) continue;
+    if (probed.accepted) {
+      bestPass = probed.cand;
+      break;
+    }
+    if (probed.safeCut < lowestFailedCut) {
+      lowestFailedCut = probed.safeCut;
+    }
+  }
+
+  // Phase 2: 若小批通过，最多做 2 次二分上探，在安全保真前提下争取更大收益
+  let refineSteps = 0;
+  while (bestPass && refineSteps < 2 && attempts.length < maxAttempts && (lowestFailedCut - bestPass.plan.cut) >= 4) {
+    refineSteps += 1;
+    const mid = Math.floor((bestPass.plan.cut + lowestFailedCut) / 2);
+    if (mid <= bestPass.plan.cut || mid >= lowestFailedCut) break;
+    const probed = evalCut(mid);
+    if (!probed) break;
+    if (probed.accepted && probed.cand.rawSavedTokens >= bestPass.rawSavedTokens) {
+      bestPass = probed.cand;
+    } else if (!probed.accepted) {
+      lowestFailedCut = Math.min(lowestFailedCut, probed.safeCut);
+    } else {
+      break;
+    }
+  }
+
+  if (bestPass) {
+    return {
+      candidate: bestPass,
+      adaptiveFallback: {
+        used: true,
+        initialCut,
+        finalCut: bestPass.plan.cut,
+        initialFrames: initialCandidate.plan.toCompact.length,
+        finalFrames: bestPass.plan.toCompact.length,
+        initialReasons: initReasons.slice(0, 8),
+        attemptCount: attempts.length,
+        attempts,
+      },
+    };
+  }
+
+  return {
+    candidate: initialCandidate,
+    adaptiveFallback: {
+      used: false,
+      initialCut,
+      finalCut: initialCut,
+      initialFrames: initialCandidate.plan.toCompact.length,
+      finalFrames: 0,
+      attemptCount: attempts.length,
+      attempts,
+    },
+  };
+}
+
+function commitNativeCompaction(store, plan, { summaryText, timelineState, workingThreadState, now, checkpointOpts = {}, precomputedCandidate = null, adaptiveFallback = null }) {
+  const cand = precomputedCandidate || buildCompactionCandidate(store, plan, {
+    summaryText,
+    timelineState,
+    workingThreadState,
+    checkpointOpts,
+  });
+  const activePlan = cand.plan;
+  const finalSummaryText = cand.finalSummaryText;
+  const fidelity = cand.fidelity;
+  const summaryTokens = cand.summaryTokens;
+  const afterTokens = cand.afterTokens;
+  const rawSavedTokens = cand.rawSavedTokens;
+  const ptr = cand.ptr;
 
   const telemetry = {
     format: CHECKPOINT_TIMELINE_FORMAT,
-    threadCount: Array.isArray(timelineState?.threads) ? timelineState.threads.length : 0,
-    eventCount: Array.isArray(timelineState?.events) ? timelineState.events.length : 0,
-    flipCount: Array.isArray(timelineState?.flips) ? timelineState.flips.length : 0,
-    usedModel: Boolean(timelineState?.modelFillMeta?.usedModel),
-    degraded: Boolean(timelineState?.modelFillMeta?.degraded),
-    degradeReason: timelineState?.modelFillMeta?.degradeReason || null,
-    rejectedFields: Number(timelineState?.modelFillMeta?.rejectedFields) || 0,
+    threadCount: Array.isArray(cand.timelineState?.threads) ? cand.timelineState.threads.length : 0,
+    eventCount: Array.isArray(cand.timelineState?.events) ? cand.timelineState.events.length : 0,
+    flipCount: Array.isArray(cand.timelineState?.flips) ? cand.timelineState.flips.length : 0,
+    usedModel: Boolean(cand.timelineState?.modelFillMeta?.usedModel),
+    degraded: Boolean(cand.timelineState?.modelFillMeta?.degraded),
+    degradeReason: cand.timelineState?.modelFillMeta?.degradeReason || null,
+    rejectedFields: Number(cand.timelineState?.modelFillMeta?.rejectedFields) || 0,
     summaryTokens,
     retention: fidelity.retention,
     preRetention: fidelity.preRetention,
@@ -2135,29 +2499,40 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
     conflictCount: fidelity.conflictCount,
     fidelityPass: fidelity.pass,
     fidelity,
+    ...(adaptiveFallback ? { adaptiveFallback } : {}),
   };
 
-  if (plan.dryRun) {
+  const fidelityBlockDetails = buildFidelityBlockDetails(fidelity, activePlan, afterTokens, adaptiveFallback);
+  const effectiveSkippedReason = cand.fidelityBlocked
+    ? 'fidelity-blocked'
+    : (cand.lowSavingsBlocked ? 'low-savings' : null);
+
+  if (activePlan.dryRun) {
     return {
       ok: true,
       compacted: false,
       dryRun: true,
-      sessionId: plan.sid,
-      reason: plan.reason,
+      sessionId: activePlan.sid,
+      reason: activePlan.reason,
       format: CHECKPOINT_TIMELINE_FORMAT,
-      wouldCommit: !fidelity.enabled || fidelity.pass,
-      wouldCompactFrames: plan.toCompact.length,
-      keptTailFrames: plan.tailKept.length,
-      coveredFromSeq: plan.coveredFromSeq,
-      coveredToSeq: plan.coveredToSeq,
-      tailStartSeq: plan.tailStartSeq,
-      beforeTokens: plan.beforeTokens,
-      afterTokens,
-      savedTokens,
+      wouldCommit: cand.wouldCommit,
+      skippedReason: effectiveSkippedReason,
+      fidelityBlockDetails,
+      wouldCompactFrames: cand.wouldCommit ? activePlan.toCompact.length : 0,
+      keptTailFrames: activePlan.tailKept.length,
+      coveredFromSeq: activePlan.coveredFromSeq,
+      coveredToSeq: activePlan.coveredToSeq,
+      tailStartSeq: activePlan.tailStartSeq,
+      beforeTokens: activePlan.beforeTokens,
+      afterTokens: cand.wouldCommit ? afterTokens : activePlan.beforeTokens,
+      proposedAfterTokens: afterTokens,
+      savedTokens: cand.wouldCommit ? rawSavedTokens : 0,
+      proposedSavedTokens: rawSavedTokens,
       ptr,
-      timelineState,
+      timelineState: cand.timelineState,
       telemetry,
       fidelity,
+      ...(adaptiveFallback ? { adaptiveFallback } : {}),
       preview: finalSummaryText.slice(0, 1600),
       fullText: finalSummaryText,
     };
@@ -2165,99 +2540,121 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
 
   // Force controls the size threshold, never the truth of a checkpoint. No
   // sidecar, summary, event or cold-page transition may precede this decision.
-  if (fidelity.enabled && !fidelity.pass) {
-    return {
-      ok: true, compacted: false, dryRun: false,
-      sessionId: plan.sid, reason: plan.reason, skippedReason: 'fidelity-blocked',
-      format: CHECKPOINT_TIMELINE_FORMAT, beforeTokens: plan.beforeTokens,
-      afterTokens: plan.beforeTokens, savedTokens: 0, toCompactTokens: plan.toCompactTokens,
-      proposedAfterTokens: afterTokens, ptr, telemetry, fidelity,
-    };
-  }
-
-  if (!plan.dryRun && !plan.force && Number(plan.minSavedTokens) > 0 && savedTokens < Number(plan.minSavedTokens)) {
+  if (cand.fidelityBlocked) {
     return {
       ok: true,
       compacted: false,
+      wouldCommit: false,
       dryRun: false,
-      sessionId: plan.sid,
-      reason: plan.reason,
-      skippedReason: 'low-savings',
+      sessionId: activePlan.sid,
+      reason: activePlan.reason,
+      skippedReason: 'fidelity-blocked',
+      fidelityBlockDetails,
       format: CHECKPOINT_TIMELINE_FORMAT,
-      beforeTokens: plan.beforeTokens,
-      afterTokens,
-      savedTokens,
-      toCompactTokens: plan.toCompactTokens,
+      beforeTokens: activePlan.beforeTokens,
+      afterTokens: activePlan.beforeTokens,
+      savedTokens: 0,
+      proposedSavedTokens: rawSavedTokens,
+      toCompactTokens: activePlan.toCompactTokens,
+      proposedAfterTokens: afterTokens,
+      ptr,
+      telemetry,
+      fidelity,
+      ...(adaptiveFallback ? { adaptiveFallback } : {}),
+    };
+  }
+
+  if (cand.lowSavingsBlocked) {
+    return {
+      ok: true,
+      compacted: false,
+      wouldCommit: false,
+      dryRun: false,
+      sessionId: activePlan.sid,
+      reason: activePlan.reason,
+      skippedReason: 'low-savings',
+      fidelityBlockDetails: null,
+      format: CHECKPOINT_TIMELINE_FORMAT,
+      beforeTokens: activePlan.beforeTokens,
+      afterTokens: activePlan.beforeTokens,
+      proposedAfterTokens: afterTokens,
+      savedTokens: 0,
+      proposedSavedTokens: rawSavedTokens,
+      toCompactTokens: activePlan.toCompactTokens,
       ptr,
       telemetry,
       fidelity,
     };
   }
 
-  if (workingThreadState) {
-    saveThreadSidecar(store, plan.sid, workingThreadState);
+  if (cand.workingThreadState) {
+    saveThreadSidecar(store, activePlan.sid, cand.workingThreadState);
   }
 
-  const summaryFrame = store.append(plan.sid, SUMMARY_FRAME_TYPE, {
+  const summaryFrame = store.append(activePlan.sid, SUMMARY_FRAME_TYPE, {
     text: finalSummaryText,
     kind: 'native-checkpoint',
     format: CHECKPOINT_TIMELINE_FORMAT,
-    reason: plan.reason,
-    coveredFromSeq: plan.coveredFromSeq,
-    coveredToSeq: plan.coveredToSeq,
-    coveredEndMs: timelineState ? timelineState.coveredEndMs : now.getTime(),
-    tailStartSeq: plan.tailStartSeq,
-    compactedFrames: plan.toCompact.length,
-    keptTailFrames: plan.tailKept.length,
-    beforeTokens: plan.beforeTokens,
+    reason: activePlan.reason,
+    coveredFromSeq: activePlan.coveredFromSeq,
+    coveredToSeq: activePlan.coveredToSeq,
+    coveredEndMs: cand.timelineState ? cand.timelineState.coveredEndMs : now.getTime(),
+    tailStartSeq: activePlan.tailStartSeq,
+    compactedFrames: activePlan.toCompact.length,
+    keptTailFrames: activePlan.tailKept.length,
+    beforeTokens: activePlan.beforeTokens,
     afterTokens,
-    savedTokens,
+    savedTokens: rawSavedTokens,
     ptr,
-    timelineState,
+    timelineState: cand.timelineState,
     compactionFidelity: fidelity,
     createdAt: now.toISOString(),
   });
 
-  const eventFrame = store.append(plan.sid, FRAME.EVENT, {
+  const eventFrame = store.append(activePlan.sid, FRAME.EVENT, {
     kind: 'huanqi-native-compact',
-    reason: plan.reason,
+    reason: activePlan.reason,
     format: CHECKPOINT_TIMELINE_FORMAT,
     summarySeq: summaryFrame.seq,
-    coveredFromSeq: plan.coveredFromSeq,
-    coveredToSeq: plan.coveredToSeq,
-    tailStartSeq: plan.tailStartSeq,
-    compactedFrames: plan.toCompact.length,
-    keptTailFrames: plan.tailKept.length,
-    beforeTokens: plan.beforeTokens,
+    coveredFromSeq: activePlan.coveredFromSeq,
+    coveredToSeq: activePlan.coveredToSeq,
+    tailStartSeq: activePlan.tailStartSeq,
+    compactedFrames: activePlan.toCompact.length,
+    keptTailFrames: activePlan.tailKept.length,
+    beforeTokens: activePlan.beforeTokens,
     afterTokens,
-    savedTokens,
+    savedTokens: rawSavedTokens,
     ptr,
     telemetry,
     compactionFidelity: fidelity,
-    text: `[换气检查点压缩] reason=${plan.reason} 压缩 ${plan.toCompact.length} 帧 (${ptr})，节省约 ${savedTokens} tokens，保真度=${fidelity.retention ?? 'off'}，守恒锚点=${fidelity.restoredAnchors}，检查点 seq=${summaryFrame.seq}`,
+    text: `[换气检查点压缩] reason=${activePlan.reason} 压缩 ${activePlan.toCompact.length} 帧 (${ptr})，节省约 ${rawSavedTokens} tokens，保真度=${fidelity.retention ?? 'off'}，守恒锚点=${fidelity.restoredAnchors}，检查点 seq=${summaryFrame.seq}`,
   });
 
   return {
     ok: true,
     compacted: true,
+    wouldCommit: true,
     dryRun: false,
-    sessionId: plan.sid,
-    reason: plan.reason,
+    sessionId: activePlan.sid,
+    reason: activePlan.reason,
+    skippedReason: null,
+    fidelityBlockDetails: null,
     format: CHECKPOINT_TIMELINE_FORMAT,
     summarySeq: summaryFrame.seq,
     eventSeq: eventFrame.seq,
-    coveredFromSeq: plan.coveredFromSeq,
-    coveredToSeq: plan.coveredToSeq,
-    tailStartSeq: plan.tailStartSeq,
-    compactedFrames: plan.toCompact.length,
-    keptTailFrames: plan.tailKept.length,
-    beforeTokens: plan.beforeTokens,
+    coveredFromSeq: activePlan.coveredFromSeq,
+    coveredToSeq: activePlan.coveredToSeq,
+    tailStartSeq: activePlan.tailStartSeq,
+    compactedFrames: activePlan.toCompact.length,
+    keptTailFrames: activePlan.tailKept.length,
+    beforeTokens: activePlan.beforeTokens,
     afterTokens,
-    savedTokens,
+    savedTokens: rawSavedTokens,
     ptr,
-    timelineState,
+    timelineState: cand.timelineState,
     telemetry,
     fidelity,
+    ...(adaptiveFallback ? { adaptiveFallback } : {}),
     preview: finalSummaryText.slice(0, 1600),
   };
 }
@@ -2294,25 +2691,24 @@ export function compactNativeSession({
     persist: false,
     opts: checkpointOpts,
   });
-  const skeleton = buildTimelineSkeleton({
-    sessionId: plan.sid,
-    toCompact: plan.toCompact,
-    coveredFromSeq: plan.coveredFromSeq,
-    coveredToSeq: plan.coveredToSeq,
-    tailStartSeq: plan.tailStartSeq,
-    reason: plan.reason,
+  const initialCandidate = buildDeterministicCandidateForPlan(store, plan, {
     threadState,
-    generatedAtMs: now.getTime(),
-    opts: checkpointOpts,
-  });
-  const timelineState = finalizeTimelineState(skeleton, checkpointOpts);
-  const summaryText = renderTimelineCheckpoint(timelineState, checkpointOpts);
-  return commitNativeCompaction(store, plan, {
-    summaryText,
-    timelineState,
-    workingThreadState: skeleton.workingThreadState,
     now,
     checkpointOpts,
+  });
+  const { candidate, adaptiveFallback } = tryAdaptiveSafeBatchFallback(store, initialCandidate, {
+    threadState,
+    now,
+    checkpointOpts,
+  });
+  return commitNativeCompaction(store, candidate.plan, {
+    summaryText: candidate.summaryText,
+    timelineState: candidate.timelineState,
+    workingThreadState: candidate.workingThreadState,
+    now,
+    checkpointOpts,
+    precomputedCandidate: candidate,
+    adaptiveFallback,
   });
 }
 
@@ -2376,12 +2772,25 @@ export async function compactNativeSessionAsync({
 
   const timelineState = finalizeTimelineState(skeleton, checkpointOpts);
   const summaryText = renderTimelineCheckpoint(timelineState, checkpointOpts);
-  return commitNativeCompaction(store, plan, {
+  const initialCandidate = buildCompactionCandidate(store, plan, {
     summaryText,
     timelineState,
     workingThreadState: skeleton.workingThreadState,
+    checkpointOpts,
+  });
+  const { candidate, adaptiveFallback } = tryAdaptiveSafeBatchFallback(store, initialCandidate, {
+    threadState,
     now,
     checkpointOpts,
+  });
+  return commitNativeCompaction(store, candidate.plan, {
+    summaryText: candidate.summaryText,
+    timelineState: candidate.timelineState,
+    workingThreadState: candidate.workingThreadState,
+    now,
+    checkpointOpts,
+    precomputedCandidate: candidate,
+    adaptiveFallback,
   });
 }
 
@@ -2619,9 +3028,24 @@ export function framesToDialogWithMeta(frames, {
     }
   }
 
+  let pendingClosureNotes = [];
+  let pendingBusNotes = [];
+
   for (let idx = 0; idx < list.length; idx++) {
     const f = list[idx];
     if (!f) continue;
+
+    if (isProjectedClosedEvent(f)) {
+      pendingClosureNotes.push(f.projectedNote.trim());
+      continue;
+    }
+
+    if (isProjectedBusNoteEvent(f)) {
+      const clipped = clipBusProjectedNote(f.projectedNote);
+      if (clipped) pendingBusNotes.push(clipped);
+      continue;
+    }
+
     switch (f.type) {
       case FRAME.USER: {
         turnBoundary += 1;
@@ -2629,6 +3053,24 @@ export function framesToDialogWithMeta(frames, {
         previousAssistant = null;
         stepAssistants.clear();
         callGroups.clear();
+        const closurePrefix = pendingClosureNotes.length
+          ? `[后台委派任务结案摘要]\n${pendingClosureNotes.join('\n')}`
+          : '';
+        pendingClosureNotes = [];
+
+        let busNotesPrefix = '';
+        if (pendingBusNotes.length) {
+          const totalBus = pendingBusNotes.length;
+          const keptBus = pendingBusNotes.slice(-MAX_PROJECTED_BUS_NOTES_PER_USER);
+          const foldedBusCount = totalBus - keptBus.length;
+          const lines = keptBus.map((n) => `- ${n}`);
+          if (foldedBusCount > 0) {
+            lines.unshift(`- （另有 ${foldedBusCount} 条较早的外部推送简记已自动折叠）`);
+          }
+          busNotesPrefix = `[桌宠近期外部推送记录]\n${lines.join('\n')}`;
+        }
+        pendingBusNotes = [];
+
         let keepImgs = null;
         if (keepImageIndices.has(idx) && Array.isArray(f.images) && f.images.length) {
           const restored = [];
@@ -2652,7 +3094,8 @@ export function framesToDialogWithMeta(frames, {
         const prevUserMeta = (prevBeforeUser && prevBeforeUser.role === 'user')
           ? getSyntheticCheckpointMeta(prevBeforeUser)
           : null;
-        pushMergedUserMessage(msgs, f.text || '', keepImgs);
+        const combinedUserText = [closurePrefix, busNotesPrefix, String(f.text || '')].filter(Boolean).join('\n\n');
+        pushMergedUserMessage(msgs, combinedUserText, keepImgs);
         const curUserMsg = msgs[msgs.length - 1];
         if (curUserMsg && curUserMsg.role === 'user') {
           if (prevBeforeUser === curUserMsg && prevUserMeta && prevUserMeta.isSyntheticCheckpoint) {

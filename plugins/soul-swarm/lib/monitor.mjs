@@ -1,4 +1,4 @@
-// monitor.mjs —— 7 类 attention 异常派生监视器 + 工程师行为监督闭环（换气 + 迭代节奏审查 + 渐进 steer/followup 干预）。
+// monitor.mjs —— 7 类 attention 异常派生监视器 + 工程师行为监督闭环 + Swarm v2 静默破僵看门狗（@coordinator [stall]）。
 import crypto from 'node:crypto';
 import {
   DEFAULT_SUPERVISION_CONFIG,
@@ -52,6 +52,9 @@ export class SwarmMonitor {
     swarmId,
     roster,
     board,
+    plan = null,
+    coordinatorName = 'coordinator',
+    stallWatchdog = false,
     probeHostStatus = null,
     readHostTrace = null,
     injectNudge = null,
@@ -59,13 +62,18 @@ export class SwarmMonitor {
     onAttention = null,
     onSupervisionAction = null,
     onMemberWaiting = null,
+    onStall = null,
     stuckMs = 5 * 60 * 1000,
+    stallMs = null,
     loopRepeatThreshold = 3,
     clock = () => Date.now(),
   }) {
     this.swarmId = swarmId;
     this.roster = roster;
     this.board = board;
+    this.plan = plan;
+    this.coordinatorName = String(coordinatorName || 'coordinator').trim() || 'coordinator';
+    this.stallWatchdog = Boolean(stallWatchdog);
     this.probeHostStatus = probeHostStatus;
     this.readHostTrace = readHostTrace;
     this.injectNudge = injectNudge;
@@ -73,7 +81,9 @@ export class SwarmMonitor {
     this.onAttention = onAttention;
     this.onSupervisionAction = onSupervisionAction;
     this.onMemberWaiting = onMemberWaiting;
+    this.onStall = onStall;
     this.stuckMs = Math.max(1000, Number(stuckMs) || 5 * 60 * 1000);
+    this.stallMs = Math.max(1000, Number(stallMs || stuckMs) || this.stuckMs);
     this.loopRepeatThreshold = Math.max(2, Number(loopRepeatThreshold) || 3);
     this.clock = clock;
 
@@ -81,6 +91,8 @@ export class SwarmMonitor {
     this.attentions = [];
     /** @type {Map<string, object>} dedupKey -> attention */
     this._activeByDedup = new Map();
+    this._lastStallBoardSeq = -1;
+    this._lastStallAlertAtMs = 0;
   }
 
   raise({ kind, agent, parent = null, summary, detail = null, dedupKey = null, severity = null }) {
@@ -152,6 +164,124 @@ export class SwarmMonitor {
       if (parent !== null && parent !== undefined && a.parent !== parent) return false;
       return true;
     });
+  }
+
+  /**
+   * 静默破僵看门狗（Stall Monitor）：
+   * 1) 若存在处于 working 超过 stallMs 无任何进展的成员，或
+   * 2) 全部非协调者成员均已休眠/停止、但 plan 仍有未完成任务且板报静默超过 stallMs，
+   * 自动向 coordinator 发出 `@coordinator [stall]` 破僵信号（带去重防刷屏）。
+   */
+  async checkStall({ force = false, stallMs = null } = {}) {
+    const now = this.clock();
+    const thresholdMs = Math.max(1000, Number(stallMs) || this.stallMs);
+    const activeMembers = this.roster.list({ includeKilled: false }).filter((m) => !m.away && !m.meta?.roundtableAway);
+    if (activeMembers.length === 0) {
+      return { stalled: false, reason: 'no_active_members' };
+    }
+
+    const latestEntry = this.board.entries.length ? this.board.entries[this.board.entries.length - 1] : null;
+    const latestBoardMs = latestEntry ? (Date.parse(latestEntry.time || '') || 0) : 0;
+    const earliestMemberMs = activeMembers.reduce((min, m) => {
+      const t = Date.parse(m.lastActivityAt || m.createdAt || '') || now;
+      return Math.min(min, t);
+    }, now);
+    const refBoardMs = latestBoardMs || earliestMemberMs;
+    const boardSilentMs = Math.max(0, now - refBoardMs);
+
+    const stalledWorking = [];
+    for (const m of activeMembers) {
+      if (m.status !== 'working') continue;
+      const lastMs = Date.parse(m.lastActivityAt || m.createdAt || '') || now;
+      const idleMs = Math.max(0, now - lastMs);
+      if (idleMs >= thresholdMs) {
+        stalledWorking.push({ name: m.name, role: m.role, status: m.status, idleMs });
+      }
+    }
+
+    const workingCount = activeMembers.filter((m) => m.status === 'working' || m.status === 'spawning').length;
+    const hasUnfinishedPlan = Boolean(this.plan && typeof this.plan.hasUnfinishedWork === 'function' && this.plan.hasUnfinishedWork());
+    const allIdleWithWork = workingCount === 0 && hasUnfinishedPlan && boardSilentMs >= thresholdMs;
+
+    if (!force && stalledWorking.length === 0 && !allIdleWithWork) {
+      return {
+        stalled: false,
+        boardSilentMs,
+        workingCount,
+        hasUnfinishedPlan,
+      };
+    }
+
+    // 同一 boardSeq 窗口内去重，避免每次 tick 刷屏
+    const curSeq = this.board.seq;
+    if (!force && this._lastStallBoardSeq === curSeq && (now - this._lastStallAlertAtMs) < thresholdMs) {
+      return {
+        stalled: true,
+        deduped: true,
+        boardSilentMs,
+        stalledMembers: stalledWorking,
+      };
+    }
+
+    this._lastStallBoardSeq = curSeq;
+    this._lastStallAlertAtMs = now;
+
+    const reason = stalledWorking.length > 0
+      ? `成员 ${stalledWorking.map((s) => '@' + s.name).join(', ')} 处于 working 静默超时 (${Math.round(stalledWorking[0].idleMs / 1000)}s >= ${Math.round(thresholdMs / 1000)}s)`
+      : `全员休眠但作战总览仍有未完成任务，消息板已静默 ${Math.round(boardSilentMs / 1000)}s`;
+
+    const coordinator = this.coordinatorName || 'coordinator';
+    const text = `@${coordinator} [stall] 蜂群静默超时破僵告警：${reason}。请检查成员状态并定向唤醒、纠偏或热切模型。`;
+
+    const raised = this.raise({
+      kind: 'stuck',
+      agent: stalledWorking[0]?.name || coordinator,
+      parent: coordinator,
+      summary: `[stall] ${reason}`,
+      detail: {
+        stallSignal: true,
+        coordinator,
+        boardSilentMs,
+        boardSeq: curSeq,
+        stalledMembers: stalledWorking,
+        allIdleWithWork,
+      },
+      dedupKey: `stall:${this.swarmId}:${curSeq}`,
+      severity: 'high',
+    });
+
+    let emitted = null;
+    if (typeof this.onStall === 'function') {
+      try {
+        emitted = await this.onStall({
+          swarmId: this.swarmId,
+          coordinator,
+          reason,
+          text,
+          boardSilentMs,
+          boardSeq: curSeq,
+          stalledMembers: stalledWorking,
+          allIdleWithWork,
+          attention: raised.attention,
+        });
+      } catch {}
+    }
+    // 更新去重水位至 onStall 自身发帖后的最新 board.seq，防止看门狗因自身发帖而二次误触发
+    this._lastStallBoardSeq = this.board.seq;
+    this._lastStallAlertAtMs = this.clock();
+
+    return {
+      stalled: true,
+      deduped: false,
+      coordinator,
+      reason,
+      text,
+      boardSilentMs,
+      stalledMembers: stalledWorking,
+      allIdleWithWork,
+      attention: raised.attention,
+      emitted,
+    };
   }
 
   /**
@@ -333,7 +463,6 @@ export class SwarmMonitor {
     if (typeof this.injectNudge === 'function') {
       try {
         injection = await this.injectNudge(member, prompt, preferredMode);
-        // 若正在运行切变空闲导致 steer 失败，自动回退一次 followup
         if (!injection.ok && !injection.unsupported && preferredMode === 'steer') {
           injection = await this.injectNudge(member, prompt, 'followup');
         }
@@ -418,7 +547,7 @@ export class SwarmMonitor {
   }
 
   /**
-   * 单次巡检：检查所有未 kill 成员的活性、行为轨迹监督、卡死（stuck）、重复（loop）、报错（failure）与预算（quota）。
+   * 单次巡检：检查所有未 kill 成员的活性、行为轨迹监督、卡死（stuck）、重复（loop）、报错（failure）、预算（quota）与蜂群静默破僵（stallWatchdog）。
    */
   async tick() {
     const now = this.clock();
@@ -479,7 +608,6 @@ export class SwarmMonitor {
               });
               if (r.created) raised.push(r.attention);
             } else {
-              // 若该成员开启行为监督（如执行工程师），先做轨迹体检（含 silent_idle 检测）
               if (m.meta?.supervision?.enabled && !m.meta.supervision.state?.paused) {
                 const supRes = await this.superviseMember(m, { hostStatus: st.status });
                 if (supRes && supRes.attention) raised.push(supRes.attention);
@@ -488,7 +616,6 @@ export class SwarmMonitor {
                 }
               }
               if (!supervisionHandledIdle && m.status === 'working' && (st.status === 'idle' || st.status === 'RUN_STATE_IDLE')) {
-                // 回合自然结束：转入免费 waiting 态（DSH 零开销挂起），并通知调度器释放并发槽/补发未读 @ 门铃
                 await this.roster.update(m.name, { status: 'waiting' });
                 if (typeof this.onMemberWaiting === 'function') {
                   try { await this.onMemberWaiting(this.roster.get(m.name) || m); } catch {}
@@ -536,6 +663,15 @@ export class SwarmMonitor {
           });
           if (r.created) raised.push(r.attention);
         }
+      }
+    }
+
+    // 5. 静默破僵看门狗（启用 stallWatchdog 或成员中存在 monitor 角色时自动触发 @coordinator [stall]）
+    const hasMonitorMember = members.some((m) => String(m.role || '').toLowerCase() === 'monitor' && !m.away);
+    if (this.stallWatchdog || hasMonitorMember) {
+      const stallRes = await this.checkStall();
+      if (stallRes && stallRes.stalled && !stallRes.deduped && stallRes.attention) {
+        raised.push(stallRes.attention);
       }
     }
 

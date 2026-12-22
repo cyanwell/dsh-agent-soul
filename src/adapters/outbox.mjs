@@ -111,6 +111,37 @@ export const OUTBOX_DELIVERY_STATES = Object.freeze({
   UNCONFIRMED: 'unconfirmed',
 })
 
+export function classifyExternalDelivery(receipt) {
+  const confirmed = receipt?.ok === true && receipt?.status === 'confirmed' && receipt?.messageId != null;
+  return { state: confirmed ? 'spoken' : 'attempt', searchableByDefault: confirmed };
+}
+
+function buildDeliveryClassification({ ok, status, messageId }) {
+  const normalizedStatus = status || (ok === true && messageId != null ? OUTBOX_DELIVERY_STATES.CONFIRMED : OUTBOX_DELIVERY_STATES.FAILED);
+  const receipt = { ok: ok === true, status: normalizedStatus, messageId: messageId == null ? null : messageId };
+  const classified = classifyExternalDelivery(receipt);
+  return {
+    ...receipt,
+    state: classified.state,
+    searchableByDefault: classified.searchableByDefault,
+  };
+}
+
+function attachReceiptDeliveryMeta (receipt, delivery) {
+  Object.defineProperties(receipt, {
+    delivery: { value: delivery, enumerable: false, configurable: true },
+    speechState: { value: delivery.state, enumerable: false, configurable: true },
+    searchableByDefault: { value: delivery.searchableByDefault, enumerable: false, configurable: true },
+  })
+  return receipt
+}
+
+export function filterSpokenByDefault(rows, { includeAttempts = false } = {}) {
+  const list = Array.isArray(rows) ? rows : [];
+  if (includeAttempts === true) return list.slice();
+  return list.filter(row => classifyExternalDelivery(row?.delivery ?? row).searchableByDefault);
+}
+
 const PRE_DISPATCH_ERROR_CODES = new Set([
   'ECONNREFUSED',
   'ENOTFOUND',
@@ -424,7 +455,7 @@ export function createOutbox (opts = {}) {
   const log = typeof opts.log === 'function' ? opts.log : () => {}
   const redact = makeRedactor(token)
 
-  const counters = { sent: 0, deduped: 0, failed: 0, unconfirmed: 0, unconfirmedBlocked: 0, duplicateEventParts: 0, lastAt: null }
+  const counters = { sent: 0, spoken: 0, attempts: 0, deduped: 0, failed: 0, unconfirmed: 0, unconfirmedBlocked: 0, duplicateEventParts: 0, lastAt: null }
   const correlations = [] // Bounded volatile event/session/outboxMessageId trace; never written to disk.
   const correlationParts = new Map()
   const entries = new Map()       // 幂等表：key → { at, ok, retcode, messageId }
@@ -468,14 +499,20 @@ export function createOutbox (opts = {}) {
   function fail (chatId, action, error, extra = {}) {
     const msg = redact(String(error == null ? '' : error)).slice(0, ERROR_MAX)
     counters.failed += 1
+    counters.attempts += 1
     counters.lastAt = iso(now())
     const retryable = extra.retryable !== undefined ? Boolean(extra.retryable) : true
+    const delivery = buildDeliveryClassification({ ok: false, status: OUTBOX_DELIVERY_STATES.FAILED, messageId: null })
     record({
       at: counters.lastAt,
       chatId: String(chatId || ''),
       action: action || null,
       ok: false,
+      status: OUTBOX_DELIVERY_STATES.FAILED,
       state: OUTBOX_DELIVERY_STATES.FAILED,
+      speechState: delivery.state,
+      searchableByDefault: delivery.searchableByDefault,
+      delivery,
       retryable,
       retcode: extra.retcode == null ? null : extra.retcode,
       messageId: null,
@@ -486,8 +523,12 @@ export function createOutbox (opts = {}) {
     log('[outbox] 失败 ' + (action || '-') + ' ' + String(chatId || '-') + '：' + msg)
     return {
       ok: false,
+      status: OUTBOX_DELIVERY_STATES.FAILED,
       state: OUTBOX_DELIVERY_STATES.FAILED,
       deliveryState: OUTBOX_DELIVERY_STATES.FAILED,
+      speechState: delivery.state,
+      searchableByDefault: delivery.searchableByDefault,
+      delivery,
       terminal: false,
       retryable,
       unconfirmed: false,
@@ -522,7 +563,9 @@ export function createOutbox (opts = {}) {
     const unconfirmedId = 'unc_' + ts.toString(36) + '_' + unconfirmedSeq
     counters.failed += 1
     counters.unconfirmed += 1
+    counters.attempts += 1
     counters.lastAt = tsIso
+    const delivery = buildDeliveryClassification({ ok: false, status: OUTBOX_DELIVERY_STATES.UNCONFIRMED, messageId: null })
 
     const rec = {
       id: unconfirmedId,
@@ -531,7 +574,11 @@ export function createOutbox (opts = {}) {
       action: action || null,
       idempotencyKey: extra.idempotencyKey || null,
       digest: extra.digest || null,
+      status: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
       state: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
+      speechState: delivery.state,
+      searchableByDefault: delivery.searchableByDefault,
+      delivery,
       terminal: true,
       retryable: false,
       reconciliationRequired: true,
@@ -552,7 +599,11 @@ export function createOutbox (opts = {}) {
       chatId: rec.chatId,
       action: rec.action,
       ok: false,
+      status: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
       state: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
+      speechState: delivery.state,
+      searchableByDefault: delivery.searchableByDefault,
+      delivery,
       terminal: true,
       retryable: false,
       unconfirmedId,
@@ -565,8 +616,12 @@ export function createOutbox (opts = {}) {
     log('[outbox] 终态 unconfirmed（禁止自动重试）' + (action || '-') + ' ' + (rec.chatId || '-') + ' id=' + unconfirmedId + '：' + msg)
     return {
       ok: false,
+      status: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
       state: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
       deliveryState: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
+      speechState: delivery.state,
+      searchableByDefault: delivery.searchableByDefault,
+      delivery,
       terminal: true,
       retryable: false,
       unconfirmed: true,
@@ -624,10 +679,15 @@ export function createOutbox (opts = {}) {
       if (uncRec && !uncRec.reconciled) {
         counters.unconfirmedBlocked += 1
         log('[outbox] 拦截 unconfirmed 重复重试 ' + target.action + ' ' + target.chatId + ' id=' + uncRec.id)
+        const delivery = buildDeliveryClassification({ ok: false, status: OUTBOX_DELIVERY_STATES.UNCONFIRMED, messageId: null })
         return {
           ok: false,
+          status: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
           state: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
           deliveryState: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
+          speechState: delivery.state,
+          searchableByDefault: delivery.searchableByDefault,
+          delivery,
           terminal: true,
           retryable: false,
           unconfirmed: true,
@@ -642,11 +702,16 @@ export function createOutbox (opts = {}) {
       if (uncRec && uncRec.reconciled && uncRec.reconciliation && uncRec.reconciliation.resolution === 'discarded') {
         counters.unconfirmedBlocked += 1
         log('[outbox] 拦截已废弃(discarded)终态墓碑重发 ' + target.action + ' ' + target.chatId + ' id=' + uncRec.id)
+        const delivery = buildDeliveryClassification({ ok: false, status: OUTBOX_DELIVERY_STATES.UNCONFIRMED, messageId: null })
         return {
           ok: false,
           code: 'UNCONFIRMED_DISCARDED',
+          status: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
           state: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
           deliveryState: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
+          speechState: delivery.state,
+          searchableByDefault: delivery.searchableByDefault,
+          delivery,
           terminal: true,
           retryable: false,
           unconfirmed: true,
@@ -669,7 +734,12 @@ export function createOutbox (opts = {}) {
         counters.deduped += 1
         recordCorrelation(sendOpts.correlation, hit.messageId, true)
         log('[outbox] 幂等命中 ' + target.action + ' ' + target.chatId + '（10 分钟内同一内容，不重发）')
-        return { ok: true, retcode: hit.retcode, messageId: hit.messageId, deduped: true }
+        const deliveryStatus = hit.messageId != null ? OUTBOX_DELIVERY_STATES.CONFIRMED : OUTBOX_DELIVERY_STATES.UNCONFIRMED
+        const delivery = buildDeliveryClassification({ ok: true, status: deliveryStatus, messageId: hit.messageId })
+        return attachReceiptDeliveryMeta(
+          { ok: true, retcode: hit.retcode, messageId: hit.messageId, deduped: true },
+          delivery,
+        )
       }
       entries.delete(key)
     }
@@ -749,14 +819,36 @@ export function createOutbox (opts = {}) {
     }
 
     const messageId = body.data && body.data.message_id != null ? body.data.message_id : null
+    const deliveryStatus = messageId != null ? OUTBOX_DELIVERY_STATES.CONFIRMED : OUTBOX_DELIVERY_STATES.UNCONFIRMED
+    const delivery = buildDeliveryClassification({ ok: true, status: deliveryStatus, messageId })
     counters.sent += 1
+    if (delivery.searchableByDefault) counters.spoken += 1
+    else counters.attempts += 1
     counters.lastAt = iso(now())
     entries.set(key, { at: now(), ok: true, retcode: 0, messageId })
     recordCorrelation(sendOpts.correlation, messageId, false)
     prune()
-    record({ at: counters.lastAt, chatId: target.chatId, action: target.action, ok: true, retcode: 0, messageId, deduped: false, len: textOf(segs).length, preview: previewOf(segs) })
+    record({
+      at: counters.lastAt,
+      chatId: target.chatId,
+      action: target.action,
+      ok: true,
+      status: deliveryStatus,
+      state: deliveryStatus,
+      speechState: delivery.state,
+      searchableByDefault: delivery.searchableByDefault,
+      delivery,
+      retcode: 0,
+      messageId,
+      deduped: false,
+      len: textOf(segs).length,
+      preview: previewOf(segs),
+    })
     log('[outbox] 已发 ' + target.action + ' ' + target.chatId + ' → message_id=' + String(messageId))
-    return { ok: true, retcode: 0, messageId, deduped: false }
+    return attachReceiptDeliveryMeta(
+      { ok: true, retcode: 0, messageId, deduped: false },
+      delivery,
+    )
   }
 
   /**
@@ -980,11 +1072,29 @@ export function createOutbox (opts = {}) {
     }
 
     counters.sent += 1
+    counters.attempts += 1
     counters.lastAt = iso(now())
+    const delivery = buildDeliveryClassification({ ok: true, status: OUTBOX_DELIVERY_STATES.CONFIRMED, messageId: null })
     // ★ 记录里**没有** preview / len / params：动作的正文是用户内容（昵称、签名、备注）。
-    record({ at: counters.lastAt, chatId: '', action: name, ok: true, retcode: 0, messageId: null, deduped: false, preview: '' })
+    record({
+      at: counters.lastAt,
+      chatId: '',
+      action: name,
+      ok: true,
+      status: OUTBOX_DELIVERY_STATES.CONFIRMED,
+      speechState: delivery.state,
+      searchableByDefault: delivery.searchableByDefault,
+      delivery,
+      retcode: 0,
+      messageId: null,
+      deduped: false,
+      preview: '',
+    })
     log('[outbox] 动作 ' + name + ' 完成（retcode=0）')
-    return { ok: true, retcode: 0, data: body.data === undefined ? null : body.data }
+    return attachReceiptDeliveryMeta(
+      { ok: true, retcode: 0, data: body.data === undefined ? null : body.data },
+      delivery,
+    )
   }
 
   function listUnconfirmed ({ includeReconciled = false } = {}) {
@@ -1076,6 +1186,31 @@ export function createOutbox (opts = {}) {
       entries.set(rec.key, { at: ts, ok: true, retcode: 0, messageId: messageId == null ? null : messageId })
       prune()
     }
+    if (res === 'confirmed') {
+      const wasSpoken = rec.searchableByDefault === true
+      const reconciledDelivery = buildDeliveryClassification({
+        ok: true,
+        status: OUTBOX_DELIVERY_STATES.CONFIRMED,
+        messageId: messageId == null ? null : messageId,
+      })
+      rec.delivery = reconciledDelivery
+      rec.speechState = reconciledDelivery.state
+      rec.searchableByDefault = reconciledDelivery.searchableByDefault
+      if (!wasSpoken && reconciledDelivery.searchableByDefault) {
+        counters.spoken += 1
+        counters.attempts = Math.max(0, counters.attempts - 1)
+      }
+      const recentHit = recent.find((r) => r && r.unconfirmedId === rec.id)
+      if (recentHit) {
+        recentHit.ok = reconciledDelivery.searchableByDefault ? true : recentHit.ok
+        recentHit.status = OUTBOX_DELIVERY_STATES.CONFIRMED
+        recentHit.state = OUTBOX_DELIVERY_STATES.CONFIRMED
+        recentHit.messageId = reconciledDelivery.messageId
+        recentHit.delivery = reconciledDelivery
+        recentHit.speechState = reconciledDelivery.state
+        recentHit.searchableByDefault = reconciledDelivery.searchableByDefault
+      }
+    }
     log('[outbox] 人工核对 unconfirmed id=' + rec.id + ' resolution=' + res)
     return { ok: true, record: getUnconfirmed(rec.id) }
   }
@@ -1083,6 +1218,8 @@ export function createOutbox (opts = {}) {
   function stats () {
     return {
       sent: counters.sent,
+      spoken: counters.spoken,
+      attempts: counters.attempts,
       deduped: counters.deduped,
       failed: counters.failed,
       unconfirmed: counters.unconfirmed,
@@ -1090,6 +1227,13 @@ export function createOutbox (opts = {}) {
       duplicateEventParts: counters.duplicateEventParts,
       lastAt: counters.lastAt,
     }
+  }
+
+  /** 默认话语投影：排除 attempt（失败 / unconfirmed / 缺 messageId），仅返回确认送达的 spoken 记录。 */
+  function projectUtterances ({ limit = DEFAULT_RECENT, includeAttempts = false } = {}) {
+    const raw = (limit === null || limit === undefined || String(limit).trim() === '') ? NaN : Number(limit)
+    const n = Number.isFinite(raw) && raw > 0 ? Math.max(1, Math.min(50, Math.floor(raw))) : DEFAULT_RECENT
+    return filterSpokenByDefault(recent, { includeAttempts }).slice(0, n)
   }
 
   /** 给 /api/outbox 的形状。★ 只读视图：脱敏预览 + 计数，正文请回网关日志看。 */
@@ -1122,8 +1266,9 @@ export function createOutbox (opts = {}) {
         recent: activeUnconfirmed.slice(0, n),
       },
       recent: recent.slice(0, n),
+      spoken: filterSpokenByDefault(recent).slice(0, n),
       correlation: { count: correlations.length, duplicateEventParts: counters.duplicateEventParts, recent: correlations.slice(0, Math.min(n, 64)) },
-      note: 'recent为脱敏预览；correlation是内存中eventId/session哈希/messageId链，不含chatId或消息正文',
+      note: 'recent为脱敏预览；spoken为默认话语投影（排除attempt）；correlation是内存中eventId/session哈希/messageId链，不含chatId或消息正文',
     }
   }
 
@@ -1144,6 +1289,7 @@ export function createOutbox (opts = {}) {
     stats,
     close,
     view,
+    projectUtterances,
     listUnconfirmed,
     getUnconfirmed,
     reconcileUnconfirmed,
@@ -1180,10 +1326,11 @@ export function outboxView (opts = {}) {
     host: '',
     tokenSet: false,
     actions: OUTBOX_PORT.actions.slice(),
-    stats: { sent: 0, deduped: 0, failed: 0, unconfirmed: 0, unconfirmedBlocked: 0, lastAt: null },
+    stats: { sent: 0, spoken: 0, attempts: 0, deduped: 0, failed: 0, unconfirmed: 0, unconfirmedBlocked: 0, lastAt: null },
     dedupe: { ttlMs: DEFAULT_TTL_MS, entries: 0 },
     unconfirmed: { active: 0, total: 0, blockedRetries: 0, recent: [] },
     recent: [],
+    spoken: [],
     reason: '出站口没有创建（core 未创建它）—— 这组 0 是「没接线」，不是「发过 0 条」',
     note: OUTBOX_PORT.note,
   }

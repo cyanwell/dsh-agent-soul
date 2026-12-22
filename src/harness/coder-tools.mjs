@@ -18,6 +18,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { summarizeEditDeltaArg } from '../tools/digest-protocol.mjs';
 import { readGitOverviewSync, detectProjectProfile } from './heavy-dev-tools.mjs';
+import { isBlockedExternalPath } from '../security/granted-read-paths.mjs';
 
 export const DEFAULT_SKIP_DIRS = new Set([
   '.git',
@@ -441,6 +442,7 @@ async function walkSafeFilesAsync(rootDir, {
   deadline = Infinity,
   signal = null,
   yieldEvery = SCAN_YIELD_EVERY,
+  externalGuard = null,
 }) {
   const visitedDirs = new Set();
   const rootReal = await tryRealpathAsync(rootDir);
@@ -474,17 +476,32 @@ async function walkSafeFilesAsync(rootDir, {
       const name = ent.name;
       const full = path.join(dir, name);
       if (isSensitivePath(full)) continue;
+      if (externalGuard) {
+        if (/\.lnk$/i.test(name)) continue;
+        if (isBlockedExternalPath(full)) continue;
+      }
 
       let st = null;
       let isDir = false;
       let isFile = false;
-      if (ent.isSymbolicLink()) {
-        const realTarget = await resolveRealPathBestEffortAsync(full);
+      let realPathForRead = full;
+      if (externalGuard || ent.isSymbolicLink()) {
+        let realTarget;
+        if (externalGuard) {
+          try { realTarget = await fs.promises.realpath(full); } catch { continue; }
+        } else {
+          realTarget = await resolveRealPathBestEffortAsync(full);
+        }
         if (!roots.some((r) => isWithinRoot(realTarget, r.real))) continue;
         if (isSensitivePath(realTarget)) continue;
+        if (externalGuard) {
+          if (isBlockedExternalPath(realTarget)) continue;
+          if (!externalGuard(full, realTarget)) continue;
+        }
         try { st = await fs.promises.stat(realTarget); } catch { continue; }
         isDir = st.isDirectory();
         isFile = st.isFile();
+        realPathForRead = realTarget;
         if (isDir) {
           if (SKIP_DIRS.has(name)) continue;
           const dk = normCmp(realTarget);
@@ -501,14 +518,14 @@ async function walkSafeFilesAsync(rootDir, {
       opsSinceYield++;
 
       if (isDir) {
-        if (!ent.isSymbolicLink()) {
+        if (!externalGuard && !ent.isSymbolicLink()) {
           const dk = normCmp(await tryRealpathAsync(full));
           if (visitedDirs.has(dk)) continue;
           visitedDirs.add(dk);
         }
         stack.push(full);
       } else if (isFile) {
-        await onFile(full, st);
+        await onFile(full, st, realPathForRead);
       }
 
       if (opsSinceYield >= yieldEvery) {
@@ -699,7 +716,7 @@ function readGitOverview(wsAbs) {
  * @param {string[]} [opts.extraAllowedRoots]
  * @returns {() => void} 统一 disposer（热卸载全部 5 个工具）
  */
-export function registerCoderTools(toolRegistry, { workspace, log = () => {}, extraAllowedRoots = [] } = {}) {
+export function registerCoderTools(toolRegistry, { workspace, log = () => {}, extraAllowedRoots = [], checkGrantedReadPath = null } = {}) {
   if (!toolRegistry || typeof toolRegistry.register !== 'function') {
     throw new Error('registerCoderTools 需要有效的 toolRegistry');
   }
@@ -711,17 +728,41 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
     const dynamicWs = ctx && typeof ctx.workspace === 'string' ? ctx.workspace.trim() : '';
     const scope = dynamicWs ? normalizeAllowedRoots(dynamicWs, extraAllowedRoots) : defaultScope;
     const { wsAbs, roots } = scope;
+    /** 写工具（patch_file）及工作区默认守卫：绝不放行工作区外路径 */
     const safePath = (p) => assertSafeWorkspacePath(p, wsAbs, extraAllowedRoots);
+    /** 只读工具路径守卫：先走 safePath(p)，仅当抛 PATH_DENIED 时尝试会话级外部只读授权 */
+    const safeReadPath = (p) => {
+      try {
+        return { abs: safePath(p), external: false };
+      } catch (err) {
+        if (err && err.code === 'PATH_DENIED' && typeof checkGrantedReadPath === 'function' && ctx && ctx.sessionId) {
+          const raw = String(p == null || p === '' ? '.' : p);
+          const res = checkGrantedReadPath(ctx.sessionId, raw);
+          if (res && res.allowed === true && typeof res.realPath === 'string' && res.realPath) {
+            if (isSensitivePath(res.realPath) || isBlockedExternalPath(res.realPath)) {
+              const se = new Error('拒绝访问敏感凭证或密钥文件: ' + path.basename(res.realPath));
+              se.code = 'SENSITIVE_FILE_DENIED';
+              throw se;
+            }
+            return { abs: res.realPath, external: true };
+          }
+        }
+        throw err;
+      }
+    };
     const toRel = (absPath) => {
       const rel = path.relative(wsAbs, absPath).replace(/\\/g, '/');
       return rel || '.';
     };
-    return { wsAbs, roots, safePath, toRel };
+    return { wsAbs, roots, safePath, safeReadPath, toRel };
   };
 
   // 1. patch_file
   disposers.push(toolRegistry.register({
     name: 'patch_file',
+    effect: 'write',
+    concurrentSafe: false,
+    replaySafe: false,
     description: '精确块替换文件文本：严格校验 target 必须精确存在且唯一（除非显式 replaceAll=true），先生成统一行号 diff 摘要再原子写盘。',
     parameters: {
       type: 'object',
@@ -787,12 +828,15 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
   // 2. grep_files
   disposers.push(toolRegistry.register({
     name: 'grep_files',
+    effect: 'read',
+    concurrentSafe: true,
+    replaySafe: true,
     description: '异步高速正则/字面量代码检索，遍历父目录时自动跳过 .git / node_modules / target / dist / data / models / assets / backups / runtime / _verify 与二进制、敏感文件；显式传入跳过目录内部路径时放行；内置 12s 墙钟上限优雅截断。',
     parameters: {
       type: 'object',
       properties: {
         pattern: { type: 'string', description: '正则表达式或字面量检索词' },
-        dir: { type: 'string', description: '检索起始目录或单文件（相对工作区，默认 .）' },
+        dir: { type: 'string', description: '检索起始目录或单文件（相对工作区或已授权只读外部路径，默认 .）' },
         include: { type: 'string', description: '文件通配符过滤，例 *.mjs 或 src/**/*.js' },
         ignoreCase: { type: 'boolean', description: '忽略大小写，默认 false' },
         literal: { type: 'boolean', description: '按纯字面量匹配（不作为正则解析），默认 false' },
@@ -807,10 +851,10 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       foldPolicy: 'turn-end',
     },
     handler: async ({ pattern, dir = '.', include, ignoreCase = false, literal = false, maxMatches = 50, timeoutMs }, ctx) => {
-      const { roots, safePath, toRel } = resolveScope(ctx);
+      const { roots, safeReadPath, toRel } = resolveScope(ctx);
       const pat = String(pattern ?? '');
       if (!pat) throw new Error('pattern 不能为空');
-      const targetAbs = safePath(dir || '.');
+      const { abs: targetAbs, external } = safeReadPath(dir || '.');
       const limit = Math.max(1, Math.min(Number(maxMatches) || 50, 300));
       const effectiveTimeoutMs = normalizeScanTimeoutMs(timeoutMs);
       const deadline = Date.now() + effectiveTimeoutMs;
@@ -830,7 +874,7 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       let st0;
       try { st0 = await fs.promises.stat(targetAbs); } catch { throw new Error('路径不存在: ' + (dir || '.')); }
 
-      if (st0.isDirectory()) {
+      if (!external && st0.isDirectory()) {
         const rgRes = await tryGrepWithRg({
           targetAbs,
           roots,
@@ -865,11 +909,13 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       let truncated = false;
       let timedOut = false;
 
-      const scanOne = async (absFile, stIn) => {
+      const scanOne = async (absFile, stIn, readAbs = absFile) => {
         if (matches.length >= limit) { truncated = true; return; }
         if (Date.now() >= deadline) { timedOut = true; truncated = true; return; }
         if (signal && signal.aborted) { truncated = true; return; }
-        const rel = toRel(absFile);
+        const rel = external
+          ? (st0.isFile() ? path.basename(absFile) : (path.relative(targetAbs, absFile).replace(/\\/g, '/') || path.basename(absFile)))
+          : toRel(absFile);
         if (incRe) {
           const ok = incMatchBasename
             ? (incRe.test(path.basename(absFile)) || incRe.test(rel))
@@ -878,14 +924,14 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
         }
         let st = stIn;
         if (!st) {
-          try { st = await fs.promises.stat(absFile); } catch { return; }
+          try { st = await fs.promises.stat(readAbs); } catch { return; }
         }
         if (!st.isFile() || st.size > MAX_GREP_FILE_BYTES) return;
-        if (await isLikelyBinaryFileAsync(absFile)) return;
+        if (await isLikelyBinaryFileAsync(readAbs)) return;
         if (Date.now() >= deadline) { timedOut = true; truncated = true; return; }
 
         let text;
-        try { text = await fs.promises.readFile(absFile, 'utf8'); } catch { return; }
+        try { text = await fs.promises.readFile(readAbs, 'utf8'); } catch { return; }
         scannedFiles++;
         const lines = text.split(/\r?\n/);
         for (let i = 0; i < lines.length; i++) {
@@ -905,10 +951,20 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       };
 
       if (st0.isFile()) {
-        await scanOne(targetAbs, st0);
+        await scanOne(targetAbs, st0, targetAbs);
       } else {
+        const extRealRoot = external ? await tryRealpathAsync(targetAbs) : null;
+        const scanRoots = external ? [{ abs: targetAbs, real: extRealRoot }] : roots;
+        const externalGuard = external
+          ? (fullPath, realTarget) => {
+              if (!isWithinRoot(realTarget, extRealRoot)) return false;
+              const sub = checkGrantedReadPath(ctx.sessionId, fullPath);
+              return Boolean(sub && sub.allowed === true && sub.realPath && isWithinRoot(sub.realPath, extRealRoot));
+            }
+          : null;
         const walkRes = await walkSafeFilesAsync(targetAbs, {
-          roots,
+          roots: scanRoots,
+          externalGuard,
           onFile: scanOne,
           shouldStop: () => matches.length >= limit || timedOut,
           deadline,
@@ -924,7 +980,7 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       return {
         ok: true,
         pattern: pat,
-        dir: toRel(targetAbs),
+        dir: external ? targetAbs : toRel(targetAbs),
         totalMatches: matches.length,
         truncated: Boolean(truncated || timedOut),
         timedOut,
@@ -938,12 +994,15 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
   // 3. glob_files
   disposers.push(toolRegistry.register({
     name: 'glob_files',
+    effect: 'read',
+    concurrentSafe: true,
+    replaySafe: true,
     description: '异步递归文件通配符匹配（支持 * / ** / ?），遍历父目录时自动跳过重型目录与敏感/越界路径，显式传入跳过目录内路径时放行；内置 12s 墙钟上限优雅截断。',
     parameters: {
       type: 'object',
       properties: {
         pattern: { type: 'string', description: '通配符，例 **/*.mjs 或 src/*.js' },
-        dir: { type: 'string', description: '起始目录（相对工作区，默认 .）' },
+        dir: { type: 'string', description: '起始目录（相对工作区或已授权只读外部目录，默认 .）' },
         maxResults: { type: 'integer', description: '最大返回数，默认 200，上限 1000' },
         timeoutMs: { type: 'integer', description: '扫描墙钟上限（毫秒），默认 12000，上限 60000' },
       },
@@ -955,10 +1014,10 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       foldPolicy: 'turn-end',
     },
     handler: async ({ pattern, dir = '.', maxResults = 200, timeoutMs }, ctx) => {
-      const { roots, safePath, toRel } = resolveScope(ctx);
+      const { roots, safeReadPath, toRel } = resolveScope(ctx);
       const pat = String(pattern || '').trim();
       if (!pat) throw new Error('pattern 不能为空');
-      const rootAbs = safePath(dir || '.');
+      const { abs: rootAbs, external } = safeReadPath(dir || '.');
       let st0;
       try { st0 = await fs.promises.stat(rootAbs); } catch { throw new Error('目录不存在: ' + (dir || '.')); }
       if (!st0.isDirectory()) throw new Error('dir 必须是目录: ' + (dir || '.'));
@@ -973,13 +1032,24 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       let truncated = false;
       let scannedFiles = 0;
 
+      const extRealRoot = external ? await tryRealpathAsync(rootAbs) : null;
+      const scanRoots = external ? [{ abs: rootAbs, real: extRealRoot }] : roots;
+      const externalGuard = external
+        ? (fullPath, realTarget) => {
+            if (!isWithinRoot(realTarget, extRealRoot)) return false;
+            const sub = checkGrantedReadPath(ctx.sessionId, fullPath);
+            return Boolean(sub && sub.allowed === true && sub.realPath && isWithinRoot(sub.realPath, extRealRoot));
+          }
+        : null;
+
       const walkRes = await walkSafeFilesAsync(rootAbs, {
-        roots,
+        roots: scanRoots,
+        externalGuard,
         onFile: (full) => {
           scannedFiles++;
           const relFromSearch = path.relative(rootAbs, full).replace(/\\/g, '/');
-          const relFromWs = toRel(full);
-          const matched = re.test(relFromSearch) || re.test(relFromWs) || (matchBasename && re.test(path.basename(full)));
+          const relFromWs = external ? relFromSearch : toRel(full);
+          const matched = re.test(relFromSearch) || (!external && re.test(relFromWs)) || (matchBasename && re.test(path.basename(full)));
           if (!matched) return;
           if (files.length >= limit) {
             truncated = true;
@@ -998,7 +1068,7 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       return {
         ok: true,
         pattern: pat,
-        dir: toRel(rootAbs),
+        dir: external ? rootAbs : toRel(rootAbs),
         count: files.length,
         truncated,
         timedOut,
@@ -1012,11 +1082,14 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
   // 4. read_file_range
   disposers.push(toolRegistry.register({
     name: 'read_file_range',
+    effect: 'read',
+    concurrentSafe: true,
+    replaySafe: true,
     description: '按 1-based 行号分页读取文件，附带行号输出与字节上限保护，防止撑爆模型上下文。',
     parameters: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: '相对工作区的文件路径' },
+        path: { type: 'string', description: '相对工作区的文件路径，或当前会话已授权的只读外部绝对路径' },
         startLine: { type: 'integer', description: '起始行号（1-based，默认 1）' },
         endLine: { type: 'integer', description: '结束行号（含，默认 startLine + 199）' },
         maxBytes: { type: 'integer', description: '输出字节上限（默认 32768，最大 131072）' },
@@ -1029,8 +1102,9 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       foldPolicy: 'turn-end',
     },
     handler: ({ path: filePath, startLine = 1, endLine, maxBytes = MAX_READ_BYTES_DEFAULT }, ctx) => {
-      const { safePath, toRel } = resolveScope(ctx);
-      const abs = safePath(filePath);
+      const { safeReadPath, toRel } = resolveScope(ctx);
+      const { abs, external } = safeReadPath(filePath);
+      const displayPath = external ? abs : toRel(abs);
       let st;
       try { st = fs.statSync(abs); } catch { throw new Error('文件不存在: ' + filePath); }
       if (!st.isFile()) throw new Error('目标不是普通文件: ' + filePath);
@@ -1040,7 +1114,7 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       if (text.length === 0) {
         return {
           ok: true,
-          path: toRel(abs),
+          path: displayPath,
           startLine: 1,
           endLine: 0,
           totalLines: 0,
@@ -1092,7 +1166,7 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       const hasMore = actualEnd < totalLines;
       return {
         ok: true,
-        path: toRel(abs),
+        path: displayPath,
         startLine: sLine,
         endLine: Math.max(sLine, actualEnd),
         totalLines,
@@ -1108,6 +1182,9 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
   // 5. workspace_status
   disposers.push(toolRegistry.register({
     name: 'workspace_status',
+    effect: 'read',
+    concurrentSafe: true,
+    replaySafe: true,
     description: '快速只读工作区概览：目录结构摘要、是否 Git 仓库、分支信息与文件/扩展名统计。',
     parameters: {
       type: 'object',

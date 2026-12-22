@@ -13,7 +13,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { FRAME } from '../session/frame.mjs';
+import { FRAME, sanitizeAttachmentRef } from '../session/frame.mjs';
+import { watchTurnStart, watchTurnEvent, watchTurnEnd } from '../companion/session-watcher.mjs';
+import { getGlobalGrantedReadPathRegistry, MAX_TURN_GRANTED_READ_PATHS } from '../security/granted-read-paths.mjs';
+import {
+  DELEGATE_TOOL_NAME,
+  mapDelegateEmotionToAction,
+  resolveCompanionTurnProfile,
+} from '../companion/profile.mjs';
+import { parseCompanionReply } from '../companion/reply-parser.mjs';
 import { RunStore } from './run-store.mjs';
 import { TaskRunManager } from './task-run.mjs';
 import { createRunContextV1, ephemeralRunId } from './run-context.mjs';
@@ -185,6 +193,16 @@ function makeId(prefix) {
   return prefix + '_' + Date.now().toString(36) + '_' + crypto.randomBytes(4).toString('hex');
 }
 
+function sanitizeAttachmentList(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out = [];
+  for (const item of raw) {
+    const clean = sanitizeAttachmentRef(item);
+    if (clean) out.push(clean);
+  }
+  return out;
+}
+
 function safeAppendFrame(store, sessionId, type, payload) {
   if (!store || typeof store.append !== 'function' || !sessionId) return null;
   try {
@@ -333,6 +351,7 @@ export function createHarnessRuntime({
   loop = null,
   tools = null,
   mcpHub = null,
+  grantedReadPaths = null,
   dataDir = null,
   questionStore = null,
   config = null,
@@ -342,6 +361,11 @@ export function createHarnessRuntime({
   maxSubtaskDepth = MAX_SUBTASK_DEPTH,
 } = {}) {
   const logger = typeof log === 'function' ? log : () => {};
+  const resolveGrantedRegistry = () => (
+    grantedReadPaths && typeof grantedReadPaths.grant === 'function'
+      ? grantedReadPaths
+      : getGlobalGrantedReadPathRegistry()
+  );
   const pickDirStr = (v) => (typeof v === 'string' ? v.trim() : '');
   const cfgDataDir = pickDirStr(config && config.dataDir) || pickDirStr(loop && loop.config && loop.config.dataDir);
   const storeDir = store
@@ -1124,8 +1148,49 @@ export function createHarnessRuntime({
       }
     }
 
-    if (typeof input === 'string' && input.trim()) {
-      safeAppendFrame(store, sid, FRAME.USER, { text: input });
+    const rawTurnGrantedPaths = opts && opts.grantedReadPaths !== undefined
+      ? opts.grantedReadPaths
+      : ((input && typeof input === 'object' && !Array.isArray(input) && input.grantedReadPaths !== undefined)
+        ? input.grantedReadPaths
+        : (opts && opts.turnOpts && opts.turnOpts.grantedReadPaths !== undefined ? opts.turnOpts.grantedReadPaths : undefined));
+    if (rawTurnGrantedPaths !== undefined && rawTurnGrantedPaths !== null) {
+      if (!Array.isArray(rawTurnGrantedPaths)) {
+        throw new Error('grantedReadPaths 必须是数组');
+      }
+      if (rawTurnGrantedPaths.length > MAX_TURN_GRANTED_READ_PATHS) {
+        throw new Error('单轮最多附带 ' + MAX_TURN_GRANTED_READ_PATHS + ' 条外部只读路径');
+      }
+      if (rawTurnGrantedPaths.length > 0) {
+        resolveGrantedRegistry().grant(sid, rawTurnGrantedPaths);
+      }
+    }
+
+    let turnAttachments = [];
+    if (input !== null && input !== undefined) {
+      if (typeof input === 'string') {
+        turnAttachments = sanitizeAttachmentList(opts?.attachments || opts?.turnOpts?.attachments);
+        if (input.trim() || turnAttachments.length > 0) {
+          safeAppendFrame(store, sid, FRAME.USER, {
+            text: input,
+            ...(turnAttachments.length ? { attachments: turnAttachments } : {}),
+          });
+        }
+      } else if (typeof input === 'object' && !Array.isArray(input)) {
+        const inputText = typeof input.text === 'string' ? input.text : '';
+        const rawInputAtts = Array.isArray(input.attachments)
+          ? input.attachments
+          : (opts?.attachments || opts?.turnOpts?.attachments);
+        turnAttachments = sanitizeAttachmentList(rawInputAtts);
+        if (inputText.trim() || turnAttachments.length > 0) {
+          safeAppendFrame(store, sid, FRAME.USER, {
+            text: inputText,
+            ...(input.continueTurn === true ? { continueTurn: true } : {}),
+            ...(turnAttachments.length ? { attachments: turnAttachments } : {}),
+          });
+        }
+      }
+    } else {
+      turnAttachments = sanitizeAttachmentList(opts?.attachments || opts?.turnOpts?.attachments);
     }
 
     const turnId = makeId('turn');
@@ -1240,6 +1305,7 @@ export function createHarnessRuntime({
       if (ev && ev.kind === 'aborted') {
         turnState.abortedEmitted = true;
       }
+      watchTurnEvent({ sessionId: sid, turnId, event: ev });
       if (typeof opts?.onEvent === 'function') {
         try { opts.onEvent(ev); } catch { /* 不让观测回调中断回合 */ }
       }
@@ -1338,8 +1404,34 @@ export function createHarnessRuntime({
       return parts.join('\n\n');
     };
 
+    const reqProfile = (opts && typeof opts.profile === 'string' && opts.profile.trim())
+      ? opts.profile.trim().toLowerCase()
+      : ((opts && opts.turnOpts && typeof opts.turnOpts.profile === 'string' && opts.turnOpts.profile.trim())
+        ? opts.turnOpts.profile.trim().toLowerCase()
+        : undefined);
+    const reqMaxOutputTokens = opts && opts.maxOutputTokens !== undefined
+      ? opts.maxOutputTokens
+      : (opts && opts.turnOpts && opts.turnOpts.maxOutputTokens !== undefined ? opts.turnOpts.maxOutputTokens : undefined);
+    const reqToolPolicy = opts && opts.toolPolicy !== undefined
+      ? opts.toolPolicy
+      : (opts && opts.turnOpts && opts.turnOpts.toolPolicy !== undefined ? opts.turnOpts.toolPolicy : undefined);
+    const reqCompanionOptions = (opts && opts.companionOptions && typeof opts.companionOptions === 'object')
+      ? opts.companionOptions
+      : ((opts && opts.turnOpts && opts.turnOpts.companionOptions && typeof opts.turnOpts.companionOptions === 'object')
+        ? opts.turnOpts.companionOptions
+        : undefined);
+    const reqOnDelegateToBackend = (opts && typeof opts.onDelegateToBackend === 'function')
+      ? opts.onDelegateToBackend
+      : ((opts && opts.turnOpts && typeof opts.turnOpts.onDelegateToBackend === 'function')
+        ? opts.turnOpts.onDelegateToBackend
+        : undefined);
+
+    const baseTurnOpts = (opts && opts.turnOpts && typeof opts.turnOpts === 'object') ? { ...opts.turnOpts } : {};
+    delete baseTurnOpts.attachments;
+    delete baseTurnOpts.grantedReadPaths;
+
     const turnOpts = {
-      ...(opts && opts.turnOpts ? opts.turnOpts : {}),
+      ...baseTurnOpts,
       ...(opts && opts.parentSessionId ? { parentSessionId: String(opts.parentSessionId) } : {}),
       domain: turnSecurityContext.identityDomain,
       identityDomain: turnSecurityContext.identityDomain,
@@ -1353,6 +1445,12 @@ export function createHarnessRuntime({
       ...(effectiveProvider ? { provider: effectiveProvider } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),
       ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
+      ...(reqProfile ? { profile: reqProfile } : {}),
+      ...(reqMaxOutputTokens !== undefined ? { maxOutputTokens: reqMaxOutputTokens } : {}),
+      ...(reqToolPolicy !== undefined ? { toolPolicy: reqToolPolicy } : {}),
+      ...(reqCompanionOptions ? { companionOptions: reqCompanionOptions } : {}),
+      ...(reqOnDelegateToBackend ? { onDelegateToBackend: reqOnDelegateToBackend } : {}),
+      ...(turnAttachments.length ? { attachments: turnAttachments } : {}),
       preset: effectivePreset,
       tools: activeTools,
       runId: turnRunId,
@@ -1375,6 +1473,9 @@ export function createHarnessRuntime({
         ...(effectiveProvider ? { provider: effectiveProvider } : {}),
         ...(effectiveModel ? { model: effectiveModel } : {}),
         ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
+        ...(reqMaxOutputTokens !== undefined && Number.isFinite(Number(reqMaxOutputTokens)) && Number(reqMaxOutputTokens) > 0
+          ? { maxTokens: Math.floor(Number(reqMaxOutputTokens)) }
+          : {}),
         signal: abortController.signal,
       },
       systemContext: dynamicSystemContext,
@@ -1502,11 +1603,167 @@ export function createHarnessRuntime({
       };
     };
 
+    const runCompanionDelegateTurn = async () => {
+      const llmClient = loop && loop.llm;
+      const probeProfile = llmClient && typeof llmClient.resolveProfile === 'function'
+        ? llmClient.resolveProfile(turnOpts.llmCall)
+        : {
+            id: effectiveProvider || (llmClient && llmClient.provider) || '',
+            protocol: (llmClient && llmClient.protocol) || 'openai',
+            model: effectiveModel || (llmClient && llmClient.model) || '',
+            reasoningEffort: effectiveEffort || 'off',
+          };
+      const companionCtx = resolveCompanionTurnProfile({
+        config: (loop && loop.config) || config || {},
+        baseTools: baseTurnTools,
+        effectiveProfile: probeProfile,
+        turnOpts,
+      });
+      const specs = companionCtx.tools.specs();
+      const loaded = store && typeof store.load === 'function' ? store.load(sid) : null;
+      const frames = Array.isArray(loaded && loaded.frames) ? loaded.frames : [];
+      const recentTurns = [];
+      let rawUserInput = '';
+      let frameAttachments = [];
+      for (const f of frames.slice(-12)) {
+        if (!f) continue;
+        const txt = String(f.text ?? f.payload?.text ?? '').trim();
+        if (f.type === FRAME.USER) {
+          if (txt) {
+            recentTurns.push({ role: 'user', text: txt });
+            rawUserInput = txt;
+          }
+          const atts = Array.isArray(f.attachments)
+            ? f.attachments
+            : (Array.isArray(f.payload?.attachments) ? f.payload.attachments : []);
+          if (atts.length) frameAttachments = sanitizeAttachmentList(atts);
+        } else if (f.type === FRAME.ASSISTANT && txt) {
+          recentTurns.push({ role: 'assistant', text: txt });
+        }
+      }
+      const messages = [
+        {
+          role: 'system',
+          content: [companionCtx.slotPersonaText, companionCtx.slotManualText].filter(Boolean).join('\n\n'),
+        },
+        ...recentTurns.map((t) => ({ role: t.role, content: t.text })),
+      ];
+      if (!recentTurns.length) {
+        const fallbackInput = resolveLatestUserTurnInput();
+        rawUserInput = fallbackInput.text || '';
+        messages.push({ role: 'user', content: rawUserInput || '（空输入）' });
+      }
+      emitUserEvent({ kind: 'step', sessionId: sid, turnId, step: 1, maxSteps: 1 });
+      const result = await llmClient.chatRetry(messages, specs, {
+        ...(turnOpts.llmCall || {}),
+        maxTokens: companionCtx.llmParams.maxTokens,
+      });
+      const rawToolCalls = Array.isArray(result && result.toolCalls) ? result.toolCalls : [];
+      const delegateCall = rawToolCalls.find((tc) => tc && tc.name === DELEGATE_TOOL_NAME);
+      if (delegateCall) {
+        const rawArgs = (delegateCall.args && typeof delegateCall.args === 'object' && !Array.isArray(delegateCall.args))
+          ? delegateCall.args
+          : {};
+        const argsTruncated = typeof rawArgs.__raw === 'string' && rawArgs.__raw.length > 0;
+        const rawReply = (!argsTruncated && typeof rawArgs.reply_to_user === 'string')
+          ? rawArgs.reply_to_user.trim()
+          : '';
+        let finalReply = '好，我这就去后台帮你处理一下。';
+        if (rawReply) {
+          const parsedReply = parseCompanionReply(rawReply, {
+            maxBubbleChars: companionCtx.llmParams.softMaxChars * 2,
+          });
+          finalReply = parsedReply.cleanText || rawReply;
+        }
+        const emotion = typeof rawArgs.emotion === 'string' && rawArgs.emotion.trim()
+          ? rawArgs.emotion.trim().toLowerCase()
+          : 'think';
+        const action = mapDelegateEmotionToAction(emotion);
+        const mergedAtts = turnAttachments.length ? turnAttachments : frameAttachments;
+        let receipt = null;
+        if (typeof reqOnDelegateToBackend === 'function') {
+          try {
+            receipt = await Promise.resolve(reqOnDelegateToBackend({
+              foregroundSid: sid,
+              rawUserInput,
+              recentTurns: recentTurns.slice(-6),
+              attachments: mergedAtts,
+              emotion,
+              replyToUser: finalReply,
+            }));
+          } catch (err) {
+            receipt = {
+              accepted: false,
+              queueStatus: 'error',
+              rejectedReason: String((err && err.message) || err),
+            };
+          }
+        }
+        emitUserEvent({ kind: 'delta', type: 'text', sessionId: sid, turnId, delta: finalReply });
+        safeAppendFrame(store, sid, FRAME.ASSISTANT, { text: finalReply });
+        safeAppendFrame(store, sid, FRAME.EVENT, {
+          kind: 'delegated_to_backend',
+          emotion,
+          action,
+          ...(receipt && typeof receipt === 'object' ? { receipt } : {}),
+        });
+        emitUserEvent({
+          kind: 'delegated',
+          sessionId: sid,
+          turnId,
+          emotion,
+          action,
+          replyToUser: finalReply,
+          receipt,
+        });
+        return {
+          text: finalReply,
+          steps: 1,
+          maxSteps: 1,
+          delegated: {
+            emotion,
+            action,
+            replyToUser: finalReply,
+            receipt,
+          },
+        };
+      }
+      const plainText = String((result && result.text) || '').trim();
+      if (plainText) {
+        emitUserEvent({ kind: 'delta', type: 'text', sessionId: sid, turnId, delta: plainText });
+        safeAppendFrame(store, sid, FRAME.ASSISTANT, { text: plainText });
+      }
+      return {
+        text: plainText,
+        steps: 1,
+        maxSteps: 1,
+      };
+    };
+
+    const isDelegateOnlyCompanion = !matchedExternalBackend
+      && reqProfile === 'companion'
+      && reqToolPolicy === 'delegate-only'
+      && Boolean(loop && loop.llm && typeof loop.llm.chatRetry === 'function');
+
     const loopPromise = matchedExternalBackend
       ? Promise.resolve().then(() => runExternalBackendTurn(matchedExternalBackend))
-      : Promise.resolve().then(() => loop.turn(sid, emitUserEvent, turnOpts));
+      : (isDelegateOnlyCompanion
+        ? Promise.resolve().then(() => runCompanionDelegateTurn())
+        : Promise.resolve().then(() => loop.turn(sid, emitUserEvent, turnOpts)));
     // 防止在 abort 抢先返回后底层迟到 reject 引发 UnhandledPromiseRejection
     loopPromise.catch(() => {});
+
+    watchTurnStart({
+      sessionId: sid,
+      turnId,
+      profile: reqProfile,
+      origin: opts && opts.origin,
+      parentSessionId: opts && opts.parentSessionId,
+      subtaskId: opts && opts.subtaskId,
+      maxSteps: turnState.maxSteps,
+      companionOptions: reqCompanionOptions,
+    });
+    let watchFinalResult = null;
 
     try {
       const outcome = await Promise.race([
@@ -1524,7 +1781,7 @@ export function createHarnessRuntime({
         if (!turnState.abortedEmitted) {
           emitUserEvent({ kind: 'aborted', sessionId: sid, turnId, step: turnState.steps, maxSteps: turnState.maxSteps, reason: why });
         }
-        return {
+        watchFinalResult = {
           ok: false,
           aborted: true,
           reason: why,
@@ -1537,13 +1794,14 @@ export function createHarnessRuntime({
           durationMs,
           appliedSteers: turnState.appliedSteers.slice(),
         };
+        return watchFinalResult;
       }
 
       const res = outcome.res || {};
       if (res.error) {
         turnState.status = 'failed';
         stats.failedTurns++;
-        return {
+        watchFinalResult = {
           ok: false,
           aborted: false,
           sessionId: sid,
@@ -1556,11 +1814,12 @@ export function createHarnessRuntime({
           error: String(res.error),
           appliedSteers: turnState.appliedSteers.slice(),
         };
+        return watchFinalResult;
       }
 
       turnState.status = 'done';
       stats.completedTurns++;
-      return {
+      watchFinalResult = {
         ok: true,
         aborted: false,
         sessionId: sid,
@@ -1575,7 +1834,9 @@ export function createHarnessRuntime({
         ...(res.safetyCap !== undefined ? { safetyCap: res.safetyCap } : {}),
         ...(res.loopGuardTriggered ? { loopGuardTriggered: true, repeatCount: res.repeatCount, reason: res.reason } : {}),
         ...(res.huanqiBreak ? { huanqiBreak: res.huanqiBreak } : {}),
+        ...(res.delegated ? { delegated: res.delegated } : {}),
       };
+      return watchFinalResult;
     } catch (err) {
       const durationMs = Date.now() - turnState.startedAt;
       if (abortController.signal.aborted) {
@@ -1584,7 +1845,7 @@ export function createHarnessRuntime({
         writeAbortFrameOnce(turnState, why);
         stats.abortedTurns++;
         emitUserEvent({ kind: 'aborted', sessionId: sid, turnId, reason: why });
-        return {
+        watchFinalResult = {
           ok: false,
           aborted: true,
           reason: why,
@@ -1595,13 +1856,14 @@ export function createHarnessRuntime({
           durationMs,
           appliedSteers: turnState.appliedSteers.slice(),
         };
+        return watchFinalResult;
       }
       const msg = String((err && err.message) || err || '回合执行异常');
       turnState.status = 'failed';
       stats.failedTurns++;
       safeAppendFrame(store, sid, FRAME.ERROR, { message: msg });
       emitUserEvent({ kind: 'error', sessionId: sid, turnId, message: msg });
-      return {
+      watchFinalResult = {
         ok: false,
         aborted: false,
         sessionId: sid,
@@ -1612,7 +1874,16 @@ export function createHarnessRuntime({
         error: msg,
         appliedSteers: turnState.appliedSteers.slice(),
       };
+      return watchFinalResult;
     } finally {
+      watchTurnEnd({
+        sessionId: sid,
+        turnId,
+        startedAt: turnState.startedAt,
+        endedAt: Date.now(),
+        result: watchFinalResult,
+        opts,
+      });
       if (createdEphemeralRun && turnTaskRunManager?.store) {
         const current = turnTaskRunManager.store.getRun(turnRunId);
         if (current && !['completed', 'failed', 'cancelled'].includes(current.status)) {

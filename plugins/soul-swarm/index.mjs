@@ -7,8 +7,8 @@ import { SwarmManager } from './lib/swarm-manager.mjs';
 export const meta = {
   id: 'soul-swarm',
   name: 'Soul Swarm 多路并发底座',
-  version: '0.5.1',
-  description: '通用多路会话并发底座与 Mission Control 实时指挥台（默认原生 v4 soul 分身 / board.jsonl / roster / scheduler / monitor / SSE 流）',
+  version: '0.6.0',
+  description: 'Swarm v2 深度融合多路协作底座（有序 #seq 消息板 / 多频道隔离 / @mention 门铃四态状态机 / plan.json 作战总览 / 红队守门与保留上下文热切模型 / SSE 流）',
   license: 'MIT',
 };
 
@@ -71,6 +71,10 @@ export async function activate(ctx) {
         title: { type: 'string', description: '协作板/群聊室标题' },
         owner: { type: 'string', description: '发起/协调者名称（可选）' },
         mode: { type: 'string', enum: ['swarm', 'chat_room'], description: '模式：swarm（默认）或 chat_room（顺序群聊室）' },
+        template: { type: 'string', enum: ['author-verifier', 'parallel-feature', 'research-review'], description: '标准红队编排模板（可选）' },
+        protocol: { type: 'object', description: '协议开关（enforceFileOwnership / autoTriggerVerifier / verifierReadOnly / stallWatchdog）' },
+        plan: { type: 'object', description: '初始结构化作战总览 { goal, tasks, threads }' },
+        channels: { type: 'array', description: '预创建工作频道列表' },
         memberLimit: { type: 'integer', description: 'chat_room 最大成员数（默认 8）' },
         sharedTurnLimit: { description: 'chat_room 共享回合上限（整数 >= 2，或 "unlimited"）' },
         schedulePolicy: { type: 'string', enum: ['round_robin', 'directed_qa', 'free_chat'], description: 'chat_room 调度策略' },
@@ -103,13 +107,20 @@ export async function activate(ctx) {
         role: { type: 'string', description: '角色名（如 chair / member / engineer / worker）' },
         tier: { type: 'integer', description: '层级（1~3）' },
         parent: { type: 'string', description: '上级成员名' },
-        host: { type: 'string', enum: ['soul', 'external', 'dsh', 'antigravity'], description: '执行宿主（默认 soul 原生 v4 分身；antigravity/dsh 默认禁用）' },
+        host: { type: 'string', enum: ['soul', 'external', 'dsh', 'antigravity', 'codex'], description: '执行宿主（默认 soul 原生 v4 分身；antigravity/dsh 默认禁用）' },
         provider: { type: 'string', description: '模型供应商（可选，省略沿用 v4 当前配置）' },
         model: { type: 'string', description: '模型 ID（可选，省略沿用 v4 当前模型）' },
+        pool: { type: 'string', description: '多池模型别名（如 official / ssll / deepseek）' },
         preset: { type: 'string', description: '可选预设名（如 standard / ptc）' },
         cwd: { type: 'string', description: '工作目录绝对路径' },
+        workspaceMode: { type: 'string', enum: ['inherit', 'share', 'branch'], description: '工作区模式契约（默认 inherit）' },
+        fileOwnership: { type: 'array', items: { type: 'string' }, description: '独占文件域路径列表（只读 verifier 禁填）' },
+        readOnly: { type: 'boolean', description: '只读角色约束（verifier/monitor 默认强制 true）' },
+        mentionsOnly: { type: 'boolean', description: '是否仅在被 @mention/@all/@#channel 时唤醒（默认 true）' },
         title: { type: 'string', description: '会话标题' },
         channel: { type: 'string', description: '首条任务所在板报频道（默认 general）' },
+        channels: { type: 'array', items: { type: 'string' }, description: '额外订阅频道列表' },
+        taskSummary: { type: 'string', description: '同步到 plan.json tasks[member] 的简短任务摘要' },
         brief: { type: 'string', description: '任务简报/指令' },
         queueIfFull: { type: 'boolean', description: '并发槽满时是否排队等待（默认 false，直接报 MAX_CONCURRENT_EXCEEDED）' },
       },
@@ -165,14 +176,16 @@ export async function activate(ctx) {
 
   ctx.registerMcpTool({
     name: 'swarm_read',
-    description: '按 sinceSeq 与 channel 增量读取公共板消息。',
+    description: '按 since/sinceSeq 增量游标或精确 seqs 列表（#seq）与 channel 读取公共板消息。',
     readOnly: true,
     inputSchema: {
       type: 'object',
       required: ['swarmId'],
       properties: {
         swarmId: { type: 'string' },
-        sinceSeq: { type: 'integer' },
+        since: { type: 'integer', description: '增量游标（读取 seq > since 的消息）' },
+        sinceSeq: { type: 'integer', description: 'since 的兼容别名' },
+        seqs: { type: 'array', items: { type: 'integer' }, description: '按精确 #seq 列表拉取（忽略 since 与 limit）' },
         channel: { type: 'string' },
         agent: { type: 'string' },
         reader: { type: 'string', description: '若填写读者成员名，将自动推进其 lastReadSeq' },
@@ -199,20 +212,109 @@ export async function activate(ctx) {
 
   ctx.registerMcpTool({
     name: 'swarm_model',
-    description: '为成员切换模型/供应商（或宿主）并带公共板上下文续跑（用于配额耗尽或升级模型）。',
+    description: '保留上下文为成员热切换模型/供应商/多池配置（同宿主默认不 kill 不丢历史帧，跨宿主自动摘要续接）。',
     inputSchema: {
       type: 'object',
-      required: ['swarmId', 'name', 'model'],
+      required: ['swarmId', 'name'],
       properties: {
         swarmId: { type: 'string' },
         name: { type: 'string' },
+        pool: { type: 'string', description: '多池别名（如 official / ssll / deepseek）' },
         provider: { type: 'string' },
         model: { type: 'string' },
-        host: { type: 'string', enum: ['dsh', 'antigravity', 'soul'] },
+        host: { type: 'string', enum: ['dsh', 'antigravity', 'soul', 'codex', 'external'] },
         reason: { type: 'string' },
+        preserveContext: { type: 'boolean', description: '是否保留原会话上下文原地热切（默认 true）' },
+        resume: { type: 'boolean', description: '切换后是否立即唤醒续跑（默认 true）' },
       },
     },
     handler: async (args = {}) => manager.switchModel(args.swarmId, args.name, args),
+  });
+
+  ctx.registerMcpTool({
+    name: 'swarm_channel',
+    description: '管理蜂群轻量多频道隔离（create / subscribe / unsubscribe / archive / unarchive / list）。',
+    inputSchema: {
+      type: 'object',
+      required: ['swarmId', 'action'],
+      properties: {
+        swarmId: { type: 'string' },
+        action: { type: 'string', enum: ['create', 'subscribe', 'unsubscribe', 'archive', 'unarchive', 'list'] },
+        channel: { type: 'string' },
+        member: { type: 'string' },
+        description: { type: 'string' },
+        subscribers: { type: 'array', items: { type: 'string' } },
+        includeArchived: { type: 'boolean' },
+      },
+    },
+    handler: async (args = {}) => {
+      if (args.action === 'list') return manager.listChannels(args.swarmId, { includeArchived: Boolean(args.includeArchived) });
+      if (args.action === 'create') return manager.createChannel(args.swarmId, args);
+      if (args.action === 'subscribe') return manager.subscribeChannel(args.swarmId, args.channel, args.member);
+      if (args.action === 'unsubscribe') return manager.unsubscribeChannel(args.swarmId, args.channel, args.member);
+      if (args.action === 'archive' || args.action === 'unarchive') {
+        return manager.archiveChannel(args.swarmId, args.channel, { archived: args.action === 'archive' });
+      }
+      return { ok: false, code: 'BAD_ACTION', message: '未知频道操作: ' + args.action };
+    },
+  });
+
+  ctx.registerMcpTool({
+    name: 'swarm_plan',
+    description: '读取或更新结构化 plan.json 作战总览（goal + tasks + threads 按交付成果分组）。',
+    inputSchema: {
+      type: 'object',
+      required: ['swarmId', 'action'],
+      properties: {
+        swarmId: { type: 'string' },
+        action: { type: 'string', enum: ['get', 'update'] },
+        goal: { type: 'object', properties: { title: { type: 'string' }, line: { type: 'string' } } },
+        tasks: { type: 'object' },
+        threads: { type: 'array', items: { type: 'object' } },
+        replaceTasks: { type: 'boolean' },
+        replaceThreads: { type: 'boolean' },
+      },
+    },
+    handler: async (args = {}) => {
+      if (args.action === 'get') return manager.getPlan(args.swarmId);
+      if (args.action === 'update') return manager.updatePlan(args.swarmId, args);
+      return { ok: false, code: 'BAD_ACTION', message: '未知 plan 操作: ' + args.action };
+    },
+  });
+
+  ctx.registerMcpTool({
+    name: 'swarm_doorbell',
+    description: '门铃四态控制与 PR #69 兼容席位控制（waiting / working / stopped / away / return / knock / policy / check_stall）。',
+    inputSchema: {
+      type: 'object',
+      required: ['swarmId', 'action'],
+      properties: {
+        swarmId: { type: 'string' },
+        action: { type: 'string', enum: ['waiting', 'working', 'stopped', 'away', 'return', 'knock', 'policy', 'check_stall'] },
+        member: { type: 'string' },
+        targets: { type: 'array', items: { type: 'string' } },
+        all: { type: 'boolean' },
+        text: { type: 'string' },
+        channel: { type: 'string' },
+        mentionsOnly: { type: 'boolean' },
+        channels: { type: 'array', items: { type: 'string' } },
+        wake: { type: 'boolean' },
+        reason: { type: 'string' },
+        force: { type: 'boolean' },
+      },
+    },
+    handler: async (args = {}) => {
+      const a = args.action;
+      if (a === 'waiting') return manager.markMemberWaiting(args.swarmId, args.member, { mentionsOnly: args.mentionsOnly });
+      if (a === 'working') return manager.markMemberWorking(args.swarmId, args.member);
+      if (a === 'stopped') return manager.markMemberStopped(args.swarmId, args.member, { reason: args.reason });
+      if (a === 'away') return manager.setMemberAway(args.swarmId, args.member, { reason: args.reason });
+      if (a === 'return') return manager.returnMember(args.swarmId, args.member, { wake: Boolean(args.wake), text: args.text || '', channel: args.channel || 'main' });
+      if (a === 'knock') return manager.knockMembers(args.swarmId, args);
+      if (a === 'policy') return manager.setMemberWaitPolicy(args.swarmId, args.member, { mentionsOnly: args.mentionsOnly, channels: args.channels || null });
+      if (a === 'check_stall') return manager.checkStall(args.swarmId, { force: Boolean(args.force) });
+      return { ok: false, code: 'BAD_ACTION', message: '未知门铃操作: ' + a };
+    },
   });
 
   ctx.registerMcpTool({
@@ -363,6 +465,7 @@ export async function activate(ctx) {
     return {
       ...summary,
       owner: null,
+      planSummary: null,
       committeeId: r.committeeId,
       committeeSealed: true,
       sealed: r.sealed,
@@ -415,7 +518,8 @@ export async function activate(ctx) {
       board: safeBoard,
       recentBoard: safeBoard,
       attentions: safeAttentions,
-      channels: Array.isArray(detail.channels) ? detail.channels : [],
+      channels: Array.isArray(detail.channels) ? detail.channels.map((c) => ({ channel: c.channel || c.name, count: c.count || 0, lastSeq: c.lastSeq || 0, archived: Boolean(c.archived) })) : [],
+      plan: null,
     };
   };
 
@@ -525,6 +629,182 @@ export async function activate(ctx) {
       return sendJson(res, code, r);
     }
     return r;
+  });
+
+  // ── Swarm v2 深度融合本机回环 HTTP API（有序板 / 多频道 / plan.json / 门铃席位 / 热切模型 / 看门狗） ──
+
+  ctx.registerRoute('GET', '/api/p/soul-swarm/templates', (req, res) => {
+    if (rejectNonLoopback(req, res)) return;
+    return { ok: true, templates: manager.listTemplates() };
+  });
+
+  ctx.registerRoute('GET', '/api/p/soul-swarm/swarms/:id/board', async (req, res, routeCtx) => {
+    if (rejectNonLoopback(req, res)) return;
+    const id = String((routeCtx && routeCtx.params && routeCtx.params.id) || (req.params && req.params.id) || '').trim();
+    const r = getCommitteeRestriction(id);
+    if (r.restricted) {
+      return sendJson(res, 403, { ok: false, code: 'COMMITTEE_SEALED', error: '受限/密封委员会禁止直读原始消息板' });
+    }
+    const q = (req && req.query) || {};
+    const seqsRaw = q.seqs || null;
+    const resBoard = await manager.readBoard(id, {
+      since: q.since !== undefined ? Number(q.since) : (q.sinceSeq !== undefined ? Number(q.sinceSeq) : 0),
+      seqs: seqsRaw,
+      channel: q.channel || null,
+      agent: q.agent || null,
+      reader: q.reader || null,
+      limit: Number(q.limit) || 50,
+    });
+    if (!resBoard.ok) return sendJson(res, resBoard.code === 'SWARM_NOT_FOUND' ? 404 : 400, resBoard);
+    return resBoard;
+  });
+
+  ctx.registerRoute('POST', '/api/p/soul-swarm/swarms/:id/board', async (req, res, routeCtx) => {
+    if (rejectNonLoopback(req, res)) return;
+    const id = String((routeCtx && routeCtx.params && routeCtx.params.id) || (req.params && req.params.id) || '').trim();
+    const r = getCommitteeRestriction(id);
+    if (r.restricted) {
+      return sendJson(res, 403, { ok: false, code: 'COMMITTEE_SEALED', error: '受限/密封委员会禁止外部写消息板' });
+    }
+    const body = (routeCtx && routeCtx.body && typeof routeCtx.body === 'object')
+      ? routeCtx.body
+      : (req.body && typeof req.body === 'object' ? req.body : {});
+    const postRes = await manager.post(id, body);
+    if (!postRes.ok) {
+      const code = postRes.code === 'SWARM_NOT_FOUND' ? 404 : (postRes.code === 'CHANNEL_ARCHIVED' ? 409 : 400);
+      return sendJson(res, code, postRes);
+    }
+    return postRes;
+  });
+
+  ctx.registerRoute('GET', '/api/p/soul-swarm/swarms/:id/plan', (req, res, routeCtx) => {
+    if (rejectNonLoopback(req, res)) return;
+    const id = String((routeCtx && routeCtx.params && routeCtx.params.id) || (req.params && req.params.id) || '').trim();
+    const r = getCommitteeRestriction(id);
+    if (r.restricted) {
+      return sendJson(res, 403, { ok: false, code: 'COMMITTEE_SEALED', error: '受限/密封委员会禁止直读作战总览' });
+    }
+    const planRes = manager.getPlan(id);
+    if (!planRes.ok) return sendJson(res, planRes.code === 'SWARM_NOT_FOUND' ? 404 : 400, planRes);
+    return planRes;
+  });
+
+  ctx.registerRoute('POST', '/api/p/soul-swarm/swarms/:id/plan', async (req, res, routeCtx) => {
+    if (rejectNonLoopback(req, res)) return;
+    const id = String((routeCtx && routeCtx.params && routeCtx.params.id) || (req.params && req.params.id) || '').trim();
+    const r = getCommitteeRestriction(id);
+    if (r.restricted) {
+      return sendJson(res, 403, { ok: false, code: 'COMMITTEE_SEALED', error: '受限/密封委员会禁止修改作战总览' });
+    }
+    const body = (routeCtx && routeCtx.body && typeof routeCtx.body === 'object')
+      ? routeCtx.body
+      : (req.body && typeof req.body === 'object' ? req.body : {});
+    const planRes = await manager.updatePlan(id, body);
+    if (!planRes.ok) return sendJson(res, planRes.code === 'SWARM_NOT_FOUND' ? 404 : 400, planRes);
+    return planRes;
+  });
+
+  ctx.registerRoute('GET', '/api/p/soul-swarm/swarms/:id/channels', (req, res, routeCtx) => {
+    if (rejectNonLoopback(req, res)) return;
+    const id = String((routeCtx && routeCtx.params && routeCtx.params.id) || (req.params && req.params.id) || '').trim();
+    const includeArchived = Boolean(req.query && (req.query.includeArchived === '1' || req.query.includeArchived === 'true'));
+    const chRes = manager.listChannels(id, { includeArchived });
+    if (!chRes.ok) return sendJson(res, chRes.code === 'SWARM_NOT_FOUND' ? 404 : 400, chRes);
+    const r = getCommitteeRestriction(id);
+    if (r.restricted) {
+      return { ok: true, swarmId: id, channels: chRes.channels.map((c) => ({ channel: c.channel, count: c.count, lastSeq: c.lastSeq, archived: c.archived })) };
+    }
+    return chRes;
+  });
+
+  ctx.registerRoute('POST', '/api/p/soul-swarm/swarms/:id/channels', async (req, res, routeCtx) => {
+    if (rejectNonLoopback(req, res)) return;
+    const id = String((routeCtx && routeCtx.params && routeCtx.params.id) || (req.params && req.params.id) || '').trim();
+    const r = getCommitteeRestriction(id);
+    if (r.restricted) {
+      return sendJson(res, 403, { ok: false, code: 'COMMITTEE_SEALED', error: '受限/密封委员会禁止管理频道' });
+    }
+    const body = (routeCtx && routeCtx.body && typeof routeCtx.body === 'object')
+      ? routeCtx.body
+      : (req.body && typeof req.body === 'object' ? req.body : {});
+    const action = String(body.action || 'create').trim().toLowerCase();
+    let out;
+    if (action === 'subscribe') out = await manager.subscribeChannel(id, body.channel || body.name, body.member);
+    else if (action === 'unsubscribe') out = await manager.unsubscribeChannel(id, body.channel || body.name, body.member);
+    else if (action === 'archive' || action === 'unarchive') out = await manager.archiveChannel(id, body.channel || body.name, { archived: action === 'archive', actor: body.actor || 'mission-control' });
+    else out = await manager.createChannel(id, body);
+    if (!out.ok) return sendJson(res, out.code === 'SWARM_NOT_FOUND' || out.code === 'MEMBER_NOT_FOUND' ? 404 : 400, out);
+    return out;
+  });
+
+  ctx.registerRoute('POST', '/api/p/soul-swarm/swarms/:id/members/:name/model', async (req, res, routeCtx) => {
+    if (rejectNonLoopback(req, res)) return;
+    const id = String((routeCtx && routeCtx.params && routeCtx.params.id) || (req.params && req.params.id) || '').trim();
+    const r = getCommitteeRestriction(id);
+    if (r.restricted) {
+      return sendJson(res, 403, { ok: false, code: 'COMMITTEE_SEALED', error: '受限/密封委员会禁止切换成员模型' });
+    }
+    const name = String((routeCtx && routeCtx.params && routeCtx.params.name) || (req.params && req.params.name) || '').trim();
+    const body = (routeCtx && routeCtx.body && typeof routeCtx.body === 'object')
+      ? routeCtx.body
+      : (req.body && typeof req.body === 'object' ? req.body : {});
+    const out = await manager.switchModel(id, name, body);
+    if (!out.ok) return sendJson(res, out.code === 'SWARM_NOT_FOUND' || out.code === 'MEMBER_NOT_FOUND' ? 404 : 400, out);
+    return out;
+  });
+
+  ctx.registerRoute('POST', '/api/p/soul-swarm/swarms/:id/members/:name/seat', async (req, res, routeCtx) => {
+    if (rejectNonLoopback(req, res)) return;
+    const id = String((routeCtx && routeCtx.params && routeCtx.params.id) || (req.params && req.params.id) || '').trim();
+    const r = getCommitteeRestriction(id);
+    if (r.restricted) {
+      return sendJson(res, 403, { ok: false, code: 'COMMITTEE_SEALED', error: '受限/密封委员会禁止修改成员席位状态' });
+    }
+    const name = String((routeCtx && routeCtx.params && routeCtx.params.name) || (req.params && req.params.name) || '').trim();
+    const body = (routeCtx && routeCtx.body && typeof routeCtx.body === 'object')
+      ? routeCtx.body
+      : (req.body && typeof req.body === 'object' ? req.body : {});
+    const action = String(body.action || '').trim().toLowerCase();
+    let out;
+    if (action === 'waiting') out = await manager.markMemberWaiting(id, name, { mentionsOnly: body.mentionsOnly });
+    else if (action === 'working') out = await manager.markMemberWorking(id, name, body);
+    else if (action === 'stopped') out = await manager.markMemberStopped(id, name, body);
+    else if (action === 'away') out = await manager.setMemberAway(id, name, body);
+    else if (action === 'return' || action === 'wake') out = await manager.returnMember(id, name, { ...body, wake: action === 'wake' || Boolean(body.wake) });
+    else if (action === 'policy') out = await manager.setMemberWaitPolicy(id, name, body);
+    else out = { ok: false, code: 'BAD_SEAT_ACTION', message: '不支持的席位动作: ' + action };
+    if (!out.ok) return sendJson(res, out.code === 'SWARM_NOT_FOUND' || out.code === 'MEMBER_NOT_FOUND' ? 404 : 400, out);
+    return out;
+  });
+
+  ctx.registerRoute('POST', '/api/p/soul-swarm/swarms/:id/knock', async (req, res, routeCtx) => {
+    if (rejectNonLoopback(req, res)) return;
+    const id = String((routeCtx && routeCtx.params && routeCtx.params.id) || (req.params && req.params.id) || '').trim();
+    const r = getCommitteeRestriction(id);
+    if (r.restricted) {
+      return sendJson(res, 403, { ok: false, code: 'COMMITTEE_SEALED', error: '受限/密封委员会禁止定向敲门' });
+    }
+    const body = (routeCtx && routeCtx.body && typeof routeCtx.body === 'object')
+      ? routeCtx.body
+      : (req.body && typeof req.body === 'object' ? req.body : {});
+    const out = await manager.knockMembers(id, body);
+    if (!out.ok) return sendJson(res, out.code === 'SWARM_NOT_FOUND' || out.code === 'MEMBER_NOT_FOUND' ? 404 : 400, out);
+    return out;
+  });
+
+  ctx.registerRoute('POST', '/api/p/soul-swarm/swarms/:id/stall-check', async (req, res, routeCtx) => {
+    if (rejectNonLoopback(req, res)) return;
+    const id = String((routeCtx && routeCtx.params && routeCtx.params.id) || (req.params && req.params.id) || '').trim();
+    const r = getCommitteeRestriction(id);
+    if (r.restricted) {
+      return sendJson(res, 403, { ok: false, code: 'COMMITTEE_SEALED', error: '受限/密封委员会禁止触发破僵看门狗' });
+    }
+    const body = (routeCtx && routeCtx.body && typeof routeCtx.body === 'object')
+      ? routeCtx.body
+      : (req.body && typeof req.body === 'object' ? req.body : {});
+    const out = await manager.checkStall(id, { force: Boolean(body.force), stallMs: body.stallMs || null });
+    if (!out.ok) return sendJson(res, out.code === 'SWARM_NOT_FOUND' ? 404 : 400, out);
+    return out;
   });
 
   // ── 群聊室（Federation Chat Room）专用本机回环 HTTP API ──────────────
@@ -1166,6 +1446,7 @@ export async function activate(ctx) {
       workers: detail.workers,
       board: detail.board,
       attentions: detail.attentions,
+      plan: detail.committeeSealed ? null : (detail.plan || null),
     });
   });
 

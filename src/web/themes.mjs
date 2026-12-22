@@ -1373,6 +1373,40 @@ function avatarStateFile(dataDir) {
   return path.join(userAvatarsDir(dataDir), 'state.json');
 }
 
+const P3R_CAST_ID_MAP = Object.freeze({
+  gemini: 'gemini',
+  deepseek: 'deepseek',
+  gpt: 'gpt',
+  chatgpt: 'gpt',
+  claude: 'claude',
+  kimi: 'kimi',
+  qwen: 'qwen',
+  minimax: 'minimax',
+  grok: 'grok',
+  ani: 'grok',
+  glm: 'glm',
+});
+const P3R_WALLPAPER_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+
+export function normalizeP3rCastId(raw) {
+  if (typeof raw !== 'string') return null;
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return null;
+  const stripped = lower.startsWith('p3r-')
+    ? lower.slice(4)
+    : (lower.startsWith('p3r_') ? lower.slice(4) : lower);
+  return Object.prototype.hasOwnProperty.call(P3R_CAST_ID_MAP, stripped)
+    ? P3R_CAST_ID_MAP[stripped]
+    : null;
+}
+
+export function sanitizeP3rWallpaperSlug(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s || s.length > 64 || s.includes('..') || s.includes('/') || s.includes('\\')) return null;
+  return P3R_WALLPAPER_SLUG_RE.test(s) ? s : null;
+}
+
 export function defaultOverrides() {
   return {
     paletteThemeId: null,
@@ -1383,11 +1417,15 @@ export function defaultOverrides() {
     motionMode: null,
     fontScale: null,
     syncAvatarOnThemeChange: true,
+    p3rCastId: null,
+    p3rWallpaperSlug: null,
   };
 }
 
-function sanitizeOverrides(raw, prev = defaultOverrides()) {
+export function sanitizeOverrides(raw, prev = defaultOverrides()) {
   const base = { ...defaultOverrides(), ...(isPlainObject(prev) ? prev : {}) };
+  base.p3rCastId = normalizeP3rCastId(base.p3rCastId);
+  base.p3rWallpaperSlug = sanitizeP3rWallpaperSlug(base.p3rWallpaperSlug);
   if (!isPlainObject(raw)) return base;
 
   if (Object.prototype.hasOwnProperty.call(raw, 'paletteThemeId')) {
@@ -1420,6 +1458,12 @@ function sanitizeOverrides(raw, prev = defaultOverrides()) {
   }
   if (Object.prototype.hasOwnProperty.call(raw, 'syncAvatarOnThemeChange')) {
     base.syncAvatarOnThemeChange = raw.syncAvatarOnThemeChange !== false;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, 'p3rCastId')) {
+    base.p3rCastId = normalizeP3rCastId(raw.p3rCastId);
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, 'p3rWallpaperSlug')) {
+    base.p3rWallpaperSlug = sanitizeP3rWallpaperSlug(raw.p3rWallpaperSlug);
   }
   return base;
 }

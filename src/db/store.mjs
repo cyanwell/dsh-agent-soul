@@ -4,6 +4,9 @@
 // 只读模式（mode: 'readonly'）永远不迁移；库没迁移就抛 MIGRATION_REQUIRED；
 // 库比代码新（v99）时读和写都抛 SCHEMA_TOO_NEW —— 不降级、也不引导人去迁移。
 
+import fs from 'node:fs';
+import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { openDatabase, configureConnection, checkpointWal, engineInfo, assertEngine } from './engine.mjs';
 import { readSchemaState, migrate as runMigrations } from './migrate.mjs';
 import { ingestRecord, hashFrame } from './ingest.mjs';
@@ -309,16 +312,408 @@ function echoPickCandidate(db, ptr, kind, rows, selector) {
   return echoSourceMetadata(db, candidateIds[0]);
 }
 
+// ── v4log: 安全回退解析（Issue #38，常驻 Store 自包含实现，不 import tools/）──
+const STORE_V4_SID_RE = /^[A-Za-z0-9._~-]{1,128}$/;
+const STORE_V4_SEQ_RE = /^(0|[1-9][0-9]{0,14})$/;
+const STORE_V4_MAX_BYTES = 32 * 1024 * 1024;
+const STORE_V4_CHUNK_BYTES = 256 * 1024;
+const STORE_V4_SNIPPET_CHARS = 280;
+const STORE_ECHO_ASIDE_MARKER = '<!-- memory-system:echo-aside -->';
+const STORE_ECHO_ASIDE_HEAD_RE = /^\s*\[ECHO\s+(?:L[012]|ASIDE)\b/i;
+
+function isAutoEchoAsidePayload(text, meta) {
+  if (meta && (meta.echoAside === true || meta.autoInjected === true)) return true;
+  const raw = String(text ?? '');
+  if (!raw.trim()) return false;
+  return raw.includes(STORE_ECHO_ASIDE_MARKER) || STORE_ECHO_ASIDE_HEAD_RE.test(raw);
+}
+
+function parseStoreV4FallbackPtr(ptr) {
+  if (typeof ptr !== 'string') return null;
+  const raw = ptr.trim();
+  if (!raw.startsWith('v4log:')) return null;
+  const rest = raw.slice('v4log:'.length);
+  let sessionId = '';
+  let seqText = '';
+  let shorthand = false;
+  const hashIdx = rest.indexOf('#seq=');
+  if (hashIdx > 0) {
+    sessionId = rest.slice(0, hashIdx);
+    seqText = rest.slice(hashIdx + 5);
+  } else {
+    const colonIdx = rest.lastIndexOf(':');
+    if (colonIdx <= 0) return { ok: false, malformed: true, reason: 'missing seq separator' };
+    sessionId = rest.slice(0, colonIdx);
+    seqText = rest.slice(colonIdx + 1);
+    shorthand = true;
+  }
+  if (
+    !STORE_V4_SID_RE.test(sessionId)
+    || sessionId === '.'
+    || sessionId === '..'
+    || sessionId.includes('..')
+    || sessionId.includes('/')
+    || sessionId.includes('\\')
+    || sessionId.includes('\0')
+  ) {
+    return { ok: false, malformed: true, reason: 'unsafe or invalid sessionId' };
+  }
+  if (!STORE_V4_SEQ_RE.test(seqText)) {
+    return { ok: false, malformed: true, reason: 'non-canonical seq' };
+  }
+  const seq = Number(seqText);
+  if (!Number.isSafeInteger(seq) || seq < 0) {
+    return { ok: false, malformed: true, reason: 'seq out of range' };
+  }
+  return {
+    ok: true,
+    namespace: 'v4log',
+    sessionId,
+    seq,
+    shorthand,
+    canonicalPtr: 'v4log:' + sessionId + '#seq=' + String(seq),
+  };
+}
+
+function safeResolveStoreV4FramesFile(sessionsDir, sid) {
+  if (!sessionsDir || !sid) return null;
+  if (!STORE_V4_SID_RE.test(sid) || sid === '.' || sid === '..' || sid.includes('..')) return null;
+  try {
+    const rootAbs = path.resolve(String(sessionsDir));
+    if (!fs.existsSync(rootAbs)) return null;
+    const targetAbs = path.resolve(rootAbs, sid, 'frames.jsonl');
+    const prefix = rootAbs.endsWith(path.sep) ? rootAbs : rootAbs + path.sep;
+    if (!targetAbs.startsWith(prefix)) return null;
+    if (!fs.existsSync(targetAbs)) return null;
+    const realRoot = fs.realpathSync(rootAbs);
+    const realTarget = fs.realpathSync(targetAbs);
+    const realPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+    if (!realTarget.startsWith(realPrefix)) return null;
+    const st = fs.statSync(realTarget);
+    if (!st.isFile() || st.size > STORE_V4_MAX_BYTES) return null;
+    return realTarget;
+  } catch {
+    return null;
+  }
+}
+
+function inferStoreSessionsDirFromDb(db) {
+  if (!db || typeof db.prepare !== 'function') return null;
+  try {
+    const rows = db.prepare('PRAGMA database_list').all();
+    const main = rows.find((r) => r && r.name === 'main' && r.file);
+    if (!main || !main.file || main.file === ':memory:') return null;
+    const cand = path.join(path.dirname(path.resolve(main.file)), 'sessions');
+    return fs.existsSync(cand) ? cand : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractStoreFallbackFrameText(frame) {
+  if (!frame || typeof frame !== 'object') return '';
+  if (typeof frame.text === 'string') return frame.text;
+  if (typeof frame.message === 'string') return frame.message;
+  if (frame.type === 'tool_call') {
+    return '[tool_call] ' + String(frame.name || '') + '\n' + JSON.stringify(frame.args || {}, null, 2);
+  }
+  if (frame.type === 'tool_result') return String(frame.content == null ? '' : frame.content);
+  if (Array.isArray(frame.content)) {
+    return frame.content.map((b) => (b && typeof b.text === 'string' ? b.text : '')).filter(Boolean).join('\n');
+  }
+  if (typeof frame.content === 'string') return frame.content;
+  if (frame.data && typeof frame.data === 'object') {
+    if (typeof frame.data.text === 'string') return frame.data.text;
+    if (Array.isArray(frame.data.content)) {
+      return frame.data.content.map((b) => (b && typeof b.text === 'string' ? b.text : '')).filter(Boolean).join('\n');
+    }
+    if (frame.data.message && Array.isArray(frame.data.message.content)) {
+      return frame.data.message.content.map((b) => (b && typeof b.text === 'string' ? b.text : '')).filter(Boolean).join('\n');
+    }
+  }
+  return '';
+}
+
+function roleFromStoreFallbackFrame(frame) {
+  if (!frame || typeof frame !== 'object') return null;
+  if (typeof frame.role === 'string' && frame.role) return frame.role;
+  const t = String(frame.type || '').toLowerCase();
+  if (t === 'user' || t === 'user/message') return 'user';
+  if (t === 'assistant' || t === 'assistant/message') return 'assistant';
+  if (t === 'tool_call' || t === 'tool_result') return 'tool';
+  return t || null;
+}
+
+function normalizeStoreFrameTime(val) {
+  if (val === undefined || val === null || val === '') return null;
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    try { return new Date(val).toISOString(); } catch { return null; }
+  }
+  return String(val);
+}
+
+function readStoreSessionFramesFallback(filePath, sessionId, seq, contextRadius) {
+  let st;
+  try { st = fs.statSync(filePath); } catch { return null; }
+  if (!st || !st.isFile() || st.size > STORE_V4_MAX_BYTES) return null;
+  const radius = Math.max(0, Math.min(10, Number(contextRadius) || 0));
+  let headerCwd = null;
+  let lineNo = 0;
+  let hit = null;
+  const beforeRing = [];
+  const afterList = [];
+  let bytesReadTotal = 0;
+
+  const processLine = (line) => {
+    lineNo += 1;
+    if (!line || !line.trim()) return false;
+    let obj;
+    try { obj = JSON.parse(line); } catch { return false; }
+    if (!obj || typeof obj !== 'object') return false;
+    if (obj.type === 'session' && typeof obj.cwd === 'string' && !headerCwd) headerCwd = obj.cwd;
+    const fSeq = Number(obj.seq);
+    if (!Number.isSafeInteger(fSeq)) return false;
+    const entry = { obj, seq: fSeq, lineNo };
+    if (!hit) {
+      if (fSeq === seq) {
+        hit = entry;
+        return radius === 0;
+      }
+      if (radius > 0) {
+        beforeRing.push(entry);
+        if (beforeRing.length > radius) beforeRing.shift();
+      }
+      return false;
+    }
+    if (afterList.length < radius) afterList.push(entry);
+    return afterList.length >= radius;
+  };
+
+  let fd;
+  try { fd = fs.openSync(filePath, 'r'); } catch { return null; }
+  try {
+    const chunkBuf = Buffer.allocUnsafe(Math.min(STORE_V4_CHUNK_BYTES, Math.max(4096, st.size || 4096)));
+    const decoder = new StringDecoder('utf8');
+    let leftover = '';
+    let done = false;
+    while (!done && bytesReadTotal < STORE_V4_MAX_BYTES) {
+      const n = fs.readSync(fd, chunkBuf, 0, chunkBuf.length, null);
+      if (n <= 0) break;
+      bytesReadTotal += n;
+      const chunkStr = leftover + decoder.write(chunkBuf.subarray(0, n));
+      const parts = chunkStr.split(/\r?\n/);
+      leftover = parts.pop() || '';
+      for (const line of parts) {
+        if (processLine(line)) { done = true; break; }
+      }
+    }
+    const tail = leftover + decoder.end();
+    if (!done && tail) processLine(tail);
+  } catch {
+    return null;
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+  }
+
+  if (!hit) return null;
+  const text = extractStoreFallbackFrameText(hit.obj);
+  const mapNeighbor = (entry) => {
+    const txt = extractStoreFallbackFrameText(entry.obj);
+    return {
+      ptr: 'v4log:' + sessionId + '#seq=' + entry.seq,
+      wordOrd: null,
+      seq: entry.seq,
+      t: normalizeStoreFrameTime(entry.obj.t ?? entry.obj.time),
+      role: roleFromStoreFallbackFrame(entry.obj),
+      kind: entry.obj.type || 'frame',
+      snippet: txt.length > STORE_V4_SNIPPET_CHARS ? txt.slice(0, STORE_V4_SNIPPET_CHARS) + '…' : txt,
+    };
+  };
+  return {
+    srcLine: hit.lineNo,
+    t: normalizeStoreFrameTime(hit.obj.t ?? hit.obj.time),
+    ws: hit.obj.cwd || headerCwd || null,
+    role: roleFromStoreFallbackFrame(hit.obj),
+    kind: hit.obj.type || 'frame',
+    text,
+    context: {
+      before: radius > 0 ? beforeRing.map(mapNeighbor) : [],
+      after: radius > 0 ? afterList.map(mapNeighbor) : [],
+    },
+  };
+}
+
+function resolveStoreV4LogFallback(db, ptr, options = {}) {
+  const parsed = parseStoreV4FallbackPtr(ptr);
+  if (!parsed || !parsed.ok) return null;
+  const o = options || {};
+  const wantedSource = o.echoSourceId === undefined || o.echoSourceId === null ? '' : String(o.echoSourceId).trim();
+  if (wantedSource && wantedSource !== 'v4-sessions-fallback' && wantedSource !== 'v4-frame-index') {
+    return null;
+  }
+  const radius = Math.max(0, Math.min(10, Number(o.contextRadius) || 0));
+  const candDirs = [];
+  const pushDir = (d) => {
+    if (!d || typeof d !== 'string') return;
+    const abs = path.resolve(d);
+    if (!candDirs.includes(abs)) candDirs.push(abs);
+  };
+  if (o.sessionsDir) pushDir(o.sessionsDir);
+  if (o.sessionStore && o.sessionStore.root) pushDir(o.sessionStore.root);
+  if (o.dataDir) pushDir(path.join(String(o.dataDir), 'sessions'));
+  if (db) {
+    const inferred = inferStoreSessionsDirFromDb(db);
+    if (inferred) pushDir(inferred);
+  }
+
+  let fiRow = null;
+  let fiContext = { before: [], after: [] };
+  if (db && typeof db.prepare === 'function') {
+    try {
+      fiRow = db.prepare([
+        'SELECT f.source_id, f.session_id, f.seq, f.raw_path, f.raw_rel_path, f.frame_ordinal,',
+        '       f.authority, f.ptr, f.snippet, f.snippet_truncated, f.content_hash, f.type, f.event_at, f.indexed_at,',
+        '       s.namespace AS source_namespace, s.raw_path AS source_raw_path',
+        'FROM frame_index f LEFT JOIN sources s ON s.source_id = f.source_id',
+        "WHERE (f.ptr = ? OR (f.session_id = ? AND f.seq = ?)) AND (f.ptr LIKE 'v4log:%' OR s.namespace = 'v4log')",
+        'LIMIT 1',
+      ].join(' ')).get(parsed.canonicalPtr, parsed.sessionId, parsed.seq);
+      if (fiRow) {
+        if (fiRow.source_raw_path) pushDir(fiRow.source_raw_path);
+        if (radius > 0) {
+          const mapFi = (r) => {
+            const txt = String(r.snippet || '');
+            return {
+              ptr: 'v4log:' + parsed.sessionId + '#seq=' + Number(r.seq),
+              wordOrd: null,
+              seq: Number(r.seq),
+              t: r.event_at || r.indexed_at || null,
+              role: roleFromStoreFallbackFrame({ type: r.type }),
+              kind: r.type || 'frame',
+              snippet: txt.length > STORE_V4_SNIPPET_CHARS ? txt.slice(0, STORE_V4_SNIPPET_CHARS) + '…' : txt,
+            };
+          };
+          const beforeRows = db.prepare(
+            'SELECT seq, snippet, type, event_at, indexed_at FROM frame_index WHERE source_id = ? AND session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?'
+          ).all(fiRow.source_id, parsed.sessionId, parsed.seq, radius).reverse();
+          const afterRows = db.prepare(
+            'SELECT seq, snippet, type, event_at, indexed_at FROM frame_index WHERE source_id = ? AND session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?'
+          ).all(fiRow.source_id, parsed.sessionId, parsed.seq, radius);
+          fiContext = { before: beforeRows.map(mapFi), after: afterRows.map(mapFi) };
+        }
+      }
+    } catch {
+      fiRow = null;
+    }
+  }
+
+  let diskHit = null;
+  for (const dir of candDirs) {
+    const safeFile = safeResolveStoreV4FramesFile(dir, parsed.sessionId);
+    if (!safeFile) continue;
+    diskHit = readStoreSessionFramesFallback(safeFile, parsed.sessionId, parsed.seq, radius);
+    if (diskHit) break;
+  }
+
+  if (diskHit) {
+    return {
+      status: 'ok',
+      kind: 'word',
+      ptr: parsed.canonicalPtr,
+      namespace: 'v4log',
+      fallback: fiRow ? 'frame_index+session_store' : 'session_store',
+      source: {
+        echoSourceId: fiRow ? 'v4-frame-index' : 'v4-sessions-fallback',
+        sourcePath: null,
+        sourceVersion: 'v4-frame-fallback/1',
+        namespace: 'v4log',
+        generation: null,
+        state: 'fallback',
+      },
+      word: {
+        wordOrd: null,
+        srcLine: diskHit.srcLine,
+        t: diskHit.t || (fiRow && (fiRow.event_at || fiRow.indexed_at)) || null,
+        session: parsed.sessionId,
+        ws: diskHit.ws,
+        seq: parsed.seq,
+        turn: null,
+        log: null,
+        role: diskHit.role,
+        kind: diskHit.kind,
+        len: diskHit.text.length,
+        truncated: false,
+        text: diskHit.text,
+        contentHash: (fiRow && fiRow.content_hash) || null,
+      },
+      context: diskHit.context,
+    };
+  }
+
+  if (fiRow) {
+    const text = String(fiRow.snippet || '');
+    return {
+      status: 'ok',
+      kind: 'word',
+      ptr: parsed.canonicalPtr,
+      namespace: 'v4log',
+      fallback: 'frame_index',
+      source: {
+        echoSourceId: 'v4-frame-index',
+        sourcePath: null,
+        sourceVersion: 'v4-frame-fallback/1',
+        namespace: 'v4log',
+        generation: null,
+        state: 'fallback',
+      },
+      word: {
+        wordOrd: null,
+        srcLine: Number(fiRow.frame_ordinal),
+        t: fiRow.event_at || fiRow.indexed_at || null,
+        session: parsed.sessionId,
+        ws: null,
+        seq: parsed.seq,
+        turn: null,
+        log: null,
+        role: roleFromStoreFallbackFrame({ type: fiRow.type }),
+        kind: fiRow.type || 'frame',
+        len: text.length,
+        truncated: fiRow.snippet_truncated === 1 || fiRow.snippet_truncated === true,
+        text,
+        contentHash: fiRow.content_hash || null,
+      },
+      context: fiContext,
+    };
+  }
+  return null;
+}
+
 function echoOpenIn(db, ptr, options) {
+  const o = options || {};
+  const v4Parsed = parseStoreV4FallbackPtr(ptr);
+  if (v4Parsed && v4Parsed.malformed) {
+    fail('ECHO_PTR_MALFORMED', 'malformed v4log pointer (' + v4Parsed.reason + '): ' + ptr, { ptr });
+  }
   const missing = echoMissingTables(db);
   if (missing.length > 0) {
+    if (v4Parsed && v4Parsed.ok && o.includeV4Fallback !== false) {
+      const fb = resolveStoreV4LogFallback(db, ptr, {
+        sessionsDir: o.sessionsDir || null,
+        dataDir: o.dataDir || null,
+        sessionStore: o.sessionStore || null,
+        echoSourceId: echoSourceSelector(o),
+        contextRadius: o.contextRadius || 0,
+      });
+      if (fb) return fb;
+    }
     fail('ECHO_INDEX_MISSING',
       'this database has no ECHO derived index (missing: ' + missing.join(', ') + '); import one with tools/echo-index-import.mjs — the store never fabricates it',
       { missing });
   }
-  const parsed = echoParsePtr(ptr);
+  const lookupPtr = (v4Parsed && v4Parsed.ok && v4Parsed.shorthand) ? v4Parsed.canonicalPtr : ptr;
+  const parsed = echoParsePtr(lookupPtr);
   // ★ 只在候选选定这一步起作用：指针文本本身原样保留（不做 @stream16 之类的改写）。
-  const selector = echoSourceSelector(options);
+  const selector = echoSourceSelector(o);
 
   if (parsed.kind === 'summary') {
     const rows = db.prepare('SELECT s.echo_source_id AS sid FROM echo_summaries s WHERE s.cmp_id = ? ORDER BY s.echo_source_id').all(parsed.cmpId);
@@ -351,6 +746,17 @@ function echoOpenIn(db, ptr, options) {
     'ORDER BY w.echo_source_id',
   ].join(' ')).all(parsed.namespace, parsed.sessionId, parsed.seq);
   if (candidates.length === 0) {
+    // Issue #38: v4log: 在 echo_words 未命中时安全回退读取 frame_index 或本地 SessionStore 帧原文（绝不跨命名空间读 log:）。
+    if (v4Parsed && v4Parsed.ok && o.includeV4Fallback !== false) {
+      const fb = resolveStoreV4LogFallback(db, ptr, {
+        sessionsDir: o.sessionsDir || null,
+        dataDir: o.dataDir || null,
+        sessionStore: o.sessionStore || null,
+        echoSourceId: selector,
+        contextRadius: o.contextRadius || 0,
+      });
+      if (fb) return fb;
+    }
     fail('ECHO_PTR_NOT_FOUND', 'no ECHO word indexed for ' + ptr, { ptr, namespace: parsed.namespace, sessionId: parsed.sessionId, seq: parsed.seq });
   }
   // ★ namespace 已在候选 SQL 里钉死（log / v4log 互不冒充）；选择器只在这批候选里挑，不会把 v4log 的门牌打开成 log 的帧。
@@ -359,7 +765,7 @@ function echoOpenIn(db, ptr, options) {
   return {
     status: 'ok',
     kind: 'word',
-    ptr,
+    ptr: lookupPtr,
     namespace: parsed.namespace,
     source,
     word: {
@@ -1119,6 +1525,9 @@ export function openMetaStore(options) {
       // （不再校验「写入者是不是当前 live lead」。）
       const body = String(e.text == null ? '' : e.text).trim();
       if (!body) fail(CODES.INVALID_INPUT, 'ledger text is required');
+      if (isAutoEchoAsidePayload(body, e)) {
+        fail(CODES.INVALID_INPUT, 'auto-injected ECHO aside cannot be persisted as a ledger assertion', { reason: 'echo_aside_not_user_assertion' });
+      }
       const byUser = Boolean(e.byUser === true || e.by !== undefined);
       const t = String(e.t || new Date().toISOString());
       try {
@@ -1209,6 +1618,14 @@ export function openMetaStore(options) {
       store.assertOpen();
       if (readOnly) fail(CODES.READONLY, 'readonly store cannot ingest', { path: filePath });
       store.ensureReady();
+      const frame = record && record.frame;
+      if (frame && typeof frame === 'object') {
+        const frameText = typeof frame.text === 'string' ? frame.text : (typeof frame.snippet === 'string' ? frame.snippet : '');
+        const isUserAssertion = frame.type === 'user' || frame.role === 'user';
+        if (frame.echoAside === true || frame.autoInjected === true || (isUserAssertion && isAutoEchoAsidePayload(frameText, frame))) {
+          return { status: 'skipped', skipped: true, reason: 'echo_aside_not_user_assertion', ptr: null };
+        }
+      }
       try {
         return ingestRecord(db, record, { now: new Date().toISOString() });
       } catch (err) {

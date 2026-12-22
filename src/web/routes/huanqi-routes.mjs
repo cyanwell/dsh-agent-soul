@@ -243,6 +243,57 @@ export function buildSessionVitalsPayload({ targetSid = '', config, llm, store, 
   };
 }
 
+const FIDELITY_REASON_LABELS = Object.freeze({
+  condition_missing: '关键条件原文缺失',
+  critical_units_require_exact_restore: '关键信息需精确还原',
+  conflicts_detected: '摘要与原文存在冲突',
+  retention_below_threshold: '保留度低于安全阈值',
+  critical_retention_below_threshold: '关键信息保留度不足',
+  unresolved_binding: '存在未消解的值冲突',
+  reverse_binding_conflict: '摘要出现已作废或冲突值',
+  retired_decision: '摘要复述了已撤回决策',
+  withdrawal_missing: '缺少撤回/更正记录',
+  origin_unavailable: '原话帧不可读取',
+  origin_changed: '原话帧摘要校验不一致',
+  origin_budget: '原话引用超出安全预算',
+  empty_summary: '候选摘要为空',
+});
+
+export function formatHuanqiCompactMessage(cRes) {
+  if (!cRes || cRes.ok === false) {
+    return (cRes && (cRes.error || cRes.message)) || '换气整理未执行';
+  }
+  if (cRes.compacted === true) {
+    const saved = Math.max(0, Number(cRes.savedTokens || 0));
+    const folded = Math.max(0, Number(cRes.compactedFrames || 0));
+    return `换气整理完成：折叠 ${folded} 帧，释放约 ${saved} tokens`;
+  }
+  const skippedReason = cRes.skippedReason || cRes.reason || null;
+  if (skippedReason === 'fidelity-blocked') {
+    const rawReasons = (cRes.fidelityBlockDetails && Array.isArray(cRes.fidelityBlockDetails.reasons) && cRes.fidelityBlockDetails.reasons.length)
+      ? cRes.fidelityBlockDetails.reasons
+      : (cRes.fidelity && Array.isArray(cRes.fidelity.reasons) ? cRes.fidelity.reasons : []);
+    const labels = [...new Set(rawReasons.map((code) => FIDELITY_REASON_LABELS[code] || String(code)))].slice(0, 4);
+    const reasonText = labels.length ? labels.join('、') : '保真度未达标';
+    return `换气未保存：保真保护拦截（${reasonText}），本次释放 0 tokens`;
+  }
+  if (skippedReason === 'below-min-frames') {
+    return '换气未保存：当前对话帧数较少，无需压缩，本次释放 0 tokens';
+  }
+  if (skippedReason === 'low-savings') {
+    return '换气未保存：预计可释放空间过小（low-savings），本次释放 0 tokens';
+  }
+  if (skippedReason === 'no-safe-cut-point') {
+    return '换气未保存：未找到安全切点（保护工具调用配对），本次释放 0 tokens';
+  }
+  if (cRes.dryRun) {
+    return cRes.wouldCommit
+      ? `换气预演通过：预计可释放约 ${Math.max(0, Number(cRes.savedTokens || 0))} tokens（dryRun 未落盘）`
+      : '换气预演未通过：不会落盘，预计释放 0 tokens';
+  }
+  return `换气未保存（${skippedReason || '未执行压缩'}），本次释放 0 tokens`;
+}
+
 export async function handleHuanqiRoutes(req, res, url, deps = {}) {
   const {
     config,
@@ -414,6 +465,7 @@ export async function handleHuanqiRoutes(req, res, url, deps = {}) {
       }
     } catch { /* ignore */ }
 
+    const dryRun = Boolean(body && body.dryRun);
     const cRes = compactNativeSession({
       store,
       sessionId,
@@ -423,20 +475,42 @@ export async function handleHuanqiRoutes(req, res, url, deps = {}) {
       compactRatio,
       budgetTokens: effectiveBudgetTokens,
       force: body && body.force !== undefined ? Boolean(body.force) : true,
+      dryRun,
     });
 
     let pagedOutRecorded = 0;
     if (cRes && cRes.ok && cRes.compacted && loop) {
       if (!loop.__pagedOutRegistry) loop.__pagedOutRegistry = createPagedOutRegistry();
-      const contract = extractPagedOutContract(preCompactFrames, sessionId);
+      const coveredToSeq = Number(cRes.coveredToSeq);
+      const actualCompactedFrames = Number.isFinite(coveredToSeq)
+        ? preCompactFrames.filter((f) => !f || !Number.isFinite(Number(f.seq)) || Number(f.seq) <= coveredToSeq)
+        : preCompactFrames;
+      const contract = extractPagedOutContract(actualCompactedFrames, sessionId);
       pagedOutRecorded = loop.__pagedOutRegistry.record(sessionId, contract.pagedOutPtrs);
     }
 
+    const compacted = Boolean(cRes && cRes.compacted === true);
+    const wouldCommit = Boolean(cRes && (cRes.wouldCommit !== undefined ? cRes.wouldCommit : compacted));
+    const skipped = Boolean(cRes && cRes.ok && !compacted && !dryRun);
+    const skippedReason = (cRes && cRes.skippedReason) || (skipped && cRes && cRes.reason) || null;
+    const fidelityBlockDetails = (cRes && cRes.fidelityBlockDetails) || null;
+    const reportedSavedTokens = (compacted || (dryRun && wouldCommit))
+      ? Math.max(0, Number((cRes && cRes.savedTokens) || 0))
+      : 0;
+    const message = formatHuanqiCompactMessage(cRes);
+
     json(res, cRes && cRes.ok ? 200 : 400, {
+      ...cRes,
       ok: Boolean(cRes && cRes.ok),
       sessionId,
       pagedOutRecorded,
-      ...cRes,
+      compacted,
+      wouldCommit,
+      skipped,
+      skippedReason,
+      fidelityBlockDetails,
+      savedTokens: reportedSavedTokens,
+      message,
     });
     return true;
   }
@@ -444,4 +518,4 @@ export async function handleHuanqiRoutes(req, res, url, deps = {}) {
   return false;
 }
 
-export default { isHuanqiRoutePath, extractSessionVitalsId, buildSessionVitalsPayload, handleHuanqiRoutes };
+export default { isHuanqiRoutePath, extractSessionVitalsId, buildSessionVitalsPayload, formatHuanqiCompactMessage, handleHuanqiRoutes };
