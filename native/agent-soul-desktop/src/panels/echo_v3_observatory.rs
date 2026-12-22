@@ -191,6 +191,7 @@ pub fn render_echo_v3_observatory_subtab(
     state: &mut PanelsState,
     elapsed: f32,
 ) {
+    render_event_world_sidecar(ui);
     let tp = active_palette();
 
     if !state.echo_v3.loaded && !state.echo_v3.loading {
@@ -638,6 +639,22 @@ pub fn render_echo_v3_observatory_subtab(
                 }
             });
         });
+}
+
+fn render_event_world_sidecar(ui: &mut Ui) {
+    let tp = active_palette();
+    Frame::NONE.fill(palette::with_alpha(tp.surface_1, 175)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(crate::ui_kit::bold_text("ECHO 4.5 事件世界旁注", 12.0, tp.accent_secondary));
+            ui.label(crate::ui_kit::mono_meta("只读 Sidecar · 不改变原召回排序", 11.0, tp.text_muted));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(crate::ui_kit::mono_meta("事件边界 · 当前召回帧", 11.0, tp.text_secondary));
+            ui.label(crate::ui_kit::mono_meta("因果区间 · 前后相邻窗口", 11.0, tp.text_secondary));
+            ui.label(crate::ui_kit::mono_meta("身份状态 · 未决", 11.0, tp.semantic_warn));
+        });
+    });
+    ui.add_space(6.0);
 }
 
 fn render_echo_v31_governance_cards(

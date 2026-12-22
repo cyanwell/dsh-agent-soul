@@ -644,6 +644,11 @@ export function createTeamHub(deps = {}) {
       const created = await sw.createSwarm({
         title: targetTitle,
         owner: String(body.owner || 'lead').trim() || 'lead',
+        ...(body.template ? { template: String(body.template).trim() } : {}),
+        ...(body.protocol && typeof body.protocol === 'object' ? { protocol: body.protocol } : {}),
+        ...(body.plan && typeof body.plan === 'object' ? { plan: body.plan } : {}),
+        ...(body.goal && typeof body.goal === 'object' ? { goal: body.goal } : {}),
+        ...(Array.isArray(body.channels) ? { channels: body.channels } : {}),
       });
       if (!created || !created.ok) {
         return {
@@ -670,6 +675,14 @@ export function createTeamHub(deps = {}) {
       ...(cleanProvider ? { provider: cleanProvider } : {}),
       ...(cleanPreset ? { preset: cleanPreset } : {}),
       ...(cleanWorkspace ? { cwd: cleanWorkspace } : {}),
+      ...(body.workspaceMode ? { workspaceMode: String(body.workspaceMode).trim() } : {}),
+      ...(Array.isArray(body.fileOwnership) ? { fileOwnership: body.fileOwnership } : {}),
+      ...(body.readOnly !== undefined ? { readOnly: Boolean(body.readOnly) } : {}),
+      ...(body.mentionsOnly !== undefined ? { mentionsOnly: Boolean(body.mentionsOnly) } : {}),
+      ...(body.pool ? { pool: String(body.pool).trim() } : {}),
+      ...(body.channel ? { channel: String(body.channel).trim() } : {}),
+      ...(Array.isArray(body.channels) ? { channels: body.channels } : {}),
+      ...(body.taskSummary ? { taskSummary: String(body.taskSummary).trim() } : {}),
     });
 
     if (!addRes || !addRes.ok) {
@@ -717,6 +730,8 @@ export function createTeamHub(deps = {}) {
       message: msg,
       member: addRes.member || null,
       swarm: swarmMeta,
+      template: swarmMeta?.template || null,
+      protocol: swarmMeta?.protocol || null,
     };
   }
 

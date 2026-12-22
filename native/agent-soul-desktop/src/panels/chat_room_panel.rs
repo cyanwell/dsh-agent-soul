@@ -37,8 +37,10 @@ pub struct ChatRoomPanelState {
     pub input_text: String,
     pub reply_as_active_turn: bool,
 
-    // 拉人进群 / 成员改名
+    // 拉人进群 / 成员改名（预留手动拉人表单状态）
+    #[allow(dead_code)]
     pub add_member_name: String,
+    #[allow(dead_code)]
     pub add_member_manual: bool,
     pub renaming_member_id: Option<String>,
     pub rename_member_input: String,
@@ -73,6 +75,7 @@ impl Default for ChatRoomPanelState {
     }
 }
 
+#[allow(dead_code)]
 impl ChatRoomPanelState {
     pub fn on_discovered_agents(&mut self, res: Result<Value, String>) {
         if let Ok(v) = res {
@@ -248,7 +251,7 @@ pub fn render_chat_room_panel(
         };
         ui.horizontal(|ui| {
             ui.label(RichText::new(msg).color(color).size(12.5));
-            if ui.small_button("×").clicked() {
+            if ui.button("×").clicked() {
                 state.status_msg = None;
             }
         });
@@ -268,14 +271,14 @@ pub fn render_chat_room_panel(
             |ui| {
                 Frame::new()
                     .fill(tp.surface_1)
-                    .stroke(Stroke::new(1.0, tp.hairline))
+                    .stroke(Stroke::new(1.0_f32, tp.hairline))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("我的群聊室").strong().size(14.0).color(tp.text_primary));
+                            ui.label(RichText::new("我的群聊室").size(14.0).color(tp.text_primary));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("刷新").clicked() {
+                                if ui.button("刷新").clicked() {
                                     api.fetch_chat_rooms();
                                 }
                             });
@@ -286,7 +289,7 @@ pub fn render_chat_room_panel(
                         if ui
                             .add_sized(
                                 Vec2::new(ui.available_width(), 30.0),
-                                egui::Button::new(RichText::new(btn_text).strong()),
+                                egui::Button::new(RichText::new(btn_text)),
                             )
                             .clicked()
                         {
@@ -307,7 +310,7 @@ pub fn render_chat_room_panel(
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("选择智能体 (默认全局人设)").size(11.5).color(tp.text_muted));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("检测").clicked() {
+                                    if ui.button("检测").clicked() {
                                         api.fetch_chat_room_discovered_agents();
                                     }
                                 });
@@ -320,8 +323,9 @@ pub fn render_chat_room_panel(
                                     let label = ag.get("label").and_then(|s| s.as_str()).unwrap_or(aid);
                                     let st = ag.get("status").and_then(|s| s.as_str()).unwrap_or("available");
                                     let mut checked = state.selected_agent_ids.iter().any(|x| x == aid);
-                                    let dot = if st == "online" || st == "connected" { "● " } else { "○ " };
-                                    if ui.checkbox(&mut checked, format!("{dot}{label}")).changed() {
+                                    let status = if st == "online" || st == "connected" { "Online " } else { "Offline " };
+                                    if ui.selectable_label(checked, format!("{status}{label}")).clicked() {
+                                        checked = !checked;
                                         if checked {
                                             if !state.selected_agent_ids.iter().any(|x| x == aid) {
                                                 state.selected_agent_ids.push(aid.to_string());
@@ -341,7 +345,7 @@ pub fn render_chat_room_panel(
                             if ui
                                 .add_sized(
                                     Vec2::new(ui.available_width(), 28.0),
-                                    egui::Button::new(RichText::new("立即建群").strong()),
+                                    egui::Button::new(RichText::new("立即建群")),
                                 )
                                 .clicked()
                             {
@@ -412,14 +416,14 @@ pub fn render_chat_room_panel(
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
                                                 let title_disp = if pinned {
-                                                    format!("📌 {title}")
+                                                    format!("Pinned: {title}")
                                                 } else {
                                                     title.to_string()
                                                 };
                                                 if ui
                                                     .selectable_label(
                                                         selected,
-                                                        RichText::new(title_disp).strong().size(13.0).color(tp.text_primary),
+                                                        RichText::new(title_disp).size(13.0).color(tp.text_primary),
                                                     )
                                                     .clicked()
                                                 {
@@ -438,10 +442,10 @@ pub fn render_chat_room_panel(
                                             ui.add_space(4.0);
                                             ui.horizontal(|ui| {
                                                 let pin_lbl = if pinned { "取消置顶" } else { "置顶" };
-                                                if ui.small_button(pin_lbl).clicked() {
+                                                if ui.button(pin_lbl).clicked() {
                                                     api.pin_chat_room(rid.to_string());
                                                 }
-                                                if ui.small_button("编辑").clicked() {
+                                                if ui.button("编辑").clicked() {
                                                     if state.editing_room_id.as_deref() == Some(rid) {
                                                         state.editing_room_id = None;
                                                     } else {
@@ -451,7 +455,7 @@ pub fn render_chat_room_panel(
                                                         state.edit_burst_limit = burst_limit.to_string();
                                                     }
                                                 }
-                                                if ui.small_button("删").on_hover_text("删除群聊").clicked() {
+                                                if ui.button("删").on_hover_text("删除群聊").clicked() {
                                                     api.delete_chat_room(rid.to_string());
                                                 }
                                             });
@@ -469,7 +473,7 @@ pub fn render_chat_room_panel(
                                                 });
                                                 ui.add_space(4.0);
                                                 ui.horizontal(|ui| {
-                                                    if ui.small_button("保存修改").clicked() {
+                                                    if ui.button("保存修改").clicked() {
                                                         let tl: i64 = state.edit_turn_limit.trim().parse().unwrap_or(30).max(2);
                                                         let bl: i64 = state.edit_burst_limit.trim().parse().unwrap_or(4).max(1);
                                                         api.update_chat_room_settings(
@@ -481,7 +485,7 @@ pub fn render_chat_room_panel(
                                                             }),
                                                         );
                                                     }
-                                                    if ui.small_button("取消").clicked() {
+                                                    if ui.button("取消").clicked() {
                                                         state.editing_room_id = None;
                                                     }
                                                 });
@@ -503,7 +507,7 @@ pub fn render_chat_room_panel(
             |ui| {
                 Frame::new()
                     .fill(tp.surface_1)
-                    .stroke(Stroke::new(1.0, tp.hairline))
+                    .stroke(Stroke::new(1.0_f32, tp.hairline))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
@@ -573,7 +577,7 @@ pub fn render_chat_room_panel(
 
                         // 顶部群标题 + 双回合进度 + 快捷控场按钮
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(title).strong().size(15.5).color(tp.text_primary));
+                            ui.label(RichText::new(title).size(15.5).color(tp.text_primary));
                             ui.label(RichText::new(format!("[{badge}]")).size(12.0).color(bcol));
                             let btxt = match (limit, burst_limit > 0) {
                                 (Some(l), true) => format!("总回合 {consumed}+{reserved}/{l} · 单次 {burst_used}/{burst_limit}"),
@@ -584,30 +588,30 @@ pub fn render_chat_room_panel(
                             ui.label(RichText::new(btxt).size(12.0).color(tp.text_muted));
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("刷新").clicked() {
+                                if ui.button("刷新").clicked() {
                                     api.fetch_chat_room_detail(rid.clone());
                                 }
-                                let tier_lbl = if model_tier == "work" { "🛠 干活模式" } else { "💰 省钱闲聊" };
+                                let tier_lbl = if model_tier == "work" { "Work 干活模式" } else { "Low-cost 省钱闲聊" };
                                 if ui
-                                    .small_button(tier_lbl)
-                                    .on_hover_text("点击切换：省钱闲聊(便宜模型) ↔ 干活模式(常规项目主模型)")
+                                    .button(tier_lbl)
+                                    .on_hover_text("点击切换：省钱闲聊(便宜模型) to 干活模式(常规项目主模型)")
                                     .clicked()
                                 {
                                     let next_tier = if model_tier == "work" { "cheap" } else { "work" };
                                     api.update_chat_room_settings(rid.clone(), json!({ "modelTier": next_tier }));
                                 }
-                                if ui.small_button("+4 回合").clicked() {
+                                if ui.button("+4 回合").clicked() {
                                     api.control_chat_room(rid.clone(), json!({ "action": "add_turns", "params": { "delta": 4 } }));
                                 }
                                 if rstate == "active" {
-                                    if ui.small_button("暂停").clicked() {
+                                    if ui.button("暂停").clicked() {
                                         api.control_chat_room(rid.clone(), json!({ "action": "pause" }));
                                     }
-                                    if ui.small_button("请下一位发言").clicked() {
+                                    if ui.button("请下一位发言").clicked() {
                                         api.control_chat_room(rid.clone(), json!({ "action": "schedule_next" }));
                                     }
                                 } else if rstate == "paused" {
-                                    if ui.small_button("继续").clicked() {
+                                    if ui.button("继续").clicked() {
                                         api.control_chat_room(rid.clone(), json!({ "action": "resume" }));
                                     }
                                 }
@@ -631,7 +635,9 @@ pub fn render_chat_room_panel(
                                                 .size(12.0)
                                                 .color(tp.accent_primary),
                                         );
-                                        ui.checkbox(&mut state.reply_as_active_turn, format!("替 {} 提交接力答复", display_name_of(speaker)));
+                                        if ui.selectable_label(state.reply_as_active_turn, "Reply as active turn").clicked() {
+                                            state.reply_as_active_turn = !state.reply_as_active_turn;
+                                        }
                                     });
                                 });
                         } else {
@@ -690,7 +696,7 @@ pub fn render_chat_room_panel(
                                                     ui.set_max_width(center_w * 0.78);
                                                     if let Some(th) = thinking {
                                                         egui::CollapsingHeader::new(
-                                                            RichText::new("💭 思考过程 (点击展开/收起)")
+                                                            RichText::new(" 思考过程 (点击展开/收起)")
                                                                 .size(11.5)
                                                                 .color(tp.text_muted),
                                                         )
@@ -724,11 +730,11 @@ pub fn render_chat_room_panel(
                                                                 .show(ui, |ui| {
                                                                     ui.horizontal(|ui| {
                                                                         ui.label(
-                                                                            RichText::new(format!("📄 {fname}  (v{ver} · {size_str})"))
+                                                                            RichText::new(format!("File: {fname}  (v{ver} · {size_str})"))
                                                                                 .size(12.0)
                                                                                 .color(tp.text_primary),
                                                                         );
-                                                                        if !fpath.is_empty() && ui.small_button("打开").clicked() {
+                                                                        if !fpath.is_empty() && ui.button("打开").clicked() {
                                                                             #[cfg(target_os = "windows")]
                                                                             {
                                                                                 let _ = std::process::Command::new("cmd")
@@ -761,7 +767,7 @@ pub fn render_chat_room_panel(
                             for m in &members {
                                 if let Some(mid) = m.get("memberId").and_then(|s| s.as_str()) {
                                     let dname = m.get("displayName").and_then(|s| s.as_str()).filter(|s| !s.trim().is_empty()).unwrap_or(mid);
-                                    if ui.small_button(format!("@{dname}")).clicked() {
+                                    if ui.button(format!("@{dname}")).clicked() {
                                         if !state.input_text.is_empty() && !state.input_text.ends_with(' ') {
                                             state.input_text.push(' ');
                                         }
@@ -775,7 +781,7 @@ pub fn render_chat_room_panel(
                         // 底部输入框 + 发文件 + 发送按钮
                         ui.horizontal(|ui| {
                             if ui
-                                .add_sized(Vec2::new(72.0, 46.0), egui::Button::new("📎 文件"))
+                                .add_sized(Vec2::new(72.0, 46.0), egui::Button::new("File 文件"))
                                 .on_hover_text("选择本地 .docx/.txt/.md/.pdf 等文件发进群（也支持直接拖文件进窗口）")
                                 .clicked()
                             {
@@ -790,12 +796,12 @@ pub fn render_chat_room_panel(
                             let te = ui.add_sized(
                                 Vec2::new((ui.available_width() - 78.0).max(120.0), 46.0),
                                 egui::TextEdit::multiline(&mut state.input_text)
-                                    .hint_text("输入消息发送给群里，或点左侧「📎 文件」/ 直接拖文件进窗口…"),
+                                    .hint_text("输入消息发送给群里，或点左侧「File 文件」/ 直接拖文件进窗口…"),
                             );
                             let enter_send = te.has_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
                             let btn_send = ui
-                                .add_sized(Vec2::new(68.0, 46.0), egui::Button::new(RichText::new("发送").strong()))
+                                .add_sized(Vec2::new(68.0, 46.0), egui::Button::new(RichText::new("发送")))
                                 .clicked();
                             if (enter_send || btn_send) && !state.input_text.trim().is_empty() {
                                 let txt = state.input_text.trim().to_string();
@@ -830,11 +836,11 @@ pub fn render_chat_room_panel(
             |ui| {
                 Frame::new()
                     .fill(tp.surface_1)
-                    .stroke(Stroke::new(1.0, tp.hairline))
+                    .stroke(Stroke::new(1.0_f32, tp.hairline))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
-                        ui.label(RichText::new("群成员").strong().size(14.0).color(tp.text_primary));
+                        ui.label(RichText::new("群成员").size(14.0).color(tp.text_primary));
                         ui.add_space(6.0);
 
                         let Some(detail) = state.detail.clone() else {
@@ -874,12 +880,12 @@ pub fn render_chat_room_panel(
                                         .inner_margin(Margin::same(6))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
-                                                ui.label(RichText::new(dname).strong().size(12.5).color(tp.text_primary));
+                                                ui.label(RichText::new(dname).size(12.5).color(tp.text_primary));
                                                 if speaking {
-                                                    ui.label(RichText::new("● 发言中").size(10.5).color(tp.accent_primary));
+                                                    ui.label(RichText::new("Active 发言中").size(11.0).color(tp.accent_primary));
                                                 }
                                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                    if ui.small_button("改名").clicked() {
+                                                    if ui.button("改名").clicked() {
                                                         if state.renaming_member_id.as_deref() == Some(mid) {
                                                             state.renaming_member_id = None;
                                                         } else {
@@ -895,7 +901,7 @@ pub fn render_chat_room_panel(
                                                         egui::TextEdit::singleline(&mut state.rename_member_input)
                                                             .desired_width(95.0),
                                                     );
-                                                    if ui.small_button("存").clicked()
+                                                    if ui.button("存").clicked()
                                                         && !state.rename_member_input.trim().is_empty()
                                                     {
                                                         api.rename_chat_room_member(
@@ -963,7 +969,7 @@ pub fn render_chat_room_panel(
                         if ui
                             .add_sized(
                                 Vec2::new(ui.available_width(), 26.0),
-                                egui::Button::new("⚡ 一键启用反重力自动唤醒"),
+                                egui::Button::new("Quick 一键启用反重力自动唤醒"),
                             )
                             .on_hover_text("自动写入 ~/.gemini/antigravity/hooks.json，重启反重力开新对话自动同步令牌")
                             .clicked()

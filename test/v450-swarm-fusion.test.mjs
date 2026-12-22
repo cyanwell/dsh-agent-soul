@@ -751,6 +751,37 @@ test('5. plan.json 持久化 + TeamHub/HTTP 完整接口契约（board/plan/chan
   assert.equal(directRoStall.code, 'SOUL_READONLY');
   assert.equal(swarmMgr.getSwarm('sw_http_v2').board.seq, seqBeforeRoStall, '只读 checkSwarmStall 绝不可写入 board.jsonl');
 
+  // P1-4 回归：POST /api/team/soul/spawn 必须透传 template（激活模板协议与默认频道，非法模板返回 400 UNKNOWN_TEMPLATE）
+  const badTplSpawn = await reqJson(baseUrl, 'POST', '/api/team/soul/spawn', {
+    token,
+    body: { title: '非法模板', prompt: '测试', role: 'author', template: 'no-such-template' },
+  });
+  assert.equal(badTplSpawn.status, 400);
+  assert.equal(badTplSpawn.json.code, 'UNKNOWN_TEMPLATE');
+
+  const tplSpawn = await reqJson(baseUrl, 'POST', '/api/team/soul/spawn', {
+    token,
+    body: {
+      title: '桌面模板直启联调',
+      prompt: '按 parallel-feature 模板启动并行开发',
+      role: 'author',
+      template: 'parallel-feature',
+      workspaceMode: 'branch',
+    },
+  });
+  assert.equal(tplSpawn.status, 200);
+  assert.equal(tplSpawn.json.ok, true);
+  assert.equal(tplSpawn.json.template, 'parallel-feature');
+  assert.equal(tplSpawn.json.protocol.stallWatchdog, true);
+  assert.equal(tplSpawn.json.protocol.autoTriggerVerifier, true);
+  assert.equal(tplSpawn.json.member.workspaceMode, 'branch');
+  const tplDetail = await reqJson(baseUrl, 'GET', `/api/team/instances/swarm/${tplSpawn.json.swarmId}`);
+  assert.equal(tplDetail.status, 200);
+  assert.equal(tplDetail.json.template, 'parallel-feature');
+  const tplChNames = tplDetail.json.channels.map((c) => c.name || c.channel);
+  assert.ok(tplChNames.includes('main') && tplChNames.includes('dev') && tplChNames.includes('qa'),
+    'parallel-feature 模板应自动创建 main/dev/qa 默认频道，实际: ' + JSON.stringify(tplChNames));
+
   // 只读模式拦截写路由
   process.env.AGENT_SOUL_READONLY = '1';
   const roPlan = await reqJson(baseUrl, 'POST', '/api/team/instances/swarm/sw_http_v2/plan', {

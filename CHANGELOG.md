@@ -1,3 +1,22 @@
+## [4.5.0] — 2026-12-22
+
+AgentSoul v4.5.0（全栈重构升级版：ECHO 4.5 事件世界数理内核 × Swarm v2 蜂群深度融合 × ION 三态桌面工作台 × 手机端 0.5.0 FFI 21 × 四层基准全绿）：
+
+- **ECHO 4.5 事件世界数理内核（Read-Only Sidecar，严守 $\pi_1(R,M)=R$ 零掉点铁律）**：
+  - 落地零外部依赖数理内核 `src/memory/echo-event-worlds.mjs`、`src/memory/echo-causal-bounds.mjs`、`src/memory/echo-event-sidecar.mjs` 与 `benchmarks/v45/`（12,096 STN 闭包 + 110,592 因果尖界穷举 18/18 PASS），输出严格只读事件世界/因果区间/身份未决诊断，不篡改原有召回排序与正文。
+  - 完成 P0/P1 战略薄层接线：中文长查询词法放宽（`src/db/echo-lexical-expansion.mjs`，默认关闭，按需 `AGENT_SOUL_ECHO_LEXICAL_EXPAND=1` 启用）、防回声标记与自然旁白静默阈值、`soul_echo_topic_card` 只读 MCP 话题卡（fail-closed `ctx.authorized` / `ctx.viewer` 隔离）、`spoken`/`attempt` 外发台账对账边界。
+  - 根治多源检索 `ECHO_INDEX_STALE / generation-mismatch`（`src/db/echo.mjs` 按源暴露 `generationsBySource`）、修复 Issue `#71`/`#38`/`#33`。
+- **Swarm v2 蜂群协作系统深度融合（后端 + 原生桌面端一体化）**：
+  - `plugins/soul-swarm/`（v0.6.0）与 `src/team/{team-hub,team-http}.mjs` 原生落地：严格单调 `#seq` 留言板（`since`/`seqs` 增量与精确拉取）、轻量多频道隔离（`channels.json`）、成员四态状态机（`waiting / working / stopped / killed` + `away` 暂离兼容 PR #69）与 `@mention` 零空转门铃、结构化 `plan.json` 总览与 SSE 推送、Verifier 独立红队守门闭环 + `[done]`/`[stall]` 静默破僵看门狗、保留上下文热切模型 `switchModel` 与 3 套内置红队编排模板（`author-verifier` / `parallel-feature` / `research-review`），全面强制回环 + `X-Soul-Token` + `SOUL_READONLY` + 委员会密封门禁。
+  - 桌面端 `native/agent-soul-desktop/src/{models,api,panels/team_panel}.rs` 原生接入 Swarm v2 Plan 总览卡、成员四态/敲门/唤醒/热切模控制、多频道 `#seq` 增量留言板与红队模板启动器。
+- **桌面端工作台重塑 × ION 04 三态 × JOUSKA 记忆治理 × 现场缺陷清零**：
+  - 落地 `IonWindowMode`（`Home / Together / Focus` + `Alt+F` 切换 + 原子写入 `desktop-prefs.json`）与 `tools/sync-ion-tokens.mjs` 26 色单源同步；工作台新增 1280/960 响应式断点、「继续上次」一键续作、项目/轮次/组别/版本四级轻索引、三稿并排评选与区域批注、发送失败保草稿一键重试、设置项模糊搜索与可撤销保存条，对齐 PR #78 33 步聚光灯指引锚点；落地 JOUSKA 记忆三段回执（已记住/待确认/已遗忘）、ECHO 事件旁注卡与四类治理台账。
+  - 根治 v4.3.3 **P3R 18 张 4K 壁纸重启重置**（两端同步补齐 `p3rCastId` / `p3rWallpaperSlug`）、根治 **4.4.0 换气假成功**（`huanqi-routes.mjs` / `shell.html` / 自适应安全分批 `tryAdaptiveSafeBatchFallback`）、响应 **Issue #80** Responses 隐式前缀缓存边界诊断与保护、根治桌面端 **#72** IME 退格吃字（vendored `egui-winit` 补丁）、**#70** 托盘退出唤醒、**#68** 圆桌时区标识、**#67** Swarm 终态优先、**#65** Starcat/Live2D 闪烁与 **#74** 供应商空清单自愈。
+  - 全量合流社区 PR `#69`/`#73`/`#75`/`#76`/`#77`/`#78`/`#79` 及 `origin/dev`（含手机端 0.5.0 Android/iOS/HarmonyOS FFI 21、`chat-room`、`Harness Project Execution Layer`、`Soul VM`/`live-voice`，情绪六维模块保持默认静默）。
+- **四层记忆系统基准实测与独立红队守门验收**：
+  - 层 1 单测与数理引擎 **102/102 PASS**；层 2 8,326 题保真回归 **6/6 IRON RULE PASS**（`2,757 → 2,758`，`lostHits = 0`，`changedPointers = 0`，`changedScores = 0`）；层 3 Unified Benchmark v4.0 六赛道 0 回归（T4 本地治理 5 项全 100%，120Q E2E `59.17%`，`reasoningOutputsObserved = 0`；T3-208 生产精确路径词法放宽 `+12.50 pp`）；层 4 240 轮长程换气压测 **8/8 Hard Gates PASS**（`protocol400Errors = 0`，崩溃恢复 100%）。
+  - 完整升级说明见 [docs/releases/release-notes-4.5.0.md](docs/releases/release-notes-4.5.0.md)。
+
 ## [4.4.0] — 2026-12-21
 
 - ECHO 分开记录话题相关度、关系证据和实际送达。核对主体、事件、时间、单位及片段外的关联线索。自然语言推断默认给出核实提示，保留片段和来源。

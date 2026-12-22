@@ -56,6 +56,7 @@ use crate::voice_ptt::{
     mic_gain_to_db, rms_to_meter_pos, PttEvent, PttVoiceController, VoiceTriggerMode,
     MIC_GAIN_MAX, MIC_GAIN_MIN,
 };
+use crate::ui_kit::{styled_dropdown, styled_dropdown_option};
 use eframe::glow::HasContext as _;
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Key, Layout,
@@ -67,15 +68,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-/// 供零豆腐块静态审计的独立桌宠固定中文标签（严禁易乱码 Unicode / Emoji）
-#[allow(dead_code)]
+/// 供零豆腐块静态审计的独立桌宠固定中文标签（严禁易乱码 Unicode / Emoji?#[allow(dead_code)]
 pub(crate) const PET_UI_LABELS: &[&str] = &[
-    "发送",
+    "发?,
     "停止",
     "设置",
     "主窗",
     "收起",
-    "退出",
+    "逢?,
     "避让",
     "实化",
     "蝶影",
@@ -84,36 +84,36 @@ pub(crate) const PET_UI_LABELS: &[&str] = &[
     "青釉",
     "关闭",
     "保存人格",
-    "自定义人格",
-    "继承主会话",
+    "自定义人?,
+    "继承主会?,
     "极简",
     "日常",
     "舒展",
     "纯聊",
     "只读记忆",
     "自动避让虚化",
-    "全屏应用时自动隐藏让位",
+    "全屏应用时自动隐藏让?,
     "轻量心情联动",
-    "展开到主窗",
+    "展开到主?,
     "桌宠陪伴设定",
     "墨曜蝶影",
     "深海鲸歌",
     "星穹月光",
     "月白青釉",
     "站姿",
-    "开心",
-    "思考",
+    "弢?,
+    "思?,
     "惊叹",
     "蝶舞",
-    "困倦",
+    "困?,
     "语音",
     "结束说话",
     "按键说话",
     "按住说话",
-    "按键开关",
+    "按键弢?,
     "系统默认",
     "刷新",
-    "自动发送",
+    "自动发?,
     "填入确认",
     "自动",
     "离线识别",
@@ -122,42 +122,42 @@ pub(crate) const PET_UI_LABELS: &[&str] = &[
     "保存语音配置",
     "清空密钥",
     "自动适配",
-    "开启试麦",
+    "弢启试?,
     "停止试麦",
-    "麦克风增强",
-    "全部交互热键自定义",
+    "麦克风增?,
+    "全部交互热键自定?,
     "录制",
     "取消录制",
     "写回原窗",
     "确认写入",
     "取消写回",
-    "启用受控输出写回（默认关闭 · 二次确认）",
-    "注意：多行内容请确认光标位于编辑器而非内置终端",
+    "启用受控输出写回（默认关?· 二次确认?,
+    "注意：多行内容请确认光标位于编辑器非内置终端",
     "清空",
     "恢复默认热键",
-    "未绑定",
+    "未绑?,
     "语音输出",
-    "回复时语音播报",
-    "重新检测",
-    "试播一句",
+    "回复时语音播?,
+    "重新棢?,
+    "试播丢?,
     "停止播报",
     "多会话状态监听与主动提醒",
-    "启用会话状态监听",
-    "纯动作",
+    "启用会话状监?,
+    "纯动?,
     "低频省流",
     "高频陪伴",
     "监听联邦消息",
-    "单独提醒子任务",
+    "单独提醒子任?,
     "试测提醒",
-    "电脑休闲感知（宿主静默时）",
-    "启用电脑状态感知",
-    "宿主静默时允许主动搭话",
+    "电脑休闲感知（宿主静默时?,
+    "启用电脑状感?,
+    "宿主静默时允许主动搭?,
     "内置 B 站一起看解析",
     "试测休闲搭话",
     "安静",
     "适中",
     "健谈",
-    "去主窗看看",
+    "去主窗看?,
     "伴聊",
     "专注",
     "连接会话",
@@ -167,9 +167,9 @@ pub(crate) const PET_UI_LABELS: &[&str] = &[
     "查看",
     "结案",
     "追问",
-    "后台处理中",
-    "后台排队中",
-    "后台已完成",
+    "后台处理?,
+    "后台排队?,
+    "后台已完?,
     "后台回复",
     "选区",
     "截屏",
@@ -178,57 +178,56 @@ pub(crate) const PET_UI_LABELS: &[&str] = &[
     "写回",
     "取消",
     "实体",
-    "退出桌宠",
-    "待发送附件",
-    "去主窗",
-    "继续追问这件事...",
+    "逢出桌?,
+    "待发送附?,
+    "去主?,
+    "继续追问这件?..",
     "更多",
     "折叠",
     "隐藏",
     "后台",
     "背景",
     "后台好了",
-    "后台中",
+    "后台?,
     "桌宠大小",
-    "小",
+    "?,
     "标准",
-    "大",
+    "?,
     "特大",
     "专注窗口",
     "紧凑",
-    "舒适",
+    "舒?,
     "宽屏",
-    "我",
+    "?,
     "助手",
-    "当前会话暂无历史消息，直接发一句开始吧...",
-    "快捷取选区",
+    "当前会话暂无历史消息，直接发丢句开始吧...",
+    "快捷取区",
     "快捷截屏",
-    "由伴聊委派",
+    "由伴聊委?,
     "等比锁定",
     "专注聊天背景",
     "选择图片",
     "清除背景",
     "背景显影",
     "文字暗化",
-    "开放接口（插件与 MCP 联动）",
-    "启用外部插件与模块推送",
+    "弢放接口（插件?MCP 联动?,
+    "启用外部插件与模块推?,
     "允许外部发起伴聊模型请求",
     "允许外部模型请求触发后台委派",
     "清空静音列表",
     "外部联动",
-    "外部推送简记",
+    "外部推简?,
     "插件指令",
     "填参",
-    "上下键选择 / Tab 填参 / Enter 执行",
-    "已选",
+    "上下键择 / Tab 填参 / Enter 执行",
+    "已?,
     "参数提示",
-    "开放接口总开关已关闭，可在设置页重新开启",
+    "弢放接口开关已关闭，可在设置页重新弢?,
     "当前暂无已注册的桌宠插件指令",
-    "未匹配到插件指令，按回车将作为普通消息发送",
+    "未匹配到插件指令，按回车将作为普通消息发?,
 ];
 
-/// 桌宠输入窗句首 `@` 主动唤起插件指令菜单状态（伴聊 / 专注 / 独立侧翼共用）。
-#[derive(Debug, Default, Clone)]
+/// 桌宠输入窗句?`@` 主动唤起插件指令菜单状（伴聊 / 专注 / 独立侧翼共用）?#[derive(Debug, Default, Clone)]
 struct AtCommandMenuState {
     selected_idx: usize,
     dismissed_for_text: Option<String>,
@@ -246,14 +245,11 @@ enum AtCommandMenuAction {
     },
 }
 
-/// 仅解析句首 `@` 或全角 `＠` 触发的插件指令，正文中的邮箱或代码注解绝不误触。
-/// - 返回 `Some((token, None))`：用户仍在输入/挑选指令名（弹出候选菜单）；
-/// - 返回 `Some((token, Some(args)))`：指令名后已有空白分隔，用户正在填参数（收起菜单，回车直接触发）。
-pub(crate) fn parse_leading_at_mention(input: &str) -> Option<(String, Option<String>)> {
+/// 仅解析句?`@` 或全?`＠` 触发的插件指令，正文中的邮箱或代码注解绝不误触?/// - 返回 `Some((token, None))`：用户仍在输?挑指令名（弹出菜单）?/// - 返回 `Some((token, Some(args)))`：指令名后已有空白分隔，用户正在填参数（收起菜单，回车直接触发）?pub(crate) fn parse_leading_at_mention(input: &str) -> Option<(String, Option<String>)> {
     let trimmed = input.trim_start();
     let rest = trimmed
         .strip_prefix('@')
-        .or_else(|| trimmed.strip_prefix('＠'))?;
+        .or_else(|| trimmed.strip_prefix('?))?;
     if let Some((idx, _)) = rest.char_indices().find(|(_, c)| c.is_whitespace()) {
         let token = rest[..idx].trim();
         let args = rest[idx..].trim();
@@ -315,7 +311,7 @@ pub(crate) fn match_exact_bus_command<'a>(
 ) -> Option<&'a CompanionBusCommandDto> {
     let t = token
         .trim()
-        .trim_start_matches(['@', '＠'])
+        .trim_start_matches(['@', '?])
         .to_lowercase();
     if t.is_empty() {
         return None;
@@ -356,8 +352,7 @@ fn at_menu_mode_for_input<'a>(
     }
 }
 
-/// 在渲染 `TextEdit` 之前抢先处理 `@` 菜单的上下键 / Tab / Enter / Escape，避免与输入框冲突。
-fn handle_at_menu_keys(
+/// 在渲?`TextEdit` 之前抢先处理 `@` 菜单的上下键 / Tab / Enter / Escape，避免与输入框冲突?fn handle_at_menu_keys(
     ctx: &egui::Context,
     input_text: &str,
     commands: &[CompanionBusCommandDto],
@@ -431,8 +426,7 @@ fn handle_at_menu_keys(
     (action, consumed_escape)
 }
 
-/// 渲染 `@` 插件指令磨砂玻璃候选卡片，或在用户已选指令进入填参态时展示参数微提示条。
-fn render_at_command_panel(
+/// 渲染 `@` 插件指令磨砂玻璃候卡片，或在用户已指令进入填参时展示参数微提示条?fn render_at_command_panel(
     ui: &mut egui::Ui,
     input_text: &str,
     commands: &[CompanionBusCommandDto],
@@ -444,8 +438,7 @@ fn render_at_command_panel(
 ) -> AtCommandMenuAction {
     let (active_query, active_arg_cmd) = at_menu_mode_for_input(input_text, commands, menu_state);
 
-    // 态 B：已选中指令并输入空格（如 `@今天吃什么 辣`），展示一行极轻参数提示
-    if let Some(cmd) = active_arg_cmd {
+    // ?B：已选中指令并输入空格（?`@今天吃什?辣`），展示丢行极轻参数提?    if let Some(cmd) = active_arg_cmd {
         let label = if cmd.display_name.trim().is_empty() {
             cmd.name.as_str()
         } else {
@@ -460,21 +453,21 @@ fn render_at_command_panel(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(
-                        RichText::new(format!("已选 @{label}"))
-                            .size(10.6)
-                            .strong()
+                        RichText::new(format!("已?@{label}"))
+                            .size(11.0)
+
                             .color(glass.accent_glass),
                     );
                     if !cmd.placeholder.trim().is_empty() {
                         ui.label(
                             RichText::new(format!("参数提示：{}", cmd.placeholder))
-                                .size(10.2)
+                                .size(11.0)
                                 .color(glass.text_mid),
                         );
                     } else if !cmd.description.trim().is_empty() {
                         ui.label(
                             RichText::new(cmd.description.as_str())
-                                .size(10.2)
+                                .size(11.0)
                                 .color(glass.text_mid),
                         );
                     }
@@ -483,8 +476,7 @@ fn render_at_command_panel(
         return AtCommandMenuAction::None;
     }
 
-    // 态 A：正在输入 `@...` 挑选插件指令
-    let Some(query) = active_query else {
+    // ?A：正在输?`@...` 挑插件指?    let Some(query) = active_query else {
         return AtCommandMenuAction::None;
     };
     let filtered = filter_bus_commands(commands, &query);
@@ -504,14 +496,14 @@ fn render_at_command_panel(
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("插件指令")
-                            .size(10.6)
-                            .strong()
+                            .size(11.0)
+
                             .color(glass.accent_glass),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new("上下键选择 / Tab 填参 / Enter 执行")
-                                .size(9.6)
+                            RichText::new("上下键择 / Tab 填参 / Enter 执行")
+                                .size(11.0)
                                 .color(glass.text_dim),
                         );
                     });
@@ -519,20 +511,20 @@ fn render_at_command_panel(
 
                 if !bus_enabled {
                     ui.label(
-                        RichText::new("开放接口总开关已关闭，可在设置页重新开启")
-                            .size(10.4)
-                            .color(palette::AMBER),
+                        RichText::new("弢放接口开关已关闭，可在设置页重新弢?)
+                            .size(11.0)
+                            .color(active_palette().semantic_warn),
                     );
                 } else if commands.is_empty() {
                     ui.label(
                         RichText::new("当前暂无已注册的桌宠插件指令")
-                            .size(10.4)
+                            .size(11.0)
                             .color(glass.text_dim),
                     );
                 } else if filtered.is_empty() {
                     ui.label(
-                        RichText::new("未匹配到插件指令，按回车将作为普通消息发送")
-                            .size(10.4)
+                        RichText::new("未匹配到插件指令，按回车将作为普通消息发?)
+                            .size(11.0)
                             .color(glass.text_dim),
                     );
                 } else {
@@ -572,7 +564,7 @@ fn render_at_command_panel(
                                                 egui::Label::new(
                                                     RichText::new(format!("@{label}"))
                                                         .size(11.4)
-                                                        .strong()
+
                                                         .color(glass.text_hi),
                                                 )
                                                 .sense(Sense::click()),
@@ -582,7 +574,7 @@ fn render_at_command_panel(
                                             {
                                                 ui.label(
                                                     RichText::new(format!("@{}", cmd.name))
-                                                        .size(9.8)
+                                                        .size(11.0)
                                                         .color(glass.text_dim),
                                                 );
                                             }
@@ -593,7 +585,7 @@ fn render_at_command_panel(
                                                             &cmd.description,
                                                             24,
                                                         ))
-                                                        .size(10.1)
+                                                        .size(11.0)
                                                         .color(glass.text_mid),
                                                     )
                                                     .sense(Sense::click()),
@@ -624,7 +616,7 @@ fn render_at_command_panel(
                                                         glass,
                                                     )
                                                     .on_hover_text(if cmd.placeholder.is_empty() {
-                                                        "补全指令并输入参数".to_string()
+                                                        "补全指令并输入参?.to_string()
                                                     } else {
                                                         format!("填参提示：{}", cmd.placeholder)
                                                     })
@@ -661,11 +653,9 @@ fn render_at_command_panel(
     out_action
 }
 
-/// Phase 2：0-Token 暂存闸门单轮最多暂存条目数。
-pub(crate) const MAX_STAGED_ITEMS: usize = 8;
+/// Phase 2?-Token 暂存闸门单轮朢多暂存条目数?pub(crate) const MAX_STAGED_ITEMS: usize = 8;
 
-/// Phase 2：0-Token 多模态暂存槽条目（全部纯本地或直传 `/api/attachments/stage`，绝对 0 LLM 调用）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Phase 2?-Token 多模态暂存槽条目（全部纯本地或直?`/api/attachments/stage`，绝?0 LLM 调用）?#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StagedItem {
     Image {
         client_id: String,
@@ -686,24 +676,21 @@ pub(crate) enum StagedItem {
     },
 }
 
-/// 原子提交打包结果（一次性送入 `grant_read_paths` 与 `TurnRequest`）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 原子提交打包结果（一次入 `grant_read_paths` ?`TurnRequest`）?#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StagedTurnPayload {
     pub(crate) composed_text: String,
     pub(crate) attachments: Vec<AttachmentRefDto>,
     pub(crate) granted_read_paths: Vec<String>,
 }
 
-/// 原子提交前置校验失败原因。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 原子提交前置校验失败原因?#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StagingPrepareError {
     StagingInFlight,
     HasFailedImage(String),
     EmptySubmission,
 }
 
-/// Phase 2：0-Token 多模态暂存槽（支持连拖追加最多 8 项、`Esc` / 单项 `x` 零成本取消、发送时原子打包）。
-#[derive(Debug, Clone, Default)]
+/// Phase 2?-Token 多模态暂存槽（支持连拖追加最?8 项`Esc` / 单项 `x` 零成本取消发送时原子打包）?#[derive(Debug, Clone, Default)]
 pub(crate) struct StagingTray {
     pub(crate) items: Vec<StagedItem>,
     next_seq: u64,
@@ -744,7 +731,7 @@ impl StagingTray {
     ) -> Result<String, String> {
         if self.items.len() >= MAX_STAGED_ITEMS {
             return Err(format!(
-                "暂存槽已满（最多 {MAX_STAGED_ITEMS} 项），请先发送或移除旧项"
+                "暂存槽已满（朢?{MAX_STAGED_ITEMS} 项），请先发送或移除旧项"
             ));
         }
         if bytes_len == 0 {
@@ -823,7 +810,7 @@ impl StagingTray {
         }
         if self.items.len() >= MAX_STAGED_ITEMS {
             return Err(format!(
-                "暂存槽已满（最多 {MAX_STAGED_ITEMS} 项），请先发送或移除旧项"
+                "暂存槽已满（朢?{MAX_STAGED_ITEMS} 项），请先发送或移除旧项"
             ));
         }
         let display_name = path
@@ -850,7 +837,7 @@ impl StagingTray {
         }
         if self.items.len() >= MAX_STAGED_ITEMS {
             return Err(format!(
-                "暂存槽已满（最多 {MAX_STAGED_ITEMS} 项），请先发送或移除旧项"
+                "暂存槽已满（朢?{MAX_STAGED_ITEMS} 项），请先发送或移除旧项"
             ));
         }
         let clean_source = if source_label.trim().is_empty() {
@@ -866,8 +853,7 @@ impl StagingTray {
         Ok(())
     }
 
-    /// 原子打包当前全部暂存项与用户输入指令（仅在用户显式按 Enter / 点发送时调用）。
-    pub(crate) fn prepare_turn_payload(
+    /// 原子打包当前全部暂存项与用户输入指令（仅在用户显式按 Enter / 点发送时调用）?    pub(crate) fn prepare_turn_payload(
         &self,
         user_text: &str,
     ) -> Result<StagedTurnPayload, StagingPrepareError> {
@@ -900,7 +886,7 @@ impl StagingTray {
                     if !granted_read_paths.iter().any(|p| p == &path_str) {
                         granted_read_paths.push(path_str.clone());
                     }
-                    prefix_blocks.push(format!("[已附带只读文件 {display_name}: {path_str}]"));
+                    prefix_blocks.push(format!("[已附带只读文?{display_name}: {path_str}]"));
                 }
                 StagedItem::TextQuote { source_label, text } => {
                     prefix_blocks.push(format!("[引用来自 {source_label}]:\n{text}"));
@@ -939,8 +925,7 @@ struct PendingWriteBackConfirm {
     multiline_ide_warn: bool,
 }
 
-/// MEDIUM-2：目标为 IDE / 工作开发工具且待写回内容包含换行符时，提示用户确认焦点位于编辑器而非内置终端。
-fn should_warn_multiline_ide_writeback(proc_name: &str, category: &str, text: &str) -> bool {
+/// MEDIUM-2：目标为 IDE / 工作弢发工具且待写回内容包含换行符时，提示用户确认焦点位于编辑器非内置终端?fn should_warn_multiline_ide_writeback(proc_name: &str, category: &str, text: &str) -> bool {
     if !text.contains('\n') {
         return false;
     }
@@ -1009,8 +994,7 @@ struct PetBubbleState {
     expire_at: f32,
 }
 
-/// 独立常驻透明陪伴桌宠应用（`AgentSoulNative.exe --pet`）
-pub struct PetApp {
+/// 独立常驻透明陪伴桌宠应用（`AgentSoulNative.exe --pet`?pub struct PetApp {
     cfg: LaunchConfig,
     prefs_dir: PathBuf,
     pet_prefs: PetPrefs,
@@ -1021,7 +1005,7 @@ pub struct PetApp {
     capture_scr_hotkey_service: GlobalHotkeyService,
     tray_icon: SystemTrayIcon,
 
-    // 窗口自主虚化、穿透、多视口精确 HWND 与物理像素 DPI 桥接
+    // 窗口自主虚化、穿透多视口精确 HWND 与物理像?DPI 桥接
     win_bridge: Win32PetWindowBridge,
     win_ctrl: PetWindowController,
     last_sent_passthrough: Option<bool>,
@@ -1064,7 +1048,7 @@ pub struct PetApp {
     sibling_wing_fallback_active: bool,
     wgl_fallback_diag_noted: bool,
 
-    // Live2D 角色、统一 StageDirector 情绪导演引擎、纹理与真实像素 Alpha 双阈值轮廓命中器
+    // Live2D 角色、统丢 StageDirector 情绪导演引擎、纹理与真实像素 Alpha 双阈值轮廓命中器
     stage_director: StageDirector,
     last_rig_frame: RigParameterFrame,
     live2d_state: Live2DState,
@@ -1075,8 +1059,7 @@ pub struct PetApp {
     started_at: Instant,
     frame_idx: u64,
 
-    // Phase 1：显式双脑模式、附身会话列表、后台委派进度与柔接管面板状态
-    brain_mode: BrainModeKind,
+    // Phase 1：显式双脑模式附身会话列表后台委派进度与柔接管面板状?    brain_mode: BrainModeKind,
     bound_session_id: Option<String>,
     available_sessions: Vec<SessionMeta>,
     delegation_status: Option<DelegationStatusDto>,
@@ -1094,7 +1077,7 @@ pub struct PetApp {
     last_user_input_for_replace: Option<(String, Option<String>, Option<String>)>,
     queue_full_replace_ready: bool,
 
-    // Phase 2：独立无激活 COM DropCatcher、0-Token 多模态暂存闸门与后台采集/另存为通道
+    // Phase 2：独立无濢?COM DropCatcher?-Token 多模态暂存闸门与后台采集/另存为道
     drop_catcher: DropCatcherHost,
     staging_tray: StagingTray,
     bg_tx: mpsc::Sender<BackgroundTaskResult>,
@@ -1104,8 +1087,7 @@ pub struct PetApp {
     pending_writeback: Option<PendingWriteBackConfirm>,
     writeback_busy: bool,
 
-    // 独立陪伴会话与流式对话状态
-    online: bool,
+    // 独立陪伴会话与流式对话状?    online: bool,
     session_id: Option<String>,
     creating_session: bool,
     pending_message: Option<PendingPetSubmission>,
@@ -1131,7 +1113,7 @@ pub struct PetApp {
     persona_saving: bool,
     status_hint: Option<(String, bool, Instant)>,
 
-    // Phase 2 + Batch 1：按键说话语音输入状态机、全部自定义热键与 Soul 官方语音输出
+    // Phase 2 + Batch 1：按键说话语音输入状态机、全部自定义热键?Soul 官方语音输出
     ptt: PttVoiceController,
     voice_notice: Option<(String, bool, Instant)>,
     hotkeys: PetHotkeyConfig,
@@ -1144,16 +1126,14 @@ pub struct PetApp {
     prev_capture_scr_down: bool,
     tts: PetTtsPlayer,
 
-    // Batch 2：多会话并发状态监听焦点、LLM 主动提醒去重与交互避让暂存
-    watch_snapshot: Option<CompanionWatchSnapshotDto>,
+    // Batch 2：多会话并发状监听焦点LLM 主动提醒去重与交互避让暂?    watch_snapshot: Option<CompanionWatchSnapshotDto>,
     watch_focus_expire_at: Option<Instant>,
     last_watch_reminder_id: String,
     last_watch_focus_sig: String,
     deferred_watch_reminder: Option<CompanionWatchReminderDto>,
     watch_testing: bool,
 
-    // Phase 3.5：宿主静默 P3 电脑状态感知与伪随机休闲搭话
-    last_desktop_sample: Instant,
+    // Phase 3.5：宿主静?P3 电脑状感知与伪随机休闲搭?    last_desktop_sample: Instant,
     desktop_status_line: String,
     desktop_testing: bool,
 
@@ -1172,10 +1152,9 @@ impl PetApp {
         mut hotkey_service: GlobalHotkeyService,
         tray_icon: SystemTrayIcon,
     ) -> Self {
-        // 进程级幂等开启 PerMonitorV2 DPI 感知（配合 build.rs 内嵌应用清单双保险）
+        // 进程级幂等开?PerMonitorV2 DPI 感知（配?build.rs 内嵌应用清单双保险）
         Win32PetWindowBridge::enable_per_monitor_v2_dpi();
-        // 桌宠退出绝不强杀共享的 7310 Core（主工作台或宿主可能仍在使用）
-        lifecycle.stop_on_exit = false;
+        // 桌宠逢出绝不强杢共享?7310 Core（主工作台或宿主可能仍在使用?        lifecycle.stop_on_exit = false;
 
         let pid = std::process::id();
         let avatar_title = format!("AgentSoul Pet v{APP_VERSION}");
@@ -1232,7 +1211,7 @@ impl PetApp {
             capture_screenshot: KeyBinding::parse(&pet_prefs.hotkey_capture_screenshot),
         };
 
-        // 若用户自定义了非默认的「唤起/收起打字」热键，立即重绑系统全局热键
+        // 若用户自定义了非默认的唤?收起打字」热键，立即重绑系统全局热键
         let mut hotkey_fallback_note = None;
         if hotkeys.toggle_input != KeyBinding::default_toggle_input() {
             hotkey_service = GlobalHotkeyService::disabled();
@@ -1285,10 +1264,9 @@ impl PetApp {
         let mut live2d_bank = Live2DTextureBank::new(cfg.app_root.as_deref());
         live2d_bank.sync_theme(&cc.egui_ctx, saved_theme);
 
-        // 恢复上次记住的桌面位置：交由 Win32 真实显示器工作区校验（完整支持负坐标左副屏，彻底去除 px > -2000.0 误拒）
-        let pending_restore_pos = pet_prefs.pos;
+        // 恢复上次记住的桌面位置：交由 Win32 真实显示器工作区校验（完整支持负坐标左副屏，彻底去除 px > -2000.0 误拒?        let pending_restore_pos = pet_prefs.pos;
 
-        // 启动拉取基础遥测、可用形象、桌宠独立人格配置、后台委派状态，探测 Soul 官方语音输出并订阅多会话状态监听流
+        // 启动拉取基础遥测、可用形象桌宠独立人格配置后台委派状态，探测 Soul 官方语音输出并订阅多会话状监听流
         api.fetch_health();
         api.fetch_avatars();
         api.fetch_sessions();
@@ -1527,7 +1505,7 @@ impl PetApp {
             deferred_watch_reminder: None,
             watch_testing: false,
             last_desktop_sample: Instant::now() - Duration::from_secs(3),
-            desktop_status_line: "当前感知：等待首次采样...".to_string(),
+            desktop_status_line: "当前感知：等待首次采?..".to_string(),
             desktop_testing: false,
             elapsed: 0.0,
             last_health_poll: Instant::now(),
@@ -1540,10 +1518,8 @@ impl PetApp {
         self.status_hint = Some((msg.into(), ok, Instant::now() + Duration::from_secs(3)));
     }
 
-    /// 统一同步 Avatar 透明本体根视口点击穿透态：
-    /// 1. 仅作用于精确绑定的 `avatar_hwnd`，锁定 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`，永不误伤子视口；
-    /// 2. 同步 `ViewportCommand::MousePassthrough` 与 Win32 `GWL_EXSTYLE`，防止 winit 洗白穿透位。
-    fn sync_click_through(&mut self, ctx: &egui::Context) {
+    /// 统一同步 Avatar 透明本体根视口点击穿透：
+    /// 1. 仅作用于精确绑定?`avatar_hwnd`，锁?`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`，永不误伤子视口?    /// 2. 同步 `ViewportCommand::MousePassthrough` ?Win32 `GWL_EXSTYLE`，防?winit 洗白穿位?    fn sync_click_through(&mut self, ctx: &egui::Context) {
         let ct = self
             .win_bridge
             .resolve_avatar_click_through(self.win_ctrl.click_through);
@@ -1554,16 +1530,13 @@ impl PetApp {
         }
     }
 
-    /// 唤起并聚焦**实心非透明 IME 输入侧翼子视口**（绝不激活透明 Avatar 本体窗）；
-    /// 仅当 `PET_SIBLING_WING_ENTRY_READY == true` 且运行期已切入 WGL 回退线时才调用 `spawn_pet_sibling_wing`，
-    /// 避免 Phase 0 在 `--pet-wing` 入口就绪前误拉起主工作台。
-    fn open_and_focus_input_wing(&mut self, ctx: &egui::Context) {
+    /// 唤起并聚?*实心非明 IME 输入侧翼子视?*（绝不激活明 Avatar 本体窗）?    /// 仅当 `PET_SIBLING_WING_ENTRY_READY == true` 且运行期已切?WGL 回线时才调?`spawn_pet_sibling_wing`?    /// 避免 Phase 0 ?`--pet-wing` 入口就绪前误拉起主工作台?    fn open_and_focus_input_wing(&mut self, ctx: &egui::Context) {
         if PET_SIBLING_WING_ENTRY_READY && self.sibling_wing_fallback_active {
             let anchor = self
                 .last_avatar_phys_rect
                 .map(|r| [r.right + 12, r.top]);
             match spawn_pet_sibling_wing(&self.cfg, self.session_id.as_deref(), anchor) {
-                Ok(()) => self.set_hint("已通过独立实心侧翼子进程唤起输入", true),
+                Ok(()) => self.set_hint("已过独立实心侧翼子进程唤起输?, true),
                 Err(e) => self.set_hint(e, false),
             }
             self.win_ctrl.close_input();
@@ -1572,9 +1545,9 @@ impl PetApp {
             return;
         }
 
-        // HIGH-3 ①：不再无条件关闭 Avatar 穿透，保持 Avatar 透明留白始终 click_through = true
+        // HIGH-3 ①：不再无条件关?Avatar 穿，保持 Avatar 透明留白始终 click_through = true
         self.input_focus_pending = true;
-        // MEDIUM-1：有限尝试预算（最多 2 帧），防止系统前台锁拒绝 SetForegroundWindow 时 60FPS 无限重入
+        // MEDIUM-1：有限尝试预算（朢?2 帧），防止系统前台锁拒绝 SetForegroundWindow ?60FPS 无限重入
         self.input_wing_focus_attempts_left = 2;
         self.sync_click_through(ctx);
         self.sync_child_viewport_anchors(ctx.screen_rect());
@@ -1586,11 +1559,9 @@ impl PetApp {
         );
     }
 
-    /// 运行期 WGL 错误探测钩子（HIGH-1）：
-    /// - 每帧有界循环（最多 16 次）排空 `gl.get_error()` 队列；
-    /// - 任一干净帧立即归零连续出错帧数；
-    /// - 仅在 `PET_SIBLING_WING_ENTRY_READY == true` 时切换独立子进程侧翼回退线，Phase 0 仅记录诊断告警而不锁死同进程实心侧翼。
-    fn poll_wgl_health(&mut self) {
+    /// 运行?WGL 错误探测钩子（HIGH-1）：
+    /// - 每帧有界循环（最?16 次）排空 `gl.get_error()` 队列?    /// - 任一干净帧立即归零连续出错帧数；
+    /// - 仅在 `PET_SIBLING_WING_ENTRY_READY == true` 时切换独立子进程侧翼回线，Phase 0 仅记录诊断告警不锁死同进程实心侧翼?    fn poll_wgl_health(&mut self) {
         if PET_SIBLING_WING_ENTRY_READY && self.sibling_wing_fallback_active {
             return;
         }
@@ -1606,7 +1577,7 @@ impl PetApp {
                     self.win_bridge.set_input_wing_visible_noactivate(false);
                     self.set_hint(
                         format!(
-                            "探测到多视口 WGL 异常 (0x{:X})，已自动切入独立侧翼回退模式",
+                            "探测到多视口 WGL 异常 (0x{:X})，已自动切入独立侧翼回模式",
                             self.last_wgl_error
                         ),
                         false,
@@ -1744,9 +1715,7 @@ impl PetApp {
         self.has_delegation_item() && (!self.delegation_banner_hidden || self.soft_modal_expanded)
     }
 
-    /// 启动轻量全屏恢复看门狗：解决 Avatar `SW_HIDE` 后 Windows 暂停 `WM_PAINT` 导致 `eframe::update` 停转、
-    /// 退出全屏后桌宠不自动回来的问题（全屏期间 0 GPU 渲染，退出全屏后 <= 400ms 自动恢复显示与置顶）。
-    fn start_fullscreen_wakeup_watchdog(&mut self, ctx: &egui::Context) {
+    /// 启动轻量全屏恢复看门狗：解决 Avatar `SW_HIDE` ?Windows 暂停 `WM_PAINT` 导致 `eframe::update` 停转?    /// 逢出全屏后桌宠不自动回来的问题（全屏期?0 GPU 渲染，出全屏后 <= 400ms 自动恢复显示与置顶）?    fn start_fullscreen_wakeup_watchdog(&mut self, ctx: &egui::Context) {
         if self.fullscreen_watchdog_stop.is_some() {
             return;
         }
@@ -1797,8 +1766,7 @@ impl PetApp {
         });
     }
 
-    /// 懒加载并缓存专注模式自定义聊天背景 GPU 纹理（超大壁纸平滑缩放到 <=1920 边长，不占爆显存）。
-    fn ensure_focus_bg_texture(&mut self, ctx: &egui::Context) {
+    /// 懒加载并缓存专注模式自定义聊天背?GPU 纹理（超大壁纸平滑缩放到 <=1920 边长，不占爆显存）?    fn ensure_focus_bg_texture(&mut self, ctx: &egui::Context) {
         let Some(path) = self.focus_bg_image_path.clone() else {
             self.focus_bg_tex = None;
             self.focus_bg_load_failed_path = None;
@@ -1840,8 +1808,7 @@ impl PetApp {
         }
     }
 
-    /// 跨显示器物理像素锚定轻气泡与实心输入侧翼，并自动响应 DPI 切换（`WM_DPICHANGED`）及柔接管展开高度。
-    fn sync_child_viewport_anchors(&mut self, screen_rect: Rect) {
+    /// 跨显示器物理像素锚定轻气泡与实心输入侧翼，并自动响应 DPI 切换（`WM_DPICHANGED`）及柔接管展弢高度?    fn sync_child_viewport_anchors(&mut self, screen_rect: Rect) {
         let Some((avatar_rect, mon)) = self.win_bridge.query_avatar_window_and_monitor() else {
             return;
         };
@@ -1863,8 +1830,7 @@ impl PetApp {
         self.win_bridge.set_bubble_rect_physical(bubble_rect);
 
         if !(PET_SIBLING_WING_ENTRY_READY && self.sibling_wing_fallback_active) {
-            // HIGH-3 ③：WingBeside 水平参考改用完整 avatar_rect，保证 InputWing 与透明 Avatar 零水平重叠
-            let wing_anchor = compute_wing_anchor_rect(avatar_rect, char_phys);
+            // HIGH-3 ③：WingBeside 水平参改用完?avatar_rect，保?InputWing 与明 Avatar 零水平重?            let wing_anchor = compute_wing_anchor_rect(avatar_rect, char_phys);
             let wing_size_dp = self.desired_wing_logical_size();
             let wing_rect = compute_anchored_physical_rect(
                 wing_anchor,
@@ -1878,9 +1844,8 @@ impl PetApp {
         }
     }
 
-    /// 基于上帧真实 `DeformGrid` 与全分辨率 max-alpha `DualAlphaMask` 执行零 GPU 回读轮廓命中（含过渡态并集与 180ms 防抖），
-    /// 并同步输出宽松（8px）轮廓命中供 `DropCatcher` 探测使用；贴图尚未加载完成时首项返回 `None` 交由旧矩形兜底。
-    fn evaluate_alpha_silhouette_hit_pair(
+    /// 基于上帧真实 `DeformGrid` 与全分辨?max-alpha `DualAlphaMask` 执行?GPU 回读轮廓命中（含过渡态并集与 180ms 防抖），
+    /// 并同步输出宽松（8px）轮廓命中供 `DropCatcher` 探测使用；贴图尚未加载完成时首项返回 `None` 交由旧矩形兜底?    fn evaluate_alpha_silhouette_hit_pair(
         &mut self,
         env: &PetEnvSample,
         screen_rect: Rect,
@@ -2000,12 +1965,11 @@ impl PetApp {
         let _ = save_pet_prefs(&self.prefs_dir, &self.pet_prefs);
     }
 
-    /// 将最新热键配置热生效到系统全局热键线程与 PTT 控制器（无需重启桌宠）
-    fn apply_hotkeys_live(&mut self, ctx: &egui::Context, rebind_global: bool) {
+    /// 将最新热键配置热生效到系统全屢热键线程?PTT 控制器（无需重启桌宠?    fn apply_hotkeys_live(&mut self, ctx: &egui::Context, rebind_global: bool) {
         self.ptt.hotkey = self.hotkeys.ptt;
         self.ptt.cancel_key = self.hotkeys.cancel;
         if rebind_global {
-            // 先显式注销旧全局热键再注册新热键
+            // 先显式注锢旧全屢热键再注册新热键
             self.hotkey_service = GlobalHotkeyService::disabled();
             self.capture_sel_hotkey_service = GlobalHotkeyService::disabled();
             self.capture_scr_hotkey_service = GlobalHotkeyService::disabled();
@@ -2078,15 +2042,14 @@ impl PetApp {
         self.live2d_state.sync_theme(target);
         self.live2d_bank.sync_theme(ctx, target);
         self.win_bridge.sync_wing_backdrop_theme(target);
-        // 仅持久化到桌宠独立配置 pet-prefs.json，绝不影响主界面 desktop-prefs.json
+        // 仅持久化到桌宠独立配?pet-prefs.json，绝不影响主界面 desktop-prefs.json
         self.pet_prefs.theme = Some(target.as_str().to_string());
         self.persist_pet_prefs();
-        self.set_hint(format!("已切换至「{}」", target.display_name()), true);
+        self.set_hint(format!("已切换至「{}?, target.display_name()), true);
         ctx.request_repaint();
     }
 
-    /// 统一通过单个 `StageDirector` 驱动动作、脸红/呼吸与粒子表现（覆盖全部 10 类 `EmotionKind`）。
-    fn trigger_stage_emotion(&mut self, emotion_or_action: &str, intensity: f32, shy: bool) {
+    /// 统一通过单个 `StageDirector` 驱动动作、脸?呼吸与粒子表现（覆盖全部 10 ?`EmotionKind`）?    fn trigger_stage_emotion(&mut self, emotion_or_action: &str, intensity: f32, shy: bool) {
         let raw_key = if shy { "shy" } else { emotion_or_action.trim() };
         let (sig, inst) = self.stage_director.push_delegated_emotion(raw_key, intensity);
         apply_director_emotion_to_live2d(&mut self.live2d_state, &sig, &inst);
@@ -2101,8 +2064,7 @@ impl PetApp {
     }
 
     /// 显式切换双脑模式（仅由用户点击触发，绝不自动猜测）：
-    /// 驱动 `StageDirector::start_mode_transition` 仪式感过渡并调用 `POST /api/companion/brain-mode` 抑制 Watcher 自扰。
-    fn switch_brain_mode(&mut self, next: BrainModeKind, bound_sid: Option<String>) {
+    /// 驱动 `StageDirector::start_mode_transition` 仪式感过渡并调用 `POST /api/companion/brain-mode` 抑制 Watcher 自扰?    fn switch_brain_mode(&mut self, next: BrainModeKind, bound_sid: Option<String>) {
         if let Some(sid) = bound_sid {
             let trimmed = sid.trim().to_string();
             if !trimmed.is_empty() {
@@ -2183,9 +2145,8 @@ impl PetApp {
         );
     }
 
-    /// 统一在任何收起输入侧翼 / 退出 / 切去设置窗路径上同步清空柔接管展开状态，
-    /// 防止后端 Watcher 的 `workerModalExpanded` 永久卡在 `true` 抑制后台提醒。
-    fn sync_soft_modal_collapsed(&mut self) {
+    /// 统一在任何收起输入侧?/ 逢?/ 切去设置窗路径上同步清空柔接管展弢状，
+    /// 防止后端 Watcher ?`workerModalExpanded` 永久卡在 `true` 抑制后台提醒?    fn sync_soft_modal_collapsed(&mut self) {
         if self.soft_modal_expanded || self.win_ctrl.modal_pinned {
             self.soft_modal_expanded = false;
             self.win_ctrl.modal_pinned = false;
@@ -2229,8 +2190,7 @@ impl PetApp {
         self.soft_modal_expanded = false;
         self.win_ctrl.modal_pinned = false;
         self.worker_followup_input.clear();
-        // 严格保持显式双脑模式不变（绝不隐式覆盖 RouteB），且仅当未走 close-modal 端点时补发 modalExpanded=false，避免并发双 POST 竞态
-        if !closed_via_endpoint {
+        // 严格保持显式双脑模式不变（绝不隐式覆?RouteB），且仅当未?close-modal 端点时补?modalExpanded=false，避免并发双 POST 竞?        if !closed_via_endpoint {
             self.api.set_companion_brain_mode(
                 self.brain_mode.code().to_string(),
                 self.bound_session_id.clone(),
@@ -2247,7 +2207,7 @@ impl PetApp {
             return;
         }
         if is_worker_busy_for_followup(self.delegation_status.as_ref()) {
-            self.set_hint("当前后台任务运行中，请先中止或等待完成后再追问", false);
+            self.set_hint("当前后台任务运行中，请先中止或等待完成后再追?, false);
             return;
         }
         let Some(worker_sid) = self.soft_modal_worker_sid.clone().or_else(|| {
@@ -2276,7 +2236,7 @@ impl PetApp {
         }
         self.queue_full_replace_ready = st.running_task.is_some() && st.queued_task.is_some();
 
-        // 监测最新完工且尚未结案（closedAt == None）的后台任务（Node 按时间顺序 append 到队尾，必须从尾部倒序取最新）
+        // 监测朢新完工且尚未结案（closedAt == None）的后台任务（Node 按时间顺?append 到队尾，必须从尾部序取最新）
         if let Some(done) = latest_unclosed_completed_task(&st).cloned() {
             if done.id != self.last_auto_opened_task_id {
                 self.last_auto_opened_task_id = done.id.clone();
@@ -2302,8 +2262,7 @@ impl PetApp {
         }
     }
 
-    /// 0-Token 暂存互动反馈：绝对不调用 LLM，仅本地触发预设表情 + 轻气泡询问 + 自动展开实心 InputWing。
-    fn on_staged_item_added(
+    /// 0-Token 暂存互动反馈：绝对不调用 LLM，仅本地触发预设表情 + 轻气泡询?+ 自动展开实心 InputWing?    fn on_staged_item_added(
         &mut self,
         ctx: &egui::Context,
         emotion: &str,
@@ -2312,11 +2271,11 @@ impl PetApp {
         self.trigger_stage_emotion(emotion, 0.72, false);
         self.last_interaction_elapsed = self.elapsed;
         self.bubble = Some(PetBubbleState {
-            bubbles: vec!["收到啦，想让我怎么处理？".to_string()],
+            bubbles: vec!["收到啦，想让我么处理?.to_string()],
             truncated: false,
             badge: Some((
-                format!("暂存闸门 · {} 项 (0-Token)", self.staging_tray.len()),
-                palette::NEON_CYAN,
+                format!("暂存闸门 · {} ?(0-Token)", self.staging_tray.len()),
+                active_palette().accent_primary,
             )),
             show_open_main: false,
             updated_at: self.elapsed,
@@ -2337,7 +2296,7 @@ impl PetApp {
         self.bubble = Some(PetBubbleState {
             bubbles: vec![msg],
             truncated: false,
-            badge: Some(("安全拦截".to_string(), palette::SOFT_RED)),
+            badge: Some(("安全拦截".to_string(), active_palette().semantic_err)),
             show_open_main: false,
             updated_at: self.elapsed,
             expire_at: self.elapsed + 6.5,
@@ -2366,7 +2325,7 @@ impl PetApp {
             let _ = claimed_mime;
             self.show_staging_reject(
                 ctx,
-                "仅支持 PNG / JPEG / GIF / WEBP 有效图像，魔数校验未通过已拒收".to_string(),
+                "仅支?PNG / JPEG / GIF / WEBP 有效图像，魔数校验未通过已拒?.to_string(),
             );
             return;
         };
@@ -2389,7 +2348,7 @@ impl PetApp {
                     ctx,
                     "curious",
                     Some(format!(
-                        "已暂存图片 {filename} ({} KB)，输入指令后随本轮发送",
+                        "已暂存图?{filename} ({} KB)，输入指令后随本轮发?,
                         (bytes_len / 1024).max(1)
                     )),
                 );
@@ -2445,7 +2404,7 @@ impl PetApp {
                         self.on_staged_item_added(
                             ctx,
                             "think",
-                            Some(format!("已暂存只读文件 {display_name}（发送时一次性授权）")),
+                            Some(format!("已暂存只读文?{display_name}（发送时丢次授权）")),
                         );
                     }
                     Err(err) => self.show_staging_reject(ctx, err),
@@ -2477,7 +2436,7 @@ impl PetApp {
                         self.on_staged_item_added(
                             ctx,
                             "happy",
-                            Some("已暂存拖入文本引用（0 Token）".to_string()),
+                            Some("已暂存拖入文本引用（0 Token?.to_string()),
                         );
                     }
                     Err(err) => self.set_hint(err, false),
@@ -2556,13 +2515,12 @@ impl PetApp {
         });
     }
 
-    /// Phase 3：受控输出写回第一步——仅探测目标外部窗口并弹出二次确认条，绝不直接发送粘贴按键。
-    fn spawn_writeback_probe(&mut self, ctx: &egui::Context, raw_content: String) {
+    /// Phase 3：受控输出写回第丢步仅探测目标外部窗口并弹出二次确认条，绝不直接发送粘贴按键?    fn spawn_writeback_probe(&mut self, ctx: &egui::Context, raw_content: String) {
         if !self.pet_prefs.writeback_enabled {
             self.set_hint(WRITEBACK_DISABLED_MESSAGE, false);
             return;
         }
-        // HIGH-2：独立侧翼回退模式下同进程 InputWing 已被禁用，避免在 PetApp 中产生不可见的孤儿待确认写回
+        // HIGH-2：独立侧翼回逢模式下同进程 InputWing 已被禁用，避免在 PetApp 中产生不可见的孤儿待确认写回
         if PET_SIBLING_WING_ENTRY_READY && self.sibling_wing_fallback_active {
             self.pending_writeback = None;
             self.set_hint("当前处于独立输入侧翼模式，请在独立侧翼中发起写回原窗", false);
@@ -2587,8 +2545,7 @@ impl PetApp {
         });
     }
 
-    /// Phase 3：用户显式点击「确认写入」后，在后台线程带 TOCTOU 复检与 RAII 剪贴板恢复执行单次安全写回（永不发 Enter）。
-    fn confirm_pending_writeback(&mut self, ctx: &egui::Context) {
+    /// Phase 3：用户显式点击确认写入后，在后台线程?TOCTOU 复检?RAII 剪贴板恢复执行单次安全写回（永不?Enter）?    fn confirm_pending_writeback(&mut self, ctx: &egui::Context) {
         let Some(req) = self.pending_writeback.take() else {
             return;
         };
@@ -2625,7 +2582,7 @@ impl PetApp {
                                     self.on_staged_item_added(
                                         ctx,
                                         "happy",
-                                        Some(format!("已采集来自「{source_app}」的选区引用")),
+                                        Some(format!("已采集来自{source_app}」的选区引用")),
                                     );
                                 }
                                 Err(e) => self.set_hint(e, false),
@@ -2635,7 +2592,7 @@ impl PetApp {
                             self.set_hint("未检测到外部窗口选中文本", false);
                         }
                         SelectionCaptureOutcome::Failed(err) => {
-                            self.set_hint(format!("取选区失败：{err}"), false);
+                            self.set_hint(format!("取区失败：{err}"), false);
                         }
                     }
                 }
@@ -2670,7 +2627,7 @@ impl PetApp {
                             );
                             if !self.staging_tray.is_empty() {
                                 self.set_hint(
-                                    format!("已截取「{source_app}」({width}x{height}) 进暂存槽"),
+                                    format!("已截取{source_app}?{width}x{height}) 进暂存槽"),
                                     true,
                                 );
                             }
@@ -2706,7 +2663,7 @@ impl PetApp {
                             let name = path
                                 .file_name()
                                 .and_then(|n| n.to_str())
-                                .unwrap_or("背景图");
+                                .unwrap_or("背景?);
                             self.set_hint(format!("已更换专注模式背景：{name}"), true);
                             ctx.request_repaint();
                         }
@@ -2718,8 +2675,7 @@ impl PetApp {
                 }
                 BackgroundTaskResult::WriteBackProbe { guard, text } => {
                     self.writeback_busy = false;
-                    // HIGH-2：探测完成瞬间复检 opt-in 开关与独立侧翼回退态，防止关闭开关或切回退后仍弹出确认条
-                    if !self.pet_prefs.writeback_enabled
+                    // HIGH-2：探测完成瞬间复棢 opt-in 弢关与独立侧翼回态，防止关闭弢关或切回逢后仍弹出确认?                    if !self.pet_prefs.writeback_enabled
                         || (PET_SIBLING_WING_ENTRY_READY && self.sibling_wing_fallback_active)
                     {
                         self.pending_writeback = None;
@@ -2798,7 +2754,7 @@ impl PetApp {
             if let Some((token, opt_args)) = parse_leading_at_mention(&text) {
                 if let Some(cmd) = match_exact_bus_command(&self.bus_commands, &token).cloned() {
                     if !self.companion_prefs.bus.enabled {
-                        self.set_hint("开放接口总开关已关闭，可在设置页重新开启", false);
+                        self.set_hint("弢放接口开关已关闭，可在设置页重新弢?, false);
                         return false;
                     }
                     self.invoke_at_bus_command(
@@ -2814,16 +2770,16 @@ impl PetApp {
         let payload = match self.staging_tray.prepare_turn_payload(&text) {
             Ok(p) => p,
             Err(StagingPrepareError::StagingInFlight) => {
-                self.set_hint("图片仍在暂存上传中，请稍候 1 秒后再发送", false);
+                self.set_hint("图片仍在暂存上传中，请稍?1 秒后再发?, false);
                 return false;
             }
             Err(StagingPrepareError::HasFailedImage(err)) => {
-                self.set_hint(format!("存在暂存失败的图片（{err}），请先点 x 移除"), false);
+                self.set_hint(format!("存在暂存失败的图片（{err}），请先?x 移除"), false);
                 return false;
             }
             Err(StagingPrepareError::EmptySubmission) => {
                 if !self.staging_tray.is_empty() {
-                    self.set_hint("请输入想让我怎么处理的指令后再发送", false);
+                    self.set_hint("请输入想让我怎么处理的指令后再发?, false);
                 }
                 return false;
             }
@@ -2981,8 +2937,7 @@ impl PetApp {
                 )
             })
             .unwrap_or(false);
-        // 计算本地兜底过期时刻（与后端定时器双保险，防止网络抖动或旧快照导致胶囊常驻不退）
-        self.watch_focus_expire_at = snap.focus.as_ref().and_then(|f| {
+        // 计算本地兜底过期时刻（与后端定时器双保险，防止网络抖动或旧快照导致胶囊常驻不逢?        self.watch_focus_expire_at = snap.focus.as_ref().and_then(|f| {
             if f.expires_at > snap.ts {
                 let rem_ms = (f.expires_at - snap.ts).min(60_000);
                 Some(Instant::now() + Duration::from_millis(rem_ms))
@@ -2999,8 +2954,7 @@ impl PetApp {
             self.last_watch_focus_sig.clear();
             return;
         }
-        // 不干扰用户正在与桌宠直接对话或语音交互
-        if self.streaming || self.win_ctrl.voice_active {
+        // 不干扰用户正在与桌宠直接对话或语音交?        if self.streaming || self.win_ctrl.voice_active {
             return;
         }
         if focus_sig == self.last_watch_focus_sig {
@@ -3034,8 +2988,7 @@ impl PetApp {
         let is_active_user_bus =
             rem.source == "pet-input" || (is_bus && rem.priority == "P1");
         let user_busy_typing = self.win_ctrl.input_open && !self.input_text.trim().is_empty();
-        // 用户正在语音录音或打字时，非 P0 后台提醒先入暂存队列不抢话头；用户主动 `@` 指令结果立即可见不延后
-        if (self.ptt.is_recording() || self.ptt.transcribing || user_busy_typing)
+        // 用户正在语音录音或打字时，非 P0 后台提醒先入暂存队列不抢话头；用户主?`@` 指令结果立即可见不延?        if (self.ptt.is_recording() || self.ptt.transcribing || user_busy_typing)
             && !is_p0
             && !is_active_user_bus
         {
@@ -3058,7 +3011,7 @@ impl PetApp {
         };
         self.trigger_stage_emotion(act_key, 0.78, rem.shy);
         if is_bus {
-            // 开放总线主动推送 / `@` 插件结果附加生动动作冲量、星尘/气泡粒子与短暂口型动画，连抽也有清晰反馈
+            // 弢放线主动推?/ `@` 插件结果附加生动动作冲量、星?气泡粒子与短暂口型动画，连抽也有清晰反馈
             trigger_pet_companion_action(
                 &mut self.live2d_state,
                 act_key,
@@ -3075,8 +3028,8 @@ impl PetApp {
         let is_p3_desktop = rem.priority == "P3" && rem.via != "bus_direct" && rem.via != "bus_llm";
         let tp = active_palette();
         let (badge_col, duration_sec) = match rem.priority.as_str() {
-            "P0" => (palette::AMBER, 16.0_f32),
-            "P1" => (palette::NEON_CYAN, 12.0_f32),
+            "P0" => (active_palette().semantic_warn, 16.0_f32),
+            "P1" => (active_palette().accent_primary, 12.0_f32),
             "P3" => (tp.accent_primary, 9.5_f32),
             _ => (tp.accent_primary, 9.0_f32),
         };
@@ -3144,7 +3097,7 @@ impl PetApp {
             match ev {
                 ApiExtEvent::Sessions(Ok(list)) => {
                     self.available_sessions = list.sessions.clone();
-                    // 校验持久化 session_id 是否仍有效；无效则清空等待按需新建
+                    // 校验持久?session_id 是否仍有效；无效则清空等待按霢新建
                     if let Some(cur_sid) = self.session_id.as_deref() {
                         let exists = list.sessions.iter().any(|s| s.id == cur_sid);
                         if !exists {
@@ -3152,7 +3105,7 @@ impl PetApp {
                             self.persist_pet_prefs();
                         }
                     }
-                    // 校验路线 B 附身会话是否仍有效；若尚未选择则自动预填第一个非桌宠会话
+                    // 校验路线 B 附身会话是否仍有效；若尚未择则自动预填第丢个非桌宠会话
                     if let Some(bound) = self.bound_session_id.as_deref() {
                         if !list.sessions.iter().any(|s| s.id == bound) {
                             self.bound_session_id = None;
@@ -3268,10 +3221,9 @@ impl PetApp {
                 ApiExtEvent::CompanionBusInvoked(res) => match res {
                     Ok(resp) if resp.ok => {
                         if !resp.badge.trim().is_empty() {
-                            self.set_hint(format!("已触发 @{}", resp.badge.trim()), true);
+                            self.set_hint(format!("已触?@{}", resp.badge.trim()), true);
                         }
-                        // 若 SSE 尚未推到且返回了正文，兜底立刻弹出气泡不让用户干等
-                        let rem_id = resp.reminder_id.clone().unwrap_or_default();
+                        // ?SSE 尚未推到且返回了正文，兜底立刻弹出气泡不让用户干?                        let rem_id = resp.reminder_id.clone().unwrap_or_default();
                         if !resp.text.trim().is_empty()
                             && (rem_id.is_empty() || rem_id != self.last_watch_reminder_id)
                         {
@@ -3323,7 +3275,7 @@ impl PetApp {
                 },
                 ApiExtEvent::CompanionDelegationAborted(res) => match res {
                     Ok(resp) if resp.ok => {
-                        self.set_hint("已中止当前后台任务", true);
+                        self.set_hint("已中止当前后台任?, true);
                         if let Some(del) = resp.extract_delegation_status() {
                             self.apply_delegation_status(del);
                         } else {
@@ -3339,7 +3291,7 @@ impl PetApp {
                 ApiExtEvent::CompanionDelegationReplaced(res) => match res {
                     Ok(resp) if resp.ok => {
                         self.queue_full_replace_ready = false;
-                        self.set_hint("已替换排队中的后台任务", true);
+                        self.set_hint("已替换排队中的后台任?, true);
                         if let Some(del) = resp.extract_delegation_status() {
                             self.apply_delegation_status(del);
                         } else {
@@ -3354,7 +3306,7 @@ impl PetApp {
                 },
                 ApiExtEvent::CompanionDelegationModalClosed(res) => match res {
                     Ok(resp) if resp.ok => {
-                        // Phase 1 审计备忘：关闭柔接管成功时清空 soft_modal_task_id 防旧任务 ID 串台
+                        // Phase 1 审计备忘：关闭柔接管成功时清?soft_modal_task_id 防旧任务 ID 串台
                         self.soft_modal_task_id = None;
                         if let Some(del) = resp.delegation {
                             self.apply_delegation_status(del);
@@ -3362,9 +3314,9 @@ impl PetApp {
                             self.api.fetch_delegation_status();
                         }
                         if resp.compacted {
-                            self.set_hint("柔接管已关闭回灌，后台上下文已自动折叠", true);
+                            self.set_hint("柔接管已关闭回灌，后台上下文已自动折?, true);
                         } else if resp.compact_suggested {
-                            self.set_hint("柔接管已关闭回灌，建议适时压缩会话上下文", true);
+                            self.set_hint("柔接管已关闭回灌，建议时压缩会话上下?, true);
                         }
                     }
                     Ok(resp) => {
@@ -3408,7 +3360,7 @@ impl PetApp {
                             if !resp.mode.trim().is_empty() {
                                 self.companion_prefs.persona_mode = resp.mode;
                             }
-                            self.set_hint("桌宠独立人格已保存", true);
+                            self.set_hint("桌宠独立人格已保?, true);
                         }
                         Ok(resp) => {
                             self.set_hint(
@@ -3444,7 +3396,7 @@ impl PetApp {
                         Ok(resp) if resp.ok => {
                             let spoken = resp.text.trim().to_string();
                             if resp.empty || spoken.is_empty() {
-                                self.set_voice_notice("没听清刚才那句，再试一次吧", false, 3);
+                                self.set_voice_notice("没听清刚才那句，再试丢次吧", false, 3);
                                 self.live2d_state.set_action(Live2DAction::Idle);
                             } else if self.ptt.auto_send {
                                 let preview: String = spoken.chars().take(26).collect();
@@ -3455,7 +3407,7 @@ impl PetApp {
                                 self.win_ctrl.open_input();
                                 self.open_and_focus_input_wing(ctx);
                                 self.last_sent_passthrough = None;
-                                self.set_voice_notice("已填入输入框，按回车发送", true, 3);
+                                self.set_voice_notice("已填入输入框，按回车发?, true, 3);
                             }
                         }
                         Ok(resp) => {
@@ -3487,7 +3439,7 @@ impl PetApp {
                             }
                         }
                         Err(e) => {
-                            if e.contains("未提供") {
+                            if e.contains("未提?) {
                                 self.tts.capability =
                                     crate::pet_tts::PetTtsCapability::Unsupported(e);
                             } else if self.win_ctrl.settings_open {
@@ -3507,11 +3459,11 @@ impl PetApp {
                     match res {
                         Ok(Some(rem)) => {
                             let via_zh = if rem.via == "llm" { "LLM 决策" } else { "规则兜底" };
-                            self.set_hint(format!("试测提醒已发出（{via_zh}）"), true);
+                            self.set_hint(format!("试测提醒已发出（{via_zh}?), true);
                             self.present_watch_reminder(rem);
                         }
                         Ok(None) => {
-                            self.set_hint("LLM 决定本次保持静默（未打扰）", true);
+                            self.set_hint("LLM 决定本次保持静默（未打扰?, true);
                         }
                         Err(e) => {
                             self.set_hint(format!("试测提醒失败：{e}"), false);
@@ -3521,19 +3473,19 @@ impl PetApp {
                 ApiExtEvent::CompanionDesktopReportAck(res) => {
                     if let Ok(ack) = res {
                         let stab_zh = match ack.stability.as_str() {
-                            "stable" => "状态稳定",
+                            "stable" => "状稳?,
                             "switching" => "频繁切窗·暂停",
                             "warming" => "刚切入·观察中",
-                            _ => "待机中",
+                            _ => "待机?,
                         };
                         let role_zh = if ack.host_idle {
                             if ack.remaining_sec > 0 {
-                                format!("宿主静默 · 约 {} 分后随缘搭话", (ack.remaining_sec + 59) / 60)
+                                format!("宿主静默 · ?{} 分后随缘搭话", (ack.remaining_sec + 59) / 60)
                             } else {
-                                "宿主静默 · 待唤醒".to_string()
+                                "宿主静默 · 待唤?.to_string()
                             }
                         } else {
-                            "宿主优先让位中".to_string()
+                            "宿主优先让位?.to_string()
                         };
                         self.desktop_status_line = format!(
                             "当前感知：{}（{}）｜{}",
@@ -3545,11 +3497,11 @@ impl PetApp {
                     self.desktop_testing = false;
                     match res {
                         Ok(Some(rem)) => {
-                            self.set_hint("休闲搭话试测已发出", true);
+                            self.set_hint("休闲搭话试测已发?, true);
                             self.present_watch_reminder(rem);
                         }
                         Ok(None) => {
-                            self.set_hint("模型选择保持安静（未打扰）", true);
+                            self.set_hint("模型选择保持安静（未打扰?, true);
                         }
                         Err(e) => {
                             self.set_hint(format!("试测休闲搭话失败：{e}"), false);
@@ -3632,11 +3584,11 @@ impl PetApp {
                     }
                 }
                 let badge_label = match q_low.as_str() {
-                    "queued" => ("后台排队中".to_string(), palette::AMBER),
+                    "queued" => ("后台排队?.to_string(), active_palette().semantic_warn),
                     "rejected_full" | "queue_full" | "full" => {
-                        ("排队已满 · 可替换排队".to_string(), palette::SOFT_RED)
+                        ("排队已满 · 可替换排?.to_string(), active_palette().semantic_err)
                     }
-                    _ => ("后台任务进行中".to_string(), palette::NEON_CYAN),
+                    _ => ("后台任务进行?.to_string(), active_palette().accent_primary),
                 };
                 self.pending_delegated_badge = Some(badge_label);
                 self.delegation_banner_hidden = false;
@@ -3677,7 +3629,7 @@ impl PetApp {
                 self.trigger_stage_emotion("shock", 0.72, false);
                 let clipped: String = message.chars().take(68).collect();
                 self.bubble = Some(PetBubbleState {
-                    bubbles: vec![format!("连接出了一点小状况：{clipped}")],
+                    bubbles: vec![format!("连接出了丢点小状况：{clipped}")],
                     truncated: false,
                     badge: None,
                     show_open_main: false,
@@ -3740,7 +3692,7 @@ impl PetApp {
                 self.last_interaction_elapsed = self.elapsed;
             }
             PttEvent::Cancelled => {
-                self.set_voice_notice("已取消本次语音", false, 2);
+                self.set_voice_notice("已取消本次语?, false, 2);
                 self.live2d_state.set_action(Live2DAction::Idle);
                 self.last_action_at = self.elapsed;
             }
@@ -3776,7 +3728,7 @@ impl PetApp {
         let glass = PetGlassTokens::for_theme(active_theme(), false);
         let (br, bg, bb) = glass.base_rgb;
 
-        // 1. 优先绘制按键说话实时声波条 / 转写中 / 语音轻提示（纯展示，100% 鼠标穿透）
+        // 1. 优先绘制按键说话实时声波?/ 转写?/ 语音轻提示（纯展示，100% 鼠标穿）
         if self.ptt.is_recording() {
             let level = self.ptt.live_level();
             let secs = self.ptt.recording_seconds();
@@ -3793,7 +3745,7 @@ impl PetApp {
                 ui.add_space(6.0);
                 Frame::NONE
                     .fill(glass_rgba(br, bg, bb, 204))
-                    .stroke(Stroke::new(1.0_f32, glass_tint(palette::NEON_CYAN, 92)))
+                    .stroke(Stroke::new(1.0_f32, glass_tint(active_palette().accent_primary, 92)))
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(Margin::symmetric(13, 8))
                     .show(ui, |ui| {
@@ -3805,12 +3757,12 @@ impl PetApp {
                             ui.painter().circle_filled(
                                 dot_r.center(),
                                 4.0,
-                                glass_tint(palette::SOFT_RED, (255.0 * pulse) as u8),
+                                glass_tint(active_palette().semantic_err, (255.0 * pulse) as u8),
                             );
                             ui.label(
                                 RichText::new(format!("正在倾听 {secs:.1}s"))
                                     .size(11.6)
-                                    .strong()
+
                                     .color(glass.text_hi),
                             );
                             // 8 根实时声波能量柱
@@ -3828,13 +3780,13 @@ impl PetApp {
                                 ui.painter().rect_filled(
                                     bar,
                                     CornerRadius::same(2),
-                                    palette::NEON_CYAN,
+                                    active_palette().accent_primary,
                                 );
                             }
                         });
                         ui.label(
                             RichText::new(hint_tail)
-                                .size(10.0)
+                                .size(11.0)
                                 .color(glass.text_dim),
                         );
                     });
@@ -3866,7 +3818,7 @@ impl PetApp {
                         .stroke(Stroke::new(
                             1.0_f32,
                             glass_tint(
-                                if ok { palette::NEON_CYAN } else { palette::AMBER },
+                                if ok { active_palette().accent_primary } else { active_palette().semantic_warn },
                                 88,
                             ),
                         ))
@@ -3877,7 +3829,7 @@ impl PetApp {
                             ui.label(
                                 RichText::new(msg)
                                     .size(11.2)
-                                    .color(if ok { glass.text_hi } else { palette::AMBER }),
+                                    .color(if ok { glass.text_hi } else { active_palette().semantic_warn }),
                             );
                         });
                 });
@@ -3890,17 +3842,17 @@ impl PetApp {
         }
 
         let Some(bub) = self.bubble.clone() else {
-            // 无语音条与聊天气泡时，若有活跃后台 Soul 会话则以精确居中单行胶囊浮在头顶正上方（纯展示，100% 穿透）
+            // 无语音条与聊天气泡时，若有活跃后?Soul 会话则以精确居中单行胶囊浮在头顶正上方（纯展示，100% 穿）
             if let Some(snap) = self.watch_snapshot.as_ref() {
                 if snap.enabled {
                     if let Some(focus) = snap.focus.as_ref().filter(|f| !f.phase.starts_with("desktop_")) {
                         let dot_col = match focus.phase.as_str() {
                             "waiting_user" | "waiting_user_block" | "stopped_alert" => {
-                                palette::AMBER
+                                active_palette().semantic_warn
                             }
-                            "step_warning" | "tool_error_streak" => palette::SOFT_RED,
+                            "step_warning" | "tool_error_streak" => active_palette().semantic_err,
                             "done_recent" => Color32::from_rgb(0x4A, 0xDE, 0x80),
-                            "high_freq_tools" => palette::NEON_CYAN,
+                            "high_freq_tools" => active_palette().accent_primary,
                             _ => tp.accent_primary,
                         };
                         let name = if focus.title.trim().is_empty() {
@@ -3909,7 +3861,7 @@ impl PetApp {
                             focus.title.as_str()
                         };
                         let label = if focus.phase_label.trim().is_empty() {
-                            "运行中"
+                            "运行?
                         } else {
                             focus.phase_label.as_str()
                         };
@@ -3926,7 +3878,7 @@ impl PetApp {
                         let rim_a = (48.0 * op_scale).round() as u8;
                         let text_a = (242.0 * op_scale).round() as u8;
                         let area = ui.available_rect_before_wrap();
-                        let font = FontId::proportional(10.8);
+                        let font = FontId::proportional(11.0);
                         let max_text_w = (area.width() - 48.0).max(80.0);
                         let galley = ui.painter().layout(
                             summary,
@@ -3936,8 +3888,7 @@ impl PetApp {
                         );
                         let pill_w = (galley.size().x + 32.0).min(area.width() - 16.0);
                         let pill_h = (galley.size().y + 12.0).max(26.0);
-                        // 紧贴角色头顶上方正中浮现，轻盈雾面玻璃胶囊
-                        let pill_rect = Rect::from_center_size(
+                        // 紧贴角色头顶上方正中浮现，轻盈雾面玻璃胶?                        let pill_rect = Rect::from_center_size(
                             pos2(area.center().x, area.bottom() - pill_h * 0.5 - 6.0),
                             vec2(pill_w, pill_h),
                         );
@@ -3992,8 +3943,7 @@ impl PetApp {
 
         let bubble_max_w = (ui.available_width() - 24.0).clamp(180.0, 352.0);
         let mut action_capsule_rect: Option<Rect> = None;
-        // 自底向上贴近角色头顶生长：雾光玻璃气泡，仅底部小操作条接收点击，其余全部鼠标穿透
-        ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+        // 自底向上贴近角色头顶生长：雾光玻璃气泡，仅底部小操作条接收点击，其余全部鼠标穿?        ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.y = 5.0;
             ui.add_space(4.0);
             let show_reply_reflow = !self.streaming
@@ -4011,7 +3961,7 @@ impl PetApp {
                             if (bub.truncated || bub.show_open_main)
                                 && pet_ghost_button(
                                     ui,
-                                    if bub.show_open_main { "去主窗" } else { "展开到主窗" },
+                                    if bub.show_open_main { "去主? } else { "展开到主? },
                                     Some(tp.accent_secondary),
                                     10.2,
                                     &glass,
@@ -4022,7 +3972,7 @@ impl PetApp {
                             }
                             if show_reply_reflow {
                                 if pet_ghost_button(ui, "复制", Some(glass.text_mid), 10.2, &glass)
-                                    .on_hover_text("将本轮完整回复复制到剪贴板")
+                                    .on_hover_text("将本轮完整回复复制到剪贴?)
                                     .clicked()
                                 {
                                     *copy_reply_out = true;
@@ -4043,7 +3993,7 @@ impl PetApp {
                                         10.2,
                                         &glass,
                                     )
-                                    .on_hover_text("受控写回：先预览目标应用窗口并二次确认，硬拦隐私窗与终端，永不自动回车")
+                                    .on_hover_text("受控写回：先预览目标应用窗口并二次确认，硬拦隐私窗与终端，永不自动回?)
                                     .clicked()
                                 {
                                     *writeback_reply_out = true;
@@ -4080,7 +4030,7 @@ impl PetApp {
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(badge_txt)
-                                .size(10.0)
+                                .size(11.0)
                                 .color(glass_tint(*badge_col, text_a)),
                         );
                     });
@@ -4090,9 +4040,8 @@ impl PetApp {
     }
 
     /// 独立透明不抢焦轻气泡子视口：
-    /// 始终以 `.with_visible(false)` 每帧保活 `show_viewport_immediate`，显隐与点击穿透完全经由精确 `bubble_hwnd`
-    /// 调用 Win32 FFI 管理——严禁对 `sub_ctx` 发送 `ViewportCommand::MousePassthrough`，否则 `winit` 的
-    /// `WindowState::apply_diff` 会因 `WindowFlags::VISIBLE == false` 立刻执行 `ShowWindow(SW_HIDE)` 把气泡藏掉！
+    /// 始终?`.with_visible(false)` 每帧保活 `show_viewport_immediate`，显隐与点击穿完全经由精?`bubble_hwnd`
+    /// 调用 Win32 FFI 管理—严禁对 `sub_ctx` 发?`ViewportCommand::MousePassthrough`，否?`winit` ?    /// `WindowState::apply_diff` 会因 `WindowFlags::VISIBLE == false` 立刻执行 `ShowWindow(SW_HIDE)` 把气泡藏掉！
     fn render_quick_bubble_viewport(
         &mut self,
         ctx: &egui::Context,
@@ -4143,9 +4092,8 @@ impl PetApp {
     }
 
     /// 独立原生圆角磨砂玻璃 IME 速聊/专注侧翼子视口：
-    /// 保持 `with_transparent(false)`（绝不附加 `WS_EX_LAYERED`）+ Win11 `DwmExtendFrameIntoClientArea(-1)` +
-    /// `DWMSBT_TRANSIENTWINDOW` 硬件 Acrylic 实时高斯模糊，100% 承接原生键盘焦点与中文 IME 候选框。
-    fn render_input_wing_viewport(
+    /// 保持 `with_transparent(false)`（绝不附?`WS_EX_LAYERED`? Win11 `DwmExtendFrameIntoClientArea(-1)` +
+    /// `DWMSBT_TRANSIENTWINDOW` 硬件 Acrylic 实时高斯模糊?00% 承接原生键盘焦点与中?IME 候框?    fn render_input_wing_viewport(
         &mut self,
         ctx: &egui::Context,
         visible: bool,
@@ -4290,8 +4238,7 @@ impl PetApp {
                     if !visible {
                         return;
                     }
-                    // 专注模式自定义聊天背景：等比铺满裁剪（绝不拉伸变形）+ 护眼烟熏暗化层
-                    if self.brain_mode == BrainModeKind::RouteB {
+                    // 专注模式自定义聊天背景：等比铺满裁剪（绝不拉伸变形）+ 护眼烟熏暗化?                    if self.brain_mode == BrainModeKind::RouteB {
                         self.ensure_focus_bg_texture(sub_ctx);
                         if let Some((_, ref tex, [img_w, img_h])) = self.focus_bg_tex {
                             let full = sub_ctx.screen_rect();
@@ -4326,9 +4273,8 @@ impl PetApp {
                     }
                     paint_crystal_glass_atmosphere(ui, &glass);
 
-                    // ─────────────────────────────────────────────────────────
-                    // 模式 1：伴聊极简态 —— Spotlight 级一体化无重框单行磨砂胶囊
-                    // ─────────────────────────────────────────────────────────
+                    // ┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢
+                    // 模式 1：伴聊极箢?—?Spotlight 级一体化无重框单行磨砂胶?                    // ┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢
                     if minimal_companion {
                         let min_vert = ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 6.0;
@@ -4370,14 +4316,14 @@ impl PetApp {
                             )> = self.delegation_status.as_ref().and_then(|st| {
                                 if let Some(rt) = st.running_task.as_ref() {
                                     Some((
-                                        "后台中",
+                                        "后台?,
                                         glass.accent_glass,
                                         Some(rt.id.clone()),
                                         Some(rt.worker_sid.clone()),
                                     ))
                                 } else if let Some(qt) = st.queued_task.as_ref() {
                                     Some((
-                                        "后台中",
+                                        "后台?,
                                         glass.accent_gold,
                                         Some(qt.id.clone()),
                                         Some(qt.worker_sid.clone()),
@@ -4400,7 +4346,7 @@ impl PetApp {
                                     let (dot_r, dot_resp) =
                                         ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                                     let dot_col = if !self.online {
-                                        palette::SOFT_RED
+                                        active_palette().semantic_err
                                     } else if self.streaming || self.worker_streaming {
                                         glass.accent_glass
                                     } else {
@@ -4414,8 +4360,8 @@ impl PetApp {
                                     );
                                     ui.painter().circle_filled(dot_r.center(), 2.8, dot_col);
                                     dot_resp.on_hover_text(format!(
-                                        "{} · {} · 取选区 {} · 点右侧「更多」展开",
-                                        if self.online { "已连接" } else { "等待连接" },
+                                        "{} · {} · 取区 {} · 点右侧更多展弢",
+                                        if self.online { "已连? } else { "等待连接" },
                                         self.win_ctrl.mode.label_zh(),
                                         self.hotkeys.capture_selection.label_zh()
                                     ));
@@ -4456,7 +4402,7 @@ impl PetApp {
                                             if pet_glass_accent_pill(
                                                 ui,
                                                 "停止",
-                                                palette::SOFT_RED,
+                                                active_palette().semantic_err,
                                                 true,
                                             )
                                             .clicked()
@@ -4468,7 +4414,7 @@ impl PetApp {
                                                 || !self.staging_tray.is_empty();
                                             let clicked = pet_glass_accent_pill(
                                                 ui,
-                                                "发送",
+                                                "发?,
                                                 glass.accent_glass,
                                                 true,
                                             )
@@ -4486,7 +4432,7 @@ impl PetApp {
                                             10.4,
                                             &glass,
                                         )
-                                        .on_hover_text("展开伴聊/专注切换、语音、选区截屏与设置")
+                                        .on_hover_text("展开伴聊/专注切换、语音区截屏与设?)
                                         .clicked()
                                         {
                                             self.win_ctrl.touch_input_activity();
@@ -4496,7 +4442,7 @@ impl PetApp {
 
                                         if let Some((lbl, col, tid, wsid)) = bg_task_badge {
                                             if pet_ghost_button(ui, lbl, Some(col), 10.2, &glass)
-                                                .on_hover_text("点击展开查看后台任务详情与回复")
+                                                .on_hover_text("点击展开查看后台任务详情与回?)
                                                 .clicked()
                                             {
                                                 self.win_ctrl.touch_input_activity();
@@ -4509,7 +4455,7 @@ impl PetApp {
                                 })
                                 .response;
 
-                            // 聚焦时在底部浮现一道极纤细的月光流光底线（无重框）
+                            // 聚焦时在底部浮现丢道极纤细的月光流光底线（无重框）
                             if input_focused {
                                 let br = bar_resp.rect;
                                 ui.painter().line_segment(
@@ -4525,11 +4471,11 @@ impl PetApp {
                                 if Instant::now() <= *until {
                                     ui.label(
                                         RichText::new(hint)
-                                            .size(10.2)
+                                            .size(11.0)
                                             .color(if *ok {
                                                 glass.text_mid
                                             } else {
-                                                palette::SOFT_RED
+                                                active_palette().semantic_err
                                             }),
                                     );
                                 }
@@ -4542,8 +4488,7 @@ impl PetApp {
                                 + 4.0,
                         );
 
-                        // 极简栏自由外侧宽度拖拽条（紧贴非锚定边，1:1 跟手调宽）
-                        let full = ui.max_rect();
+                        // 极简栏自由外侧宽度拖拽条（紧贴非锚定边，1:1 跟手调宽?                        let full = ui.max_rect();
                         let grip_rect = if grow_left {
                             Rect::from_min_max(full.min, pos2(full.left() + 6.0, full.max.y))
                         } else {
@@ -4556,31 +4501,30 @@ impl PetApp {
                                 Sense::drag(),
                             )
                             .on_hover_cursor(CursorIcon::ResizeHorizontal)
-                            .on_hover_text("左右拖动调整输入栏宽度");
+                            .on_hover_text("左右拖动调整输入栏宽?);
                         if grip_resp.drag_started() {
                             start_wing_resize = Some(false);
                         }
                         return;
                     }
 
-                    // ─────────────────────────────────────────────────────────
-                    // 模式 2 & 3：展开工具的伴聊态 / 宽敞可缩放的专注对话大窗
-                    // ─────────────────────────────────────────────────────────
+                    // ┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢
+                    // 模式 2 & 3：展弢工具的伴聊?/ 宽敞可缩放的专注对话大窗
+                    // ┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢┢
                     let is_route_b = self.brain_mode == BrainModeKind::RouteB;
                     let main_vert = ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
 
-                        // 极简磨砂顶栏：呼吸状态点 + 一体化「伴聊 | 专注」分段切换 + 零边框幽灵动作
-                        ui.horizontal(|ui| {
+                        // 极简磨砂顶栏：呼吸状态点 + 丢体化「伴?| 专注」分段切?+ 零边框幽灵动?                        ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let (dot_r, dot_resp) =
                                 ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                             let dot_col = if !self.online {
-                                palette::SOFT_RED
+                                active_palette().semantic_err
                             } else if self.streaming || self.worker_streaming {
                                 tp.accent_secondary
                             } else {
-                                palette::NEON_CYAN
+                                active_palette().accent_primary
                             };
                             let pulse = 0.55 + 0.45 * (self.elapsed * 3.0).sin().abs();
                             ui.painter().circle_filled(
@@ -4591,7 +4535,7 @@ impl PetApp {
                             ui.painter().circle_filled(dot_r.center(), 2.8, dot_col);
                             dot_resp.on_hover_text(format!(
                                 "{} · {}",
-                                if self.online { "已连接" } else { "等待连接" },
+                                if self.online { "已连? } else { "等待连接" },
                                 self.win_ctrl.mode.label_zh()
                             ));
 
@@ -4612,7 +4556,7 @@ impl PetApp {
                                 ui.spacing_mut().item_spacing.x = 2.0;
                                 if pet_ghost_button(ui, "收起", Some(glass.text_mid), 10.5, &glass)
                                     .on_hover_text(format!(
-                                        "收起侧翼并恢复静息（{} 或 {}）",
+                                        "收起侧翼并恢复静息（{} ?{}?,
                                         self.hotkeys.cancel.label_zh(),
                                         self.hotkeys.toggle_input.label_zh()
                                     ))
@@ -4628,7 +4572,7 @@ impl PetApp {
                                         10.5,
                                         &glass,
                                     )
-                                    .on_hover_text("折叠回极简伴聊单行输入栏")
+                                    .on_hover_text("折叠回极箢伴聊单行输入?)
                                     .clicked()
                                 {
                                     self.win_ctrl.touch_input_activity();
@@ -4638,7 +4582,7 @@ impl PetApp {
                                     }
                                 }
                                 if pet_ghost_button(ui, "设置", Some(glass.text_mid), 10.5, &glass)
-                                    .on_hover_text("打开桌宠陪伴设置（大小 / 主题 / 热键 / 背景 / 写回）")
+                                    .on_hover_text("打开桌宠陪伴设置（大?/ 主题 / 热键 / 背景 / 写回?)
                                     .clicked()
                                 {
                                     self.win_ctrl.settings_open = !self.win_ctrl.settings_open;
@@ -4661,14 +4605,14 @@ impl PetApp {
                                     };
                                     let bg_tip = if let Some(ref p) = self.focus_bg_image_path {
                                         format!(
-                                            "更换专注模式聊天背景（当前：{}；清除或调透明度请点设置）",
+                                            "更换专注模式聊天背景（当前：{}；清除或调明度请点设置）",
                                             Path::new(p)
                                                 .file_name()
                                                 .and_then(|n| n.to_str())
                                                 .unwrap_or(p.as_str())
                                         )
                                     } else {
-                                        "为专注模式选择自定义聊天背景图片（可在设置中调透明与暗化）"
+                                        "为专注模式择自定义聊天背景图片（可在设置中调透明与暗化）"
                                             .to_string()
                                     };
                                     if ui
@@ -4717,7 +4661,7 @@ impl PetApp {
                                     }
                                 }
                                 if pet_ghost_button(ui, "主窗", Some(glass.text_mid), 10.5, &glass)
-                                    .on_hover_text("唤起已打开的 AgentSoul 主工作台（未打开则启动）")
+                                    .on_hover_text("唤起已打弢?AgentSoul 主工作台（未打开则启动）")
                                     .clicked()
                                 {
                                     *open_main_out = true;
@@ -4729,7 +4673,7 @@ impl PetApp {
                                 };
                                 if pet_ghost_button(ui, avoid_label, avoid_tint, 10.4, &glass)
                                     .on_hover_text(if self.win_ctrl.auto_avoid_cursor {
-                                        "当前：鼠标靠近自动虚化让位（点击改为保持实体）"
+                                        "当前：鼠标靠近自动虚化让位（点击改为保持实体?
                                     } else {
                                         "当前：保持实体可点击（点击恢复鼠标自动避让）"
                                     })
@@ -4743,20 +4687,20 @@ impl PetApp {
                             });
                         });
 
-                        // 专注模式：连接会话下拉 + 宽敞沉浸对话流（占据剩余全部垂直高度，绝不裁切底栏）
+                        // 专注模式：连接会话下?+ 宽敞沉浸对话流（占据剩余全部垂直高度，绝不裁切底栏）
                         if is_route_b {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.label(
                                     RichText::new("连接会话")
-                                        .size(10.6)
+                                        .size(11.0)
                                         .color(glass.text_dim),
                                 );
                                 let selected_label = self
                                     .bound_session_id
                                     .as_deref()
                                     .map(|sid| session_display_label(&self.available_sessions, sid))
-                                    .unwrap_or_else(|| "请选择要连接的会话...".to_string());
+                                    .unwrap_or_else(|| "请择要连接的会话...".to_string());
                                 let mut picked: Option<String> = None;
                                 ui.scope(|ui| {
                                     let w = &mut ui.style_mut().visuals.widgets;
@@ -4765,26 +4709,23 @@ impl PetApp {
                                     w.inactive.bg_stroke = Stroke::new(1.0_f32, glass.rim_hairline);
                                     w.hovered.bg_fill = glass.ghost_hover;
                                     w.hovered.bg_stroke = Stroke::new(1.0_f32, glass.rim_outer);
-                                    egui::ComboBox::from_id_salt("pet_wing_route_b_session_picker")
-                                        .width((ui.available_width() - 52.0).clamp(180.0, 480.0))
-                                        .selected_text(
-                                            RichText::new(selected_label)
-                                                .size(10.8)
-                                                .color(glass.text_hi),
-                                        )
-                                        .show_ui(ui, |ui| {
+                                    styled_dropdown(
+                                        ui,
+                                        "pet_wing_route_b_session_picker",
+                                        &selected_label,
+                                        (ui.available_width() - 52.0).clamp(180.0, 480.0),
+                                        glass.accent_glass,
+                                        |ui, close| {
                                             for s in &self.available_sessions {
-                                                let lbl = session_display_label(
-                                                    &self.available_sessions,
-                                                    &s.id,
-                                                );
-                                                let is_sel = self.bound_session_id.as_deref()
-                                                    == Some(s.id.as_str());
-                                                if ui.selectable_label(is_sel, lbl).clicked() {
+                                                let lbl = session_display_label(&self.available_sessions, &s.id);
+                                                let is_sel = self.bound_session_id.as_deref() == Some(s.id.as_str());
+                                                if styled_dropdown_option(ui, &lbl, is_sel, glass.accent_glass).clicked() {
                                                     picked = Some(s.id.clone());
+                                                    *close = true;
                                                 }
                                             }
-                                        });
+                                        },
+                                    );
                                 });
                                 if let Some(sid) = picked {
                                     self.win_ctrl.touch_input_activity();
@@ -4792,7 +4733,7 @@ impl PetApp {
                                     switch_brain_to = Some((BrainModeKind::RouteB, Some(sid)));
                                 }
                                 if pet_ghost_button(ui, "刷新", Some(glass.text_mid), 10.3, &glass)
-                                    .on_hover_text("刷新主工作台会话列表并同步聊天记录")
+                                    .on_hover_text("刷新主工作台会话列表并同步聊天记?)
                                     .clicked()
                                 {
                                     self.win_ctrl.touch_input_activity();
@@ -4800,10 +4741,10 @@ impl PetApp {
                                 }
                             });
 
-                            // 极细 1px 蚀刻玻璃分隔丝线（替代厚重外框，让对话流轻盈漂浮在真磨砂玻璃之上）
+                            // 极细 1px 蚢刻玻璃分隔丝线（替代厚重外框，让对话流轻盈漂浮在真磨砂玻璃之上）
                             paint_glass_hairline(ui, &glass);
 
-                            // 动态计算下方固定区块总高，确保专注会话流充满剩余空间且永不挤裁输入栏
+                            // 动计算下方固定区块高，确保专注会话流充满剩余空间且永不挤裁输入栏
                             let mut bottom_reserved = 82.0_f32;
                             if !self.staging_tray.is_empty() {
                                 bottom_reserved += 62.0;
@@ -4835,7 +4776,7 @@ impl PetApp {
                                         ui.vertical_centered(|ui| {
                                             ui.label(
                                                 RichText::new(
-                                                    "当前会话暂无历史消息，直接发一句开始吧...",
+                                                    "当前会话暂无历史消息，直接发丢句开始吧...",
                                                 )
                                                 .size(11.8)
                                                 .color(glass.text_dim),
@@ -4871,9 +4812,9 @@ impl PetApp {
                                                                     if is_delegated {
                                                                         ui.label(
                                                                             RichText::new(
-                                                                                "由伴聊委派",
+                                                                                "由伴聊委?,
                                                                             )
-                                                                            .size(9.8)
+                                                                            .size(11.0)
                                                                             .color(glass.text_mid),
                                                                         );
                                                                     }
@@ -4914,8 +4855,8 @@ impl PetApp {
                                                         );
                                                         ui.label(
                                                             RichText::new("助手")
-                                                                .size(10.5)
-                                                                .strong()
+                                                                .size(11.0)
+
                                                                 .color(glass.accent_gold),
                                                         );
                                                         if is_last_assistant {
@@ -4993,7 +4934,7 @@ impl PetApp {
                                         let live_txt =
                                             strip_leading_action_tag(&self.stream_raw_buf).trim();
                                         let body = if live_txt.is_empty() {
-                                            "正在思考中..."
+                                            "正在思中..."
                                         } else {
                                             live_txt
                                         };
@@ -5011,8 +4952,8 @@ impl PetApp {
                                                 );
                                                 ui.label(
                                                     RichText::new("助手")
-                                                        .size(10.5)
-                                                        .strong()
+                                                        .size(11.0)
+
                                                         .color(glass.accent_glass),
                                                 );
                                                 ui.add_space(4.0);
@@ -5026,7 +4967,7 @@ impl PetApp {
                                 });
                         }
 
-                        // 伴聊展开态：后台委派状态胶囊 + 后台回复抽屉
+                        // 伴聊展开态：后台委派状胶?+ 后台回复抽屉
                         if !is_route_b && self.has_delegation_banner() {
                             let running = self
                                 .delegation_status
@@ -5047,7 +4988,7 @@ impl PetApp {
                                         .preview
                                         .as_deref()
                                         .filter(|s| !s.trim().is_empty())
-                                        .unwrap_or("正在处理中...");
+                                        .unwrap_or("正在处理?..");
                                     (
                                         format!("后台处理中{q_suffix}"),
                                         tp.accent_secondary,
@@ -5062,8 +5003,8 @@ impl PetApp {
                                         .filter(|s| !s.trim().is_empty())
                                         .unwrap_or("排队等待执行");
                                     (
-                                        "后台排队中".to_string(),
-                                        palette::AMBER,
+                                        "后台排队?.to_string(),
+                                        active_palette().semantic_warn,
                                         truncate_chars(prev, 18),
                                         Some(qt.id.clone()),
                                         Some(qt.worker_sid.clone()),
@@ -5073,9 +5014,9 @@ impl PetApp {
                                         .effective_result_preview()
                                         .or(dt.preview.as_deref())
                                         .filter(|s| !s.trim().is_empty())
-                                        .unwrap_or("点击查看结果或继续追问");
+                                        .unwrap_or("点击查看结果或继续追?);
                                     (
-                                        "后台已完成".to_string(),
+                                        "后台已完?.to_string(),
                                         Color32::from_rgb(0x4A, 0xDE, 0x80),
                                         truncate_chars(prev, 20),
                                         Some(dt.id.clone()),
@@ -5085,7 +5026,7 @@ impl PetApp {
                                     (
                                         "后台回复".to_string(),
                                         tp.accent_primary,
-                                        "已就绪".to_string(),
+                                        "已就?.to_string(),
                                         self.soft_modal_task_id.clone(),
                                         self.soft_modal_worker_sid.clone(),
                                     )
@@ -5106,13 +5047,13 @@ impl PetApp {
                                         ui.painter().circle_filled(dr.center(), 2.9, dot_col);
                                         ui.label(
                                             RichText::new(badge_txt)
-                                                .size(10.5)
-                                                .strong()
+                                                .size(11.0)
+
                                                 .color(glass.text_hi),
                                         );
                                         ui.label(
                                             RichText::new(summary_txt)
-                                                .size(10.3)
+                                                .size(11.0)
                                                 .color(glass.text_dim),
                                         );
                                         ui.with_layout(
@@ -5126,7 +5067,7 @@ impl PetApp {
                                                     10.3,
                                                     &glass,
                                                 )
-                                                .on_hover_text("收进右上角「后台」按钮，不再占据列表高度")
+                                                .on_hover_text("收进右上角后台按钮，不再占据列表高度")
                                                 .clicked()
                                                 {
                                                     self.win_ctrl.touch_input_activity();
@@ -5162,7 +5103,7 @@ impl PetApp {
                                                     && pet_ghost_button(
                                                         ui,
                                                         "中止",
-                                                        Some(palette::SOFT_RED),
+                                                        Some(active_palette().semantic_err),
                                                         10.3,
                                                         &glass,
                                                     )
@@ -5177,11 +5118,11 @@ impl PetApp {
                                                     && pet_ghost_button(
                                                         ui,
                                                         "替换",
-                                                        Some(palette::AMBER),
+                                                        Some(active_palette().semantic_warn),
                                                         10.3,
                                                         &glass,
                                                     )
-                                                    .on_hover_text("用刚才的输入替换正在排队的任务")
+                                                    .on_hover_text("用刚才的输入替换正在排队的任?)
                                                     .clicked()
                                                 {
                                                     self.win_ctrl.touch_input_activity();
@@ -5211,7 +5152,7 @@ impl PetApp {
                                         ui.label(
                                             RichText::new("后台回复")
                                                 .size(11.0)
-                                                .strong()
+
                                                 .color(glass.text_hi),
                                         )
                                         .on_hover_text(wsid_tip);
@@ -5226,7 +5167,7 @@ impl PetApp {
                                                     10.2,
                                                     &glass,
                                                 )
-                                                .on_hover_text("结束本次后台追问，并将摘要带回伴聊")
+                                                .on_hover_text("结束本次后台追问，并将摘要带回伴?)
                                                 .clicked()
                                                 {
                                                     close_soft_modal_now = true;
@@ -5275,7 +5216,7 @@ impl PetApp {
                                                         &glass,
                                                     )
                                                     .on_hover_text(
-                                                        "受控写回原窗口：先预览确认，硬拦隐私窗与终端，永不自动回车",
+                                                        "受控写回原窗口：先预览确认，硬拦隐私窗与终端，永不自动回?,
                                                     )
                                                     .clicked()
                                                 {
@@ -5304,7 +5245,7 @@ impl PetApp {
                                                             if self.worker_streaming {
                                                                 "正在后台整理回复..."
                                                             } else {
-                                                                "正在同步后台结果，可直接在下方追问..."
+                                                                "正在同步后台结果，可直接在下方追?.."
                                                             }
                                                         } else {
                                                             self.soft_modal_reply_text.as_str()
@@ -5330,9 +5271,9 @@ impl PetApp {
                                                 ui.spacing_mut().item_spacing.x = 6.0;
                                                 let f_w = (ui.available_width() - 56.0).max(120.0);
                                                 let f_hint = if worker_busy && !self.worker_streaming {
-                                                    "后台处理中，稍候可继续追问..."
+                                                    "后台处理中，稍可继续追问..."
                                                 } else {
-                                                    "继续追问这件事..."
+                                                    "继续追问这件?.."
                                                 };
                                                 let f_resp = ui.add_enabled(
                                                     !worker_busy || self.worker_streaming,
@@ -5354,7 +5295,7 @@ impl PetApp {
                                                     if pet_ghost_button(
                                                         ui,
                                                         "停止",
-                                                        Some(palette::SOFT_RED),
+                                                        Some(active_palette().semantic_err),
                                                         10.4,
                                                         &glass,
                                                     )
@@ -5375,7 +5316,7 @@ impl PetApp {
                                                         })
                                                         .inner
                                                         .on_disabled_hover_text(
-                                                            "后台任务处理中，请稍候或先中止",
+                                                            "后台任务处理中，请稍候或先中?,
                                                         )
                                                         .clicked();
                                                     if !worker_busy && (f_enter || clicked) {
@@ -5402,9 +5343,9 @@ impl PetApp {
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new(format!("将粘贴至「{}」", wb.app_label))
-                                                .size(10.6)
-                                                .strong()
+                                            RichText::new(format!("将粘贴至「{}?, wb.app_label))
+                                                .size(11.0)
+
                                                 .color(Color32::from_rgb(0xF5, 0xC2, 0x6B)),
                                         )
                                         .on_hover_text(format!("目标进程：{}", wb.proc_name));
@@ -5428,7 +5369,7 @@ impl PetApp {
                                                 !self.writeback_busy,
                                             )
                                             .on_hover_text(
-                                                "复检前台焦点与安全边界后单次粘贴（绝不自动按回车提交）",
+                                                "复检前台焦点与安全边界后单次粘贴（绝不自动按回车提交?,
                                             )
                                             .clicked()
                                             {
@@ -5438,20 +5379,20 @@ impl PetApp {
                                     });
                                     ui.label(
                                         RichText::new(wb.preview.as_str())
-                                            .size(10.2)
+                                            .size(11.0)
                                             .color(glass.text_mid),
                                     );
                                     if wb.multiline_ide_warn {
                                         ui.label(
-                                            RichText::new("注意：多行内容请确认光标位于编辑器而非内置终端")
-                                                .size(9.8)
+                                            RichText::new("注意：多行内容请确认光标位于编辑器非内置终端")
+                                                .size(11.0)
                                                 .color(Color32::from_rgb(0xF5, 0xC2, 0x6B)),
                                         );
                                     }
                                 });
                         }
 
-                        // Phase 2：0-Token 多模态附件条
+                        // Phase 2?-Token 多模态附件条
                         if !self.staging_tray.is_empty() {
                             render_staging_tray_bar(
                                 ui,
@@ -5464,7 +5405,7 @@ impl PetApp {
                             );
                         }
 
-                        // 一体化磨砂输入胶囊：顶行通栏无边框输入框 + 底行微工具栏（语音 · 选区 · 截屏 | 发送）
+                        // 丢体化磨砂输入胶囊：顶行栏无边框输入框 + 底行微工具栏（语?· 选区 · 截屏 | 发）
                         let popup_act = render_at_command_panel(
                             ui,
                             &self.input_text,
@@ -5528,13 +5469,13 @@ impl PetApp {
                                             "语音"
                                         };
                                         let voice_fg = if self.ptt.is_recording() {
-                                            Some(palette::SOFT_RED)
+                                            Some(active_palette().semantic_err)
                                         } else {
                                             Some(glass.text_mid)
                                         };
                                         if pet_ghost_button(ui, voice_lbl, voice_fg, 10.4, &glass)
                                             .on_hover_text(format!(
-                                                "语音输入（也可按 {} 说话）",
+                                                "语音输入（也可按 {} 说话?,
                                                 self.ptt.hotkey.label_zh()
                                             ))
                                             .clicked()
@@ -5582,7 +5523,7 @@ impl PetApp {
                                             })
                                             .inner
                                             .on_hover_text(format!(
-                                                "截取外部窗口画面（全局快捷键：{} · 隐私/支付窗自动保护）",
+                                                "截取外部窗口画面（全屢快捷键：{} · 隐私/支付窗自动保护）",
                                                 self.hotkeys.capture_screenshot.label_zh()
                                             ))
                                             .clicked()
@@ -5597,7 +5538,7 @@ impl PetApp {
                                                 if pet_glass_accent_pill(
                                                     ui,
                                                     "停止",
-                                                    palette::SOFT_RED,
+                                                    active_palette().semantic_err,
                                                     true,
                                                 )
                                                 .clicked()
@@ -5609,7 +5550,7 @@ impl PetApp {
                                                     || !self.staging_tray.is_empty();
                                                 let clicked = pet_glass_accent_pill(
                                                     ui,
-                                                    "发送",
+                                                    "发?,
                                                     glass.accent_glass,
                                                     true,
                                                 )
@@ -5628,11 +5569,11 @@ impl PetApp {
                             if Instant::now() <= *until {
                                 ui.label(
                                     RichText::new(hint)
-                                        .size(10.0)
+                                        .size(11.0)
                                         .color(if *ok {
                                             glass.text_mid
                                         } else {
-                                            palette::SOFT_RED
+                                            active_palette().semantic_err
                                         }),
                                 );
                             }
@@ -5648,7 +5589,7 @@ impl PetApp {
                         );
                     }
 
-                    // 自由外角 / 自由外边拖拽缩放握把（贴合锚定方向 1:1 跟手缩放，绝不跳动）
+                    // 自由外角 / 自由外边拖拽缩放握把（贴合锚定方?1:1 跟手缩放，绝不跳动）
                     let full = sub_ctx.screen_rect();
                     if is_route_b {
                         let corner_sz = 16.0_f32;
@@ -5779,7 +5720,7 @@ impl PetApp {
             if let Some(ref bsid) = self.bound_session_id {
                 self.api.fetch_session_frames(bsid.clone(), 40);
             }
-            self.set_hint("正在刷新会话列表与聊天记录...", true);
+            self.set_hint("正在刷新会话列表与聊天记?..", true);
         }
         if let Some(tid) = abort_delegated_id {
             self.api.abort_delegated_task(tid, true);
@@ -5814,13 +5755,13 @@ impl PetApp {
             let _ = self.staging_tray.remove(idx);
             self.win_ctrl.staging_pinned = !self.staging_tray.is_empty();
             if self.staging_tray.is_empty() {
-                self.set_hint("已清空暂存槽（0 Token）", true);
+                self.set_hint("已清空暂存槽? Token?, true);
             }
         }
         if clear_staging_now {
             self.staging_tray.clear();
             self.win_ctrl.staging_pinned = false;
-            self.set_hint("已清空暂存槽（0 Token）", true);
+            self.set_hint("已清空暂存槽? Token?, true);
         }
         if capture_selection_now {
             self.spawn_capture_selection(ctx);
@@ -5833,7 +5774,7 @@ impl PetApp {
                 self.set_hint("当前暂无可复制的正文内容", false);
             } else {
                 match copy_text_to_clipboard(&body) {
-                    Ok(()) => self.set_hint("已复制正文到剪贴板", true),
+                    Ok(()) => self.set_hint("已复制正文到剪贴?, true),
                     Err(e) => self.set_hint(format!("复制失败：{e}"), false),
                 }
             }
@@ -5846,7 +5787,7 @@ impl PetApp {
         }
         if cancel_writeback_now {
             self.pending_writeback = None;
-            self.set_hint("已取消写回原窗", true);
+            self.set_hint("已取消写回原?, true);
         } else if confirm_writeback_now {
             self.confirm_pending_writeback(ctx);
         }
@@ -5881,7 +5822,7 @@ impl PetApp {
                 self.input_text = filled.clone();
                 self.input_focus_pending = true;
                 self.at_menu_state = AtCommandMenuState::default();
-                // 延迟到下一帧渲染时将光标落至末尾，同时清除本帧误触发的 send_msg
+                // 延迟到下丢帧渲染时将光标落至末尾，同时清除本帧误触发的 send_msg
                 send_msg = None;
                 ctx.request_repaint();
             }
@@ -5963,7 +5904,7 @@ impl PetApp {
             .with_resizable(true);
 
         ctx.show_viewport_immediate(viewport_id, builder, |sub_ctx, _class| {
-            // 锁定独立子视口与当前主题明暗一致，防止系统主题事件冲掉控件样式
+            // 锁定独立子视口与当前主题明暗丢致，防止系统主题事件冲掉控件样式
             sync_egui_theme_slot(sub_ctx, cur_theme);
             let recording_hotkey = self.hotkey_recorder.is_recording();
             if sub_ctx.input(|i| i.viewport().close_requested())
@@ -5985,7 +5926,7 @@ impl PetApp {
                         ui.label(
                             RichText::new("桌宠陪伴设定")
                                 .size(15.5)
-                                .strong()
+
                                 .color(glass.text_hi),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5997,12 +5938,12 @@ impl PetApp {
                             }
                             if pet_ghost_button(
                                 ui,
-                                "退出桌宠",
-                                Some(palette::SOFT_RED),
+                                "逢出桌?,
+                                Some(active_palette().semantic_err),
                                 10.8,
                                 &glass,
                             )
-                            .on_hover_text("退出独立桌宠窗口（不会停止后台 Core 服务）")
+                            .on_hover_text("逢出独立桌宠窗口（不会停止后台 Core 服务?)
                             .clicked()
                             {
                                 quit_from_settings = true;
@@ -6012,9 +5953,9 @@ impl PetApp {
                     });
                     ui.label(
                         RichText::new(
-                            "仅作用于独立桌宠外观与陪伴方式，不影响主工作台配置",
+                            "仅作用于独立桌宠外观与陪伴方式，不影响主工作台配?,
                         )
-                        .size(10.8)
+                        .size(11.0)
                         .color(glass.text_dim),
                     );
                     ui.add_space(8.0);
@@ -6023,7 +5964,7 @@ impl PetApp {
                         ui.spacing_mut().item_spacing.y = 10.0;
                         let card_w = (ui.available_width() - 4.0).max(260.0);
 
-                        // 卡片 1：形象展示与动作试演（只读消费 Soul 资产，独立于主界面）
+                        // 卡片 1：形象展示与动作试演（只读消?Soul 资产，独立于主界面）
                         Frame::NONE
                             .fill(glass_rgba(255, 255, 255, 10))
                             .stroke(Stroke::new(1.0_f32, glass_rgba(255, 255, 255, 22)))
@@ -6033,9 +5974,9 @@ impl PetApp {
                                 ui.set_min_width((card_w - 24.0).max(220.0));
                                 ui.spacing_mut().item_spacing.y = 7.0;
                                 ui.label(
-                                    RichText::new("形象展示与动作试演（独立于主界面）")
+                                    RichText::new("形象展示与动作试演（独立于主界面?)
                                         .size(12.5)
-                                        .strong()
+
                                         .color(tp.text_primary),
                                 );
                                 ui.horizontal_wrapped(|ui| {
@@ -6087,9 +6028,9 @@ impl PetApp {
                                         save_local_prefs_now = true;
                                     }
                                     for (preset, lbl) in [
-                                        (0.75_f32, "小"),
+                                        (0.75_f32, "?),
                                         (1.00_f32, "标准"),
-                                        (1.25_f32, "大"),
+                                        (1.25_f32, "?),
                                         (1.50_f32, "特大"),
                                     ] {
                                         let active = (self.pet_scale - preset).abs() < 0.03;
@@ -6117,7 +6058,7 @@ impl PetApp {
                                     );
                                     for (sz, lbl) in [
                                         ([480.0_f32, 420.0_f32], "紧凑"),
-                                        ([560.0_f32, 520.0_f32], "舒适"),
+                                        ([560.0_f32, 520.0_f32], "舒?),
                                         ([700.0_f32, 620.0_f32], "宽屏"),
                                     ] {
                                         let active = (self.focus_wing_size[0] - sz[0]).abs() < 12.0
@@ -6143,7 +6084,7 @@ impl PetApp {
                                             self.focus_wing_size[0].round() as i32,
                                             self.focus_wing_size[1].round() as i32
                                         ))
-                                        .size(10.4)
+                                        .size(11.0)
                                         .color(tp.text_muted),
                                     );
                                 });
@@ -6165,7 +6106,7 @@ impl PetApp {
                                         })
                                         .inner
                                         .on_hover_text(
-                                            "选择 PNG / JPG / WEBP 图片作为专注模式自定义聊天背景（等比裁剪铺满）",
+                                            "选择 PNG / JPG / WEBP 图片作为专注模式自定义聊天背景（等比裁剪铺满?,
                                         )
                                         .clicked()
                                     {
@@ -6175,7 +6116,7 @@ impl PetApp {
                                         && pet_mini_chip_button(
                                             ui,
                                             "清除背景",
-                                            palette::SOFT_RED,
+                                            active_palette().semantic_err,
                                             tp.bg_card,
                                         )
                                         .clicked()
@@ -6189,7 +6130,7 @@ impl PetApp {
                                             .unwrap_or(p.as_str());
                                         ui.label(
                                             RichText::new(truncate_chars(fname, 24))
-                                                .size(10.4)
+                                                .size(11.0)
                                                 .color(tp.text_muted),
                                         );
                                     }
@@ -6234,7 +6175,7 @@ impl PetApp {
                                                     format!("{}%", (v * 100.0).round() as i32)
                                                 }),
                                             )
-                                            .on_hover_text("在背景图和聊天气泡之间叠加烟熏护眼暗膜，确保亮色壁纸下文字依然锐利清晰")
+                                            .on_hover_text("在背景图和聊天气泡之间叠加烟熏护眼暗膜，确保亮色壁纸下文字依然锐利清?)
                                             .changed()
                                         {
                                             save_local_prefs_now = true;
@@ -6260,14 +6201,14 @@ impl PetApp {
                                         })
                                         .collect();
                                     format!(
-                                        "Soul 资产库（{} 个）：{} · 增删模型请在主界面操作",
+                                        "Soul 资产库（{} 个）：{} · 增删模型请在主界面操?,
                                         names.len(),
                                         names.join(" / ")
                                     )
                                 };
                                 ui.label(
                                     RichText::new(avatar_summary)
-                                        .size(10.8)
+                                        .size(11.0)
                                         .color(tp.text_muted),
                                 );
 
@@ -6279,11 +6220,11 @@ impl PetApp {
                                     );
                                     for (key, lbl) in [
                                         ("idle", "站姿"),
-                                        ("happy", "开心"),
-                                        ("think", "思考"),
+                                        ("happy", "弢?),
+                                        ("think", "思?),
                                         ("alert", "惊叹"),
                                         ("butterfly", "蝶舞"),
-                                        ("sleepy", "困倦"),
+                                        ("sleepy", "困?),
                                     ] {
                                         if pet_mini_chip_button(
                                             ui,
@@ -6299,8 +6240,7 @@ impl PetApp {
                                 });
                             });
 
-                        // 卡片 2：桌宠独立人格设定（默认不沿用主会话）
-                        Frame::NONE
+                        // 卡片 2：桌宠独立人格设定（默认不沿用主会话?                        Frame::NONE
                             .fill(glass_rgba(255, 255, 255, 10))
                             .stroke(Stroke::new(1.0_f32, glass_rgba(255, 255, 255, 22)))
                             .corner_radius(CornerRadius::same(12))
@@ -6311,7 +6251,7 @@ impl PetApp {
                                 ui.label(
                                     RichText::new("桌宠独立人格（默认不沿用主会话）")
                                         .size(12.5)
-                                        .strong()
+
                                         .color(tp.text_primary),
                                 );
                                 ui.horizontal(|ui| {
@@ -6319,7 +6259,7 @@ impl PetApp {
                                         self.companion_prefs.persona_mode != "inherit-main";
                                     if pet_choice_chip(
                                         ui,
-                                        "自定义人格",
+                                        "自定义人?,
                                         is_custom,
                                         tp.accent_primary,
                                         tp.bg_card,
@@ -6332,7 +6272,7 @@ impl PetApp {
                                     }
                                     if pet_choice_chip(
                                         ui,
-                                        "继承主会话",
+                                        "继承主会?,
                                         !is_custom,
                                         tp.accent_primary,
                                         tp.bg_card,
@@ -6352,21 +6292,21 @@ impl PetApp {
                                             .desired_rows(5)
                                             .desired_width(f32::INFINITY)
                                             .hint_text(
-                                                "写几句桌宠身份、称呼和语气（留空使用极简默认）...",
+                                                "写几句桌宠身份称呼和语气（留空使用极箢默认?..",
                                             ),
                                     );
                                     ui.horizontal(|ui| {
                                         let chars = self.persona_draft.chars().count();
                                         ui.label(
-                                            RichText::new(format!("{chars} 字"))
-                                                .size(10.8)
+                                            RichText::new(format!("{chars} ?))
+                                                .size(11.0)
                                                 .color(tp.text_muted),
                                         );
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
                                                 let btn_lbl = if self.persona_saving {
-                                                    "保存中..."
+                                                    "保存?.."
                                                 } else {
                                                     "保存人格"
                                                 };
@@ -6398,8 +6338,7 @@ impl PetApp {
                                 }
                             });
 
-                        // 卡片 3：v41f 陪伴回复与工具隔离策略
-                        Frame::NONE
+                        // 卡片 3：v41f 陪伴回复与工具隔离策?                        Frame::NONE
                             .fill(glass_rgba(255, 255, 255, 10))
                             .stroke(Stroke::new(1.0_f32, glass_rgba(255, 255, 255, 22)))
                             .corner_radius(CornerRadius::same(12))
@@ -6410,7 +6349,7 @@ impl PetApp {
                                 ui.label(
                                     RichText::new("陪伴回复策略")
                                         .size(12.5)
-                                        .strong()
+
                                         .color(tp.text_primary),
                                 );
                                 ui.horizontal(|ui| {
@@ -6478,7 +6417,7 @@ impl PetApp {
                                 });
 
                                 if ui
-                                    .checkbox(
+                                    .add(egui::Checkbox::new(
                                         &mut self.companion_prefs.enable_mood,
                                         RichText::new("轻量心情联动")
                                             .size(11.5)
@@ -6500,45 +6439,45 @@ impl PetApp {
                                 ui.set_min_width((card_w - 24.0).max(220.0));
                                 ui.spacing_mut().item_spacing.y = 7.0;
                                 ui.label(
-                                    RichText::new("自主虚化与桌面交互")
+                                    RichText::new("自主虚化与桌面交?)
                                         .size(12.5)
-                                        .strong()
+
                                         .color(tp.text_primary),
                                 );
                                 if ui
-                                    .checkbox(
+                                    .add(egui::Checkbox::new(
                                         &mut self.win_ctrl.auto_avoid_cursor,
                                         RichText::new("自动避让虚化")
                                             .size(11.5)
                                             .color(tp.text_primary),
                                     )
                                     .on_hover_text(
-                                        "鼠标移入自动虚化并穿透点击；按住 Alt 移入可临时实化互动",
+                                        "鼠标移入自动虚化并穿透点击；按住 Alt 移入可临时实化互?,
                                     )
                                     .changed()
                                 {
                                     save_local_prefs_now = true;
                                 }
                                 if ui
-                                    .checkbox(
+                                    .add(egui::Checkbox::new(
                                         &mut self.win_ctrl.hide_on_fullscreen,
-                                        RichText::new("全屏应用时自动隐藏让位")
+                                        RichText::new("全屏应用时自动隐藏让?)
                                             .size(11.5)
                                             .color(tp.text_primary),
                                     )
-                                    .on_hover_text("默认不隐藏；开启后全屏看视频或打游戏时自动隐身降频，退出全屏恢复")
+                                    .on_hover_text("默认不隐藏；弢启后全屏看视频或打游戏时自动隐身降频，出全屏恢?)
                                     .changed()
                                 {
                                     save_local_prefs_now = true;
                                 }
                                 if ui
-                                    .checkbox(
+                                    .add(egui::Checkbox::new(
                                         &mut self.pet_prefs.writeback_enabled,
-                                        RichText::new("启用受控输出写回（默认关闭 · 二次确认）")
+                                        RichText::new("启用受控输出写回（默认关?· 二次确认?)
                                             .size(11.5)
                                             .color(tp.text_primary),
                                     )
-                                    .on_hover_text("开启后在回复操作条显示「写回原窗」，每次需预览目标窗口并二次确认；硬拦截隐私窗口与命令终端，且绝不自动按回车提交")
+                                    .on_hover_text("弢启后在回复操作条显示「写回原窗，每次霢预览目标窗口并二次确认；硬拦截隐私窗口与命令终端，且绝不自动按回车提?)
                                     .changed()
                                 {
                                     if !self.pet_prefs.writeback_enabled {
@@ -6580,17 +6519,16 @@ impl PetApp {
                                 });
                                 ui.label(
                                     RichText::new(format!(
-                                        "呼出/收起打字：{} · 拖拽/摸头：按住 {} 移入 · 托盘右键可开菜单",
+                                        "呼出/收起打字：{} · 拖拽/摸头：按?{} 移入 · 托盘右键可开菜单",
                                         self.hotkeys.toggle_input.label_zh(),
                                         self.hotkeys.hold_interact.label_zh()
                                     ))
-                                    .size(10.5)
+                                    .size(11.0)
                                     .color(tp.text_muted),
                                 );
                             });
 
-                        // 卡片 5：语音按键输入、麦克风增强与实时试麦调试
-                        Frame::NONE
+                        // 卡片 5：语音按键输入麦克风增强与实时试麦调?                        Frame::NONE
                             .fill(glass_rgba(255, 255, 255, 10))
                             .stroke(Stroke::new(1.0_f32, glass_rgba(255, 255, 255, 22)))
                             .corner_radius(CornerRadius::same(12))
@@ -6601,13 +6539,13 @@ impl PetApp {
                                 ui.label(
                                     RichText::new("语音按键输入与麦克风调试 (PTT · 耳机优先抗噪)")
                                         .size(12.5)
-                                        .strong()
+
                                         .color(tp.text_primary),
                                 );
 
                                 ui.horizontal(|ui| {
                                     if ui
-                                        .checkbox(
+                                        .add(egui::Checkbox::new(
                                             &mut self.ptt.enabled,
                                             RichText::new("启用按键说话")
                                                 .size(11.5)
@@ -6619,10 +6557,10 @@ impl PetApp {
                                     }
                                     ui.label(
                                         RichText::new(format!(
-                                            "当前按键：{}（可在下方热键区修改）",
+                                            "当前按键：{}（可在下方热键区修改?,
                                             self.hotkeys.ptt.label_zh()
                                         ))
-                                        .size(10.5)
+                                        .size(11.0)
                                         .color(tp.text_muted),
                                     );
                                 });
@@ -6652,7 +6590,7 @@ impl PetApp {
                                     }
                                     if pet_choice_chip(
                                         ui,
-                                        "按键开关",
+                                        "按键弢?,
                                         !is_hold,
                                         tp.accent_primary,
                                         tp.bg_card,
@@ -6667,13 +6605,13 @@ impl PetApp {
 
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("识别后")
+                                        RichText::new("识别?)
                                             .size(11.2)
                                             .color(tp.text_secondary),
                                     );
                                     if pet_choice_chip(
                                         ui,
-                                        "自动发送",
+                                        "自动发?,
                                         self.ptt.auto_send,
                                         tp.accent_primary,
                                         tp.bg_card,
@@ -6699,10 +6637,10 @@ impl PetApp {
                                     }
                                 });
 
-                                // 麦克风设备选择 + 刷新
+                                // 麦克风设备择 + 刷新
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("麦克风")
+                                        RichText::new("麦克?)
                                             .size(11.2)
                                             .color(tp.text_secondary),
                                     );
@@ -6712,37 +6650,18 @@ impl PetApp {
                                         .as_deref()
                                         .filter(|s| !s.trim().is_empty())
                                         .unwrap_or("系统默认");
-                                    egui::ComboBox::from_id_salt("pet_ptt_mic_combo")
-                                        .selected_text(cur_dev_label)
-                                        .width(230.0)
-                                        .show_ui(ui, |ui| {
-                                            if ui
-                                                .selectable_label(
-                                                    self.ptt.device_name.is_none(),
-                                                    "系统默认",
-                                                )
-                                                .clicked()
-                                            {
-                                                self.ptt.device_name = None;
-                                                save_local_prefs_now = true;
-                                                restart_monitor_now = true;
+                                    styled_dropdown(ui, "pet_ptt_mic_combo", cur_dev_label, 230.0, tp.accent_primary, |ui, close| {
+                                        if styled_dropdown_option(ui, "ϵͳĬ", self.ptt.device_name.is_none(), tp.accent_primary).clicked() {
+                                            self.ptt.device_name = None; save_local_prefs_now = true; restart_monitor_now = true; *close = true;
+                                        }
+                                        let devs: Vec<String> = self.ptt.devices().iter().map(|d| d.name.clone()).collect();
+                                        for name in devs {
+                                            let selected = self.ptt.device_name.as_deref() == Some(name.as_str());
+                                            if styled_dropdown_option(ui, &name, selected, tp.accent_primary).clicked() {
+                                                self.ptt.device_name = Some(name); save_local_prefs_now = true; restart_monitor_now = true; *close = true;
                                             }
-                                            let devs: Vec<String> = self
-                                                .ptt
-                                                .devices()
-                                                .iter()
-                                                .map(|d| d.name.clone())
-                                                .collect();
-                                            for name in devs {
-                                                let selected =
-                                                    self.ptt.device_name.as_deref() == Some(name.as_str());
-                                                if ui.selectable_label(selected, &name).clicked() {
-                                                    self.ptt.device_name = Some(name);
-                                                    save_local_prefs_now = true;
-                                                    restart_monitor_now = true;
-                                                }
-                                            }
-                                        });
+                                        }
+                                    })
                                     if pet_mini_chip_button(ui, "刷新", tp.accent_primary, tp.bg_card)
                                         .clicked()
                                     {
@@ -6750,10 +6669,10 @@ impl PetApp {
                                     }
                                 });
 
-                                // 麦克风软件增强（1.0x ~ 8.0x, 0 ~ +18.1 dB）+ C1 软限幅防爆音
+                                // 麦克风软件增强（1.0x ~ 8.0x, 0 ~ +18.1 dB? C1 软限幅防爆音
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("麦克风增强")
+                                        RichText::new("麦克风增?)
                                             .size(11.2)
                                             .color(tp.text_secondary),
                                     );
@@ -6768,7 +6687,7 @@ impl PetApp {
                                             .suffix("x"),
                                         )
                                         .on_hover_text(
-                                            "软件放大麦克风拾音（带软限幅防破音）；轻声耳麦建议 2.0x ~ 5.0x",
+                                            "软件放大麦克风拾音（带软限幅防破音）；轻声麦建议 2.0x ~ 5.0x",
                                         )
                                         .changed()
                                     {
@@ -6778,23 +6697,23 @@ impl PetApp {
                                     let db = mic_gain_to_db(self.ptt.mic_gain);
                                     ui.label(
                                         RichText::new(format!("+{db:.1} dB"))
-                                            .size(10.5)
+                                            .size(11.0)
                                             .color(tp.text_muted),
                                     );
                                 });
 
-                                // 实时试麦按钮 + 原始/增强双层电平表 + 门限竖标
+                                // 实时试麦按钮 + 原始/增强双层电平?+ 门限竖标
                                 ui.horizontal(|ui| {
                                     let mon_on = self.ptt.is_monitoring();
-                                    let mon_lbl = if mon_on { "停止试麦" } else { "开启试麦" };
+                                    let mon_lbl = if mon_on { "停止试麦" } else { "弢启试? };
                                     let mon_fg = if mon_on {
-                                        palette::SOFT_RED
+                                        active_palette().semantic_err
                                     } else {
-                                        palette::NEON_CYAN
+                                        active_palette().accent_primary
                                     };
                                     if pet_mini_chip_button(ui, mon_lbl, mon_fg, tp.bg_card)
                                         .on_hover_text(
-                                            "本地实时监测电平与门限，不发送识别；边说边拖增益滑块即可调顺手",
+                                            "本地实时监测电平与门限，不发送识别；边说边拖增益滑块即可调顺?,
                                         )
                                         .clicked()
                                     {
@@ -6824,7 +6743,7 @@ impl PetApp {
                                         let bar_col = if above {
                                             Color32::from_rgb(0x4A, 0xDE, 0x80)
                                         } else {
-                                            palette::NEON_CYAN
+                                            active_palette().accent_primary
                                         };
                                         ui.painter().rect_filled(
                                             active_r,
@@ -6849,24 +6768,24 @@ impl PetApp {
                                     let tx = bar_r.left() + (bar_r.width() * thresh_pos).clamp(2.0, bar_r.width() - 2.0);
                                     ui.painter().line_segment(
                                         [pos2(tx, bar_r.top() - 1.0), pos2(tx, bar_r.bottom() + 1.0)],
-                                        Stroke::new(1.8_f32, palette::AMBER),
+                                        Stroke::new(1.8_f32, active_palette().semantic_warn),
                                     );
 
                                     let state_txt = if self.ptt.is_recording() {
                                         format!("录音 {:.1}s", self.ptt.recording_seconds())
                                     } else if mon_on {
                                         if above {
-                                            "已触发人声".to_string()
+                                            "已触发人?.to_string()
                                         } else {
-                                            "试麦监听中".to_string()
+                                            "试麦监听?.to_string()
                                         }
                                     } else if self.ptt.transcribing {
-                                        "转写中...".to_string()
+                                        "转写?..".to_string()
                                     } else {
                                         "点试麦调音量".to_string()
                                     };
                                     ui.label(
-                                        RichText::new(state_txt).size(10.5).color(if above {
+                                        RichText::new(state_txt).size(11.0).color(if above {
                                             Color32::from_rgb(0x4A, 0xDE, 0x80)
                                         } else {
                                             tp.text_muted
@@ -6877,12 +6796,12 @@ impl PetApp {
                                 if self.ptt.is_monitoring() {
                                     ui.label(
                                         RichText::new(format!(
-                                            "实时读数：原始 {:.4} · 增强后 {:.4} · 峰值 {:.4}（竖线为门限）",
+                                            "实时读数：原?{:.4} · 增强?{:.4} · 峰?{:.4}（竖线为门限?,
                                             self.ptt.live_raw_rms(),
                                             self.ptt.live_boosted_rms(),
                                             self.ptt.monitor_peak_boosted_rms()
                                         ))
-                                        .size(10.2)
+                                        .size(11.0)
                                         .color(tp.text_muted),
                                     );
                                 }
@@ -6901,7 +6820,7 @@ impl PetApp {
                                             )
                                             .max_decimals(3),
                                         )
-                                        .on_hover_text("越低越灵敏（轻声耳机麦建议 0.003~0.012），越高越抗环境噪声")
+                                        .on_hover_text("越低越灵敏（轻声耳机麦建?0.003~0.012），越高越抗环境噪声")
                                         .changed()
                                     {
                                         save_local_prefs_now = true;
@@ -6910,7 +6829,7 @@ impl PetApp {
                                         if pet_mini_chip_button(
                                             ui,
                                             "自动适配",
-                                            palette::NEON_CYAN,
+                                            active_palette().accent_primary,
                                             tp.bg_card,
                                         )
                                         .on_hover_text(format!(
@@ -6934,17 +6853,17 @@ impl PetApp {
                                 if !self.ptt.is_monitoring() && self.ptt.last_peak_rms > 0.0 {
                                     ui.label(
                                         RichText::new(format!(
-                                            "上次实测：底噪 {:.4} · 峰值 {:.4}（点「自动适配」可一键校准增益与门限）",
+                                            "上次实测：底?{:.4} · 峰?{:.4}（点「自动配」可丢键校准增益与门限?,
                                             self.ptt.last_noise_floor, self.ptt.last_peak_rms
                                         ))
-                                        .size(10.2)
+                                        .size(11.0)
                                         .color(tp.text_muted),
                                     );
                                 }
 
                                 ui.separator();
 
-                                // 后端可插拔 ASR 识别通道
+                                // 后端可插?ASR 识别通道
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new("识别引擎")
@@ -6982,16 +6901,15 @@ impl PetApp {
                                     "local-hook" => "本地脚本 (companion-asr.mjs)",
                                     "openai-compatible" => "OpenAI 兼容接口",
                                     "windows-sapi" => "Windows 系统离线识别 (zh-CN)",
-                                    _ => "待配置",
+                                    _ => "待配?,
                                 };
                                 ui.label(
                                     RichText::new(format!("当前生效通道：{eff_label}"))
-                                        .size(10.6)
-                                        .color(palette::NEON_CYAN),
+                                        .size(11.0)
+                                        .color(active_palette().accent_primary),
                                 );
 
-                                // OpenAI 兼容端点/模型/加密密钥配置区
-                                if self.companion_prefs.asr.engine == "openai-compatible"
+                                // OpenAI 兼容端点/模型/加密密钥配置?                                if self.companion_prefs.asr.engine == "openai-compatible"
                                     || !self.companion_prefs.asr.endpoint.is_empty()
                                 {
                                     ui.horizontal(|ui| {
@@ -7029,9 +6947,9 @@ impl PetApp {
                                                 .color(tp.text_secondary),
                                         );
                                         let key_hint = if self.asr_caps.has_api_key {
-                                            "已安全加密保存（留空保持不变）"
+                                            "已安全加密保存（留空保持不变?
                                         } else {
-                                            "可选，本地服务可留空（DPAPI 加密）"
+                                            "可，本地服务可留空（DPAPI 加密?
                                         };
                                         ui.add(
                                             egui::TextEdit::singleline(&mut self.asr_key_draft)
@@ -7044,7 +6962,7 @@ impl PetApp {
                                         if pet_mini_chip_button(
                                             ui,
                                             "保存语音配置",
-                                            palette::NEON_CYAN,
+                                            active_palette().accent_primary,
                                             tp.bg_card,
                                         )
                                         .clicked()
@@ -7059,7 +6977,7 @@ impl PetApp {
                                             && pet_mini_chip_button(
                                                 ui,
                                                 "清空密钥",
-                                                palette::SOFT_RED,
+                                                active_palette().semantic_err,
                                                 tp.bg_card,
                                             )
                                             .clicked()
@@ -7071,15 +6989,15 @@ impl PetApp {
                                 } else if self.companion_prefs.asr.engine == "local-hook" {
                                     ui.label(
                                         RichText::new(
-                                            "将脚本放在 data/companion-asr.mjs（兼容 Aurabot asr.mjs 约定），改完即时生效",
+                                            "将脚本放?data/companion-asr.mjs（兼?Aurabot asr.mjs 约定），改完即时生效",
                                         )
-                                        .size(10.5)
+                                        .size(11.0)
                                         .color(tp.text_muted),
                                     );
                                 }
                             });
 
-                        // 卡片 6：全部交互热键自由自定义（录制器 + 冲突检测 + 实时热生效）
+                        // 卡片 6：全部交互热键自由自定义（录制器 + 冲突棢?+ 实时热生效）
                         Frame::NONE
                             .fill(glass_rgba(255, 255, 255, 10))
                             .stroke(Stroke::new(1.0_f32, glass_rgba(255, 255, 255, 22)))
@@ -7090,9 +7008,9 @@ impl PetApp {
                                 ui.spacing_mut().item_spacing.y = 7.0;
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("全部交互热键自定义")
+                                        RichText::new("全部交互热键自定?)
                                             .size(12.5)
-                                            .strong()
+
                                             .color(tp.text_primary),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -7111,9 +7029,9 @@ impl PetApp {
 
                                 ui.label(
                                     RichText::new(
-                                        "点「录制」后直接按键盘、组合键或鼠标侧键；绑单修饰键（如右 Ctrl / Alt）请按下后松开；改完即时生效",
+                                        "点录制后直接按键盘组合键或鼠标侧键；绑单修饰键（如右 Ctrl / Alt）请按下后松弢；改完即时生?,
                                     )
-                                    .size(10.3)
+                                    .size(11.0)
                                     .color(tp.text_muted),
                                 );
 
@@ -7136,18 +7054,18 @@ impl PetApp {
                                             binding.label_zh()
                                         };
                                         let badge_col = if is_rec {
-                                            palette::NEON_CYAN
+                                            active_palette().accent_primary
                                         } else if conflict.is_some() {
-                                            palette::AMBER
+                                            active_palette().semantic_warn
                                         } else if binding.is_empty() {
                                             tp.text_muted
                                         } else {
                                             tp.text_primary
                                         };
                                         let badge_stroke = if is_rec {
-                                            palette::NEON_CYAN
+                                            active_palette().accent_primary
                                         } else if conflict.is_some() {
-                                            palette::AMBER
+                                            active_palette().semantic_warn
                                         } else {
                                             palette::with_alpha(tp.border_glass, 160)
                                         };
@@ -7167,7 +7085,7 @@ impl PetApp {
                                             .response;
                                         if let Some(other) = conflict {
                                             badge_resp.on_hover_text(format!(
-                                                "与「{}」热键冲突，建议修改其中一个",
+                                                "与{}」热键冲突，建议修改其中丢?,
                                                 other.label_zh()
                                             ));
                                         }
@@ -7176,7 +7094,7 @@ impl PetApp {
                                             if pet_mini_chip_button(
                                                 ui,
                                                 "取消录制",
-                                                palette::SOFT_RED,
+                                                active_palette().semantic_err,
                                                 tp.bg_card,
                                             )
                                             .clicked()
@@ -7215,29 +7133,28 @@ impl PetApp {
                                     let desc: Vec<String> = conflicts
                                         .iter()
                                         .map(|(a, b)| {
-                                            format!("「{}」与「{}」", a.label_zh(), b.label_zh())
+                                            format!("「{}」与「{}?, a.label_zh(), b.label_zh())
                                         })
                                         .collect();
                                     ui.label(
                                         RichText::new(format!(
-                                            "检测到热键冲突：{}，请重新录制避免误触",
-                                            desc.join("、")
+                                            "棢测到热键冲突：{}，请重新录制避免误触",
+                                            desc.join("?)
                                         ))
-                                        .size(10.5)
-                                        .color(palette::AMBER),
+                                        .size(11.0)
+                                        .color(active_palette().semantic_warn),
                                     );
                                 }
                                 if let Some(note) = &self.hotkey_fallback_note {
                                     ui.label(
                                         RichText::new(note)
-                                            .size(10.3)
-                                            .color(palette::AMBER),
+                                            .size(11.0)
+                                            .color(active_palette().semantic_warn),
                                     );
                                 }
                             });
 
-                        // 卡片 7：语音输出（严格复用 Soul 官方 /api/notify/tts，不另建独立通道）
-                        Frame::NONE
+                        // 卡片 7：语音输出（严格复用 Soul 官方 /api/notify/tts，不另建独立通道?                        Frame::NONE
                             .fill(glass_rgba(255, 255, 255, 10))
                             .stroke(Stroke::new(1.0_f32, glass_rgba(255, 255, 255, 22)))
                             .corner_radius(CornerRadius::same(12))
@@ -7247,15 +7164,15 @@ impl PetApp {
                                 ui.spacing_mut().item_spacing.y = 7.0;
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("语音输出（复用 Soul 官方语音接口）")
+                                        RichText::new("语音输出（复?Soul 官方语音接口?)
                                             .size(12.5)
-                                            .strong()
+
                                             .color(tp.text_primary),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if pet_mini_chip_button(
                                             ui,
-                                            "重新检测",
+                                            "重新棢?,
                                             tp.accent_primary,
                                             tp.bg_card,
                                         )
@@ -7269,23 +7186,23 @@ impl PetApp {
                                 let cap_ok = self.tts.capability.is_available();
                                 ui.label(
                                     RichText::new(self.tts.capability.summary_zh())
-                                        .size(10.6)
+                                        .size(11.0)
                                         .color(if cap_ok {
-                                            palette::NEON_CYAN
+                                            active_palette().accent_primary
                                         } else {
-                                            palette::AMBER
+                                            active_palette().semantic_warn
                                         }),
                                 );
 
                                 if ui
-                                    .checkbox(
+                                    .add(egui::Checkbox::new(
                                         &mut self.tts.enabled,
-                                        RichText::new("回复时语音播报")
+                                        RichText::new("回复时语音播?)
                                             .size(11.5)
                                             .color(tp.text_primary),
                                     )
                                     .on_hover_text(
-                                        "仅调用 Soul 内核 /api/notify/tts，音色与引擎沿用主设置；内核未提供接口时自动静默",
+                                        "仅调?Soul 内核 /api/notify/tts，音色与引擎沿用主设置；内核未提供接口时自动静默",
                                     )
                                     .changed()
                                 {
@@ -7315,8 +7232,8 @@ impl PetApp {
                                     if cap_ok {
                                         if pet_mini_chip_button(
                                             ui,
-                                            "试播一句",
-                                            palette::NEON_CYAN,
+                                            "试播丢?,
+                                            active_palette().accent_primary,
                                             tp.bg_card,
                                         )
                                         .clicked()
@@ -7327,7 +7244,7 @@ impl PetApp {
                                             if pet_mini_chip_button(
                                                 ui,
                                                 "停止播报",
-                                                palette::SOFT_RED,
+                                                active_palette().semantic_err,
                                                 tp.bg_card,
                                             )
                                             .clicked()
@@ -7338,16 +7255,16 @@ impl PetApp {
                                     } else {
                                         ui.label(
                                             RichText::new(
-                                                "已预留官方对接，待 Soul 内核启用 /api/notify/tts 后自动生效",
+                                                "已预留官方对接，?Soul 内核启用 /api/notify/tts 后自动生?,
                                             )
-                                            .size(10.3)
+                                            .size(11.0)
                                             .color(tp.text_muted),
                                         );
                                     }
                                 });
                             });
 
-                        // 卡片 8：多会话状态监听与 LLM 主动提醒
+                        // 卡片 8：多会话状监听与 LLM 主动提醒
                         Frame::NONE
                             .fill(glass_rgba(255, 255, 255, 10))
                             .stroke(Stroke::new(1.0_f32, glass_rgba(255, 255, 255, 22)))
@@ -7360,12 +7277,12 @@ impl PetApp {
                                     ui.label(
                                         RichText::new("多会话状态监听与主动提醒")
                                             .size(12.5)
-                                            .strong()
+
                                             .color(tp.text_primary),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         let test_lbl = if self.watch_testing {
-                                            "试测中..."
+                                            "试测?.."
                                         } else {
                                             "试测提醒"
                                         };
@@ -7374,19 +7291,19 @@ impl PetApp {
                                                 !self.watch_testing,
                                                 egui::Button::new(
                                                     RichText::new(test_lbl)
-                                                        .size(10.5)
-                                                        .color(palette::NEON_CYAN),
+                                                        .size(11.0)
+                                                        .color(active_palette().accent_primary),
                                                 )
                                                 .fill(tp.bg_card)
                                                 .stroke(Stroke::new(
                                                     1.0_f32,
-                                                    palette::with_alpha(palette::NEON_CYAN, 110),
+                                                    palette::with_alpha(active_palette().accent_primary, 110),
                                                 ))
                                                 .corner_radius(CornerRadius::same(6))
                                                 .min_size(vec2(0.0, 19.0)),
                                             )
                                             .on_hover_text(
-                                                "发送一条模拟多会话等待回答事件，验证 LLM 自主决策与桌宠气泡提醒",
+                                                "发一条模拟多会话等待回答事件，验?LLM 自主决策与桌宠气泡提?,
                                             )
                                             .clicked()
                                         {
@@ -7396,14 +7313,14 @@ impl PetApp {
                                 });
 
                                 if ui
-                                    .checkbox(
+                                    .add(egui::Checkbox::new(
                                         &mut self.companion_prefs.watch.enabled,
-                                        RichText::new("启用会话状态监听")
+                                        RichText::new("启用会话状监?)
                                             .size(11.5)
                                             .color(tp.text_primary),
                                     )
                                     .on_hover_text(
-                                        "按会话 ID 独立追踪多会话状态，自动排除桌宠自身会话防止套娃",
+                                        "按会?ID 独立追踪多会话状态，自动排除桌宠自身会话防止套娃",
                                     )
                                     .changed()
                                 {
@@ -7423,7 +7340,7 @@ impl PetApp {
                                         self.companion_prefs.watch.llm_mode.clone()
                                     };
                                     for (id, lbl) in [
-                                        ("off", "纯动作"),
+                                        ("off", "纯动?),
                                         ("low", "低频省流"),
                                         ("active", "高频陪伴"),
                                     ] {
@@ -7444,26 +7361,26 @@ impl PetApp {
                                 });
 
                                 let mode_note = match self.companion_prefs.watch.llm_mode.as_str() {
-                                    "off" => "不调用 LLM（0 耗费），仅实时切换桌宠姿态与顶部状态胶囊",
-                                    "active" => "深度思考、高频调用工具、联邦消息等过程态也会推给 LLM 自主决定是否搭话",
-                                    _ => "默认省流：过程态（深度思考/高频工具）只切桌宠动作；等你回答、熔断报错、工具连错、超长思考与长任务完工才调 LLM",
+                                    "off" => "不调?LLM? 耗费），仅实时切换桌宠姿态与顶部状胶?,
+                                    "active" => "深度思高频调用工具联邦消息等过程态也会推?LLM 自主决定是否搭话",
+                                    _ => "默认省流：过程（深度思?高频工具）只切桌宠动作；等你回答、熔断报错工具连错超长与长任务完工才?LLM",
                                 };
                                 ui.label(
                                     RichText::new(mode_note)
-                                        .size(10.3)
+                                        .size(11.0)
                                         .color(tp.text_muted),
                                 );
 
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("完工最短耗时")
+                                        RichText::new("完工朢短时")
                                             .size(11.0)
                                             .color(tp.text_secondary),
                                     );
                                     let mut min_s = self.companion_prefs.watch.min_turn_sec;
                                     if ui
-                                        .add(egui::Slider::new(&mut min_s, 0..=120).suffix(" 秒"))
-                                        .on_hover_text("短于该时长的普通对话结束后静默不吵")
+                                        .add(egui::Slider::new(&mut min_s, 0..=120).suffix(" ?))
+                                        .on_hover_text("短于该时长的普对话结束后静默不吵")
                                         .changed()
                                     {
                                         self.companion_prefs.watch.min_turn_sec = min_s;
@@ -7472,13 +7389,13 @@ impl PetApp {
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("深度思考阈值")
+                                        RichText::new("深度思阈?)
                                             .size(11.0)
                                             .color(tp.text_secondary),
                                     );
                                     let mut dt_s = self.companion_prefs.watch.deep_think_sec;
                                     if ui
-                                        .add(egui::Slider::new(&mut dt_s, 5..=90).suffix(" 秒"))
+                                        .add(egui::Slider::new(&mut dt_s, 5..=90).suffix(" ?))
                                         .changed()
                                     {
                                         self.companion_prefs.watch.deep_think_sec = dt_s;
@@ -7493,7 +7410,7 @@ impl PetApp {
                                     );
                                     let mut hf = self.companion_prefs.watch.high_freq_tools;
                                     if ui
-                                        .add(egui::Slider::new(&mut hf, 2..=20).suffix(" 次/20s"))
+                                        .add(egui::Slider::new(&mut hf, 2..=20).suffix(" ?20s"))
                                         .changed()
                                     {
                                         self.companion_prefs.watch.high_freq_tools = hf;
@@ -7503,7 +7420,7 @@ impl PetApp {
 
                                 ui.horizontal(|ui| {
                                     if ui
-                                        .checkbox(
+                                        .add(egui::Checkbox::new(
                                             &mut self.companion_prefs.watch.include_federation,
                                             RichText::new("监听联邦消息")
                                                 .size(11.0)
@@ -7514,9 +7431,9 @@ impl PetApp {
                                         save_backend_prefs_now = true;
                                     }
                                     if ui
-                                        .checkbox(
+                                        .add(egui::Checkbox::new(
                                             &mut self.companion_prefs.watch.include_subtask,
-                                            RichText::new("单独提醒子任务")
+                                            RichText::new("单独提醒子任?)
                                                 .size(11.0)
                                                 .color(tp.text_primary),
                                         )
@@ -7530,19 +7447,19 @@ impl PetApp {
                                     Some(s) => {
                                         if let Some(f) = &s.focus {
                                             format!(
-                                                "当前监听：{} 个活跃会话 · 焦点「{}」({})",
+                                                "当前监听：{} 个活跃会?· 焦点「{}?{})",
                                                 s.active_count, f.title, f.phase_label
                                             )
                                         } else {
-                                            "当前监听：后台会话均空闲（监听流在线）".to_string()
+                                            "当前监听：后台会话均空闲（监听流在线?.to_string()
                                         }
                                     }
-                                    None => "当前监听：等待连接监听总线...".to_string(),
+                                    None => "当前监听：等待连接监听线...".to_string(),
                                 };
                                 ui.label(
                                     RichText::new(live_summary)
-                                        .size(10.3)
-                                        .color(palette::NEON_CYAN),
+                                        .size(11.0)
+                                        .color(active_palette().accent_primary),
                                 );
                             });
 
@@ -7557,14 +7474,14 @@ impl PetApp {
                                 ui.spacing_mut().item_spacing.y = 7.0;
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("电脑休闲感知（宿主静默时）")
+                                        RichText::new("电脑休闲感知（宿主静默时?)
                                             .size(12.5)
-                                            .strong()
+
                                             .color(tp.text_primary),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         let btn_lbl = if self.desktop_testing {
-                                            "试测中..."
+                                            "试测?.."
                                         } else {
                                             "试测休闲搭话"
                                         };
@@ -7573,19 +7490,19 @@ impl PetApp {
                                                 !self.desktop_testing,
                                                 egui::Button::new(
                                                     RichText::new(btn_lbl)
-                                                        .size(10.5)
-                                                        .color(palette::NEON_CYAN),
+                                                        .size(11.0)
+                                                        .color(active_palette().accent_primary),
                                                 )
                                                 .fill(tp.bg_card)
                                                 .stroke(Stroke::new(
                                                     1.0_f32,
-                                                    palette::with_alpha(palette::NEON_CYAN, 110),
+                                                    palette::with_alpha(active_palette().accent_primary, 110),
                                                 ))
                                                 .corner_radius(CornerRadius::same(6))
                                                 .min_size(vec2(0.0, 19.0)),
                                             )
                                             .on_hover_text(
-                                                "立即按当前采集到的三层电脑状态（含内置 B 站纯文本解析）让桌宠试搭一句话",
+                                                "立即按当前采集到的三层电脑状态（含内?B 站纯文本解析）让桌宠试搭丢句话",
                                             )
                                             .clicked()
                                         {
@@ -7596,17 +7513,17 @@ impl PetApp {
 
                                 ui.label(
                                     RichText::new(
-                                        "仅在全部宿主会话静默后生效，绝不挤占宿主监听；频繁切窗口自动暂停打扰，私聊/密码/办公标题源头脱敏",
+                                        "仅在全部宿主会话静默后生效，绝不挤占宿主监听；频繁切窗口自动暂停打扰，私?密码/办公标题源头脱敏",
                                     )
-                                    .size(10.3)
+                                    .size(11.0)
                                     .color(tp.text_muted),
                                 );
 
                                 ui.horizontal_wrapped(|ui| {
                                     if ui
-                                        .checkbox(
+                                        .add(egui::Checkbox::new(
                                             &mut self.companion_prefs.watch.desktop.enabled,
-                                            RichText::new("启用电脑状态感知")
+                                            RichText::new("启用电脑状感?)
                                                 .size(11.3)
                                                 .color(tp.text_primary),
                                         )
@@ -7615,9 +7532,9 @@ impl PetApp {
                                         save_backend_prefs_now = true;
                                     }
                                     if ui
-                                        .checkbox(
+                                        .add(egui::Checkbox::new(
                                             &mut self.companion_prefs.watch.desktop.chatter_enabled,
-                                            RichText::new("宿主静默时允许主动搭话")
+                                            RichText::new("宿主静默时允许主动搭?)
                                                 .size(11.3)
                                                 .color(tp.text_primary),
                                         )
@@ -7629,25 +7546,25 @@ impl PetApp {
 
                                 ui.horizontal_wrapped(|ui| {
                                     if ui
-                                        .checkbox(
+                                        .add(egui::Checkbox::new(
                                             &mut self.companion_prefs.watch.desktop.media_probe,
                                             RichText::new("监听系统媒体播放")
                                                 .size(11.0)
                                                 .color(tp.text_primary),
                                         )
-                                        .on_hover_text("通过 Windows 媒体总线识别听歌、B 站视频与直播黑听，不录音不截帧")
+                                        .on_hover_text("通过 Windows 媒体总线识别听歌、B 站视频与直播黑听，不录音不截?)
                                         .changed()
                                     {
                                         save_backend_prefs_now = true;
                                     }
                                     if ui
-                                        .checkbox(
+                                        .add(egui::Checkbox::new(
                                             &mut self.companion_prefs.watch.desktop.bili_enrich,
                                             RichText::new("内置 B 站一起看解析")
                                                 .size(11.0)
                                                 .color(tp.text_primary),
                                         )
-                                        .on_hover_text("稳定观看同一 B 站投稿视频时按需拉取简介、热评与弹幕热词纯文本")
+                                        .on_hover_text("稳定观看同一 B 站投稿视频时按需拉取箢介热评与弹幕热词纯文?)
                                         .changed()
                                     {
                                         save_backend_prefs_now = true;
@@ -7656,7 +7573,7 @@ impl PetApp {
 
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
-                                        RichText::new("伪随机搭话节奏")
+                                        RichText::new("伪随机搭话节?)
                                             .size(11.2)
                                             .color(tp.text_secondary),
                                     );
@@ -7688,24 +7605,23 @@ impl PetApp {
 
                                 let pace_note = match self.companion_prefs.watch.desktop.pace.as_str() {
                                     "quiet" => "稳定后每 25~45 分钟伪随机唤醒一次（模型没新梗仍可主动安静）",
-                                    "chatty" => "稳定后每 6~14 分钟伪随机唤醒一次（适合看番/打游戏想多聊几句）",
-                                    _ => "默认适中：稳定后每 12~28 分钟伪随机唤醒一次，切窗期间自动冻结倒计时",
+                                    "chatty" => "稳定后每 6~14 分钟伪随机唤醒一次（适合看番/打游戏想多聊几句?,
+                                    _ => "默认适中：稳定后?12~28 分钟伪随机唤醒一次，切窗期间自动冻结倒计?,
                                 };
                                 ui.label(
                                     RichText::new(pace_note)
-                                        .size(10.2)
+                                        .size(11.0)
                                         .color(tp.text_muted),
                                 );
 
                                 ui.label(
                                     RichText::new(&self.desktop_status_line)
-                                        .size(10.3)
-                                        .color(palette::NEON_CYAN),
+                                        .size(11.0)
+                                        .color(active_palette().accent_primary),
                                 );
                             });
 
-                        // 卡片：开放接口（插件与 MCP 联动）
-                        Frame::NONE
+                        // 卡片：开放接口（插件?MCP 联动?                        Frame::NONE
                             .fill(glass_rgba(255, 255, 255, 10))
                             .stroke(Stroke::new(1.0_f32, glass_rgba(255, 255, 255, 22)))
                             .corner_radius(CornerRadius::same(12))
@@ -7714,15 +7630,15 @@ impl PetApp {
                                 ui.set_min_width((card_w - 24.0).max(220.0));
                                 ui.spacing_mut().item_spacing.y = 6.5;
                                 ui.label(
-                                    RichText::new("开放接口（插件与 MCP 联动）")
+                                    RichText::new("弢放接口（插件?MCP 联动?)
                                         .size(12.5)
-                                        .strong()
+
                                         .color(tp.text_primary),
                                 );
                                 if ui
-                                    .checkbox(
+                                    .add(egui::Checkbox::new(
                                         &mut self.companion_prefs.bus.enabled,
-                                        "启用外部插件与模块推送",
+                                        "启用外部插件与模块推?,
                                     )
                                     .changed()
                                 {
@@ -7730,7 +7646,7 @@ impl PetApp {
                                 }
                                 ui.add_enabled_ui(self.companion_prefs.bus.enabled, |ui| {
                                     if ui
-                                        .checkbox(
+                                        .add(egui::Checkbox::new(
                                             &mut self.companion_prefs.bus.allow_llm,
                                             "允许外部发起伴聊模型请求",
                                         )
@@ -7739,7 +7655,7 @@ impl PetApp {
                                         save_backend_prefs_now = true;
                                     }
                                     if ui
-                                        .checkbox(
+                                        .add(egui::Checkbox::new(
                                             &mut self.companion_prefs.bus.allow_delegate,
                                             "允许外部模型请求触发后台委派",
                                         )
@@ -7754,8 +7670,8 @@ impl PetApp {
                                     let mut clear_muted = false;
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
-                                            RichText::new("已静音来源")
-                                                .size(10.8)
+                                            RichText::new("已静音来?)
+                                                .size(11.0)
                                                 .color(tp.text_secondary),
                                         );
                                         for (idx, src) in self
@@ -7769,7 +7685,7 @@ impl PetApp {
                                             if pet_mini_chip_button(
                                                 ui,
                                                 &chip,
-                                                palette::AMBER,
+                                                active_palette().semantic_warn,
                                                 tp.bg_card,
                                             )
                                             .on_hover_text("点击解除静音")
@@ -7781,7 +7697,7 @@ impl PetApp {
                                         if pet_mini_chip_button(
                                             ui,
                                             "清空静音列表",
-                                            palette::SOFT_RED,
+                                            active_palette().semantic_err,
                                             tp.bg_card,
                                         )
                                         .clicked()
@@ -7801,9 +7717,9 @@ impl PetApp {
                                 }
                                 ui.label(
                                     RichText::new(
-                                        "支持 PluginHost 共享服务、HTTP 与 Soul 统一 MCP 调用；专注模式下自动静默非紧急推送",
+                                        "支持 PluginHost 共享服务、HTTP ?Soul 统一 MCP 调用；专注模式下自动静默非紧急推?,
                                     )
-                                    .size(10.2)
+                                    .size(11.0)
                                     .color(tp.text_muted),
                                 );
                             });
@@ -7812,9 +7728,9 @@ impl PetApp {
                             if Instant::now() <= *until {
                                 ui.label(
                                     RichText::new(hint).size(11.2).color(if *ok {
-                                        palette::NEON_CYAN
+                                        active_palette().accent_primary
                                     } else {
-                                        palette::SOFT_RED
+                                        active_palette().semantic_err
                                     }),
                                 );
                             }
@@ -7839,7 +7755,7 @@ impl PetApp {
         if toggle_monitor_now {
             if self.ptt.is_monitoring() {
                 self.ptt.stop_monitor();
-                self.set_hint("已关闭实时试麦", true);
+                self.set_hint("已关闭实时试?, true);
             } else {
                 match self.ptt.start_monitor(Some(ctx.clone())) {
                     Ok(()) => self.set_hint("已开启实时试麦，边说话边拖麦克风增强即可", true),
@@ -7858,7 +7774,7 @@ impl PetApp {
         }
         if stop_record_now {
             self.hotkey_recorder.stop();
-            self.set_hint("已取消热键录制", true);
+            self.set_hint("已取消热键录?, true);
         }
         if let Some(slot) = clear_hotkey_slot {
             self.hotkeys.set(slot, KeyBinding::NONE);
@@ -7869,21 +7785,21 @@ impl PetApp {
                     | PetHotkeySlot::CaptureScreenshot
             );
             self.apply_hotkeys_live(ctx, rebind);
-            self.set_hint(format!("已清空「{}」热键", slot.label_zh()), true);
+            self.set_hint(format!("已清空{}」热?, slot.label_zh()), true);
         }
         if reset_all_hotkeys_now {
             self.hotkey_recorder.stop();
             self.hotkeys = PetHotkeyConfig::default();
             self.apply_hotkeys_live(ctx, true);
-            self.set_hint("已恢复全部默认交互热键", true);
+            self.set_hint("已恢复全部默认交互热?, true);
         }
         if reprobe_tts_now {
             self.tts.capability = crate::pet_tts::PetTtsCapability::Probing;
             self.api.probe_notify_tts_status();
-            self.set_hint("正在重新检测 Soul 语音接口...", true);
+            self.set_hint("正在重新棢?Soul 语音接口...", true);
         }
         if test_tts_now {
-            self.speak_text_if_ready("语音输出已联通，我在桌面陪着你。");
+            self.speak_text_if_ready("语音输出已联通，我在桌面陪着你?);
         }
         if stop_tts_now {
             self.tts.stop();
@@ -7892,14 +7808,13 @@ impl PetApp {
             self.watch_testing = true;
             self.api.trigger_companion_watch_test(
                 "ask_user".to_string(),
-                "多会话试测".to_string(),
+                "多会话试?.to_string(),
                 "重构方案已就绪，等你确认是否立即应用".to_string(),
             );
         }
         if trigger_desktop_test_now {
             self.desktop_testing = true;
-            // 先立即推一帧最新电脑采样，确保试测用到此刻最准的三层状态
-            let sample = crate::desktop_context::sample_desktop_context();
+            // 先立即推丢帧最新电脑采样，确保试测用到此刻朢准的三层状?            let sample = crate::desktop_context::sample_desktop_context();
             self.api.report_desktop_context(sample);
             self.api.trigger_companion_desktop_test();
         }
@@ -7952,7 +7867,7 @@ impl Drop for PetApp {
 
 impl eframe::App for PetApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        // 全透明清屏，配合 transparent viewport 实现无边框桌面透明合成
+        // 全明清屏，配?transparent viewport 实现无边框桌面明合成
         [0.0, 0.0, 0.0, 0.0]
     }
 
@@ -7970,8 +7885,7 @@ impl eframe::App for PetApp {
             self.win_bridge.set_avatar_visible_noactivate(true);
         }
 
-        // 0. 精确线程级 HWND 绑定（{avatar, bubble, input_wing, settings}）+ 首次位置按真实多显示器恢复
-        self.win_bridge.bind_viewport_hwnds(
+        // 0. 精确线程?HWND 绑定（{avatar, bubble, input_wing, settings}? 首次位置按真实多显示器恢?        self.win_bridge.bind_viewport_hwnds(
             &self.avatar_title,
             &self.bubble_title,
             &self.input_wing_title,
@@ -7987,10 +7901,9 @@ impl eframe::App for PetApp {
 
         self.drain_events(ctx);
         self.drain_background_tasks(ctx);
-        // LOW-3：仅当输入侧翼处于打开态且暂存槽非空时才钉住，收起侧翼后不再阻止全屏自动隐身
-        self.win_ctrl.staging_pinned = self.win_ctrl.input_open && !self.staging_tray.is_empty();
+        // LOW-3：仅当输入侧翼处于打弢态且暂存槽非空时才钉住，收起侧翼后不再阻止全屏自动隐?        self.win_ctrl.staging_pinned = self.win_ctrl.input_open && !self.staging_tray.is_empty();
 
-        // 前端本地兜底自动清空过期的非活跃状态焦点（与后端定时广播双保险，绝不常驻挂死）
+        // 前端本地兜底自动清空过期的非活跃状焦点（与后端定时广播双保险，绝不常驻挂死）
         if let Some(exp) = self.watch_focus_expire_at {
             if Instant::now() >= exp {
                 self.watch_focus_expire_at = None;
@@ -8012,8 +7925,7 @@ impl eframe::App for PetApp {
             }
         }
 
-        // 用户结束录音/打字后，自动放出之前避让暂存的后台会话提醒
-        let user_busy_typing = self.win_ctrl.input_open && !self.input_text.trim().is_empty();
+        // 用户结束录音/打字后，自动放出之前避让暂存的后台会话提?        let user_busy_typing = self.win_ctrl.input_open && !self.input_text.trim().is_empty();
         if !self.ptt.is_recording() && !self.ptt.transcribing && !user_busy_typing {
             if let Some(deferred) = self.deferred_watch_reminder.take() {
                 self.present_watch_reminder(deferred);
@@ -8023,15 +7935,13 @@ impl eframe::App for PetApp {
         let mut open_main = false;
         let mut quit_pet = false;
 
-        // 低频健康检查（每 12 秒一次，避免闲置网络轮询开销）
-        if self.last_health_poll.elapsed() >= Duration::from_secs(12) {
+        // 低频健康棢查（?12 秒一次，避免闲置网络轮询弢锢?        if self.last_health_poll.elapsed() >= Duration::from_secs(12) {
             self.last_health_poll = Instant::now();
             self.api.fetch_health();
             self.api.fetch_delegation_status();
         }
 
-        // Phase 1：有后台运行/排队任务时每 2.5 秒轻量同步一次委派队列状态，及时展开柔接管面板
-        let has_active_delegation = self
+        // Phase 1：有后台运行/排队任务时每 2.5 秒轻量同步一次委派队列状态，及时展开柔接管面?        let has_active_delegation = self
             .delegation_status
             .as_ref()
             .is_some_and(|s| s.running_task.is_some() || s.queued_task.is_some());
@@ -8043,8 +7953,7 @@ impl eframe::App for PetApp {
             self.api.fetch_delegation_status();
         }
 
-        // 柔接管抽屉平滑高度插值（展开 14x 顺滑弹出，收起 16x 利落回收）
-        self.win_ctrl.modal_pinned =
+        // 柔接管抽屉平滑高度插值（展开 14x 顺滑弹出，收?16x 利落回收?        self.win_ctrl.modal_pinned =
             self.soft_modal_expanded || self.pending_writeback.is_some();
         let modal_target = if self.soft_modal_expanded { 1.0_f32 } else { 0.0_f32 };
         let modal_speed = if self.soft_modal_expanded { 14.0_f32 } else { 16.0_f32 };
@@ -8055,7 +7964,7 @@ impl eframe::App for PetApp {
             self.soft_modal_anim = modal_target;
         }
 
-        // Phase 3.5：每 3 秒采集一次源头脱敏三层桌面状态，仅在开启电脑状态感知时轻量上报
+        // Phase 3.5：每 3 秒采集一次源头脱敏三层桌面状态，仅在弢启电脑状态感知时轻量上报
         if self.online
             && self.companion_prefs.watch.enabled
             && self.companion_prefs.watch.desktop.enabled
@@ -8066,7 +7975,7 @@ impl eframe::App for PetApp {
             self.api.report_desktop_context(sample);
         }
 
-        // 消费热键录制器（录制态下暂停一切桌宠热键触发，防止刚按下目标键就触发动作）
+        // 消费热键录制器（录制态下暂停丢切桌宠热键触发，防止刚按下目标键就触发动作）
         let is_recording_hotkey = self.hotkey_recorder.is_recording();
         if is_recording_hotkey {
             let active_slot = self.hotkey_recorder.active_slot;
@@ -8082,7 +7991,7 @@ impl eframe::App for PetApp {
                         );
                         self.apply_hotkeys_live(ctx, rebind);
                         self.set_hint(
-                            format!("已将「{}」设为 {}", slot.label_zh(), binding.label_zh()),
+                            format!("已将「{}」设?{}", slot.label_zh(), binding.label_zh()),
                             true,
                         );
                     }
@@ -8098,7 +8007,7 @@ impl eframe::App for PetApp {
                                 | PetHotkeySlot::CaptureScreenshot
                         );
                         self.apply_hotkeys_live(ctx, rebind);
-                        self.set_hint(format!("已清空「{}」热键", slot.label_zh()), true);
+                        self.set_hint(format!("已清空{}」热?, slot.label_zh()), true);
                     }
                     ctx.request_repaint();
                 }
@@ -8106,8 +8015,7 @@ impl eframe::App for PetApp {
             }
         }
 
-        // 消费全局自定义「唤起/收起打字」热键（优先走 RegisterHotKey，未注册时自动回退物理边沿轮询）
-        let raw_hotkey_hit = if is_recording_hotkey {
+        // 消费全局自定义唤?收起打字」热键（优先?RegisterHotKey，未注册时自动回逢物理边沿轮询?        let raw_hotkey_hit = if is_recording_hotkey {
             let _ = self.hotkey_service.take_triggered();
             self.prev_toggle_input_down = false;
             false
@@ -8136,8 +8044,7 @@ impl eframe::App for PetApp {
             ctx.request_repaint();
         }
 
-        // 全局自定义「快捷取选区」与「快捷截屏」热键（默认 Ctrl+Alt+C / Ctrl+Alt+S，系统级即时唤醒，不依赖输入框展开）
-        let capture_sel_hit = if is_recording_hotkey || self.hotkeys.capture_selection.is_empty() {
+        // 全局自定义快捷取选区」与「快捷截屏热键（默认 Ctrl+Alt+C / Ctrl+Alt+S，系统级即时唤醒，不依赖输入框展弢?        let capture_sel_hit = if is_recording_hotkey || self.hotkeys.capture_selection.is_empty() {
             let _ = self.capture_sel_hotkey_service.take_triggered();
             self.prev_capture_sel_down = false;
             false
@@ -8175,8 +8082,7 @@ impl eframe::App for PetApp {
             ctx.request_repaint();
         }
 
-        // 可选自定义热键：一键开关自动虚化避让
-        if !is_recording_hotkey && !self.hotkeys.toggle_avoid.is_empty() {
+        // 可自定义热键：一键开关自动虚化避?        if !is_recording_hotkey && !self.hotkeys.toggle_avoid.is_empty() {
             let down = self.hotkeys.toggle_avoid.is_pressed(false);
             let rising = down && !self.prev_toggle_avoid_down;
             self.prev_toggle_avoid_down = down;
@@ -8186,9 +8092,9 @@ impl eframe::App for PetApp {
                 self.persist_pet_prefs();
                 self.set_voice_notice(
                     if self.win_ctrl.auto_avoid_cursor {
-                        "已开启自动虚化避让"
+                        "已开启自动虚化避?
                     } else {
-                        "已保持实体可点"
+                        "已保持实体可?
                     },
                     true,
                     2,
@@ -8235,9 +8141,9 @@ impl eframe::App for PetApp {
                     self.persist_pet_prefs();
                     self.set_hint(
                         if self.win_ctrl.auto_avoid_cursor {
-                            "已开启鼠标自动避让虚化"
+                            "已开启鼠标自动避让虚?
                         } else {
-                            "已关闭避让（保持实体可点）"
+                            "已关闭避让（保持实体可点?
                         },
                         true,
                     );
@@ -8253,8 +8159,7 @@ impl eframe::App for PetApp {
             ctx.request_repaint();
         }
 
-        // 自定义取消键（默认 Esc）：HIGH-2 严格按优先级每帧仅消费一层，并标记 cancel_consumed_this_frame 防同帧子视口双消费
-        let cancel_hit = if is_recording_hotkey || self.hotkeys.cancel.is_empty() {
+        // 自定义取消键（默?Esc）：HIGH-2 严格按优先级每帧仅消费一层，并标?cancel_consumed_this_frame 防同帧子视口双消?        let cancel_hit = if is_recording_hotkey || self.hotkeys.cancel.is_empty() {
             self.prev_cancel_down = false;
             false
         } else if self.hotkeys.cancel == KeyBinding::default_cancel() {
@@ -8310,7 +8215,7 @@ impl eframe::App for PetApp {
                 }
                 PetEscapeAction::CancelWriteBack => {
                     self.pending_writeback = None;
-                    self.set_hint("已取消写回原窗", true);
+                    self.set_hint("已取消写回原?, true);
                     cancel_consumed_this_frame = true;
                 }
                 PetEscapeAction::CloseSoftModal => {
@@ -8320,7 +8225,7 @@ impl eframe::App for PetApp {
                 PetEscapeAction::ClearStagingTray => {
                     self.staging_tray.clear();
                     self.win_ctrl.staging_pinned = false;
-                    self.set_hint("已清空暂存槽（0 Token）", true);
+                    self.set_hint("已清空暂存槽? Token?, true);
                     cancel_consumed_this_frame = true;
                 }
                 PetEscapeAction::CloseInputWing => {
@@ -8341,11 +8246,10 @@ impl eframe::App for PetApp {
                 ctx.request_repaint();
             }
         }
-        // 同步更新 staging_pinned（含刚由热键/Esc 开关侧翼后的最新状态）
+        // 同步更新 staging_pinned（含刚由热键/Esc 弢关侧翼后的最新状态）
         self.win_ctrl.staging_pinned = self.win_ctrl.input_open && !self.staging_tray.is_empty();
 
-        // Phase 2 + Batch 1：轮询自定义物理 PTT 按键与实时试麦电平
-        let suspend_ptt = is_recording_hotkey
+        // Phase 2 + Batch 1：轮询自定义物理 PTT 按键与实时试麦电?        let suspend_ptt = is_recording_hotkey
             || (self.win_ctrl.input_open && self.hotkeys.ptt.may_conflict_with_typing());
         if let Some(ptt_ev) = self.ptt.poll(dt, suspend_ptt, Some(ctx.clone())) {
             self.handle_ptt_event(ptt_ev);
@@ -8371,8 +8275,7 @@ impl eframe::App for PetApp {
         self.live2d_state
             .drive_streaming_lip_sync(speaking, lip_energy, dt);
 
-        // Phase 1：单一 StageDirector 实时驱动双脑仪式感切换、呼吸底噪、脸红与 10 类情绪姿态
-        let _ = self.stage_director.tick_transition(dt);
+        // Phase 1：单丢 StageDirector 实时驱动双脑仪式感切捃69呼吸底噪脸红与 10 类情绪姿?        let _ = self.stage_director.tick_transition(dt);
         let rig = self.stage_director.tick(dt, lip_energy);
         self.last_rig_frame = rig;
         let follow_k = (1.0 - (-dt * 10.0).exp()).clamp(0.05, 0.45);
@@ -8392,7 +8295,7 @@ impl eframe::App for PetApp {
             self.live2d_state.blush_alpha = self.live2d_state.blush_alpha.max(rig.blush * 0.92);
         }
 
-        // 动作自然回落：回复完 8 秒回落 Idle；久无交互 20 分钟自动过渡 Sleepy（录音/转写/播报期间不回落）
+        // 动作自然回落：回复完 8 秒回?Idle；久无交?20 分钟自动过渡 Sleepy（录?转写/播报期间不回落）
         if !self.streaming && !self.win_ctrl.voice_active && tts_lip.is_none() {
             let since_action = self.elapsed - self.last_action_at;
             let since_interact = self.elapsed - self.last_interaction_elapsed;
@@ -8407,8 +8310,7 @@ impl eframe::App for PetApp {
             }
         }
 
-        // Win32 光标 / 自定义临时实化键 / 同屏全屏感知 + 真实像素 Alpha 轮廓命中 + 自主虚化穿透状态机 + 动态降频调度
-        let screen_rect = ctx.screen_rect();
+        // Win32 光标 / 自定义临时实化键 / 同屏全屏感知 + 真实像素 Alpha 轮廓命中 + 自主虚化穿状态机 + 动降频调?        let screen_rect = ctx.screen_rect();
         let interact_key = if is_recording_hotkey {
             KeyBinding::NONE
         } else {
@@ -8419,7 +8321,7 @@ impl eframe::App for PetApp {
             self.evaluate_alpha_silhouette_hit_pair(&env, screen_rect);
         env.alpha_silhouette_hit = alpha_hit;
 
-        // 0b. 60FPS 非抢焦物理像素拖动 Avatar（暂存闸门/InputWing 聚焦期间也可流畅拖移，且侧翼与气泡实时同步跟随）
+        // 0b. 60FPS 非抢焦物理像素拖?Avatar（暂存闸?InputWing 聚焦期间也可流畅拖移，且侧翼与气泡实时同步跟随）
         let mut dragging_avatar_now = false;
         if let Some(((start_cx, start_cy), (orig_x, orig_y))) = self.avatar_drag_anchor {
             if Win32PetWindowBridge::is_primary_mouse_down() {
@@ -8435,8 +8337,7 @@ impl eframe::App for PetApp {
             }
         }
 
-        // 0b2. 60FPS 严格锁比例拖角缩放桌宠（仅更新单一 pet_scale，Live2D 永不变形）
-        let mut scaling_avatar_now = false;
+        // 0b2. 60FPS 严格锁比例拖角缩放桌宠（仅更新单丢 pet_scale，Live2D 永不变形?        let mut scaling_avatar_now = false;
         if let Some(((start_cx, start_cy), start_scale)) = self.avatar_scale_anchor {
             if Win32PetWindowBridge::is_primary_mouse_down() {
                 scaling_avatar_now = true;
@@ -8490,8 +8391,7 @@ impl eframe::App for PetApp {
             }
         }
 
-        // 0d. Alt + 鼠标滚轮即时缩放桌宠身材（脚部居中锚点原地站稳，严格锁定 420:620 Live2D 比例）
-        if env.alt_held
+        // 0d. Alt + 鼠标滚轮即时缩放桌宠身材（脚部居中锚点原地站稳，严格锁定 420:620 Live2D 比例?        if env.alt_held
             && env.cursor_in_window
             && !is_recording_hotkey
             && !dragging_avatar_now
@@ -8510,8 +8410,7 @@ impl eframe::App for PetApp {
             }
         }
 
-        // Phase 2：推进独立无激活 COM DropCatcher 探针与事件队列（绝不二次注册 winit 主窗）
-        let drop_target_rect_px = env
+        // Phase 2：推进独立无濢?COM DropCatcher 探针与事件队列（绝不二次注册 winit 主窗?        let drop_target_rect_px = env
             .avatar_rect_px
             .or(self.last_avatar_phys_rect)
             .map(|r| compute_character_physical_rect(r, self.last_draw_rect, screen_rect));
@@ -8574,9 +8473,8 @@ impl eframe::App for PetApp {
         }
         self.sync_click_through(ctx);
 
-        // 同显示器全屏应用静默态：直接对 Avatar / Bubble / InputWing 执行 SW_HIDE 彻底隐身（0 GPU 开销），
-        // 同时启动轻量全屏恢复看门狗解决 Windows 对隐藏窗口停发 WM_PAINT 的限制，退出全屏 <= 400ms 自动复原！
-        if self.win_ctrl.mode == PetVisibilityMode::FullscreenSleep && !quit_pet && !open_main {
+        // 同显示器全屏应用静默态：直接?Avatar / Bubble / InputWing 执行 SW_HIDE 彻底隐身? GPU 弢锢），
+        // 同时启动轻量全屏恢复看门狗解?Windows 对隐藏窗口停?WM_PAINT 的限制，逢出全?<= 400ms 自动复原?        if self.win_ctrl.mode == PetVisibilityMode::FullscreenSleep && !quit_pet && !open_main {
             self.drop_catcher.disarm();
             if !self.fullscreen_hidden {
                 self.win_bridge.set_avatar_visible_noactivate(false);
@@ -8614,7 +8512,7 @@ impl eframe::App for PetApp {
             self.stop_fullscreen_wakeup_watchdog();
         }
 
-        // 1. 透明无激活 Avatar 本体根视口（永不承接键盘焦点与中文 IME，仅呈现 Live2D 角色与热点交互）
+        // 1. 透明无激?Avatar 本体根视口（永不承接键盘焦点与中?IME，仅呈现 Live2D 角色与热点交互）
         let (_bubble_rect, pet_rect, _dock_rect) = compute_pet_stage_rects(screen_rect);
         let mut avatar_double_clicked = false;
         let mut avatar_drag_started = false;
@@ -8693,13 +8591,12 @@ impl eframe::App for PetApp {
                         badge_r.center(),
                         Align2::CENTER_CENTER,
                         badge_txt,
-                        FontId::proportional(10.2),
+                        FontId::proportional(11.0),
                         glass_hud.text_hi,
                     );
                 }
 
-                // 透明背景桌宠直观锁比例调节控件：右下角等比拖角 + 脚边极简「- 100% +」浮囊
-                if show_avatar_size_controls {
+                // 透明背景桌宠直观锁比例调节控件：右下角等比拖?+ 脚边极简? 100% +」浮?                if show_avatar_size_controls {
                     let dr = self.last_draw_rect.intersect(screen_rect.shrink(4.0));
                     let corner_r = Rect::from_center_size(
                         pos2((dr.right() - 4.0).min(screen_rect.right() - 12.0), (dr.bottom() - 4.0).min(screen_rect.bottom() - 12.0)),
@@ -8712,7 +8609,7 @@ impl eframe::App for PetApp {
                             Sense::drag(),
                         )
                         .on_hover_cursor(CursorIcon::ResizeNwSe)
-                        .on_hover_text("按住拖动等比缩放桌宠（严格锁定 Live2D 原始比例）");
+                        .on_hover_text("按住拖动等比缩放桌宠（严格锁?Live2D 原始比例?);
                     let c_alpha = if corner_resp.hovered() || scaling_avatar_now { 220 } else { 150 };
                     let c_stroke = Stroke::new(2.0_f32, glass_tint(glass_hud.accent_glass, c_alpha));
                     ui.painter().circle_filled(
@@ -8720,8 +8617,7 @@ impl eframe::App for PetApp {
                         8.5,
                         glass_rgba(glass_hud.base_rgb.0, glass_hud.base_rgb.1, glass_hud.base_rgb.2, 185),
                     );
-                    // 绘一枚精致的右下角缩放折角标志 ⌟
-                    ui.painter().line_segment(
+                    // 绘一枚精致的右下角缩放折角标??                    ui.painter().line_segment(
                         [
                             pos2(corner_r.center().x + 3.5, corner_r.center().y - 3.5),
                             pos2(corner_r.center().x + 3.5, corner_r.center().y + 3.5),
@@ -8762,23 +8658,23 @@ impl eframe::App for PetApp {
                             ui.add_space(6.0);
                             ui.spacing_mut().item_spacing.x = 4.0;
                             if pet_ghost_button(ui, "-", Some(glass_hud.text_hi), 12.0, &glass_hud)
-                                .on_hover_text("等比缩小桌宠 10%（也可 Alt + 滚轮）")
+                                .on_hover_text("等比缩小桌宠 10%（也?Alt + 滚轮?)
                                 .clicked()
                             {
                                 quick_scale_delta = -0.10;
                             }
                             ui.label(
                                 RichText::new(format!("{pct}%"))
-                                    .size(10.5)
-                                    .strong()
+                                    .size(11.0)
+
                                     .color(glass_hud.text_hi),
                             )
                             .on_hover_text(format!(
-                                "当前等比缩放 {pct}% · 拖动可移位 · 双击或 {} 聊",
+                                "当前等比缩放 {pct}% · 拖动可移?· 双击?{} ?,
                                 self.hotkeys.toggle_input.label_zh()
                             ));
                             if pet_ghost_button(ui, "+", Some(glass_hud.text_hi), 12.0, &glass_hud)
-                                .on_hover_text("等比放大桌宠 10%（也可 Alt + 滚轮）")
+                                .on_hover_text("等比放大桌宠 10%（也?Alt + 滚轮?)
                                 .clicked()
                             {
                                 quick_scale_delta = 0.10;
@@ -8835,9 +8731,7 @@ impl eframe::App for PetApp {
             ctx.request_repaint();
         }
 
-        // 2. 独立透明不抢焦轻气泡子视口（SW_SHOWNOACTIVATE / SW_HIDE）
-        // 动态切换轻气泡鼠标穿透：透明空白区与纯展示文字/状态胶囊完成可见预热后 100% 穿透点击，仅光标落在底部操作条时拦截点击
-        let mut copy_bubble_reply = false;
+        // 2. 独立透明不抢焦轻气泡子视口（SW_SHOWNOACTIVATE / SW_HIDE?        // 动切换轻气泡鼠标穿：透明空白区与纯展示文?状胶囊完成可见预热后 100% 穿点击，仅光标落在底部操作条时拦截点?        let mut copy_bubble_reply = false;
         let mut save_bubble_reply = false;
         let mut writeback_bubble_reply = false;
         let want_bubble_visible = self.has_visible_bubble_content();
@@ -8869,7 +8763,7 @@ impl eframe::App for PetApp {
             let body = strip_leading_action_tag(&self.stream_raw_buf).trim().to_string();
             if !body.is_empty() {
                 match copy_text_to_clipboard(&body) {
-                    Ok(()) => self.set_hint("已复制正文到剪贴板", true),
+                    Ok(()) => self.set_hint("已复制正文到剪贴?, true),
                     Err(e) => self.set_hint(format!("复制失败：{e}"), false),
                 }
             }
@@ -8883,8 +8777,7 @@ impl eframe::App for PetApp {
             self.spawn_writeback_probe(ctx, body);
         }
 
-        // 3. 独立实心圆角 IME 输入侧翼子视口（with_transparent(false) + Win11 DWM 圆角）
-        let want_wing_visible = self.win_ctrl.should_show_dock();
+        // 3. 独立实心圆角 IME 输入侧翼子视口（with_transparent(false) + Win11 DWM 圆角?        let want_wing_visible = self.win_ctrl.should_show_dock();
         self.render_input_wing_viewport(
             ctx,
             want_wing_visible,
@@ -8896,8 +8789,7 @@ impl eframe::App for PetApp {
         // 4. 独立原生设置小窗
         self.render_settings_window(ctx, cancel_consumed_this_frame, &mut quit_pet);
 
-        // 子视口创建后的当帧即刻补绑精确 HWND 并同步物理像素锚定（响应拖拽位移与跨屏 DPI 变化）
-        self.win_bridge.bind_viewport_hwnds(
+        // 子视口创建后的当帧即刻补绑精?HWND 并同步物理像素锚定（响应拖拽位移与跨?DPI 变化?        self.win_bridge.bind_viewport_hwnds(
             &self.avatar_title,
             &self.bubble_title,
             &self.input_wing_title,
@@ -8915,8 +8807,7 @@ impl eframe::App for PetApp {
             self.sync_child_viewport_anchors(screen_rect);
         }
 
-        // 定期记忆物理桌面位置（每 2 秒防抖写盘；LOW-4：Windows 下仅在 avatar_hwnd 有效时写入真实物理像素，绝不用逻辑 dp 覆写混写单位）
-        if self.last_pos_save.elapsed() >= Duration::from_secs(2) {
+        // 定期记忆物理桌面位置（每 2 秒防抖写盘；LOW-4：Windows 下仅?avatar_hwnd 有效时写入真实物理像素，绝不用辑 dp 覆写混写单位?        if self.last_pos_save.elapsed() >= Duration::from_secs(2) {
             #[cfg(windows)]
             let new_pos_opt = self
                 .win_bridge
@@ -8956,7 +8847,7 @@ impl eframe::App for PetApp {
                 })
             };
             match spawn_sibling_mode_with_session(false, &self.cfg, focus_sid.as_deref()) {
-                Ok(()) => self.set_hint("已唤起完整主工作台", true),
+                Ok(()) => self.set_hint("已唤起完整主工作?, true),
                 Err(e) => self.set_hint(e, false),
             }
         }
@@ -8971,19 +8862,13 @@ impl eframe::App for PetApp {
             return;
         }
 
-        // 按四档自适应帧率调度下一次重绘
-        ctx.request_repaint_after(cadence.interval());
+        // 按四档自适应帧率调度下一次重?        ctx.request_repaint_after(cadence.interval());
     }
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
-// Phase 1：双脑路由纯函数 + 柔接管辅助 + `--pet-wing` 独立非透明实心侧翼回退入口
-// ═════════════════════════════════════════════════════════════════════════════
-
-/// 按显式双脑模式构造 `/api/turn` 请求体（纯函数，供 `PetApp`、`PetWingApp` 与单元测试共用）：
-/// - `RouteA`（伴随）：发往前台陪伴会话，默认 `profile = "companion"`、`toolPolicy = "delegate-only"`；
-/// - `RouteB`（专注附身）：直发用户选定的 `bound_session_id`，完整主会话推理能力（不带 `profile = "companion"`）。
-pub(crate) fn build_pet_turn_request(
+// ════════════════════════════════════════════════════════════════════════════?// Phase 1：双脑路由纯函数 + 柔接管辅?+ `--pet-wing` 独立非明实心侧翼回入口
+// ════════════════════════════════════════════════════════════════════════════?
+/// 按显式双脑模式构?`/api/turn` 请求体（纯函数，?`PetApp`、`PetWingApp` 与单元测试共用）?/// - `RouteA`（伴随）：发徢前台陪伴会话，默?`profile = "companion"`、`toolPolicy = "delegate-only"`?/// - `RouteB`（专注附身）：直发用户定?`bound_session_id`，完整主会话推理能力（不?`profile = "companion"`）?pub(crate) fn build_pet_turn_request(
     brain_mode: BrainModeKind,
     foreground_sid: Option<&str>,
     bound_session_id: Option<&str>,
@@ -9024,7 +8909,7 @@ pub(crate) fn build_pet_turn_request(
             let bound_sid = bound_session_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "请先选择一个要连接的会话".to_string())?;
+                .ok_or_else(|| "请先选择丢个要连接的会?.to_string())?;
             Ok(TurnRequest::new(
                 bound_sid.to_string(),
                 Some(clean),
@@ -9035,9 +8920,8 @@ pub(crate) fn build_pet_turn_request(
     }
 }
 
-/// Phase 2：将 `StagingTray` 暂存的多模态图片/只读文件/选区文本与用户指令原子打包为单轮 `TurnRequest`
-/// 与一次性只读路径授权清单（零静默触发，仅用户显式发送时调用）。
-pub(crate) fn build_pet_turn_request_with_staging(
+/// Phase 2：将 `StagingTray` 暂存的多模图?只读文件/选区文本与用户指令原子打包为单轮 `TurnRequest`
+/// 与一次只读路径授权清单（零静默触发，仅用户显式发送时调用）?pub(crate) fn build_pet_turn_request_with_staging(
     brain_mode: BrainModeKind,
     foreground_sid: Option<&str>,
     bound_session_id: Option<&str>,
@@ -9047,10 +8931,10 @@ pub(crate) fn build_pet_turn_request_with_staging(
 ) -> Result<(TurnRequest, Vec<String>), String> {
     let payload = tray.prepare_turn_payload(user_text).map_err(|e| match e {
         StagingPrepareError::StagingInFlight => {
-            "图片仍在暂存上传中，请稍候 1 秒后再发送".to_string()
+            "图片仍在暂存上传中，请稍?1 秒后再发?.to_string()
         }
         StagingPrepareError::HasFailedImage(err) => {
-            format!("存在暂存失败的图片（{err}），请先点 x 移除")
+            format!("存在暂存失败的图片（{err}），请先?x 移除")
         }
         StagingPrepareError::EmptySubmission => "消息不能为空".to_string(),
     })?;
@@ -9065,8 +8949,7 @@ pub(crate) fn build_pet_turn_request_with_staging(
     Ok((req, payload.granted_read_paths))
 }
 
-/// 雾光琉璃多模态附件条（供 `PetApp` 磨砂侧翼与 `--pet-wing` 独立侧翼复用，纯中文/ASCII 零豆腐块）。
-fn render_staging_tray_bar(
+/// 雾光琉璃多模态附件条（供 `PetApp` 磨砂侧翼?`--pet-wing` 独立侧翼复用，纯中文/ASCII 零豆腐块）?fn render_staging_tray_bar(
     ui: &mut Ui,
     tp: crate::theme::ThemePalette,
     glass: &PetGlassTokens,
@@ -9091,14 +8974,14 @@ fn render_staging_tray_bar(
                     ui.painter()
                         .circle_filled(dot_r.center(), 2.8, tp.accent_secondary);
                     ui.label(
-                        RichText::new(format!("待发送附件 · {} 项", tray.len()))
-                            .size(10.2)
+                        RichText::new(format!("待发送附?· {} ?, tray.len()))
+                            .size(11.0)
                             .color(glass.text_mid),
                     )
-                    .on_hover_text("尚未消耗对话额度，发送消息时一并附带");
+                    .on_hover_text("尚未消对话额度，发消息时丢并附?);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if pet_ghost_button(ui, "清空", Some(glass.text_dim), 10.0, glass)
-                            .on_hover_text("清空全部待发送附件（也可直接按 Esc）")
+                            .on_hover_text("清空全部待发送附件（也可直接?Esc?)
                             .clicked()
                         {
                             *clear_all_out = true;
@@ -9123,41 +9006,41 @@ fn render_staging_tray_bar(
                                         let kb = (*bytes_len / 1024).max(1);
                                         if *staging {
                                             (
-                                                format!("图 · {} (处理中)", truncate_chars(filename, 11)),
-                                                palette::AMBER,
+                                                format!("?· {} (处理?", truncate_chars(filename, 11)),
+                                                active_palette().semantic_warn,
                                                 format!("正在准备图片附件：{filename} ({kb} KB)"),
                                             )
                                         } else if let Some(err) = error {
                                             (
-                                                format!("图 · {} (失败)", truncate_chars(filename, 11)),
-                                                palette::SOFT_RED,
+                                                format!("?· {} (失败)", truncate_chars(filename, 11)),
+                                                active_palette().semantic_err,
                                                 format!("图片暂存失败（{filename}）：{err}"),
                                             )
                                         } else {
                                             (
-                                                format!("图 · {} ({kb}KB)", truncate_chars(filename, 11)),
-                                                palette::NEON_CYAN,
+                                                format!("?· {} ({kb}KB)", truncate_chars(filename, 11)),
+                                                active_palette().accent_primary,
                                                 format!("已就绪图片附件：{filename} ({kb} KB)"),
                                             )
                                         }
                                     }
                                     StagedItem::ExternalFile { path, display_name } => (
-                                        format!("文 · {}", truncate_chars(display_name, 14)),
+                                        format!("?· {}", truncate_chars(display_name, 14)),
                                         tp.accent_secondary,
                                         format!(
-                                            "只读文件：{}\n发送时将仅授予本次会话只读权限",
+                                            "只读文件：{}\n发时将仅授予本次会话只读权限",
                                             path.display()
                                         ),
                                     ),
                                     StagedItem::TextQuote { source_label, text } => (
                                         format!(
-                                            "引 · {}: {}",
+                                            "?· {}: {}",
                                             truncate_chars(source_label, 8),
                                             truncate_chars(text, 12)
                                         ),
                                         tp.accent_primary,
                                         format!(
-                                            "引用来自「{source_label}」:\n{}",
+                                            "引用来自「{source_label}?\n{}",
                                             truncate_chars(text, 220)
                                         ),
                                     ),
@@ -9177,7 +9060,7 @@ fn render_staging_tray_bar(
                                             ui.painter().circle_filled(dr.center(), 2.2, dot_col);
                                             ui.label(
                                                 RichText::new(chip_label)
-                                                    .size(10.0)
+                                                    .size(11.0)
                                                     .color(glass.text_hi),
                                             )
                                             .on_hover_text(hover_txt);
@@ -9185,7 +9068,7 @@ fn render_staging_tray_bar(
                                                 .add(
                                                     egui::Button::new(
                                                         RichText::new("x")
-                                                            .size(9.8)
+                                                            .size(11.0)
                                                             .color(glass.text_dim),
                                                     )
                                                     .frame(false),
@@ -9204,8 +9087,7 @@ fn render_staging_tray_bar(
         });
 }
 
-/// 规划关闭柔接管弹窗触发 0-LLM 回灌的参数 `(task_id, foreground_sid, summary_note)`。
-pub(crate) fn plan_close_delegation_modal(
+/// 规划关闭柔接管弹窗触?0-LLM 回灌的参?`(task_id, foreground_sid, summary_note)`?pub(crate) fn plan_close_delegation_modal(
     task_id: Option<&str>,
     foreground_sid: Option<&str>,
     reply_text: &str,
@@ -9224,35 +9106,29 @@ pub(crate) fn plan_close_delegation_modal(
     Some((tid, fg, note))
 }
 
-/// 归一化路线 A 工具策略：未知或空值一律回到 `delegate-only`，明确保留用户显式选择的 `none` / `memory-readonly`。
-pub(crate) fn normalize_companion_tool_policy(raw: &str) -> String {
+/// 归一化路?A 工具策略：未知或空一律回?`delegate-only`，明确保留用户显式择?`none` / `memory-readonly`?pub(crate) fn normalize_companion_tool_policy(raw: &str) -> String {
     match raw.trim() {
         "delegate-only" | "none" | "memory-readonly" => raw.trim().to_string(),
         _ => "delegate-only".to_string(),
     }
 }
 
-/// 水合后端下发的 `CompanionPrefsDto.tool_policy`：
-/// 若用户从未显式保存过 `"none"`（`tool_policy_explicit == false`），
-/// 桌面路线 A 保持默认 `"delegate-only"` 避免旧默认 `"none"` 覆盖自动委派；
-/// 若用户显式选择过 `"none"` / `"memory-readonly"`，则完整尊重用户选择。
-pub(crate) fn hydrate_companion_tool_policy(raw: &str, explicit: bool) -> String {
+/// 水合后端下发?`CompanionPrefsDto.tool_policy`?/// 若用户从未显式保存过 `"none"`（`tool_policy_explicit == false`），
+/// 桌面路线 A 保持默认 `"delegate-only"` 避免旧默?`"none"` 覆盖自动委派?/// 若用户显式择?`"none"` / `"memory-readonly"`，则完整尊重用户选择?pub(crate) fn hydrate_companion_tool_policy(raw: &str, explicit: bool) -> String {
     if !explicit && (raw.trim().is_empty() || raw.trim().eq_ignore_ascii_case("none")) {
         return "delegate-only".to_string();
     }
     normalize_companion_tool_policy(raw)
 }
 
-/// Node `recentTasks` 按时间顺序 append 到队尾，必须从尾部倒序检索最新已完工任务。
-pub(crate) fn latest_completed_task(st: &DelegationStatusDto) -> Option<&DelegatedTaskSummaryDto> {
+/// Node `recentTasks` 按时间顺?append 到队尾，必须从尾部序棢索最新已完工任务?pub(crate) fn latest_completed_task(st: &DelegationStatusDto) -> Option<&DelegatedTaskSummaryDto> {
     st.recent_tasks
         .iter()
         .rev()
         .find(|t| t.status == "completed" && !t.id.is_empty())
 }
 
-/// 自动弹出柔接管抽屉仅针对最新完工且尚未结案（`closed_at.is_none()`）的任务，避免重开已结案旧任务。
-pub(crate) fn latest_unclosed_completed_task(
+/// 自动弹出柔接管抽屉仅针对朢新完工且尚未结案（`closed_at.is_none()`）的任务，避免重弢已结案旧任务?pub(crate) fn latest_unclosed_completed_task(
     st: &DelegationStatusDto,
 ) -> Option<&DelegatedTaskSummaryDto> {
     st.recent_tasks
@@ -9261,8 +9137,7 @@ pub(crate) fn latest_unclosed_completed_task(
         .find(|t| t.status == "completed" && !t.id.is_empty() && t.closed_at.is_none())
 }
 
-/// 关闭柔接管时挑选目标 `task_id`：显式绑定优先，否则倒序取最新未结案完工任务 → 最新完工任务 → 运行中任务 → 队尾任务。
-pub(crate) fn pick_close_modal_task_id(
+/// 关闭柔接管时挑目?`task_id`：显式绑定优先，否则倒序取最新未结案完工任务 ?朢新完工任??运行中任??队尾任务?pub(crate) fn pick_close_modal_task_id(
     explicit: Option<&str>,
     st: Option<&DelegationStatusDto>,
 ) -> Option<String> {
@@ -9278,8 +9153,7 @@ pub(crate) fn pick_close_modal_task_id(
         .filter(|id| !id.is_empty())
 }
 
-/// 当后台队列仍有运行中的委派任务时，禁止前端再并发向固定 `workerSid` 直发追问回合。
-pub(crate) fn is_worker_busy_for_followup(st: Option<&DelegationStatusDto>) -> bool {
+/// 当后台队列仍有运行中的委派任务时，禁止前端再并发向固?`workerSid` 直发追问回合?pub(crate) fn is_worker_busy_for_followup(st: Option<&DelegationStatusDto>) -> bool {
     st.is_some_and(|s| s.running_task.is_some())
 }
 
@@ -9297,8 +9171,7 @@ fn extract_latest_assistant_reply(frames: &[crate::models::SessionFrame]) -> Opt
     None
 }
 
-/// 从会话帧中提取专注模式对话流 `(is_user, text)`（最近 40 条，剥离首部 `[act:xxx]` 标记）。
-fn extract_focus_conversation_messages(
+/// 从会话帧中提取专注模式对话流 `(is_user, text)`（最?40 条，剥离首部 `[act:xxx]` 标记）?fn extract_focus_conversation_messages(
     frames: &[crate::models::SessionFrame],
 ) -> Vec<(bool, String)> {
     let mut out = Vec::new();
@@ -9327,8 +9200,7 @@ fn extract_focus_conversation_messages(
 }
 
 /// 美化专注模式中的用户消息：若该轮消息源自伴聊后台委派信封（`<delegated_task ...>`），
-/// 自动提取「本轮用户原始输入」净正文并返回 `is_delegated = true`，避免界面展示冗长 XML 包裹。
-pub(crate) fn clean_focus_user_display_text(raw: &str) -> (&str, bool) {
+/// 自动提取「本轮用户原始输入净正文并返?`is_delegated = true`，避免界面展示冗?XML 包裹?pub(crate) fn clean_focus_user_display_text(raw: &str) -> (&str, bool) {
     let trimmed = raw.trim();
     if !trimmed.starts_with("<delegated_task") {
         return (trimmed, false);
@@ -9337,8 +9209,8 @@ pub(crate) fn clean_focus_user_display_text(raw: &str) -> (&str, bool) {
         .strip_suffix("</delegated_task>")
         .unwrap_or(trimmed)
         .trim();
-    if let Some(idx) = body.find("【本轮用户原始输入】") {
-        let after = body[idx + "【本轮用户原始输入】".len()..].trim();
+    if let Some(idx) = body.find("【本轮用户原始输入?) {
+        let after = body[idx + "【本轮用户原始输入?.len()..].trim();
         if !after.is_empty() {
             return (after, true);
         }
@@ -9364,7 +9236,7 @@ fn session_display_label(sessions: &[SessionMeta], sid: &str) -> String {
                 _ => {}
             }
         }
-        return format!("主会话 · {short_tail}");
+        return format!("主会?· {short_tail}");
     }
     let short_tail: String = sid.chars().rev().take(8).collect::<String>().chars().rev().collect();
     format!("会话 · {short_tail}")
@@ -9382,8 +9254,7 @@ fn truncate_chars(raw: &str, max_chars: usize) -> String {
     }
 }
 
-/// HIGH-2：单次 `Esc` / 取消键在整帧内的层级动作枚举（每帧最多消费一层）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// HIGH-2：单?`Esc` / 取消键在整帧内的层级动作枚举（每帧最多消费一层）?#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PetEscapeAction {
     CancelVoice,
     StopTts,
@@ -9395,8 +9266,7 @@ pub(crate) enum PetEscapeAction {
     None,
 }
 
-/// HIGH-2：`PetApp` 取消键当前各层可见/激活状态快照。
-#[derive(Debug, Clone, Copy, Default)]
+/// HIGH-2：`PetApp` 取消键当前各层可?濢活状态快照?#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct PetEscapeState {
     pub voice_active: bool,
     pub tts_active: bool,
@@ -9407,9 +9277,8 @@ pub(crate) struct PetEscapeState {
     pub input_open: bool,
 }
 
-/// HIGH-2 纯函数：严格按「录音 -> 播报 -> 设置窗 -> 写回确认 -> 柔接管 -> 暂存槽 -> 关闭输入侧翼」优先级消费一层；
-/// 若本帧已消费过（`already_consumed_this_frame == true`），同一帧内任何子视口一律返回 `None`，根治双消费。
-pub(crate) fn decide_pet_escape_action(
+/// HIGH-2 纯函数：严格按录?-> 播报 -> 设置?-> 写回确认 -> 柔接?-> 暂存?-> 关闭输入侧翼」优先级消费丢层；
+/// 若本帧已消费过（`already_consumed_this_frame == true`），同一帧内任何子视口一律返?`None`，根治双消费?pub(crate) fn decide_pet_escape_action(
     st: PetEscapeState,
     already_consumed_this_frame: bool,
 ) -> PetEscapeAction {
@@ -9435,9 +9304,8 @@ pub(crate) fn decide_pet_escape_action(
     }
 }
 
-/// MEDIUM-3：收集本机 Core `dataDir` 候选路径列表，传入 `validate_dropped_path_with_sensitive_dirs`
-/// 阻断图片直接 `std::fs::read` 绕过 Node 侧敏感目录保护。
-pub(crate) fn collect_core_sensitive_dirs(
+/// MEDIUM-3：收集本?Core `dataDir` 候路径列表，传入 `validate_dropped_path_with_sensitive_dirs`
+/// 阻断图片直接 `std::fs::read` 绕过 Node 侧敏感目录保护?pub(crate) fn collect_core_sensitive_dirs(
     prefs_dir: &Path,
     app_root: Option<&Path>,
 ) -> Vec<PathBuf> {
@@ -9461,9 +9329,8 @@ pub(crate) fn collect_core_sensitive_dirs(
     dirs
 }
 
-/// MEDIUM-1：统一格式化 `/api/companion/grant-read-paths` 失败或部分被拒提示，
-/// 绝不静默吞掉 `ok: false`（如只读模式 403 `SOUL_READONLY`）。
-pub(crate) fn format_read_paths_grant_warning(
+/// MEDIUM-1：统丢格式?`/api/companion/grant-read-paths` 失败或部分被拒提示，
+/// 绝不静默吞掉 `ok: false`（如只读模式 403 `SOUL_READONLY`）?pub(crate) fn format_read_paths_grant_warning(
     result: &Result<GrantReadPathsResponseDto, String>,
 ) -> Option<String> {
     match result {
@@ -9485,7 +9352,7 @@ pub(crate) fn format_read_paths_grant_warning(
                 .map(|r| {
                     if r.reason.trim().is_empty() {
                         if r.code.trim().is_empty() {
-                            "路径未通过授权策略".to_string()
+                            "路径未过授权策略".to_string()
                         } else {
                             r.code.clone()
                         }
@@ -9494,18 +9361,15 @@ pub(crate) fn format_read_paths_grant_warning(
                     }
                 })
                 .collect();
-            Some(format!("部分外部文件被拒绝：{}", reasons.join("；")))
+            Some(format!("部分外部文件被拒绝：{}", reasons.join("?)))
         }
         Ok(_) => None,
         Err(err) => Some(format!("外部文件白名单授权失败：{err}")),
     }
 }
 
-/// Phase 1 `--pet-wing` 轻量独立非透明实心侧翼窗口应用（WGL 多视口异常回退入口）：
-/// - 强制非透明实心窗口（`with_transparent(false)` + Win11 DWM 圆角）原生承载中文 IME；
-/// - 复用与主窗/`--pet` 相同的 Core HTTP API 与 Token，绝不拉起 1360x860 主工作台；
-/// - 完整支持显式双脑切换（路线A / 路线B）、后台委派进度条与柔接管追问抽屉。
-pub struct PetWingApp {
+/// Phase 1 `--pet-wing` 轻量独立非明实心侧翼窗口应用（WGL 多视口异常回逢入口）：
+/// - 强制非明实心窗口（`with_transparent(false)` + Win11 DWM 圆角）原生承载中?IME?/// - 复用与主?`--pet` 相同?Core HTTP API ?Token，绝不拉?1360x860 主工作台?/// - 完整支持显式双脑切换（路线A / 路线B）后台委派进度条与柔接管追问抽屉?pub struct PetWingApp {
     cfg: LaunchConfig,
     prefs_dir: PathBuf,
     pet_prefs: PetPrefs,
@@ -9529,7 +9393,7 @@ pub struct PetWingApp {
     at_menu_state: AtCommandMenuState,
     delegation_status: Option<DelegationStatusDto>,
 
-    // Phase 2：0-Token 多模态暂存槽 + 后台选区/截屏/另存为任务通道
+    // Phase 2?-Token 多模态暂存槽 + 后台选区/截屏/另存为任务道
     staging_tray: StagingTray,
     bg_tx: mpsc::Sender<BackgroundTaskResult>,
     bg_rx: mpsc::Receiver<BackgroundTaskResult>,
@@ -9671,8 +9535,7 @@ impl PetWingApp {
         self.status_hint = Some((msg.into(), ok, Instant::now() + Duration::from_secs(3)));
     }
 
-    /// HIGH-3：从磁盘同步主桌宠设置窗刚修改的 `writeback_enabled`，关闭时立刻撤销待确认写回。
-    fn sync_writeback_pref_from_disk(&mut self) {
+    /// HIGH-3：从磁盘同步主桌宠设置窗刚修改的 `writeback_enabled`，关闭时立刻撤销待确认写回?    fn sync_writeback_pref_from_disk(&mut self) {
         let disk = load_pet_prefs(&self.prefs_dir);
         self.pet_prefs.writeback_enabled = disk.writeback_enabled;
         if !self.pet_prefs.writeback_enabled {
@@ -9680,8 +9543,7 @@ impl PetWingApp {
         }
     }
 
-    /// HIGH-3：保存脑模式前先读盘合并最新 `PetPrefs`，仅更新双脑与绑定会话字段，绝不覆盖主窗设置项（如 `writeback_enabled`）。
-    fn persist_brain_prefs(&mut self) {
+    /// HIGH-3：保存脑模式前先读盘合并朢?`PetPrefs`，仅更新双脑与绑定会话字段，绝不覆盖主窗设置项（?`writeback_enabled`）?    fn persist_brain_prefs(&mut self) {
         let mut merged = load_pet_prefs(&self.prefs_dir);
         merged.session_id = self.session_id.clone();
         merged.brain_mode = Some(self.brain_mode.code().to_string());
@@ -9745,7 +9607,7 @@ impl PetWingApp {
             return;
         }
         let Some(detected_mime) = detect_image_mime(&bytes) else {
-            self.set_hint("仅支持 PNG / JPEG / GIF / WEBP 有效图像，魔数校验未通过", false);
+            self.set_hint("仅支?PNG / JPEG / GIF / WEBP 有效图像，魔数校验未通过", false);
             return;
         };
         let bytes_len = bytes.len();
@@ -9764,7 +9626,7 @@ impl PetWingApp {
                     sid,
                 );
                 self.set_hint(
-                    format!("已暂存图片 {filename} ({} KB)", (bytes_len / 1024).max(1)),
+                    format!("已暂存图?{filename} ({} KB)", (bytes_len / 1024).max(1)),
                     true,
                 );
             }
@@ -9807,7 +9669,7 @@ impl PetWingApp {
             }
             DroppedPathVerdict::ReadableExternalFile(file_path) => {
                 match self.staging_tray.push_external_file(file_path) {
-                    Ok(name) => self.set_hint(format!("已暂存只读文件 {name}（发送时授权）"), true),
+                    Ok(name) => self.set_hint(format!("已暂存只读文?{name}（发送时授权?), true),
                     Err(e) => self.set_hint(e, false),
                 }
             }
@@ -9883,8 +9745,7 @@ impl PetWingApp {
         });
     }
 
-    /// Phase 3：受控输出写回第一步——仅探测目标外部窗口并弹出二次确认条，绝不直接发送粘贴按键。
-    fn spawn_writeback_probe(&mut self, ctx: &egui::Context, raw_content: String) {
+    /// Phase 3：受控输出写回第丢步仅探测目标外部窗口并弹出二次确认条，绝不直接发送粘贴按键?    fn spawn_writeback_probe(&mut self, ctx: &egui::Context, raw_content: String) {
         self.sync_writeback_pref_from_disk();
         if !self.pet_prefs.writeback_enabled {
             self.set_hint(WRITEBACK_DISABLED_MESSAGE, false);
@@ -9909,8 +9770,7 @@ impl PetWingApp {
         });
     }
 
-    /// Phase 3：用户显式点击「确认写入」后，在后台线程带 TOCTOU 复检与 RAII 剪贴板恢复执行单次安全写回（永不发 Enter）。
-    fn confirm_pending_writeback(&mut self, ctx: &egui::Context) {
+    /// Phase 3：用户显式点击确认写入后，在后台线程?TOCTOU 复检?RAII 剪贴板恢复执行单次安全写回（永不?Enter）?    fn confirm_pending_writeback(&mut self, ctx: &egui::Context) {
         self.sync_writeback_pref_from_disk();
         let Some(req) = self.pending_writeback.take() else {
             if !self.pet_prefs.writeback_enabled {
@@ -9946,7 +9806,7 @@ impl PetWingApp {
                         SelectionCaptureOutcome::Text { text, source_app } => {
                             match self.staging_tray.push_text_quote(source_app.clone(), text) {
                                 Ok(()) => self.set_hint(
-                                    format!("已采集来自「{source_app}」的选区引用"),
+                                    format!("已采集来自{source_app}」的选区引用"),
                                     true,
                                 ),
                                 Err(e) => self.set_hint(e, false),
@@ -9956,7 +9816,7 @@ impl PetWingApp {
                             self.set_hint("未检测到外部窗口选中文本", false);
                         }
                         SelectionCaptureOutcome::Failed(err) => {
-                            self.set_hint(format!("取选区失败：{err}"), false);
+                            self.set_hint(format!("取区失败：{err}"), false);
                         }
                     }
                 }
@@ -9984,7 +9844,7 @@ impl PetWingApp {
                             self.stage_image_into_tray(filename, bytes);
                             if !self.staging_tray.is_empty() {
                                 self.set_hint(
-                                    format!("已截取「{source_app}」({width}x{height}) 进暂存槽"),
+                                    format!("已截取{source_app}?{width}x{height}) 进暂存槽"),
                                     true,
                                 );
                             }
@@ -10076,7 +9936,7 @@ impl PetWingApp {
             if let Some((token, opt_args)) = parse_leading_at_mention(&text) {
                 if let Some(cmd) = match_exact_bus_command(&self.bus_commands, &token).cloned() {
                     if !self.companion_prefs.bus.enabled {
-                        self.set_hint("开放接口总开关已关闭，可在设置页重新开启", false);
+                        self.set_hint("弢放接口开关已关闭，可在设置页重新弢?, false);
                         return false;
                     }
                     self.at_menu_state = AtCommandMenuState::default();
@@ -10094,16 +9954,16 @@ impl PetWingApp {
         let payload = match self.staging_tray.prepare_turn_payload(&text) {
             Ok(p) => p,
             Err(StagingPrepareError::StagingInFlight) => {
-                self.set_hint("图片仍在暂存上传中，请稍候 1 秒后再发送", false);
+                self.set_hint("图片仍在暂存上传中，请稍?1 秒后再发?, false);
                 return false;
             }
             Err(StagingPrepareError::HasFailedImage(err)) => {
-                self.set_hint(format!("存在暂存失败的图片（{err}），请先点 x 移除"), false);
+                self.set_hint(format!("存在暂存失败的图片（{err}），请先?x 移除"), false);
                 return false;
             }
             Err(StagingPrepareError::EmptySubmission) => {
                 if !self.staging_tray.is_empty() {
-                    self.set_hint("请输入想让我怎么处理的指令后再发送", false);
+                    self.set_hint("请输入想让我怎么处理的指令后再发?, false);
                 }
                 return false;
             }
@@ -10280,7 +10140,7 @@ impl PetWingApp {
                             self.last_reply_preview = resp.text.clone();
                         }
                         if !resp.badge.trim().is_empty() {
-                            self.set_hint(format!("已触发 @{}", resp.badge.trim()), true);
+                            self.set_hint(format!("已触?@{}", resp.badge.trim()), true);
                         }
                     }
                     Ok(resp) => self.set_hint(
@@ -10294,12 +10154,12 @@ impl PetWingApp {
                     self.apply_delegation_status(st);
                 }
                 ApiExtEvent::CompanionDelegationAborted(Ok(r)) if r.ok => {
-                    self.set_hint("已中止当前后台任务", true);
+                    self.set_hint("已中止当前后台任?, true);
                     self.api.fetch_delegation_status();
                 }
                 ApiExtEvent::CompanionDelegationReplaced(Ok(r)) if r.ok => {
                     self.queue_full_replace_ready = false;
-                    self.set_hint("已替换排队中的后台任务", true);
+                    self.set_hint("已替换排队中的后台任?, true);
                     self.api.fetch_delegation_status();
                 }
                 ApiExtEvent::CompanionDelegationModalClosed(Ok(r)) if r.ok => {
@@ -10360,7 +10220,7 @@ impl PetWingApp {
                         }
                         TurnStreamEvent::Error { message } => {
                             self.streaming = false;
-                            self.set_hint(format!("发送失败：{message}"), false);
+                            self.set_hint(format!("发失败：{message}"), false);
                         }
                         TurnStreamEvent::End { .. } | TurnStreamEvent::Aborted { .. } => {
                             self.streaming = false;
@@ -10524,16 +10384,15 @@ impl eframe::App for PetWingApp {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
 
-                    // 融合磨砂顶栏（支持拖动窗口 + 分段模式切换 + 幽灵按钮）
-                    let header_resp = ui
+                    // 融合磨砂顶栏（支持拖动窗?+ 分段模式切换 + 幽灵按钮?                    let header_resp = ui
                         .horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let (dot_r, _) =
                                 ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                             let dot_col = if self.online {
-                                palette::NEON_CYAN
+                                active_palette().accent_primary
                             } else {
-                                palette::SOFT_RED
+                                active_palette().semantic_err
                             };
                             let pulse = 0.55 + 0.45 * (self.elapsed * 3.0).sin().abs();
                             ui.painter().circle_filled(
@@ -10569,20 +10428,19 @@ impl eframe::App for PetWingApp {
                         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                     }
 
-                    // 专注模式连接会话选择器
-                    if self.brain_mode == BrainModeKind::RouteB {
+                    // 专注模式连接会话选择?                    if self.brain_mode == BrainModeKind::RouteB {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.label(
                                 RichText::new("连接会话")
-                                    .size(10.6)
+                                    .size(11.0)
                                     .color(glass.text_dim),
                             );
                             let selected_label = self
                                 .bound_session_id
                                 .as_deref()
                                 .map(|sid| session_display_label(&self.available_sessions, sid))
-                                .unwrap_or_else(|| "请选择要连接的会话...".to_string());
+                                .unwrap_or_else(|| "请择要连接的会话...".to_string());
                             let mut picked: Option<String> = None;
                             ui.scope(|ui| {
                                 let w = &mut ui.style_mut().visuals.widgets;
@@ -10591,301 +10449,13 @@ impl eframe::App for PetWingApp {
                                 w.inactive.bg_stroke = Stroke::new(1.0_f32, glass.rim_hairline);
                                 w.hovered.bg_fill = glass.ghost_hover;
                                 w.hovered.bg_stroke = Stroke::new(1.0_f32, glass.rim_outer);
-                                egui::ComboBox::from_id_salt("standalone_wing_route_b_picker")
-                                    .width((ui.available_width() - 48.0).clamp(150.0, 290.0))
-                                    .selected_text(
-                                        RichText::new(selected_label)
-                                            .size(10.8)
-                                            .color(glass.text_hi),
-                                    )
-                                    .show_ui(ui, |ui| {
-                                        for s in &self.available_sessions {
-                                            let lbl = session_display_label(
-                                                &self.available_sessions,
-                                                &s.id,
-                                            );
-                                            let is_sel = self.bound_session_id.as_deref()
-                                                == Some(s.id.as_str());
-                                            if ui.selectable_label(is_sel, lbl).clicked() {
-                                                picked = Some(s.id.clone());
-                                            }
-                                        }
-                                    });
-                            });
-                            if let Some(sid) = picked {
-                                switch_brain_to = Some((BrainModeKind::RouteB, Some(sid)));
-                            }
-                            if pet_ghost_button(ui, "刷新", Some(glass.text_dim), 10.2, &glass)
-                                .clicked()
-                            {
-                                self.api.fetch_sessions();
-                            }
-                        });
-                    }
-
-                    // 后台任务状态胶囊
-                    if self.has_delegation_banner() {
-                        let running = self
-                            .delegation_status
-                            .as_ref()
-                            .and_then(|s| s.running_task.clone());
-                        let done = self
-                            .delegation_status
-                            .as_ref()
-                            .and_then(|s| latest_completed_task(s).cloned());
-                        let (lbl, dot_col) = if running.is_some() {
-                            ("后台处理中", tp.accent_secondary)
-                        } else if done.is_some() {
-                            ("后台已完成", Color32::from_rgb(0x4A, 0xDE, 0x80))
-                        } else {
-                            ("后台回复", tp.accent_primary)
-                        };
-                        Frame::NONE
-                            .fill(glass.surface_lift)
-                            .stroke(Stroke::new(1.0_f32, glass.rim_hairline))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(9, 5))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let (dr, _) =
-                                        ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
-                                    ui.painter().circle_filled(dr.center(), 2.9, dot_col);
-                                    ui.label(
-                                        RichText::new(lbl)
-                                            .size(10.5)
-                                            .strong()
-                                            .color(glass.text_hi),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let btn = if self.soft_modal_expanded {
-                                            "收起"
-                                        } else {
-                                            "查看"
-                                        };
-                                        if pet_ghost_button(
-                                            ui,
-                                            btn,
-                                            Some(tp.accent_secondary),
-                                            10.3,
-                                            &glass,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.soft_modal_expanded = !self.soft_modal_expanded;
-                                            if self.soft_modal_expanded {
-                                                let wsid = done
-                                                    .as_ref()
-                                                    .or(running.as_ref())
-                                                    .map(|t| t.worker_sid.clone())
-                                                    .or_else(|| self.soft_modal_worker_sid.clone());
-                                                if let Some(ref id) = wsid {
-                                                    self.soft_modal_worker_sid = Some(id.clone());
-                                                    self.api.fetch_session_frames(id.clone(), 16);
-                                                }
-                                                self.api.set_companion_brain_mode(
-                                                    self.brain_mode.code().to_string(),
-                                                    self.bound_session_id.clone(),
-                                                    Some(true),
-                                                );
-                                            } else {
-                                                self.api.set_companion_brain_mode(
-                                                    self.brain_mode.code().to_string(),
-                                                    self.bound_session_id.clone(),
-                                                    Some(false),
-                                                );
-                                            }
-                                        }
-                                        if let Some(ref rt) = running {
-                                            if pet_ghost_button(
-                                                ui,
-                                                "中止",
-                                                Some(palette::SOFT_RED),
-                                                10.3,
-                                                &glass,
-                                            )
-                                            .clicked()
-                                            {
-                                                self.api
-                                                    .abort_delegated_task(Some(rt.id.clone()), true);
-                                            }
-                                        }
-                                        if self.queue_full_replace_ready {
-                                            if let (Some(fg), Some((raw, emo, rep))) = (
-                                                self.session_id.clone(),
-                                                self.last_user_input_for_replace.clone(),
-                                            ) {
-                                                if pet_ghost_button(
-                                                    ui,
-                                                    "替换",
-                                                    Some(palette::AMBER),
-                                                    10.3,
-                                                    &glass,
-                                                )
-                                                .clicked()
-                                                {
-                                                    self.api.replace_queued_delegated_task(
-                                                        fg, raw, emo, rep,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    });
-                                });
-                            });
-                    }
-
-                    // 后台回复抽屉
-                    if self.soft_modal_expanded {
-                        Frame::NONE
-                            .fill(glass.surface_lift)
-                            .stroke(Stroke::new(1.0_f32, glass.rim_hairline))
-                            .corner_radius(CornerRadius::same(11))
-                            .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("后台回复")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(glass.text_hi),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        if pet_ghost_button(
-                                            ui,
-                                            "结案",
-                                            Some(Color32::from_rgb(0xF5, 0xC2, 0x6B)),
-                                            10.2,
-                                            &glass,
-                                        )
-                                        .clicked()
-                                        {
-                                            close_modal = true;
-                                        }
-                                        if ui
-                                            .add_enabled_ui(!self.save_dialog_busy, |ui| {
-                                                pet_ghost_button(ui, "另存", None, 10.2, &glass)
-                                            })
-                                            .inner
-                                            .clicked()
-                                        {
-                                            save_reply_text = Some(self.soft_modal_reply_text.clone());
-                                        }
-                                        if pet_ghost_button(ui, "复制", None, 10.2, &glass)
-                                            .clicked()
-                                        {
-                                            copy_reply_text = Some(self.soft_modal_reply_text.clone());
-                                        }
-                                        if self.pet_prefs.writeback_enabled
-                                            && pet_ghost_button(
-                                                ui,
-                                                "写回",
-                                                Some(Color32::from_rgb(0xF5, 0xC2, 0x6B)),
-                                                10.2,
-                                                &glass,
-                                            )
-                                            .clicked()
-                                        {
-                                            writeback_reply_text =
-                                                Some(self.soft_modal_reply_text.clone());
-                                        }
-                                    });
-                                });
-                                ui.add_space(5.0);
-                                Frame::NONE
-                                    .fill(glass.surface_well)
-                                    .stroke(Stroke::new(1.0_f32, glass.rim_hairline))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(Margin::symmetric(9, 7))
-                                    .show(ui, |ui| {
-                                        ScrollArea::vertical()
-                                            .id_salt("standalone_wing_modal_scroll")
-                                            .max_height(120.0)
-                                            .show(ui, |ui| {
-                                                let txt =
-                                                    if self.soft_modal_reply_text.trim().is_empty()
-                                                    {
-                                                        "正在同步后台结果..."
-                                                    } else {
-                                                        self.soft_modal_reply_text.as_str()
-                                                    };
-                                                ui.label(
-                                                    RichText::new(txt)
-                                                        .size(11.4)
-                                                        .color(glass.text_hi),
-                                                );
-                                            });
-                                    });
-                                ui.add_space(5.0);
-                                let wing_worker_busy =
-                                    is_worker_busy_for_followup(self.delegation_status.as_ref());
-                                Frame::NONE
-                                    .fill(glass.surface_well)
-                                    .stroke(Stroke::new(1.0_f32, glass.rim_hairline))
-                                    .corner_radius(CornerRadius::same(9))
-                                    .inner_margin(Margin::symmetric(8, 3))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            let w = (ui.available_width() - 56.0).max(120.0);
-                                            let f_hint = if wing_worker_busy && !self.worker_streaming
-                                            {
-                                                "后台处理中，稍候可继续追问..."
-                                            } else {
-                                                "继续追问这件事..."
-                                            };
-                                            let r = ui.add_enabled(
-                                                !wing_worker_busy || self.worker_streaming,
-                                                egui::TextEdit::singleline(
-                                                    &mut self.worker_followup_input,
-                                                )
-                                                .frame(false)
-                                                .desired_width(w)
-                                                .hint_text(
-                                                    RichText::new(f_hint).color(glass.text_dim),
-                                                ),
-                                            );
-                                            let enter = r.lost_focus()
-                                                && ui.input(|i| i.key_pressed(Key::Enter));
-                                            if self.worker_streaming {
-                                                if pet_ghost_button(
-                                                    ui,
-                                                    "停止",
-                                                    Some(palette::SOFT_RED),
-                                                    10.4,
-                                                    &glass,
-                                                )
-                                                .clicked()
-                                                {
-                                                    abort_followup = true;
-                                                }
-                                            } else {
-                                                let click = ui
-                                                    .add_enabled_ui(!wing_worker_busy, |ui| {
-                                                        pet_ghost_button(
-                                                            ui,
-                                                            "追问",
-                                                            Some(tp.accent_secondary),
-                                                            10.4,
-                                                            &glass,
-                                                        )
-                                                    })
-                                                    .inner
-                                                    .on_disabled_hover_text(
-                                                        "后台任务处理中，请稍候或先中止",
-                                                    )
-                                                    .clicked();
-                                                if !wing_worker_busy && (enter || click) {
-                                                    let q = self
-                                                        .worker_followup_input
-                                                        .trim()
-                                                        .to_string();
-                                                    if !q.is_empty() {
-                                                        send_followup = Some(q);
-                                                        self.worker_followup_input.clear();
-                                                    }
-                                                }
-                                            }
-                                        });
+                                styled_dropdown(ui, "standalone_wing_route_b_picker", &selected_label, (ui.available_width() - 48.0).clamp(150.0, 290.0), glass.accent_glass, |ui, close| {
+                                    for s in &self.available_sessions {
+                                        let lbl = session_display_label(&self.available_sessions, &s.id);
+                                        let is_sel = self.bound_session_id.as_deref() == Some(s.id.as_str());
+                                        if styled_dropdown_option(ui, &lbl, is_sel, glass.accent_glass).clicked() { picked = Some(s.id.clone()); *close = true; }
+                                    }
+                                })
                                     });
                             });
                     }
@@ -10900,9 +10470,9 @@ impl eframe::App for PetWingApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new(format!("将粘贴至「{}」", wb.app_label))
-                                            .size(10.6)
-                                            .strong()
+                                        RichText::new(format!("将粘贴至「{}?, wb.app_label))
+                                            .size(11.0)
+
                                             .color(Color32::from_rgb(0xF5, 0xC2, 0x6B)),
                                     )
                                     .on_hover_text(format!("目标进程：{}", wb.proc_name));
@@ -10933,20 +10503,20 @@ impl eframe::App for PetWingApp {
                                 });
                                 ui.label(
                                     RichText::new(wb.preview.as_str())
-                                        .size(10.2)
+                                        .size(11.0)
                                         .color(glass.text_mid),
                                 );
                                 if wb.multiline_ide_warn {
                                     ui.label(
-                                        RichText::new("注意：多行内容请确认光标位于编辑器而非内置终端")
-                                            .size(9.8)
+                                        RichText::new("注意：多行内容请确认光标位于编辑器非内置终端")
+                                            .size(11.0)
                                             .color(Color32::from_rgb(0xF5, 0xC2, 0x6B)),
                                     );
                                 }
                             });
                     }
 
-                    // 最近回复精简预览
+                    // 朢近回复精箢预览
                     if !self.last_reply_preview.trim().is_empty() {
                         let clean_preview =
                             strip_leading_action_tag(&self.last_reply_preview).to_string();
@@ -10995,7 +10565,7 @@ impl eframe::App for PetWingApp {
                                                         10.2,
                                                         &glass,
                                                     )
-                                                    .on_hover_text("受控写回：先预览目标应用窗口并二次确认，硬拦隐私窗与终端，永不自动回车")
+                                                    .on_hover_text("受控写回：先预览目标应用窗口并二次确认，硬拦隐私窗与终端，永不自动回?)
                                                     .clicked()
                                                 {
                                                     writeback_reply_text =
@@ -11008,7 +10578,7 @@ impl eframe::App for PetWingApp {
                         }
                     }
 
-                    // Phase 2：0-Token 多模态附件条
+                    // Phase 2?-Token 多模态附件条
                     if !self.staging_tray.is_empty() {
                         render_staging_tray_bar(
                             ui,
@@ -11021,7 +10591,7 @@ impl eframe::App for PetWingApp {
                         );
                     }
 
-                    // 一体化磨砂输入胶囊
+                    // 丢体化磨砂输入胶囊
                     let wing_popup_act = render_at_command_panel(
                         ui,
                         &self.input_text,
@@ -11077,7 +10647,7 @@ impl eframe::App for PetWingApp {
                                             )
                                         })
                                         .inner
-                                        .on_hover_text("读取外部窗口选中的文字作为待发附件")
+                                        .on_hover_text("读取外部窗口选中的文字作为待发附?)
                                         .clicked()
                                     {
                                         capture_selection_now = true;
@@ -11103,7 +10673,7 @@ impl eframe::App for PetWingApp {
                                             if pet_glass_accent_pill(
                                                 ui,
                                                 "停止",
-                                                palette::SOFT_RED,
+                                                active_palette().semantic_err,
                                                 true,
                                             )
                                             .clicked()
@@ -11129,7 +10699,7 @@ impl eframe::App for PetWingApp {
                                                 || !self.staging_tray.is_empty();
                                             let click = pet_glass_accent_pill(
                                                 ui,
-                                                "发送",
+                                                "发?,
                                                 tp.accent_primary,
                                                 true,
                                             )
@@ -11147,11 +10717,11 @@ impl eframe::App for PetWingApp {
                         if Instant::now() <= *until {
                             ui.label(
                                 RichText::new(hint)
-                                    .size(10.0)
+                                    .size(11.0)
                                     .color(if *ok {
                                         glass.text_mid
                                     } else {
-                                        palette::SOFT_RED
+                                        active_palette().semantic_err
                                     }),
                             );
                         }
@@ -11162,12 +10732,12 @@ impl eframe::App for PetWingApp {
         if let Some(idx) = remove_staged_idx {
             let _ = self.staging_tray.remove(idx);
             if self.staging_tray.is_empty() {
-                self.set_hint("已清空暂存槽（0 Token）", true);
+                self.set_hint("已清空暂存槽? Token?, true);
             }
         }
         if clear_staging_now {
             self.staging_tray.clear();
-            self.set_hint("已清空暂存槽（0 Token）", true);
+            self.set_hint("已清空暂存槽? Token?, true);
         }
         if capture_selection_now {
             self.spawn_capture_selection(ctx);
@@ -11180,7 +10750,7 @@ impl eframe::App for PetWingApp {
                 self.set_hint("当前暂无可复制的正文内容", false);
             } else {
                 match copy_text_to_clipboard(&body) {
-                    Ok(()) => self.set_hint("已复制正文到剪贴板", true),
+                    Ok(()) => self.set_hint("已复制正文到剪贴?, true),
                     Err(e) => self.set_hint(format!("复制失败：{e}"), false),
                 }
             }
@@ -11193,7 +10763,7 @@ impl eframe::App for PetWingApp {
         }
         if cancel_writeback_now {
             self.pending_writeback = None;
-            self.set_hint("已取消写回原窗", true);
+            self.set_hint("已取消写回原?, true);
         } else if confirm_writeback_now {
             self.confirm_pending_writeback(ctx);
         }
@@ -11253,7 +10823,7 @@ impl eframe::App for PetWingApp {
         }
         if let Some(q) = send_followup {
             if is_worker_busy_for_followup(self.delegation_status.as_ref()) {
-                self.set_hint("当前后台任务运行中，请先中止或等待完成后再追问", false);
+                self.set_hint("当前后台任务运行中，请先中止或等待完成后再追?, false);
             } else if let Some(wsid) = self.soft_modal_worker_sid.clone().or_else(|| {
                 self.delegation_status
                     .as_ref()
@@ -11335,9 +10905,7 @@ impl eframe::App for PetWingApp {
     }
 }
 
-/// 计算桌宠透明画布的恒定三段区域 `(bubble_rect, pet_rect, dock_rect)`：
-/// 支持 `0.60x..=1.60x` 自由缩放桌宠窗口，顶部预留充裕气泡空间，中央角色立绘按比例舒展，底部预留浮层槽。
-pub(crate) fn compute_pet_stage_rects(screen_rect: Rect) -> (Rect, Rect, Rect) {
+/// 计算桌宠透明画布的恒定三段区?`(bubble_rect, pet_rect, dock_rect)`?/// 支持 `0.60x..=1.60x` 自由缩放桌宠窗口，顶部预留充裕气泡空间，中央角色立绘按比例舒展，底部预留浮层槽?pub(crate) fn compute_pet_stage_rects(screen_rect: Rect) -> (Rect, Rect, Rect) {
     let w = screen_rect.width().max(200.0);
     let h = screen_rect.height().max(300.0);
     let dock_h = 84.0_f32.min(h * 0.16);
@@ -11364,8 +10932,7 @@ pub(crate) fn compute_pet_stage_rects(screen_rect: Rect) -> (Rect, Rect, Rect) {
     (bubble_rect, pet_rect, dock_rect)
 }
 
-/// 专注模式自定义背景图等比铺满裁剪 UV（`object-fit: cover`），保证任意比例壁纸在任意拖拽尺寸下绝不拉伸变形。
-pub(crate) fn compute_cover_uv(rect_w: f32, rect_h: f32, img_w: f32, img_h: f32) -> Rect {
+/// 专注模式自定义背景图等比铺满裁剪 UV（`object-fit: cover`），保证任意比例壁纸在任意拖拽尺寸下绝不拉伸变形?pub(crate) fn compute_cover_uv(rect_w: f32, rect_h: f32, img_w: f32, img_h: f32) -> Rect {
     if rect_w <= 1.0 || rect_h <= 1.0 || img_w <= 1.0 || img_h <= 1.0 {
         return Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     }
@@ -11382,16 +10949,13 @@ pub(crate) fn compute_cover_uv(rect_w: f32, rect_h: f32, img_w: f32, img_h: f32)
     }
 }
 
-/// 严格锁比例的桌宠右下角拖拽缩放：将二维拖拽投影为单一等比缩放标量 `scale ∈ [0.60, 1.60]`。
-#[inline]
+/// 严格锁比例的桌宠右下角拖拽缩放：将二维拖拽投影为单一等比缩放标量 `scale ?[0.60, 1.60]`?#[inline]
 pub(crate) fn compute_locked_ratio_drag_scale(start_scale: f32, dx_dp: f32, dy_dp: f32) -> f32 {
     let delta = (dx_dp / 420.0 + dy_dp / 620.0) * 0.5;
     clamp_pet_scale(start_scale + delta)
 }
 
-/// 严格线性预乘玻璃色：避开 egui `Color32::from_rgba_unmultiplied` 的 sRGB gamma 5x 提亮失真，
-/// 让低 Alpha 雾白高光与半透烟熏玻璃在 Win11 硬件 Acrylic 之上呈现通透、细腻、无灰块的真磨砂质感。
-#[inline]
+/// 严格线预乘玻璃色：避弢 egui `Color32::from_rgba_unmultiplied` ?sRGB gamma 5x 提亮失真?/// 让低 Alpha 雾白高光与半透烟熏玻璃在 Win11 硬件 Acrylic 之上呈现通细腻无灰块的真磨砂质感?#[inline]
 pub(crate) fn glass_rgba(r: u8, g: u8, b: u8, alpha: u8) -> Color32 {
     let a = alpha as u16;
     Color32::from_rgba_premultiplied(
@@ -11402,16 +10966,13 @@ pub(crate) fn glass_rgba(r: u8, g: u8, b: u8, alpha: u8) -> Color32 {
     )
 }
 
-/// 对不透明主题色按线性预乘施加透明度。
-#[inline]
+/// 对不透明主题色按线预乘施加明度?#[inline]
 fn glass_tint(c: Color32, alpha: u8) -> Color32 {
     glass_rgba(c.r(), c.g(), c.b(), alpha)
 }
 
-/// 月影琉璃（Smoked Crystal Frosted Glass）统一材质色板：
-/// 在 Win11 官方硬件 Acrylic (`DWMSBT_TRANSIENTWINDOW`) 实时高斯模糊之上覆盖 65% 深烟熏琉璃雾膜，
-/// 兼顾“纯白窗口之上依旧通透深邃且文字 WCAG AAA 锐利清晰”与“深色壁纸之上光影流动”的旗舰观感。
-#[derive(Debug, Clone, Copy)]
+/// 月影琉璃（Smoked Crystal Frosted Glass）统丢材质色板?/// ?Win11 官方硬件 Acrylic (`DWMSBT_TRANSIENTWINDOW`) 实时高斯模糊之上覆盖 65% 深烟熏琉璃雾膜，
+/// 兼顾“纯白窗口之上依旧深邃且文字 WCAG AAA 锐利清晰”与“深色壁纸之上光影流动的旗舰观感?#[derive(Debug, Clone, Copy)]
 struct PetGlassTokens {
     base_rgb: (u8, u8, u8),
     panel_fill: Color32,
@@ -11494,8 +11055,7 @@ impl PetGlassTokens {
     }
 }
 
-/// 在磨砂玻璃面板内绘制极纤细的 1px 顶部晶光反射丝边与左上角柔和主题微光（绝不画 22px 灰条）。
-fn paint_crystal_glass_atmosphere(ui: &Ui, glass: &PetGlassTokens) {
+/// 在磨砂玻璃面板内绘制极纤细的 1px 顶部晶光反射丝边与左上角柔和主题微光（绝不画 22px 灰条）?fn paint_crystal_glass_atmosphere(ui: &Ui, glass: &PetGlassTokens) {
     let rect = ui.max_rect();
     if rect.width() <= 28.0 || rect.height() <= 20.0 {
         return;
@@ -11513,8 +11073,7 @@ fn paint_crystal_glass_atmosphere(ui: &Ui, glass: &PetGlassTokens) {
     );
 }
 
-/// 绘制横贯面板的 1px 蚀刻玻璃分隔细线。
-fn paint_glass_hairline(ui: &mut Ui, glass: &PetGlassTokens) {
+/// 绘制横贯面板?1px 蚢刻玻璃分隔细线?fn paint_glass_hairline(ui: &mut Ui, glass: &PetGlassTokens) {
     let w = ui.available_width().max(24.0);
     let (rect, _) = ui.allocate_exact_size(vec2(w, 2.0), Sense::hover());
     ui.painter().line_segment(
@@ -11526,8 +11085,7 @@ fn paint_glass_hairline(ui: &mut Ui, glass: &PetGlassTokens) {
     );
 }
 
-/// 零边框雾光幽灵按钮：静息态完全无框隐融入玻璃，仅悬停时浮现轻盈雾光胶囊，彻底消灭方框杂乱感。
-fn pet_ghost_button(
+/// 零边框雾光幽灵按钮：静息态完全无框隐融入玻璃，仅悬停时浮现轻盈雾光胶囊，彻底消灭方框杂乱感?fn pet_ghost_button(
     ui: &mut Ui,
     label: &str,
     fg_opt: Option<Color32>,
@@ -11567,8 +11125,7 @@ fn pet_ghost_button(
     resp
 }
 
-/// 一体化磨砂分段切换胶囊（`伴聊` | `专注`），零生硬双框。
-fn pet_glass_mode_segment(
+/// 丢体化磨砂分段切换胶囊（`伴聊` | `专注`），零生硬双框?fn pet_glass_mode_segment(
     ui: &mut Ui,
     is_route_a: bool,
     _tp: crate::theme::ThemePalette,
@@ -11641,8 +11198,7 @@ fn pet_glass_mode_segment(
     picked
 }
 
-/// 磨砂玻璃主操作胶囊按钮（用于 `发送` / `停止` / `确认写入` 等主行动点，晶润高对比流光质感）。
-fn pet_glass_accent_pill(
+/// 磨砂玻璃主操作胶囊按钮（用于 `发` / `停止` / `确认写入` 等主行动点，晶润高对比流光质感）?fn pet_glass_accent_pill(
     ui: &mut Ui,
     label: &str,
     accent: Color32,
@@ -11653,7 +11209,7 @@ fn pet_glass_accent_pill(
         egui::Button::new(
             RichText::new(label)
                 .size(11.0)
-                .strong()
+
                 .color(Color32::from_rgb(0xFF, 0xFF, 0xFF)),
         )
         .fill(glass_tint(accent, if enabled { 152 } else { 54 }))
@@ -11666,10 +11222,9 @@ fn pet_glass_accent_pill(
     )
 }
 
-/// 轻盈磨砂小胶囊按钮（用于独立设置窗等次级操作，克制柔边零刺眼荧光框）。
-fn pet_mini_chip_button(ui: &mut Ui, label: &str, fg: Color32, _bg: Color32) -> egui::Response {
+/// 轻盈磨砂小胶囊按钮（用于独立设置窗等次级操作，克制柔边零刺眼荧光框）?fn pet_mini_chip_button(ui: &mut Ui, label: &str, fg: Color32, _bg: Color32) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(label).size(10.4).color(fg))
+        egui::Button::new(RichText::new(label).size(11.0).color(fg))
             .fill(glass_rgba(255, 255, 255, 16))
             .stroke(Stroke::new(1.0_f32, glass_rgba(255, 255, 255, 26)))
             .corner_radius(CornerRadius::same(7))
@@ -11677,8 +11232,7 @@ fn pet_mini_chip_button(ui: &mut Ui, label: &str, fg: Color32, _bg: Color32) -> 
     )
 }
 
-/// 独立设置窗磨砂单选胶囊按钮（选中态柔光染色，未选中态柔和暗玻璃，零粗描边）。
-fn pet_choice_chip(
+/// 独立设置窗磨砂单选胶囊按钮（选中态柔光染色，未中态柔和暗玻璃，零粗描边）?fn pet_choice_chip(
     ui: &mut Ui,
     label: &str,
     selected: bool,
@@ -11708,8 +11262,7 @@ fn pet_choice_chip(
     )
 }
 
-/// 客户端防漏剥离首部 `[act:xxx]` 标记并按 `|||` 切分短气泡（与后端双保险）。
-pub(crate) fn split_pet_bubbles(
+/// 客户端防漏剥离首?`[act:xxx]` 标记并按 `|||` 切分短气泡（与后端双保险）?pub(crate) fn split_pet_bubbles(
     raw: &str,
     max_bubbles: usize,
     max_total_chars: usize,
@@ -11788,9 +11341,7 @@ fn strip_leading_action_tag(raw: &str) -> &str {
     }
 }
 
-/// HIGH-1：有界排空每帧 WGL 错误队列（最多 16 次）并维护连续出错帧计数（任一干净帧归零）。
-/// 当连续出错帧数 `>= 3` 时返回 `true`。
-pub(crate) fn update_wgl_error_streak(
+/// HIGH-1：有界排空每?WGL 错误队列（最?16 次）并维护连续出错帧计数（任丢干净帧归零）?/// 当连续出错帧?`>= 3` 时返?`true`?pub(crate) fn update_wgl_error_streak(
     consecutive_err_frames: &mut u32,
     last_err: &mut u32,
     mut next_gl_error: impl FnMut() -> u32,
@@ -11814,9 +11365,7 @@ pub(crate) fn update_wgl_error_streak(
 }
 
 /// MEDIUM-1：有限次数焦点尝试预算控制：
-/// - `attempts_left == 0` 或 `hwnd_bound == false` 时不扣减预算、不触发无效 Win32 调用；
-/// - `hwnd_bound == true` 时成功立刻清零，失败扣减 1 次（最多尝试 2 帧即停止，彻底消除 60FPS 重试风暴）。
-pub(crate) fn consume_input_wing_focus_attempt(
+/// - `attempts_left == 0` ?`hwnd_bound == false` 时不扣减预算、不触发无效 Win32 调用?/// - `hwnd_bound == true` 时成功立刻清零，失败扣减 1 次（朢多尝?2 帧即停止，彻底消?60FPS 重试风暴）?pub(crate) fn consume_input_wing_focus_attempt(
     attempts_left: &mut u8,
     hwnd_bound: bool,
     attempt_focus: impl FnOnce() -> bool,
@@ -11839,11 +11388,11 @@ mod tests {
 
     #[test]
     fn split_pet_bubbles_strips_tag_splits_bars_and_truncates() {
-        let (bubs, trunc) = split_pet_bubbles("[act:shy] 哼 突然夸人|||干嘛啦", 3, 100);
+        let (bubs, trunc) = split_pet_bubbles("[act:shy] ?突然夸人|||干嘛?, 3, 100);
         assert!(!trunc);
-        assert_eq!(bubs, vec!["哼 突然夸人", "干嘛啦"]);
+        assert_eq!(bubs, vec!["?突然夸人", "干嘛?]);
 
-        let long = "这是一段非常非常长的测试回答用来检查桌宠气泡超过字数上限时是否会优雅折叠并提示展开主窗";
+        let long = "这是丢段非常非常长的测试回答用来检查桌宠气泡超过字数上限时是否会优雅折叠并提示展开主窗";
         let (bubs2, trunc2) = split_pet_bubbles(long, 3, 30);
         assert!(trunc2);
         assert_eq!(bubs2.len(), 1);
@@ -11854,13 +11403,13 @@ mod tests {
     fn pet_stage_rects_keep_figure_invariant_with_ample_bubble_headroom() {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 620.0));
         let (bubble, pet, dock) = compute_pet_stage_rects(screen);
-        assert!(bubble.height() >= 185.0, "顶部气泡区应够装多段气泡与徽章: {}", bubble.height());
+        assert!(bubble.height() >= 185.0, "顶部气泡区应够装多段气泡与徽? {}", bubble.height());
         assert!(pet.height() >= 330.0, "立绘区应保持恒定舒展高度: {}", pet.height());
         assert!(dock.height() >= 76.0, "底部输入坞预留槽高度不足: {}", dock.height());
         assert!(pet.top() >= bubble.bottom() - 18.0);
         assert!(dock.top() >= pet.bottom() - 10.0);
 
-        // 1.60x 放大时角色立绘区随窗口等比舒展，不被旧 360dp 上限锁死
+        // 1.60x 放大时角色立绘区随窗口等比舒展，不被?360dp 上限锁死
         let big = Rect::from_min_size(pos2(0.0, 0.0), vec2(672.0, 992.0));
         let (_, big_pet, _) = compute_pet_stage_rects(big);
         assert!(big_pet.width() > 540.0 && big_pet.height() > 650.0);
@@ -11868,8 +11417,7 @@ mod tests {
 
     #[test]
     fn frosted_glass_rgba_is_strictly_linear_premultiplied_without_gamma_bloom() {
-        // 避免 Color32::from_rgba_unmultiplied(255,255,255,14) 经 sRGB gamma 膨胀成 (66,66,66,14) 浑灰块
-        let lift = glass_rgba(255, 255, 255, 14);
+        // 避免 Color32::from_rgba_unmultiplied(255,255,255,14) ?sRGB gamma 膨胀?(66,66,66,14) 浑灰?        let lift = glass_rgba(255, 255, 255, 14);
         assert_eq!(lift.r(), 14);
         assert_eq!(lift.g(), 14);
         assert_eq!(lift.b(), 14);
@@ -11878,7 +11426,7 @@ mod tests {
         let tokens = PetGlassTokens::for_theme(ThemeId::YanqingObsidian, true);
         assert!(
             (140..=185).contains(&tokens.panel_fill.a()),
-            "Win11 Acrylic 激活时面板烟熏雾膜 alpha 应处于 140..=185 甜点区（白底高对比 + 透出真实模糊）: {}",
+            "Win11 Acrylic 濢活时面板烟熏雾膜 alpha 应处?140..=185 甜点区（白底高对?+ 透出真实模糊? {}",
             tokens.panel_fill.a()
         );
         assert!(tokens.surface_lift.r() <= 22);
@@ -11891,14 +11439,13 @@ mod tests {
         let celadon_tokens = PetGlassTokens::for_theme(ThemeId::CeladonLight, true);
         assert!(celadon_tokens.text_hi.r() < 0x30 && celadon_tokens.panel_fill.a() >= 190);
 
-        let wrapped = "<delegated_task id=\"dt_1\" status=\"open\">\n【前台近期对话原文】\n- 用户：早安\n【本轮用户原始输入】\n帮我查下 PR 合并了吗\n</delegated_task>";
+        let wrapped = "<delegated_task id=\"dt_1\" status=\"open\">\n【前台近期对话原文\n- 用户：早安\n【本轮用户原始输入\n帮我查下 PR 合并了吗\n</delegated_task>";
         let (clean_u, is_del) = clean_focus_user_display_text(wrapped);
         assert!(is_del);
         assert_eq!(clean_u, "帮我查下 PR 合并了吗");
-        assert_eq!(clean_focus_user_display_text("普通消息"), ("普通消息", false));
+        assert_eq!(clean_focus_user_display_text("普消?), ("普消?, false));
 
-        // 专注模式自定义背景图 cover 等比裁剪 UV 校验（宽图配竖窗裁左右，高图配宽窗裁上下）
-        let uv_wide = compute_cover_uv(500.0, 500.0, 1920.0, 1080.0);
+        // 专注模式自定义背景图 cover 等比裁剪 UV 校验（宽图配竖窗裁左右，高图配宽窗裁上下?        let uv_wide = compute_cover_uv(500.0, 500.0, 1920.0, 1080.0);
         assert!(uv_wide.left() > 0.15 && uv_wide.right() < 0.85);
         assert_eq!(uv_wide.top(), 0.0);
         assert_eq!(uv_wide.bottom(), 1.0);
@@ -11908,8 +11455,7 @@ mod tests {
         assert_eq!(uv_tall.right(), 1.0);
         assert!(uv_tall.top() > 0.30 && uv_tall.bottom() < 0.70);
 
-        // 锁比例拖角缩放边界钳位
-        assert!((compute_locked_ratio_drag_scale(1.0, 420.0, 620.0) - 1.60).abs() < 0.001);
+        // 锁比例拖角缩放边界钳?        assert!((compute_locked_ratio_drag_scale(1.0, 420.0, 620.0) - 1.60).abs() < 0.001);
         assert!((compute_locked_ratio_drag_scale(1.0, -420.0, -620.0) - 0.60).abs() < 0.001);
 
         let frames = vec![
@@ -11920,14 +11466,14 @@ mod tests {
             },
             crate::models::SessionFrame {
                 frame_type: "assistant".to_string(),
-                text: Some("[act:happy] 好的，已经帮你查完了！".to_string()),
+                text: Some("[act:happy] 好的，已经帮你查完了?.to_string()),
                 ..Default::default()
             },
         ];
         let msgs = extract_focus_conversation_messages(&frames);
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0], (true, "帮我看下这个".to_string()));
-        assert_eq!(msgs[1], (false, "好的，已经帮你查完了！".to_string()));
+        assert_eq!(msgs[1], (false, "好的，已经帮你查完了?.to_string()));
     }
 
     #[test]
@@ -11935,29 +11481,28 @@ mod tests {
         let mut streak = 0u32;
         let mut last = 0u32;
 
-        // 1. 单帧队列里堆积超过 16 条错误，有界循环最多拉取 16 次且仅记为 1 个连续出错帧
+        // 1. 单帧队列里堆积超?16 条错误，有界循环朢多拉?16 次且仅记?1 个连续出错帧
         let mut pulls = 0u32;
         let tripped1 = update_wgl_error_streak(&mut streak, &mut last, || {
             pulls += 1;
             0x0502
         });
-        assert_eq!(pulls, 16, "必须有界排空防止死循环");
+        assert_eq!(pulls, 16, "必须有界排空防止死循?);
         assert!(!tripped1);
         assert_eq!(streak, 1);
         assert_eq!(last, 0x0502);
 
-        // 2. 第 2 帧再错 1 次 → streak = 2（仍未触发）
+        // 2. ?2 帧再?1 ??streak = 2（仍未触发）
         let mut seq = [0x0505u32, 0].into_iter();
         assert!(!update_wgl_error_streak(&mut streak, &mut last, || {
             seq.next().unwrap_or(0)
         }));
         assert_eq!(streak, 2);
 
-        // 3. 第 3 帧干净（返回 0）→ 必须立即归零计数！
-        assert!(!update_wgl_error_streak(&mut streak, &mut last, || 0));
+        // 3. ?3 帧干凢（返?0）→ 必须立即归零计数?        assert!(!update_wgl_error_streak(&mut streak, &mut last, || 0));
         assert_eq!(streak, 0, "干净帧必须归零连续出错帧计数");
 
-        // 4. 真正连续 3 个出错帧才返回 true
+        // 4. 真正连续 3 个出错帧才返?true
         for expected in 1..=3 {
             let mut one = [0x0501u32, 0].into_iter();
             let tripped = update_wgl_error_streak(&mut streak, &mut last, || {
@@ -11966,7 +11511,7 @@ mod tests {
             assert_eq!(streak, expected);
             assert_eq!(tripped, expected == 3);
         }
-        // Phase 1 已正式打通 --pet-wing 独立实心侧翼入口，标志位已置 true
+        // Phase 1 已正式打?--pet-wing 独立实心侧翼入口，标志位已置 true
         assert!(PET_SIBLING_WING_ENTRY_READY);
     }
 
@@ -11975,7 +11520,7 @@ mod tests {
         let mut budget = 2u8;
         let mut calls = 0u32;
 
-        // 1. HWND 尚未绑定时不扣减预算，也不调用 focus_fn
+        // 1. HWND 尚未绑定时不扣减预算，也不调?focus_fn
         assert!(!consume_input_wing_focus_attempt(&mut budget, false, || {
             calls += 1;
             false
@@ -11983,7 +11528,7 @@ mod tests {
         assert_eq!(budget, 2);
         assert_eq!(calls, 0);
 
-        // 2. HWND 绑定后若系统前台锁持续拒绝 SetForegroundWindow，仅尝试 2 帧即停止，绝不 60FPS 无限重入
+        // 2. HWND 绑定后若系统前台锁持续拒?SetForegroundWindow，仅尝试 2 帧即停止，绝?60FPS 无限重入
         for _ in 0..20 {
             let _ = consume_input_wing_focus_attempt(&mut budget, true, || {
                 calls += 1;
@@ -11991,10 +11536,9 @@ mod tests {
             });
         }
         assert_eq!(budget, 0);
-        assert_eq!(calls, 2, "失败重试最多执行 2 帧");
+        assert_eq!(calls, 2, "失败重试朢多执?2 ?);
 
-        // 3. 成功时立刻归零预算
-        let mut budget2 = 2u8;
+        // 3. 成功时立刻归零预?        let mut budget2 = 2u8;
         let mut calls2 = 0u32;
         assert!(consume_input_wing_focus_attempt(&mut budget2, true, || {
             calls2 += 1;
@@ -12011,12 +11555,12 @@ mod tests {
         prefs.length_preset = "normal".to_string();
         prefs.enable_action_tag = true;
 
-        // 1. 路线 A（伴随）：发往前台陪伴会话，默认 profile="companion"、toolPolicy="delegate-only"
+        // 1. 路线 A（伴随）：发徢前台陪伴会话，默?profile="companion"、toolPolicy="delegate-only"
         let req_a = build_pet_turn_request(
             BrainModeKind::RouteA,
             Some("fg_pet_1"),
             Some("main_sess_9"),
-            "帮我检查一下昨天的日志".to_string(),
+            "帮我棢查一下昨天的日志".to_string(),
             &prefs,
         )
         .expect("RouteA request should build");
@@ -12025,22 +11569,21 @@ mod tests {
         assert_eq!(req_a.tool_policy.as_deref(), Some("delegate-only"));
         assert!(req_a.companion_options.is_some());
 
-        // 2. 路线 B（专注附身）：直发 bound_session_id，不带 profile="companion" 与 companion_options
+        // 2. 路线 B（专注附身）：直?bound_session_id，不?profile="companion" ?companion_options
         let req_b = build_pet_turn_request(
             BrainModeKind::RouteB,
             Some("fg_pet_1"),
             Some("main_sess_9"),
-            "直接修改 Cargo 工作区配置".to_string(),
+            "直接修改 Cargo 工作区配?.to_string(),
             &prefs,
         )
         .expect("RouteB request should build");
         assert_eq!(req_b.session_id, "main_sess_9");
-        assert!(req_b.profile.is_none(), "路线 B 必须直连主会话而非 companion profile");
+        assert!(req_b.profile.is_none(), "路线 B 必须直连主会话非 companion profile");
         assert!(req_b.tool_policy.is_none());
         assert!(req_b.companion_options.is_none());
 
-        // 路线 B 未选定连接会话时明确返回错误
-        let err_b = build_pet_turn_request(
+        // 路线 B 未定连接会话时明确返回错?        let err_b = build_pet_turn_request(
             BrainModeKind::RouteB,
             Some("fg_pet_1"),
             None,
@@ -12050,8 +11593,7 @@ mod tests {
         .unwrap_err();
         assert!(err_b.contains("会话"), "err={err_b}");
 
-        // 3. 柔接管关闭回灌规划：生成 0-LLM summary_note 并截断超长回复
-        let long_reply = "已完成全部检查：".repeat(30);
+        // 3. 柔接管关闭回灌规划：生成 0-LLM summary_note 并截断超长回?        let long_reply = "已完成全部检查：".repeat(30);
         let (tid, fg, note) =
             plan_close_delegation_modal(Some("task_42"), Some("fg_pet_1"), &long_reply)
                 .expect("plan close modal");
@@ -12061,8 +11603,7 @@ mod tests {
         assert!(note_str.chars().count() <= 160);
         assert!(note_str.ends_with("..."));
 
-        // 缺少 task_id 或 foreground_sid 时安全跳过
-        assert!(plan_close_delegation_modal(None, Some("fg_pet_1"), "ok").is_none());
+        // 缺少 task_id ?foreground_sid 时安全跳?        assert!(plan_close_delegation_modal(None, Some("fg_pet_1"), "ok").is_none());
         assert!(plan_close_delegation_modal(Some("task_42"), None, "ok").is_none());
     }
 
@@ -12071,15 +11612,15 @@ mod tests {
         let old_closed = DelegatedTaskSummaryDto {
             id: "dt_old".into(),
             status: "completed".into(),
-            result_preview: Some("旧结果".into()),
-            summary_note: Some("旧摘要".into()),
+            result_preview: Some("旧结?.into()),
+            summary_note: Some("旧摘?.into()),
             closed_at: Some("1765000000000".into()),
             ..Default::default()
         };
         let new_unclosed = DelegatedTaskSummaryDto {
             id: "dt_new".into(),
             status: "completed".into(),
-            result_preview: Some("新结果".into()),
+            result_preview: Some("新结?.into()),
             summary_note: None,
             closed_at: None,
             ..Default::default()
@@ -12090,7 +11631,7 @@ mod tests {
             recent_tasks: vec![old_closed.clone(), new_unclosed.clone()],
             ..Default::default()
         };
-        // HIGH-3：必须从尾部倒序命中最新任务，而不是队首旧任务
+        // HIGH-3：必须从尾部倒序命中朢新任务，而不是队首旧任务
         assert_eq!(latest_completed_task(&st).map(|t| t.id.as_str()), Some("dt_new"));
         assert_eq!(
             latest_unclosed_completed_task(&st).map(|t| t.id.as_str()),
@@ -12098,8 +11639,7 @@ mod tests {
         );
         assert_eq!(pick_close_modal_task_id(None, Some(&st)).as_deref(), Some("dt_new"));
 
-        // 全部已结案时 latest_unclosed_completed_task 返回 None，不再反复自动弹窗
-        let all_closed = DelegationStatusDto {
+        // 全部已结案时 latest_unclosed_completed_task 返回 None，不再反复自动弹?        let all_closed = DelegationStatusDto {
             ok: true,
             recent_tasks: vec![old_closed],
             ..Default::default()
@@ -12110,8 +11650,7 @@ mod tests {
             Some("dt_old")
         );
 
-        // MEDIUM-2：running_task 存在时禁止并发追问
-        assert!(!is_worker_busy_for_followup(Some(&st)));
+        // MEDIUM-2：running_task 存在时禁止并发追?        assert!(!is_worker_busy_for_followup(Some(&st)));
         let busy = DelegationStatusDto {
             ok: true,
             running_task: Some(DelegatedTaskSummaryDto {
@@ -12123,8 +11662,7 @@ mod tests {
         };
         assert!(is_worker_busy_for_followup(Some(&busy)));
 
-        // HIGH-2：toolPolicy 水合与归一化（未显式保存过的旧默认 none 自动升级为 delegate-only；显式保存的 none 完整保留）
-        assert_eq!(normalize_companion_tool_policy(""), "delegate-only");
+        // HIGH-2：toolPolicy 水合与归丢化（未显式保存过的旧默认 none 自动升级?delegate-only；显式保存的 none 完整保留?        assert_eq!(normalize_companion_tool_policy(""), "delegate-only");
         assert_eq!(normalize_companion_tool_policy("unknown"), "delegate-only");
         assert_eq!(normalize_companion_tool_policy("none"), "none");
         assert_eq!(normalize_companion_tool_policy("memory-readonly"), "memory-readonly");
@@ -12138,8 +11676,7 @@ mod tests {
         let mut tray = StagingTray::default();
         assert!(tray.is_empty());
 
-        // 1. 超过 8MB 的图片必须显式拒收（绝不静默压缩）
-        let oversized = tray.push_image_pending(
+        // 1. 超过 8MB 的图片必须显式拒收（绝不静默压缩?        let oversized = tray.push_image_pending(
             "huge.png".into(),
             "image/png".into(),
             MAX_STAGE_IMAGE_BYTES + 1,
@@ -12147,13 +11684,11 @@ mod tests {
         assert!(oversized.is_err());
         assert!(oversized.unwrap_err().contains("8MB"));
 
-        // 2. 连拖追加多模态项（图片 + 外部文件 + 选区引用），全程 0 Token 本地状态聚合
-        let img_cid = tray
+        // 2. 连拖追加多模态项（图?+ 外部文件 + 选区引用），全程 0 Token 本地状聚?        let img_cid = tray
             .push_image_pending("screen.png".into(), "image/png".into(), 2048)
             .expect("stage pending image");
         assert!(tray.has_staging_in_flight());
-        // 图片仍在上传中时阻止提交，避免丢失附件
-        assert_eq!(
+        // 图片仍在上传中时阻止提交，避免丢失附?        assert_eq!(
             tray.prepare_turn_payload("帮我看下截图"),
             Err(StagingPrepareError::StagingInFlight)
         );
@@ -12170,7 +11705,7 @@ mod tests {
         assert!(tray.apply_image_staged(&img_cid, Ok(att_ref.clone())));
         assert!(!tray.has_staging_in_flight());
 
-        // 追加外部只读文件（重复路径自动去重）与外部选区引用
+        // 追加外部只读文件（重复路径自动去重）与外部区引用
         let f_name = tray
             .push_external_file(PathBuf::from(r"C:\work\logs\crash.log"))
             .expect("stage external file");
@@ -12190,7 +11725,7 @@ mod tests {
             Err(StagingPrepareError::EmptySubmission)
         );
 
-        // 3. 原子打包为 RouteA TurnRequest + grantedReadPaths，且附带正确引用前缀
+        // 3. 原子打包?RouteA TurnRequest + grantedReadPaths，且附带正确引用前缀
         let prefs = CompanionPrefsDto::default();
         let (req, grants) = build_pet_turn_request_with_staging(
             BrainModeKind::RouteA,
@@ -12209,17 +11744,16 @@ mod tests {
         assert_eq!(req.granted_read_paths, grants);
         let text_body = req.text.as_deref().unwrap_or("");
         assert!(text_body.contains("[引用来自 VS Code]:\npanic at line 42"));
-        assert!(text_body.contains("[已附带只读文件 crash.log: C:\\work\\logs\\crash.log]"));
+        assert!(text_body.contains("[已附带只读文?crash.log: C:\\work\\logs\\crash.log]"));
         assert!(text_body.ends_with("帮我定位报错原因"));
 
-        // 4. 单项移除与 Esc 全清（0 Token 取消）
-        let removed = tray.remove(1);
+        // 4. 单项移除?Esc 全清? Token 取消?        let removed = tray.remove(1);
         assert!(matches!(removed, Some(StagedItem::ExternalFile { .. })));
         assert_eq!(tray.len(), 2);
         tray.clear();
         assert!(tray.is_empty());
 
-        // 5. 暂存槽上限 MAX_STAGED_ITEMS (= 8) 保护
+        // 5. 暂存槽上?MAX_STAGED_ITEMS (= 8) 保护
         for i in 0..MAX_STAGED_ITEMS {
             tray.push_text_quote("Editor".into(), format!("snippet #{i}"))
                 .expect("within cap");
@@ -12240,17 +11774,17 @@ mod tests {
             input_open: true,
         };
 
-        // 1. 录音态按一次 Esc -> 仅取消录音；同一帧子视口检查时因 already_consumed_this_frame=true 必返回 None
+        // 1. 录音态按丢?Esc -> 仅取消录音；同一帧子视口棢查时?already_consumed_this_frame=true 必返?None
         assert_eq!(decide_pet_escape_action(st, false), PetEscapeAction::CancelVoice);
         st.voice_active = false;
         assert_eq!(decide_pet_escape_action(st, true), PetEscapeAction::None);
 
-        // 2. 播报态 -> 仅停止 TTS
+        // 2. 播报?-> 仅停?TTS
         assert_eq!(decide_pet_escape_action(st, false), PetEscapeAction::StopTts);
         st.tts_active = false;
         assert_eq!(decide_pet_escape_action(st, true), PetEscapeAction::None);
 
-        // 3. 设置窗 -> 仅关闭设置窗
+        // 3. 设置?-> 仅关闭设置窗
         assert_eq!(decide_pet_escape_action(st, false), PetEscapeAction::CloseSettings);
         st.settings_open = false;
         assert_eq!(decide_pet_escape_action(st, true), PetEscapeAction::None);
@@ -12263,26 +11797,25 @@ mod tests {
         st.pending_writeback = false;
         assert_eq!(decide_pet_escape_action(st, true), PetEscapeAction::None);
 
-        // 4. 柔接管 + 暂存槽同时存在 -> 第一次 Esc 仅关闭柔接管，绝不同帧清空暂存槽或关侧翼
+        // 4. 柔接?+ 暂存槽同时存?-> 第一?Esc 仅关闭柔接管，绝不同帧清空暂存槽或关侧翼
         assert_eq!(decide_pet_escape_action(st, false), PetEscapeAction::CloseSoftModal);
         st.soft_modal_expanded = false;
         assert_eq!(
             decide_pet_escape_action(st, true),
             PetEscapeAction::None,
-            "同帧子视口绝不可二次消费暂存槽"
+            "同帧子视口绝不可二次消费暂存?
         );
 
-        // 5. 暂存槽非空 + 输入侧翼打开 -> 下一次 Esc 仅清空暂存槽，同帧绝不可顺手关闭输入侧翼
+        // 5. 暂存槽非?+ 输入侧翼打开 -> 下一?Esc 仅清空暂存槽，同帧绝不可顺手关闭输入侧翼
         assert_eq!(decide_pet_escape_action(st, false), PetEscapeAction::ClearStagingTray);
         st.staging_non_empty = false;
         assert_eq!(
             decide_pet_escape_action(st, true),
             PetEscapeAction::None,
-            "同帧 InputWing 绝不可因暂存槽刚清空而二次关窗"
+            "同帧 InputWing 绝不可因暂存槽刚清空而二次关?
         );
 
-        // 6. 暂存槽已空 -> 下一次 Esc 才关闭输入侧翼
-        assert_eq!(decide_pet_escape_action(st, false), PetEscapeAction::CloseInputWing);
+        // 6. 暂存槽已?-> 下一?Esc 才关闭输入侧?        assert_eq!(decide_pet_escape_action(st, false), PetEscapeAction::CloseInputWing);
         st.input_open = false;
         assert_eq!(decide_pet_escape_action(st, false), PetEscapeAction::None);
     }
@@ -12345,58 +11878,59 @@ mod tests {
 
     #[test]
     fn leading_at_mention_parser_and_command_filter_avoid_false_positives() {
-        // 句首 @ 与全角 ＠ 均应正确解析
+        // 句首 @ 与全??均应正确解析
         assert_eq!(parse_leading_at_mention("@"), Some((String::new(), None)));
         assert_eq!(
             parse_leading_at_mention("  ＠吃"),
-            Some(("吃".to_string(), None))
+            Some(("?.to_string(), None))
         );
         assert_eq!(
-            parse_leading_at_mention("@今天吃什么 辣一点"),
-            Some(("今天吃什么".to_string(), Some("辣一点".to_string())))
+            parse_leading_at_mention("@今天吃什?辣一?),
+            Some(("今天吃什?.to_string(), Some("辣一?.to_string())))
         );
         assert_eq!(
             parse_leading_at_mention("@eat   "),
             Some(("eat".to_string(), Some(String::new())))
         );
 
-        // 正文中间的邮箱、装饰器、普通文本绝不误触发
+        // 正文中间的邮箱装饰器、普通文本绝不误触发
         assert_eq!(parse_leading_at_mention("发邮件给 foo@bar.com"), None);
         assert_eq!(parse_leading_at_mention("看看这个 @Override 注解"), None);
-        assert_eq!(parse_leading_at_mention("今天天气真不错"), None);
+        assert_eq!(parse_leading_at_mention("今天天气真不?), None);
 
         let cmds = vec![
             CompanionBusCommandDto {
                 id: "companion-what-to-eat:eat".into(),
                 plugin_id: "companion-what-to-eat".into(),
                 name: "eat".into(),
-                display_name: "今天吃什么".into(),
-                aliases: vec!["吃什么".into(), "干饭".into()],
-                description: "0-Token 随机抽一道今天吃什么".into(),
-                placeholder: "可选：辣 / 清淡".into(),
-                badge: "今天吃什么".into(),
+                display_name: "今天吃什?.into(),
+                aliases: vec!["吃什?.into(), "干饭".into()],
+                description: "0-Token 随机抽一道今天吃仢?.into(),
+                placeholder: "可：?/ 清淡".into(),
+                badge: "今天吃什?.into(),
                 mode: "direct".into(),
             },
             CompanionBusCommandDto {
                 id: "pomodoro:focus".into(),
                 plugin_id: "pomodoro".into(),
                 name: "pomo".into(),
-                display_name: "番茄钟".into(),
+                display_name: "番茄?.into(),
                 aliases: vec!["计时".into()],
-                description: "开启 25 分钟专注倒计时".into(),
+                description: "弢?25 分钟专注倒计?.into(),
                 placeholder: String::new(),
-                badge: "番茄钟".into(),
+                badge: "番茄?.into(),
                 mode: "direct".into(),
             },
         ];
 
         assert_eq!(filter_bus_commands(&cmds, "").len(), 2);
-        let hits = filter_bus_commands(&cmds, "吃什么");
+        let hits = filter_bus_commands(&cmds, "吃什?);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "eat");
 
-        let exact = match_exact_bus_command(&cmds, "干饭").expect("应通过别名精确命中");
-        assert_eq!(exact.display_name, "今天吃什么");
+        let exact = match_exact_bus_command(&cmds, "干饭").expect("应过别名精确命中");
+        assert_eq!(exact.display_name, "今天吃什?);
         assert!(match_exact_bus_command(&cmds, "不存在的插件").is_none());
     }
 }
+

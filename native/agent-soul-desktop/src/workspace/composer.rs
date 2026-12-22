@@ -79,6 +79,10 @@ pub struct ComposerUiState {
     pub last_text_paste_at: Option<std::time::Instant>,
 }
 
+fn should_consume_ime_backspace(composer_focused: bool, ime_composing: bool) -> bool {
+    composer_focused && ime_composing
+}
+
 #[cfg(target_os = "windows")]
 #[inline]
 fn is_vk_v_pressed() -> bool {
@@ -671,6 +675,15 @@ pub fn render_composer(
                     composer_state.last_text_paste_at = Some(now);
                 }
 
+                // Some Windows IMEs deliver Backspace as an ordinary key event while
+                // a candidate window is active. Keep it away from TextEdit so the
+                // committed text is never edited during a live preedit composition.
+                if should_consume_ime_backspace(has_focus, composer_state.ime_composing) {
+                    ui.ctx().input_mut(|input| {
+                        while input.consume_key(Modifiers::NONE, Key::Backspace) {}
+                    });
+                }
+
                 // 绕过 egui-winit 0.31 在剪贴板为图片时吞掉 Ctrl+V KeyDown 的问题
                 let paste_image_triggered = if has_focus || !ui.ctx().wants_keyboard_input() {
                     #[cfg(target_os = "windows")]
@@ -1011,6 +1024,19 @@ pub fn render_composer(
     }
 
     actions
+}
+
+#[cfg(test)]
+mod ime_backspace_tests {
+    use super::should_consume_ime_backspace;
+
+    #[test]
+    fn backspace_is_blocked_only_while_focused_composer_has_preedit() {
+        assert!(should_consume_ime_backspace(true, true));
+        assert!(!should_consume_ime_backspace(true, false));
+        assert!(!should_consume_ime_backspace(false, true));
+        assert!(!should_consume_ime_backspace(false, false));
+    }
 }
 
 /// 提案 C：输入框紧上方 3.5px 呼吸「肺活量」微条 + 右侧紧凑百分比与一键换气入口。

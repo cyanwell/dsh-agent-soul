@@ -16,6 +16,8 @@ mod galaxy;
 mod github_feedback_ui;
 mod hardware_profile;
 mod ion;
+#[allow(dead_code)]
+mod ion_tokens;
 mod lifecycle;
 mod liquid_glass;
 mod live2d;

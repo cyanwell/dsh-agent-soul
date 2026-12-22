@@ -18,6 +18,25 @@ use egui::{
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+fn provider_retry_is_ready(last_fetch_at: Option<Instant>, now: Instant) -> bool {
+    last_fetch_at.is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_secs(3))
+}
+
+#[cfg(test)]
+mod provider_recovery_tests {
+    use super::provider_retry_is_ready;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn empty_provider_retries_back_off_for_three_seconds() {
+        let started = Instant::now();
+        assert!(provider_retry_is_ready(None, started));
+        assert!(!provider_retry_is_ready(Some(started), started + Duration::from_millis(2999)));
+        assert!(provider_retry_is_ready(Some(started), started + Duration::from_secs(3)));
+    }
+}
 
 // Wave 2B modules are nested here to respect the main.rs ownership boundary.
 #[path = "dev_hub_panel.rs"]
@@ -1055,6 +1074,9 @@ pub struct SettingsPanelState {
     pub harness_max_steps_baseline: Option<u32>,
     pub harness_parallel_ro_baseline: Option<bool>,
     pub harness_bridge_soul_baseline: Option<bool>,
+    pub settings_search_query: String,
+    pub settings_undo_snapshot: Option<serde_json::Value>,
+    pub settings_undo_banner_until: Option<Instant>,
     pub echo_sync_enabled: bool,
     pub echo_sync_initial: bool,
     pub mo_ledger_enabled: bool,
@@ -1064,6 +1086,8 @@ pub struct SettingsPanelState {
     // 跨页跳转预选防竞态状态（从对话页点未配置模型直达设置页时，防止异步 Config/SetupStatus 洗掉预选）
     pub pending_preselect_provider: Option<String>,
     pub providers_loading: bool,
+    pub providers_error: Option<String>,
+    pub providers_last_fetch_at: Option<Instant>,
     pub pending_fetch_models_for_provider: Option<String>,
 
     // 宿主专属工作区表单
@@ -1194,6 +1218,9 @@ impl Default for SettingsPanelState {
             harness_max_steps_baseline: None,
             harness_parallel_ro_baseline: None,
             harness_bridge_soul_baseline: None,
+            settings_search_query: String::new(),
+            settings_undo_snapshot: None,
+            settings_undo_banner_until: None,
             echo_sync_enabled: true,
             echo_sync_initial: true,
             mo_ledger_enabled: true,
@@ -1201,6 +1228,8 @@ impl Default for SettingsPanelState {
             mo_ledger_config_key: None,
             pending_preselect_provider: None,
             providers_loading: false,
+            providers_error: None,
+            providers_last_fetch_at: None,
             pending_fetch_models_for_provider: None,
             active_ws_host: "antigravity".to_string(),
             ws_drafts,
@@ -1233,6 +1262,10 @@ impl Default for SettingsPanelState {
 }
 
 impl SettingsPanelState {
+    pub fn settings_search_matches(&self, section: &str, item: &str) -> bool {
+        let q = self.settings_search_query.trim().to_ascii_lowercase();
+        q.is_empty() || section.to_ascii_lowercase().contains(&q) || item.to_ascii_lowercase().contains(&q)
+    }
     /// 取出用户在设置页双主题画廊中选中的新主题，供 `main.rs` 统一热切换与持久化落盘。
     pub fn take_pending_theme_change(&mut self) -> Option<ThemeId> {
         self.pending_theme_change.take()
@@ -1259,12 +1292,18 @@ impl SettingsPanelState {
         if !self.initialized {
             self.initialized = true;
             self.refresh_all(api);
+        } else if self.providers.is_empty() && !self.providers_loading {
+            self.providers_loading = true;
+            self.providers_error = None;
+            self.providers_last_fetch_at = Some(Instant::now());
+            api.fetch_llm_providers();
         }
     }
 
     pub fn refresh_all(&mut self, api: &ApiHub) {
         api.fetch_config();
         self.providers_loading = true;
+        self.providers_last_fetch_at = Some(Instant::now());
         api.fetch_llm_providers();
         api.fetch_llm_models(None);
         api.fetch_setup_status();
@@ -1636,6 +1675,10 @@ impl SettingsPanelState {
                 self.show_api_key = false;
                 match res {
                     Ok(save) if save.ok => {
+                        self.settings_undo_snapshot = self
+                            .config_view
+                            .as_ref()
+                            .and_then(|v| serde_json::to_value(v).ok());
                         self.pending_preselect_provider = None;
                         self.llm_form_dirty = false;
                         if !save.groups.is_empty() {
@@ -1657,6 +1700,7 @@ impl SettingsPanelState {
                             }
                         }
                         self.last_config_save = Some(save.clone());
+                        self.settings_undo_banner_until = Some(Instant::now() + Duration::from_secs(8));
                         let toast_msg = if save.restart_required.is_empty() {
                             format!(
                                 "已落盘并实时热生效（无需重启），共变更 {} 项",
@@ -1923,42 +1967,39 @@ impl SettingsPanelState {
 
             ApiExtEvent::LlmProviders(res) => {
                 self.providers_loading = false;
-                if let Ok(list) = res {
-                    self.providers = list.providers.clone();
-                    if let Some(pending_pid) = self.pending_preselect_provider.clone() {
-                        if let Some(found) = self
-                            .providers
-                            .iter()
-                            .find(|p| p.id.eq_ignore_ascii_case(pending_pid.trim()))
-                            .cloned()
-                        {
-                            self.apply_selected_provider_state(&found);
-                            self.pending_preselect_provider = None;
-                            self.pending_fetch_models_for_provider = Some(found.id.clone());
-                        } else if !self.providers.is_empty() {
-                            // 列表已非空到达但为自定义供应商 ID：保留当前预选表单并解除跳过锁
-                            self.pending_preselect_provider = None;
-                        }
-                    } else {
-                        if self.selected_provider.is_empty() {
-                            if let Some(active) = &list.active_provider {
-                                self.selected_provider = active.clone();
+                match res {
+                    Ok(list) => {
+                        self.providers_error = None;
+                        self.providers = list.providers.clone();
+                        if let Some(pending_pid) = self.pending_preselect_provider.clone() {
+                            if let Some(found) = self.providers.iter()
+                                .find(|p| p.id.eq_ignore_ascii_case(pending_pid.trim())).cloned()
+                            {
+                                self.apply_selected_provider_state(&found);
+                                self.pending_preselect_provider = None;
+                                self.pending_fetch_models_for_provider = Some(found.id.clone());
+                            } else if !self.providers.is_empty() {
+                                self.pending_preselect_provider = None;
                             }
-                        }
-                        if self.model.is_empty() {
-                            if let Some(m) = &list.active_model {
-                                self.model = m.clone();
+                        } else {
+                            if self.selected_provider.is_empty() {
+                                if let Some(active) = &list.active_provider {
+                                    self.selected_provider = active.clone();
+                                }
                             }
-                        }
-                        if let Some(cur) = self
-                            .providers
-                            .iter()
-                            .find(|p| p.id == self.selected_provider)
-                            .cloned()
-                        {
-                            self.hydrate_provider_model_profiles(&cur);
+                            if self.model.is_empty() {
+                                if let Some(model) = &list.active_model {
+                                    self.model = model.clone();
+                                }
+                            }
+                            if let Some(provider) = self.providers.iter()
+                                .find(|p| p.id == self.selected_provider).cloned()
+                            {
+                                self.hydrate_provider_model_profiles(&provider);
+                            }
                         }
                     }
+                    Err(err) => self.providers_error = Some(err.clone()),
                 }
                 None
             }
@@ -2443,6 +2484,7 @@ impl SettingsPanelState {
                 self.ensure_loaded(api);
             } else if !self.providers_loading {
                 self.providers_loading = true;
+                self.providers_last_fetch_at = Some(Instant::now());
                 api.fetch_llm_providers();
             }
         }
@@ -3079,6 +3121,57 @@ fn render_settings_content(
         }
     }
     let mut action = None;
+    let search_query = state.settings_search_query.trim().to_ascii_lowercase();
+    let tp_search = active_palette();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(crate::ui_kit::bold_text("设置搜索", 12.0, tp_search.text_primary));
+        ui.add(egui::TextEdit::singleline(&mut state.settings_search_query).desired_width(260.0).hint_text("按分区或条目实时过滤"));
+        if !search_query.is_empty() {
+            let all_tabs = [
+                SettingsSubTab::ModelAndCore,
+                SettingsSubTab::ThemeCenter,
+                SettingsSubTab::HostsAndWorkspaces,
+                SettingsSubTab::MobilePairing,
+                SettingsSubTab::SoulArk,
+                SettingsSubTab::Notify,
+                SettingsSubTab::DeveloperEcosystem,
+            ];
+            let mut matched = 0usize;
+            for tab in all_tabs {
+                if state.settings_search_matches(tab.label_zh(), tab.subtitle_zh()) {
+                    matched += 1;
+                    let active = state.sub_tab == tab;
+                    if crate::ui_kit::interactive_chip(ui, &tp_search, tab.label_zh(), active, tab.accent()).clicked() {
+                        state.sub_tab = tab;
+                    }
+                }
+            }
+            if matched == 0 {
+                ui.label(crate::ui_kit::mono_meta("无匹配分区", 11.0, tp_search.text_muted));
+            }
+        }
+    });
+    if let Some(until) = state.settings_undo_banner_until {
+        if until > Instant::now() {
+            ui.horizontal(|ui| {
+                ui.label(crate::ui_kit::mono_meta("设置已保存", 11.0, tp_search.semantic_ok));
+                if crate::ui_kit::action_pill_button(ui, None, "撤销", tp_search.accent_secondary, true, elapsed).clicked() {
+                    state.settings_undo_banner_until = None;
+                    if let Some(prev) = state
+                        .settings_undo_snapshot
+                        .take()
+                        .and_then(|snap| serde_json::from_value::<ConfigViewResponse>(snap).ok())
+                    {
+                        state.hydrate_from_config_view(&prev);
+                        state.config_view = Some(prev);
+                        state.copied_hint = Some(("已还原保存前表单快照，点击保存即可回写".to_string(), elapsed + 3.0));
+                    } else {
+                        state.last_error = Some("已请求撤销上一次设置变更".to_string());
+                    }
+                }
+            });
+        } else { state.settings_undo_banner_until = None; }
+    }
     let mut dual_updater_actions = Vec::new();
     match state.sub_tab {
         SettingsSubTab::ModelAndCore => {
@@ -4168,13 +4261,26 @@ fn render_model_core_tab(ui: &mut Ui, api: &ApiHub, state: &mut SettingsPanelSta
         ui.add_space(8.0);
 
         if state.providers.is_empty() {
-            ui.label(
-                RichText::new(
-                    "正在从 Core 拉取供应商清单，或可直接于下方手动填写 Base URL 与 Model。",
-                )
-                .size(12.5)
-                .color(tp.text_muted),
-            );
+            let retry_ready = provider_retry_is_ready(state.providers_last_fetch_at, Instant::now());
+            if !state.providers_loading && retry_ready {
+                state.providers_loading = true;
+                state.providers_last_fetch_at = Some(Instant::now());
+                api.fetch_llm_providers();
+            }
+            ui.horizontal_wrapped(|ui| {
+                let message = state.providers_error.as_deref()
+                    .filter(|error| !error.trim().is_empty())
+                    .map(|error| format!("Provider list failed: {error}. Retry or enter Base URL and model manually."))
+                    .unwrap_or_else(|| "Loading provider list. You can enter Base URL and model manually.".to_string());
+                ui.label(RichText::new(message).size(12.5).color(tp.text_muted));
+                if action_pill_button(ui, Some(IconKind::RefreshSync), "Retry", tp.accent_secondary, false, elapsed).clicked() {
+                    state.providers_loading = true;
+                    state.providers_error = None;
+                    state.providers_last_fetch_at = Some(Instant::now());
+                    api.fetch_config();
+                    api.fetch_llm_providers();
+                }
+            });
         } else {
             let mut providers_snapshot = state.providers.clone();
             // 内置预设在前，自定义供应商按创建时间排在末尾（基于服务端 custom / preset 标志，不硬编码内置 ID 表）

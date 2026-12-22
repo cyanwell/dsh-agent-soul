@@ -17,7 +17,7 @@ mod vital_panel;
 pub use codex_deck_panel::{CodexDeckState, CodexDrawerTab, CodexWorkshopMode};
 #[allow(unused_imports)]
 pub use chat_room_panel::{render_chat_room_panel, ChatRoomPanelState};
-pub use cognitive_panel::{render_cognitive_panel, render_cognitive_panel_with_actions};
+pub use cognitive_panel::render_cognitive_panel_with_actions;
 pub use committee_panel::render_committee_panel;
 pub use dejavu_panel::render_dejavu_panel;
 pub use echo_panel::render_echo_panel;
@@ -1581,10 +1581,36 @@ pub(super) fn ledger_types() -> [(&'static str, &'static str, Color32); 8] {
     ]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GovernanceLedgerView {
+    Constraints,
+    Permissions,
+    Receipts,
+    Audit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryReceipt {
+    pub status: MemoryReceiptStatus,
+    pub scope: String,
+    pub last_detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryReceiptStatus { Remembered, Pending, Forgotten }
+
+impl Default for MemoryReceipt {
+    fn default() -> Self {
+        Self { status: MemoryReceiptStatus::Pending, scope: "当前会话".into(), last_detail: "等待明确记忆范围".into() }
+    }
+}
+
 pub struct PanelsState {
     // ── ECHO / 3D 记忆星图 / 《墨》 / HMM / 索引 / 体检 / 日记 7 子页状态 ──
     pub echo_sub_tab: EchoSubTab,
     pub echo_v3: EchoV3ObservatoryState,
+    pub echo_memory_receipt: MemoryReceipt,
+    pub governance_ledger_view: GovernanceLedgerView,
     pub pulse_review: pulse_review::PulseReview,
 
     // 子页 1：4 路检索引擎 + 一手原文抽屉
@@ -1850,6 +1876,8 @@ impl Default for PanelsState {
         Self {
             echo_sub_tab: EchoSubTab::Search,
             echo_v3: EchoV3ObservatoryState::default(),
+            echo_memory_receipt: MemoryReceipt::default(),
+            governance_ledger_view: GovernanceLedgerView::Constraints,
             pulse_review: pulse_review::PulseReview::default(),
 
             search_query: String::new(),

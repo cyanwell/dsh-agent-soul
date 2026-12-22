@@ -501,6 +501,25 @@ pub fn save_desktop_shell_mode_pref(data_dir: &Path, mode: DesktopShellMode) -> 
     })
 }
 
+/// 原子持久化 ION 窗口模式到 `desktop-prefs.json`（经 `mutate_desktop_prefs` 保留全部既有键并在损坏时拒写）。
+pub fn save_desktop_ion_window_mode_pref(
+    data_dir: &Path,
+    mode: crate::ion::IonWindowMode,
+) -> Result<(), String> {
+    let encoded = crate::config::encode_desktop_prefs(crate::config::DesktopPrefs {
+        ion_window_mode: mode,
+    });
+    let patch: serde_json::Value =
+        serde_json::from_str(&encoded).map_err(|e| format!("序列化 ION 窗口模式偏好失败: {e}"))?;
+    let mode_val = patch
+        .get("ion_window_mode")
+        .cloned()
+        .ok_or_else(|| "缺失 ion_window_mode 字段".to_string())?;
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert("ion_window_mode".to_string(), mode_val);
+    })
+}
+
 pub fn save_desktop_ui_preset_pref(data_dir: &Path, preset: &str) -> Result<(), String> {
     let normalized = preset.trim().to_ascii_lowercase();
     if normalized.is_empty()
@@ -1480,6 +1499,20 @@ static TRAY_ACTIVATE_FLAG: AtomicBool = AtomicBool::new(false);
 static TRAY_REPAINT_CTX: OnceLock<Mutex<Option<egui::Context>>> = OnceLock::new();
 static TRAY_ACTION_QUEUE: OnceLock<Mutex<VecDeque<TrayAction>>> = OnceLock::new();
 
+fn tray_action_wakes_main_window(action: TrayAction) -> bool {
+    matches!(
+        action,
+        TrayAction::ToggleMainWindow
+            | TrayAction::FocusMainWindow
+            | TrayAction::OpenChat
+            | TrayAction::OpenStage
+            | TrayAction::OpenAurabot
+            | TrayAction::OpenThemeCenter
+            | TrayAction::CheckUpdate
+            | TrayAction::ExitApp
+    )
+}
+
 fn enqueue_tray_action(action: TrayAction) {
     let lock = TRAY_ACTION_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()));
     if let Ok(mut queue) = lock.lock() {
@@ -1494,16 +1527,9 @@ fn enqueue_tray_action(action: TrayAction) {
     //   所以在**托盘线程里**直接把主窗 ShowWindow 出来，不等主循环：
     //   窗口一变可见，Windows 会补发 WM_SHOWWINDOW，winit 收到后主循环即被唤醒，
     //   随后正常 drain 队列、把 hidden_to_tray 置回 false，UI 照常绘制。
-    if matches!(
-        action,
-        TrayAction::ToggleMainWindow
-            | TrayAction::FocusMainWindow
-            | TrayAction::OpenChat
-            | TrayAction::OpenStage
-            | TrayAction::OpenAurabot
-            | TrayAction::OpenThemeCenter
-            | TrayAction::CheckUpdate
-    ) {
+    // A hidden eframe viewport may be asleep, so wake it before the main-thread
+    // shutdown path drains ExitApp and runs on_exit cleanup.
+    if tray_action_wakes_main_window(action) {
         #[cfg(windows)]
         {
             let _ = force_show_main_window();
@@ -2374,6 +2400,12 @@ impl Drop for WindowsJobObject {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_window_wakes_for_terminal_tray_action() {
+        assert!(tray_action_wakes_main_window(TrayAction::ExitApp));
+        assert!(!tray_action_wakes_main_window(TrayAction::CycleTheme));
+    }
     use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
     use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     use windows_sys::Win32::System::Threading::{
@@ -2890,6 +2922,51 @@ mod tests {
         assert!(save_stop_core_on_exit_pref(&data_dir, true).is_ok());
         assert!(load_stop_core_on_exit_pref(&data_dir));
         assert_eq!(load_desktop_theme_pref(&data_dir), ThemeId::P3rReload);
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn ion_window_mode_pref_atomic_preserves_p3r_keys_and_rejects_corrupt_json() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "as-ion-mode-pref-test-{}",
+            std::process::id()
+        ));
+        let data_dir = tmp_root.join("data");
+        let _ = fs::remove_dir_all(&tmp_root);
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let prefs_path = data_dir.join(DESKTOP_PREFS_FILENAME);
+        fs::write(
+            &prefs_path,
+            r#"{"theme":"p3r-reload","p3rCastId":"aigis","p3rWallpaperSlug":"aigis-dawn-4k"}"#,
+        )
+        .unwrap();
+
+        assert!(save_desktop_ion_window_mode_pref(
+            &data_dir,
+            crate::ion::IonWindowMode::Focus
+        )
+        .is_ok());
+
+        let saved_raw = fs::read_to_string(&prefs_path).unwrap();
+        let saved_val: serde_json::Value = serde_json::from_str(&saved_raw).unwrap();
+        assert_eq!(saved_val["theme"], "p3r-reload");
+        assert_eq!(saved_val["p3rCastId"], "aigis");
+        assert_eq!(saved_val["p3rWallpaperSlug"], "aigis-dawn-4k");
+        assert_eq!(
+            crate::config::decode_desktop_prefs(&saved_raw).ion_window_mode,
+            crate::ion::IonWindowMode::Focus
+        );
+
+        // 既有文件 JSON 损坏时必须拒写，绝不静默清空旧文件
+        fs::write(&prefs_path, "{corrupt-json").unwrap();
+        assert!(save_desktop_ion_window_mode_pref(
+            &data_dir,
+            crate::ion::IonWindowMode::Home
+        )
+        .is_err());
+        assert_eq!(fs::read_to_string(&prefs_path).unwrap(), "{corrupt-json");
+
         let _ = fs::remove_dir_all(&tmp_root);
     }
 }

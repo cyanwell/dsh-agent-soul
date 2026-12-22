@@ -38,7 +38,10 @@ use crate::models::{
     SessionPresetResponse, SessionsListResponse, SetSessionModelRequest, SetSessionModelResponse,
     SetupCompleteResponse, SetupSaveResponse, SetupStatusResponse, SoulArkResponse,
     SoulTeamSpawnResponse, StatusResponse,
-    StorageMaintainResponse, SwarmActionResponse, SwarmDetailResponse, SwarmOverviewResponse,
+    StorageMaintainResponse, SwarmActionResponse, SwarmBoardPostResponse, SwarmBoardResponse,
+    SwarmChannelsResponse, SwarmCreateFromTemplateResponse, SwarmDetailResponse,
+    SwarmKnockResponse, SwarmMemberModelSwitchResponse, SwarmMemberSeatResponse,
+    SwarmOverviewResponse, SwarmPlanResponse, SwarmStallCheckResponse, SwarmTemplatesResponse,
     TeamActionResponse, TeamInstanceDetailResponse, TeamInstancesResponse, TeamOverviewResponse,
     ThemeActiveSyncRequest, ThemeActiveSyncResponse, ThemeDeleteResponse, ThemeImportResponse,
     ThemeOverridesRemoteDto, ThemePackageResponse, ThemePreparePrResponse, ThemesCatalogResponse,
@@ -967,6 +970,64 @@ fn stable_payload_fingerprint<T: serde::Serialize>(value: &T) -> u64 {
     hasher.finish()
 }
 
+/// Swarm v2 深度融合专用非阻塞回传事件（直供 `panels/team_panel.rs` 消费，零耦合主事件分发）。
+#[derive(Debug, Clone)]
+pub enum SwarmV2Event {
+    Templates(Result<SwarmTemplatesResponse, String>),
+    Board {
+        swarm_id: String,
+        #[allow(dead_code)]
+        channel: Option<String>,
+        since: u64,
+        result: Result<SwarmBoardResponse, String>,
+    },
+    BoardPosted {
+        swarm_id: String,
+        channel: String,
+        result: Result<SwarmBoardPostResponse, String>,
+    },
+    Plan {
+        swarm_id: String,
+        result: Result<SwarmPlanResponse, String>,
+    },
+    Channels {
+        swarm_id: String,
+        result: Result<SwarmChannelsResponse, String>,
+    },
+    MemberModelSwitched {
+        swarm_id: String,
+        member: String,
+        result: Result<SwarmMemberModelSwitchResponse, String>,
+    },
+    MemberSeatUpdated {
+        swarm_id: String,
+        member: String,
+        action: String,
+        result: Result<SwarmMemberSeatResponse, String>,
+    },
+    Knocked {
+        swarm_id: String,
+        result: Result<SwarmKnockResponse, String>,
+    },
+    StallChecked {
+        swarm_id: String,
+        result: Result<SwarmStallCheckResponse, String>,
+    },
+    CreatedFromTemplate {
+        template: String,
+        result: Result<SwarmCreateFromTemplateResponse, String>,
+    },
+}
+
+fn send_swarm_v2(
+    tx: &Sender<SwarmV2Event>,
+    repaint: &Arc<ApiRepaintSignal>,
+    ev: SwarmV2Event,
+) {
+    let _ = tx.send(ev);
+    notify_repaint(repaint);
+}
+
 pub struct ApiHub {
     rt: Runtime,
     cfg: Arc<ApiClientConfig>,
@@ -974,6 +1035,8 @@ pub struct ApiHub {
     rx: Receiver<ApiEvent>,
     tx_ext: Sender<ApiExtEvent>,
     rx_ext: Receiver<ApiExtEvent>,
+    tx_swarm_v2: Sender<SwarmV2Event>,
+    rx_swarm_v2: Mutex<Receiver<SwarmV2Event>>,
     repaint_ctx: Arc<ApiRepaintSignal>,
 }
 
@@ -996,6 +1059,7 @@ impl ApiHub {
             .map_err(|e| format!("初始化 Tokio 运行时失败: {e}"))?;
         let (tx, rx) = mpsc::channel();
         let (tx_ext, rx_ext) = mpsc::channel();
+        let (tx_swarm_v2, rx_swarm_v2) = mpsc::channel();
         let repaint_ctx = Arc::new(ApiRepaintSignal::default());
         let hub = Self {
             rt,
@@ -1004,10 +1068,23 @@ impl ApiHub {
             rx,
             tx_ext,
             rx_ext,
+            tx_swarm_v2,
+            rx_swarm_v2: Mutex::new(rx_swarm_v2),
             repaint_ctx,
         };
         hub.start_background_state_pollers();
         Ok(hub)
+    }
+
+    /// 非阻塞消费全部待处理的 Swarm v2 异步回传事件（供 `team_panel.rs` 每帧拉取）。
+    pub fn drain_swarm_v2_events(&self) -> Vec<SwarmV2Event> {
+        let mut out = Vec::new();
+        if let Ok(rx) = self.rx_swarm_v2.lock() {
+            while let Ok(ev) = rx.try_recv() {
+                out.push(ev);
+            }
+        }
+        out
     }
 
     /// 主动从磁盘重新探测最新 `token.txt` 并热同步到 `ApiHub`。
@@ -6053,6 +6130,513 @@ impl ApiHub {
                     kind,
                     id,
                     result: res,
+                },
+            );
+        });
+    }
+
+    // ── 10b. Swarm v2 深度融合原生 API（/api/team/swarm/templates & /api/team/instances/swarm/:id/*） ──
+
+    /// 读取内置红队守门与多路编排模板列表（`GET /api/team/swarm/templates`）。
+    pub fn fetch_swarm_templates(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_swarm_v2.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<SwarmTemplatesResponse>(
+                &cfg,
+                Method::GET,
+                "/api/team/swarm/templates",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_swarm_v2(&tx, &repaint, SwarmV2Event::Templates(res));
+        });
+    }
+
+    /// 增量或按频道/序号拉取 Swarm v2 有序 `#seq` 消息板（`GET /api/team/instances/swarm/:id/board`）。
+    pub fn fetch_swarm_board(
+        &self,
+        swarm_id: String,
+        since: u64,
+        seqs: Option<String>,
+        channel: Option<String>,
+        agent: Option<String>,
+        limit: usize,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_swarm_v2.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let req_channel = channel.clone();
+        let mut qs = url::form_urlencoded::Serializer::new(String::new());
+        qs.append_pair("since", &since.to_string());
+        qs.append_pair("limit", &limit.clamp(1, 200).to_string());
+        if let Some(s) = seqs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            qs.append_pair("seqs", s);
+        }
+        if let Some(ch) = channel
+            .as_deref()
+            .map(|s| s.trim().trim_start_matches('#'))
+            .filter(|s| !s.is_empty())
+        {
+            qs.append_pair("channel", ch);
+        }
+        if let Some(ag) = agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            qs.append_pair("agent", ag);
+        }
+        let ep = format!(
+            "/api/team/instances/swarm/{}/board?{}",
+            encode_segment(&swarm_id),
+            qs.finish()
+        );
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<SwarmBoardResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_swarm_v2(
+                &tx,
+                &repaint,
+                SwarmV2Event::Board {
+                    swarm_id,
+                    channel: req_channel,
+                    since,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 向 Swarm v2 指定频道追加消息（`POST /api/team/instances/swarm/:id/board`）。
+    pub fn post_swarm_board(
+        &self,
+        swarm_id: String,
+        channel: String,
+        text: String,
+        agent: Option<String>,
+        mentions: Vec<String>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_swarm_v2.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let clean_ch = channel
+            .trim()
+            .trim_start_matches('#')
+            .to_string();
+        let eff_ch = if clean_ch.is_empty() {
+            "main".to_string()
+        } else {
+            clean_ch
+        };
+        let eff_ch_for_ev = eff_ch.clone();
+        self.rt.spawn(async move {
+            let ep = format!(
+                "/api/team/instances/swarm/{}/board",
+                encode_segment(&swarm_id)
+            );
+            let body = serde_json::to_vec(&json!({
+                "agent": agent.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("team-mission-control"),
+                "channel": eff_ch,
+                "text": text,
+                "mentions": mentions,
+                "kind": "post",
+                "autoWake": true,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<SwarmBoardPostResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(10),
+            )
+            .await;
+            send_swarm_v2(
+                &tx,
+                &repaint,
+                SwarmV2Event::BoardPosted {
+                    swarm_id,
+                    channel: eff_ch_for_ev,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 读取 Swarm v2 结构化 `plan.json` 作战总览（`GET /api/team/instances/swarm/:id/plan`）。
+    pub fn fetch_swarm_plan(&self, swarm_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_swarm_v2.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!(
+                "/api/team/instances/swarm/{}/plan",
+                encode_segment(&swarm_id)
+            );
+            let res = request_json_lenient::<SwarmPlanResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_swarm_v2(&tx, &repaint, SwarmV2Event::Plan { swarm_id, result: res });
+        });
+    }
+
+    /// 更新 Swarm v2 结构化 `plan.json` 作战总览（`PUT /api/team/instances/swarm/:id/plan`）。
+    pub fn update_swarm_plan(&self, swarm_id: String, patch: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_swarm_v2.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!(
+                "/api/team/instances/swarm/{}/plan",
+                encode_segment(&swarm_id)
+            );
+            let body = serde_json::to_vec(&patch).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<SwarmPlanResponse>(
+                &cfg,
+                Method::PUT,
+                &ep,
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_swarm_v2(&tx, &repaint, SwarmV2Event::Plan { swarm_id, result: res });
+        });
+    }
+
+    /// 列出 Swarm v2 多频道清单（`GET /api/team/instances/swarm/:id/channels`）。
+    pub fn fetch_swarm_channels(&self, swarm_id: String, include_archived: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_swarm_v2.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = if include_archived {
+                format!(
+                    "/api/team/instances/swarm/{}/channels?includeArchived=1",
+                    encode_segment(&swarm_id)
+                )
+            } else {
+                format!(
+                    "/api/team/instances/swarm/{}/channels",
+                    encode_segment(&swarm_id)
+                )
+            };
+            let res = request_json_lenient::<SwarmChannelsResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_swarm_v2(
+                &tx,
+                &repaint,
+                SwarmV2Event::Channels { swarm_id, result: res },
+            );
+        });
+    }
+
+    /// 管理 Swarm v2 频道：创建 / 订阅 / 退订 / 归档（`POST /api/team/instances/swarm/:id/channels`）。
+    pub fn manage_swarm_channel(&self, swarm_id: String, body: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_swarm_v2.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!(
+                "/api/team/instances/swarm/{}/channels",
+                encode_segment(&swarm_id)
+            );
+            let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<SwarmChannelsResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(bytes),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_swarm_v2(
+                &tx,
+                &repaint,
+                SwarmV2Event::Channels { swarm_id, result: res },
+            );
+        });
+    }
+
+    /// 保上下文热切 Swarm 成员模型（`POST /api/team/instances/swarm/:id/members/:name/model`）。
+    pub fn switch_swarm_member_model(
+        &self,
+        swarm_id: String,
+        member_name: String,
+        model: Option<String>,
+        provider: Option<String>,
+        pool: Option<String>,
+        reason: Option<String>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_swarm_v2.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!(
+                "/api/team/instances/swarm/{}/members/{}/model",
+                encode_segment(&swarm_id),
+                encode_segment(&member_name)
+            );
+            let mut obj = serde_json::Map::new();
+            if let Some(m) = model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("model".to_string(), Value::String(m.to_string()));
+            }
+            if let Some(p) = provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("provider".to_string(), Value::String(p.to_string()));
+            }
+            if let Some(pl) = pool.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("pool".to_string(), Value::String(pl.to_string()));
+            }
+            if let Some(r) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("reason".to_string(), Value::String(r.to_string()));
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<SwarmMemberModelSwitchResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            send_swarm_v2(
+                &tx,
+                &repaint,
+                SwarmV2Event::MemberModelSwitched {
+                    swarm_id,
+                    member: member_name,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 控制 Swarm 成员四态与暂离/唤醒席位（`POST /api/team/instances/swarm/:id/members/:name/seat`）。
+    pub fn manage_swarm_member_seat(
+        &self,
+        swarm_id: String,
+        member_name: String,
+        action: String,
+        text: Option<String>,
+        mentions_only: Option<bool>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_swarm_v2.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let action_for_ev = action.clone();
+        self.rt.spawn(async move {
+            let ep = format!(
+                "/api/team/instances/swarm/{}/members/{}/seat",
+                encode_segment(&swarm_id),
+                encode_segment(&member_name)
+            );
+            let mut obj = serde_json::Map::new();
+            obj.insert("action".to_string(), Value::String(action));
+            if let Some(t) = text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("text".to_string(), Value::String(t.to_string()));
+            }
+            if let Some(mo) = mentions_only {
+                obj.insert("mentionsOnly".to_string(), Value::Bool(mo));
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<SwarmMemberSeatResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(10),
+            )
+            .await;
+            send_swarm_v2(
+                &tx,
+                &repaint,
+                SwarmV2Event::MemberSeatUpdated {
+                    swarm_id,
+                    member: member_name,
+                    action: action_for_ev,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 定向敲门唤醒指定成员或全体成员（`POST /api/team/instances/swarm/:id/knock`）。
+    pub fn knock_swarm_members(
+        &self,
+        swarm_id: String,
+        targets: Vec<String>,
+        all: bool,
+        text: String,
+        channel: Option<String>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_swarm_v2.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!(
+                "/api/team/instances/swarm/{}/knock",
+                encode_segment(&swarm_id)
+            );
+            let ch = channel
+                .as_deref()
+                .map(|s| s.trim().trim_start_matches('#'))
+                .filter(|s| !s.is_empty())
+                .unwrap_or("main");
+            let body = serde_json::to_vec(&json!({
+                "targets": targets,
+                "all": all,
+                "text": text,
+                "channel": ch,
+                "sender": "team-mission-control",
+                "wake": true,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<SwarmKnockResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(10),
+            )
+            .await;
+            send_swarm_v2(&tx, &repaint, SwarmV2Event::Knocked { swarm_id, result: res });
+        });
+    }
+
+    /// 触发静默破僵看门狗巡检（`POST /api/team/instances/swarm/:id/stall-check`）。
+    pub fn check_swarm_stall(&self, swarm_id: String, force: bool, stall_ms: Option<u64>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_swarm_v2.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!(
+                "/api/team/instances/swarm/{}/stall-check",
+                encode_segment(&swarm_id)
+            );
+            let mut obj = serde_json::Map::new();
+            obj.insert("force".to_string(), Value::Bool(force));
+            if let Some(ms) = stall_ms {
+                obj.insert("stallMs".to_string(), Value::Number(ms.into()));
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<SwarmStallCheckResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_swarm_v2(
+                &tx,
+                &repaint,
+                SwarmV2Event::StallChecked { swarm_id, result: res },
+            );
+        });
+    }
+
+    /// 按内置红队模板（`author-verifier` / `parallel-feature` / `research-review`）发起新 Swarm 并写入初始 `plan.json`。
+    pub fn create_swarm_from_template(
+        &self,
+        title: String,
+        goal_line: String,
+        template_id: String,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_swarm_v2.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let tpl_for_ev = template_id.clone();
+        self.rt.spawn(async move {
+            let clean_title = title.trim().to_string();
+            let clean_goal = goal_line.trim().to_string();
+            let eff_prompt = if clean_goal.is_empty() {
+                format!("按模板 [{template_id}] 启动协作任务：{clean_title}")
+            } else {
+                format!("[模板:{template_id}] {clean_goal}")
+            };
+            let role = match template_id.as_str() {
+                "research-review" => "investigator",
+                _ => "author",
+            };
+            let spawn_body = serde_json::to_vec(&json!({
+                "title": if clean_title.is_empty() { format!("Swarm · {template_id}") } else { clean_title.clone() },
+                "prompt": eff_prompt,
+                "role": role,
+                "template": template_id,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let spawned = request_json_lenient::<SwarmCreateFromTemplateResponse>(
+                &cfg,
+                Method::POST,
+                "/api/team/soul/spawn",
+                Some(spawn_body),
+                Duration::from_secs(12),
+            )
+            .await;
+
+            // 创建成功后顺带写入初始结构化 plan.json（目标与按模板预置 threads）
+            if let Ok(ref ok_resp) = spawned {
+                if ok_resp.ok {
+                    if let Some(sid) = ok_resp.swarm_id.as_deref().filter(|s| !s.is_empty()) {
+                        let plan_ep = format!(
+                            "/api/team/instances/swarm/{}/plan",
+                            encode_segment(sid)
+                        );
+                        let preset_threads = match template_id.as_str() {
+                            "parallel-feature" => json!([
+                                { "id": "th-dev", "title": "并行实现切片", "goal": clean_goal, "status": "active", "channel": "dev", "tasks": [] },
+                                { "id": "th-qa", "title": "只读交叉验真", "goal": "实跑构建、单测与隐私门禁", "status": "pending", "channel": "qa", "tasks": [] }
+                            ]),
+                            "research-review" => json!([
+                                { "id": "th-research", "title": "只读并发调研", "goal": clean_goal, "status": "active", "channel": "research", "tasks": [] },
+                                { "id": "th-review", "title": "汇总交叉审查", "goal": "形成终审结论", "status": "pending", "channel": "main", "tasks": [] }
+                            ]),
+                            _ => json!([
+                                { "id": "th-author", "title": "作者实现与自测", "goal": clean_goal, "status": "active", "channel": "main", "tasks": [] },
+                                { "id": "th-verify", "title": "只读红队 Verifier 守门", "goal": "复核改动与回归风险", "status": "pending", "channel": "main", "tasks": [] }
+                            ]),
+                        };
+                        let plan_body = serde_json::to_vec(&json!({
+                            "goal": {
+                                "title": if clean_title.is_empty() { format!("Swarm · {template_id}") } else { clean_title },
+                                "line": clean_goal,
+                            },
+                            "threads": preset_threads,
+                        }))
+                        .unwrap_or_else(|_| b"{}".to_vec());
+                        let _ = request_json_lenient::<SwarmPlanResponse>(
+                            &cfg,
+                            Method::PUT,
+                            &plan_ep,
+                            Some(plan_body),
+                            Duration::from_secs(6),
+                        )
+                        .await;
+                    }
+                }
+            }
+
+            send_swarm_v2(
+                &tx,
+                &repaint,
+                SwarmV2Event::CreatedFromTemplate {
+                    template: tpl_for_ev,
+                    result: spawned,
                 },
             );
         });

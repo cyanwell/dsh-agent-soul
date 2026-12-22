@@ -8948,9 +8948,21 @@ pub struct TeamLogEntry {
     #[serde(default)]
     pub worker_name: Option<String>,
     #[serde(default, deserialize_with = "de_null_default")]
+    pub mentions: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub channel_mentions: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub refs: Vec<u64>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub tags: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub text: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub sealed: bool,
+}
+
+fn default_true_swarm_v2() -> bool {
+    true
 }
 
 #[allow(dead_code)]
@@ -8969,10 +8981,28 @@ pub struct TeamWorkerInfo {
     pub host: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string_or_num")]
     pub model: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub model_pool: Option<String>,
     #[serde(default, deserialize_with = "de_string_or_num")]
     pub status: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub killed: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub away: bool,
+    #[serde(default)]
+    pub away_reason: Option<String>,
+    #[serde(default = "default_true_swarm_v2")]
+    pub mentions_only: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub read_only: bool,
+    #[serde(default)]
+    pub workspace_mode: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub subscribed_channels: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub file_ownership: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub last_read_seq: u64,
     #[serde(default)]
     pub created_at: Option<String>,
     #[serde(default)]
@@ -9119,7 +9149,425 @@ pub struct TeamInstanceDetailResponse {
     pub phase_history: Vec<CommitteePhaseTransition>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub linked_codex_agents: Vec<CodexAgentDto>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub channels: Vec<SwarmChannelInfo>,
+    #[serde(default)]
+    pub plan: Option<SwarmPlanDoc>,
+    #[serde(default)]
+    pub template: Option<String>,
     #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+// ── 17a. Swarm v2 深度融合数据契约（/api/team/swarm/* & /api/team/instances/swarm/:id/*） ──
+
+/// Swarm v2 成员规范四态（`waiting / working / stopped / killed`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SwarmMemberSeatState {
+    Working,
+    Waiting,
+    Stopped,
+    Killed,
+}
+
+impl SwarmMemberSeatState {
+    pub fn from_worker(worker: &TeamWorkerInfo) -> Self {
+        if worker.killed {
+            return Self::Killed;
+        }
+        Self::from_status_str(&worker.status)
+    }
+
+    pub fn from_status_str(status: &str) -> Self {
+        match status.trim().to_ascii_lowercase().as_str() {
+            "killed" | "aborted" | "terminated" => Self::Killed,
+            "stopped" | "paused" | "offline" | "exited" | "done" | "completed" => Self::Stopped,
+            "working" | "running" | "active" | "spawning" | "executing" => Self::Working,
+            _ => Self::Waiting,
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Working => "工作中",
+            Self::Waiting => "休眠待命",
+            Self::Stopped => "已停驻",
+            Self::Killed => "已终止",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn code_str(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Waiting => "waiting",
+            Self::Stopped => "stopped",
+            Self::Killed => "killed",
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmTemplateProtocolSpec {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub enforce_file_ownership: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub auto_trigger_verifier: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub verifier_read_only: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub stall_watchdog: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmTemplateRoleSpec {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub role: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub read_only: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub workspace_mode: String,
+    #[serde(default = "default_true_swarm_v2")]
+    pub mentions_only: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub channel: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmTemplateSpec {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub description: String,
+    #[serde(default)]
+    pub protocol: SwarmTemplateProtocolSpec,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub roles: Vec<SwarmTemplateRoleSpec>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmTemplatesResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub templates: Vec<SwarmTemplateSpec>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmPlanGoal {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub line: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmPlanTaskItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub summary: String,
+    #[serde(default)]
+    pub member: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub file_ownership: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmPlanThread {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub goal: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub tasks: Vec<SwarmPlanTaskItem>,
+}
+
+impl SwarmPlanThread {
+    /// 返回 `(已完成任务数, 总任务数)`。
+    pub fn progress_counts(&self) -> (usize, usize) {
+        let total = self.tasks.len();
+        let done = self
+            .tasks
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.status.trim().to_ascii_lowercase().as_str(),
+                    "done" | "skipped" | "completed"
+                )
+            })
+            .count();
+        (done, total)
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmPlanDoc {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub version: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub revision: u64,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub goal: SwarmPlanGoal,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub tasks: std::collections::BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub threads: Vec<SwarmPlanThread>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmPlanSummary {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub revision: u64,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub goal: SwarmPlanGoal,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub member_task_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub thread_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_tasks: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub done_tasks: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmPlanResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub swarm_id: Option<String>,
+    #[serde(default)]
+    pub plan: Option<SwarmPlanDoc>,
+    #[serde(default)]
+    pub summary: Option<SwarmPlanSummary>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmChannelInfo {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub channel: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub description: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub subscribers: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub archived: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub last_seq: u64,
+    #[serde(default)]
+    pub last_time: Option<String>,
+}
+
+impl SwarmChannelInfo {
+    pub fn effective_name(&self) -> &str {
+        if !self.channel.trim().is_empty() {
+            self.channel.trim()
+        } else if !self.name.trim().is_empty() {
+            self.name.trim()
+        } else {
+            "main"
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmChannelsResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub swarm_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub channels: Vec<SwarmChannelInfo>,
+    #[serde(default)]
+    pub channel: Option<SwarmChannelInfo>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmBoardResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub swarm_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub latest_seq: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub head: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_matched: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub entries: Vec<TeamLogEntry>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub channels: Vec<SwarmChannelInfo>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmBoardPostResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub swarm_id: Option<String>,
+    #[serde(default)]
+    pub entry: Option<TeamLogEntry>,
+    #[serde(default)]
+    pub seq: Option<u64>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmMemberModelSwitchResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub swarm_id: Option<String>,
+    #[serde(default, alias = "name")]
+    pub member: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model_pool: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub preserved_context: bool,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmMemberSeatResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub swarm_id: Option<String>,
+    #[serde(default, alias = "name")]
+    pub member: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub away: bool,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmKnockResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub swarm_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub targets: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub woke: Vec<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmStallCheckResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub swarm_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub stalled: bool,
+    #[serde(default)]
+    pub idle_ms: Option<u64>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub alerted: bool,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmCreateFromTemplateResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, alias = "swarm_id")]
+    pub swarm_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub template: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -10257,6 +10705,25 @@ pub struct ThemeOverridesRemoteDto {
     pub font_scale: Option<f32>,
     #[serde(default = "default_true_theme_sync")]
     pub sync_avatar_on_theme_change: bool,
+    #[serde(default, rename = "p3rCastId", skip_serializing_if = "Option::is_none")]
+    pub p3r_cast_id: Option<String>,
+    #[serde(
+        default,
+        rename = "p3rWallpaperSlug",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub p3r_wallpaper_slug: Option<String>,
+}
+
+fn sanitize_p3r_wallpaper_slug_remote(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+        .map(str::to_string)
 }
 
 fn default_true_theme_sync() -> bool {
@@ -10345,6 +10812,16 @@ impl ThemeOverridesRemoteDto {
             }
         }
         out.sync_avatar_on_theme_change = self.sync_avatar_on_theme_change;
+        if let Some(cast) = self
+            .p3r_cast_id
+            .as_deref()
+            .and_then(crate::theme::normalize_p3r_cast_id)
+        {
+            out.p3r_cast_id = Some(cast.to_string());
+        }
+        if let Some(slug) = sanitize_p3r_wallpaper_slug_remote(self.p3r_wallpaper_slug.as_deref()) {
+            out.p3r_wallpaper_slug = Some(slug);
+        }
         out.sanitized()
     }
 
@@ -10381,6 +10858,8 @@ impl ThemeOverridesRemoteDto {
             motion_mode: Some(motion_mode.to_string()),
             font_scale: Some(clean.font_scale),
             sync_avatar_on_theme_change: clean.sync_avatar_on_theme_change,
+            p3r_cast_id: clean.p3r_cast_id,
+            p3r_wallpaper_slug: clean.p3r_wallpaper_slug,
         }
     }
 }
@@ -10408,6 +10887,14 @@ pub struct ExplicitUserThemeOverrides {
     pub font_scale: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_avatar_on_theme_change: Option<bool>,
+    #[serde(default, rename = "p3rCastId", skip_serializing_if = "Option::is_none")]
+    pub p3r_cast_id: Option<String>,
+    #[serde(
+        default,
+        rename = "p3rWallpaperSlug",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub p3r_wallpaper_slug: Option<String>,
 }
 
 impl ExplicitUserThemeOverrides {
@@ -10442,6 +10929,12 @@ impl ExplicitUserThemeOverrides {
         }
         if a.sync_avatar_on_theme_change != b.sync_avatar_on_theme_change {
             self.sync_avatar_on_theme_change = Some(b.sync_avatar_on_theme_change);
+        }
+        if a.p3r_cast_id != b.p3r_cast_id {
+            self.p3r_cast_id = b.p3r_cast_id;
+        }
+        if a.p3r_wallpaper_slug != b.p3r_wallpaper_slug {
+            self.p3r_wallpaper_slug = b.p3r_wallpaper_slug;
         }
     }
 
@@ -10479,6 +10972,16 @@ impl ExplicitUserThemeOverrides {
         }
         if let Some(sa) = self.sync_avatar_on_theme_change {
             out.sync_avatar_on_theme_change = sa;
+        }
+        if let Some(cast) = self
+            .p3r_cast_id
+            .as_deref()
+            .and_then(crate::theme::normalize_p3r_cast_id)
+        {
+            out.p3r_cast_id = Some(cast.to_string());
+        }
+        if let Some(slug) = sanitize_p3r_wallpaper_slug_remote(self.p3r_wallpaper_slug.as_deref()) {
+            out.p3r_wallpaper_slug = Some(slug);
         }
         out.sanitized()
     }
@@ -10521,6 +11024,14 @@ impl ThemeOverridesRemoteDto {
             sync_avatar_on_theme_change: explicit
                 .sync_avatar_on_theme_change
                 .unwrap_or(default_sync_avatar),
+            p3r_cast_id: explicit
+                .p3r_cast_id
+                .as_deref()
+                .and_then(crate::theme::normalize_p3r_cast_id)
+                .map(str::to_string),
+            p3r_wallpaper_slug: sanitize_p3r_wallpaper_slug_remote(
+                explicit.p3r_wallpaper_slug.as_deref(),
+            ),
         }
     }
 
@@ -14359,5 +14870,167 @@ mod v200_model_tests {
         assert_eq!(parsed.diff.added_kinds.get("assistant").copied(), Some(2));
         assert!(parsed.diff.removed_kinds.is_empty());
         assert_eq!(parsed.diff.added_previews.len(), 1);
+    }
+
+    #[test]
+    fn test_v450_p3r_theme_overrides_remote_dto_roundtrip_and_preservation() {
+        let local = crate::theme::ThemeOverrides {
+            p3r_cast_id: Some("p3r-deepseek".to_string()),
+            p3r_wallpaper_slug: Some("deepseek_s2".to_string()),
+            ..crate::theme::ThemeOverrides::default()
+        }
+        .sanitized();
+        assert_eq!(local.p3r_cast_id.as_deref(), Some("deepseek"));
+        assert_eq!(local.p3r_wallpaper_slug.as_deref(), Some("deepseek_s2"));
+
+        // 1. from_local_sparse 必须保真携带 p3rCastId / p3rWallpaperSlug，且 camelCase 序列化精确对齐 themes.mjs
+        let sparse = ThemeOverridesRemoteDto::from_local_sparse(&local);
+        assert_eq!(sparse.p3r_cast_id.as_deref(), Some("deepseek"));
+        assert_eq!(sparse.p3r_wallpaper_slug.as_deref(), Some("deepseek_s2"));
+        let json_val = serde_json::to_value(&sparse).expect("serialize sparse dto");
+        assert_eq!(json_val.get("p3rCastId").and_then(|v| v.as_str()), Some("deepseek"));
+        assert_eq!(
+            json_val.get("p3rWallpaperSlug").and_then(|v| v.as_str()),
+            Some("deepseek_s2")
+        );
+
+        // 2. JSON 反序列化往返与 apply_to_local 完整还原
+        let wire = r#"{
+            "p3rCastId": "claude",
+            "p3rWallpaperSlug": "claude_s1",
+            "syncAvatarOnThemeChange": true
+        }"#;
+        let decoded: ThemeOverridesRemoteDto =
+            serde_json::from_str(wire).expect("deserialize p3r remote dto");
+        assert_eq!(decoded.p3r_cast_id.as_deref(), Some("claude"));
+        assert_eq!(decoded.p3r_wallpaper_slug.as_deref(), Some("claude_s1"));
+        let applied = decoded.apply_to_local(&crate::theme::ThemeOverrides::default());
+        assert_eq!(applied.p3r_cast_id.as_deref(), Some("claude"));
+        assert_eq!(applied.p3r_wallpaper_slug.as_deref(), Some("claude_s1"));
+
+        // 3. 远端缺失或 null 时绝不把本地 base 的 P3R 壁纸与角色覆盖成 None
+        let empty_remote: ThemeOverridesRemoteDto =
+            serde_json::from_str(r#"{"p3rCastId": null, "p3rWallpaperSlug": null}"#)
+                .expect("deserialize null p3r fields");
+        let preserved = empty_remote.apply_to_local(&local);
+        assert_eq!(preserved.p3r_cast_id.as_deref(), Some("deepseek"));
+        assert_eq!(preserved.p3r_wallpaper_slug.as_deref(), Some("deepseek_s2"));
+
+        // 4. 恶意路径穿越 slug 与非法角色 ID 必须被清洗拦截
+        let dirty_remote: ThemeOverridesRemoteDto = serde_json::from_str(
+            r#"{"p3rCastId": "unknown-cast", "p3rWallpaperSlug": "../evil.png"}"#,
+        )
+        .expect("deserialize dirty remote");
+        let sanitized = dirty_remote.apply_to_local(&crate::theme::ThemeOverrides::default());
+        assert!(sanitized.p3r_cast_id.is_none());
+        assert!(sanitized.p3r_wallpaper_slug.is_none());
+
+        // 5. None 字段跳过序列化（skip_serializing_if = "Option::is_none"）
+        let default_dto = ThemeOverridesRemoteDto::default();
+        let default_json = serde_json::to_value(&default_dto).expect("serialize default dto");
+        assert!(default_json.get("p3rCastId").is_none());
+        assert!(default_json.get("p3rWallpaperSlug").is_none());
+    }
+
+    #[test]
+    fn test_v450_swarm_v2_dtos_and_seat_state_deserialization() {
+        let tpl_json = r#"{
+            "ok": true,
+            "templates": [{
+                "id": "author-verifier",
+                "name": "红队守门编队",
+                "description": "Author + Verifier + Stall Monitor",
+                "protocol": {
+                    "enforceFileOwnership": true,
+                    "autoTriggerVerifier": true,
+                    "verifierReadOnly": true,
+                    "stallWatchdog": true
+                },
+                "roles": [
+                    { "role": "author", "readOnly": false, "workspaceMode": "share", "mentionsOnly": true, "channel": "main" },
+                    { "role": "verifier", "readOnly": true, "workspaceMode": "inherit", "mentionsOnly": true, "channel": "main" }
+                ]
+            }]
+        }"#;
+        let tpls: SwarmTemplatesResponse =
+            serde_json::from_str(tpl_json).expect("deserialize templates");
+        assert!(tpls.ok);
+        assert_eq!(tpls.templates.len(), 1);
+        assert_eq!(tpls.templates[0].id, "author-verifier");
+        assert!(tpls.templates[0].protocol.verifier_read_only);
+        assert!(tpls.templates[0].roles[1].read_only);
+
+        let plan_json = r#"{
+            "ok": true,
+            "swarmId": "sw-v2-1",
+            "plan": {
+                "version": 1,
+                "revision": 4,
+                "goal": { "title": "AgentSoul 4.5 桌面端融合", "line": "P3R + Swarm v2 + Live2D" },
+                "tasks": { "author-1": "实现桌面端融合 UI" },
+                "threads": [{
+                    "id": "th-ui",
+                    "title": "桌面端面板",
+                    "goal": "渲染 Plan 与多频道板",
+                    "status": "active",
+                    "channel": "dev",
+                    "tasks": [
+                        { "id": "t1", "title": "DTO", "status": "done", "member": "author-1" },
+                        { "id": "t2", "title": "UI", "status": "in_progress", "member": "author-1" }
+                    ]
+                }]
+            }
+        }"#;
+        let plan_resp: SwarmPlanResponse =
+            serde_json::from_str(plan_json).expect("deserialize plan");
+        assert!(plan_resp.ok);
+        let plan = plan_resp.plan.expect("plan doc");
+        assert_eq!(plan.revision, 4);
+        assert_eq!(plan.goal.title, "AgentSoul 4.5 桌面端融合");
+        assert_eq!(plan.threads[0].progress_counts(), (1, 2));
+
+        let board_json = r#"{
+            "ok": true,
+            "swarmId": "sw-v2-1",
+            "latestSeq": 18,
+            "head": 18,
+            "totalMatched": 1,
+            "entries": [{
+                "seq": 18,
+                "time": "2026-12-22T12:00:00Z",
+                "channel": "dev",
+                "agent": "author-1",
+                "mentions": ["verifier"],
+                "refs": [12, 15],
+                "tags": ["done"],
+                "kind": "post",
+                "text": "@verifier [done] 请复核 #12 #15"
+            }],
+            "channels": [{ "channel": "main", "count": 5, "lastSeq": 10 }, { "channel": "dev", "count": 8, "lastSeq": 18 }]
+        }"#;
+        let board: SwarmBoardResponse =
+            serde_json::from_str(board_json).expect("deserialize board");
+        assert_eq!(board.latest_seq, 18);
+        assert_eq!(board.entries[0].seq, Some(18));
+        assert_eq!(board.entries[0].channel.as_deref(), Some("dev"));
+        assert_eq!(board.entries[0].refs, vec![12, 15]);
+        assert_eq!(board.entries[0].tags, vec!["done".to_string()]);
+        assert_eq!(board.channels[1].effective_name(), "dev");
+
+        // 四态 + away 判定
+        let w_work: TeamWorkerInfo =
+            serde_json::from_str(r#"{"name":"a","status":"working","away":false}"#).unwrap();
+        let w_wait: TeamWorkerInfo =
+            serde_json::from_str(r#"{"name":"b","status":"waiting","away":true,"readOnly":true}"#)
+                .unwrap();
+        let w_stop: TeamWorkerInfo =
+            serde_json::from_str(r#"{"name":"c","status":"stopped"}"#).unwrap();
+        let w_kill: TeamWorkerInfo =
+            serde_json::from_str(r#"{"name":"d","status":"working","killed":true}"#).unwrap();
+        assert_eq!(SwarmMemberSeatState::from_worker(&w_work), SwarmMemberSeatState::Working);
+        assert_eq!(SwarmMemberSeatState::from_worker(&w_wait), SwarmMemberSeatState::Waiting);
+        assert!(w_wait.away && w_wait.read_only);
+        assert_eq!(SwarmMemberSeatState::from_worker(&w_stop), SwarmMemberSeatState::Stopped);
+        assert_eq!(SwarmMemberSeatState::from_worker(&w_kill), SwarmMemberSeatState::Killed);
     }
 }

@@ -179,6 +179,20 @@ pub fn render_cognitive_panel_with_actions(
     elapsed: f32,
 ) -> Option<AlwaysOnIntentAction> {
     let mut action: Option<AlwaysOnIntentAction> = None;
+    let tp_governance = active_palette();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(crate::ui_kit::bold_text("治理台账", 12.0, tp_governance.text_primary));
+        for (view, label) in [
+            (super::GovernanceLedgerView::Constraints, "约束规则"),
+            (super::GovernanceLedgerView::Permissions, "权限边界"),
+            (super::GovernanceLedgerView::Receipts, "记忆回执"),
+            (super::GovernanceLedgerView::Audit, "审计流水"),
+        ] {
+            if crate::ui_kit::interactive_chip(ui, &tp_governance, label, state.governance_ledger_view == view, tp_governance.accent_primary).clicked() {
+                state.governance_ledger_view = view;
+            }
+        }
+    });
 
     // 顶部双子页胶囊切换条（默认 Sentinel 保持兼容）
     let sub_accent = state.cognitive_sub_tab.accent();

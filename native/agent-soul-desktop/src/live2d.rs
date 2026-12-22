@@ -2088,6 +2088,16 @@ impl Live2DTextureBank {
 
     /// 主动同步并按需加载目标双世界主题资产（切换后立刻生效且自动释放非当前主题大纹理，防显存累积膨胀）。
     pub fn sync_theme(&mut self, ctx: &egui::Context, theme: ThemeId) {
+        self.sync_theme_preserving(ctx, theme, None);
+    }
+
+    /// 主题切换交叉淡入期间保留 `keep_prev` 纹理，待淡入结束后再释放非当前主题大纹理，消除换肤 300ms 暗底闪烁。
+    pub fn sync_theme_preserving(
+        &mut self,
+        ctx: &egui::Context,
+        theme: ThemeId,
+        keep_prev: Option<ThemeId>,
+    ) {
         if self.active_theme != theme {
             self.active_theme = theme;
             self.custom_avatar_override = false;
@@ -2096,7 +2106,7 @@ impl Live2DTextureBank {
             self.release_all_textures();
             return;
         }
-        self.release_inactive_theme_textures(theme);
+        self.release_inactive_theme_textures_keeping(theme, keep_prev);
         self.ensure_loaded(ctx);
         self.ensure_theme_loaded(ctx, theme);
     }
@@ -2118,15 +2128,26 @@ impl Live2DTextureBank {
     }
 
     /// 切换主题时释放除 `keep` 之外其余主题已缓存的 2K 背景与立绘纹理，防止来回试穿/切换导致显存单调增长。
+    #[allow(dead_code)]
     pub fn release_inactive_theme_textures(&mut self, keep: ThemeId) {
-        if keep != ThemeId::IonTide {
+        self.release_inactive_theme_textures_keeping(keep, None);
+    }
+
+    /// 切换主题时按需同时保留正在交叉淡出的 `keep_prev` 主题纹理。
+    pub fn release_inactive_theme_textures_keeping(
+        &mut self,
+        keep: ThemeId,
+        keep_prev: Option<ThemeId>,
+    ) {
+        if keep != ThemeId::IonTide && keep_prev != Some(ThemeId::IonTide) {
             for slot in &mut self.ion_scenery_cache {
                 slot.take();
             }
         }
         let keep_idx = theme_slot(keep);
+        let prev_idx = keep_prev.map(theme_slot);
         for idx in 0..ThemeId::COUNT {
-            if idx != keep_idx {
+            if idx != keep_idx && prev_idx != Some(idx) {
                 self.theme_loaded[idx] = false;
                 self.theme_backdrops[idx] = None;
                 self.theme_textures[idx].clear();
@@ -2497,7 +2518,9 @@ pub fn render_live2d_stage_v24(
     if state.active_theme != cur_theme {
         state.sync_theme(cur_theme);
     }
-    bank.sync_theme(ui.ctx(), cur_theme);
+    let keep_prev_theme = (state.theme_transition < 0.995 && state.prev_theme != cur_theme)
+        .then_some(state.prev_theme);
+    bank.sync_theme_preserving(ui.ctx(), cur_theme, keep_prev_theme);
 
     let step_dt = if dt > 0.0001 {
         dt
@@ -2551,7 +2574,7 @@ pub fn render_live2d_stage_v24(
         {
             if let Some(prev_bg) = bank.backdrop_for_theme(state.prev_theme) {
                 let uv = cover_uv(rect, prev_bg.size_vec2());
-                let prev_a = ((1.0 - theme_ease) * 244.0).round() as u8;
+                let prev_a = (live2d_conserved_under_alpha(theme_ease) * 248.0).round() as u8;
                 if prev_a > 1 {
                     painter.image(
                         prev_bg.id(),
@@ -2782,12 +2805,12 @@ pub fn render_live2d_stage_v24(
         let grid = build_36_slice_deform_grid(r, state, anim_t);
         let mut mesh_scratch_slot = 0usize;
 
-        // 若正处于 300ms 双主题切场中，先淡出前主题角色
+        // 若正处于 300ms 双主题切场中，使用守恒 Alpha 淡出前主题角色（杜绝 25% 透底暗闪）
         if theme_ease < 0.995 {
             if let Some(prev_theme_tex) =
                 bank.texture_for_theme_action(state.prev_theme, state.action)
             {
-                let pt_a = ((1.0 - theme_ease) * 255.0).round() as u8;
+                let pt_a = (live2d_conserved_under_alpha(theme_ease) * 255.0).round() as u8;
                 if pt_a > 1 {
                     draw_deformed_grid_texture(
                         &painter,
@@ -2801,10 +2824,11 @@ pub fn render_live2d_stage_v24(
             }
         }
 
-        // 300ms 光学交叉淡出前动作态
+        // 300ms 光学交叉淡出前动作态（守恒底层 Alpha，避免动作切换时全身半透闪烁）
         if blend_ease < 0.995 {
             if let Some(prev_tex) = bank.texture_for_action(state.prev_action) {
-                let prev_a = ((1.0 - blend_ease) * theme_ease * 255.0).round() as u8;
+                let prev_a =
+                    (live2d_conserved_under_alpha(blend_ease) * theme_ease * 255.0).round() as u8;
                 if prev_a > 1 {
                     draw_deformed_grid_texture(
                         &painter,
@@ -3439,18 +3463,39 @@ pub fn render_live2d_stage_v24(
         || soulrig
             .as_deref()
             .is_some_and(SoulRigStageController::is_voice_playing);
+    let stage_needs_60fps = stage_ctrl
+        .as_deref()
+        .is_some_and(|sc| sc.needs_continuous_60fps());
     let has_active_fx = speaking_now
+        || stage_needs_60fps
         || !state.particles.is_empty()
         || state.choreo.is_some()
         || state.action_blend < 0.99
         || state.theme_transition < 0.99
+        || state.blink_phase > 0.0
+        || state.blink_double_gap > 0.0
+        || state.blink_val > 0.01
+        || state.blush_alpha > 0.01
+        || state.mouth_val > 0.01
         || state.pat_tilt.abs() > 0.01
         || state.bounce.abs() > 0.01;
-    if speaking_now || (motion_mode != crate::theme::MotionMode::Off && has_active_fx) {
+    if speaking_now
+        || stage_needs_60fps
+        || (motion_mode != crate::theme::MotionMode::Off && has_active_fx)
+    {
         ui.ctx()
-            .request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
+            .request_repaint_after(crate::frame_scheduler::MEDIUM_FRAME_PERIOD);
     }
     (triggered_action, deck_action)
+}
+
+#[inline]
+fn live2d_conserved_under_alpha(over_t: f32) -> f32 {
+    let t = over_t.clamp(0.0, 1.0);
+    if t >= 0.9999 {
+        return 0.0;
+    }
+    ((1.0 - t) / (1.0 - 0.96 * t).max(1e-4)).clamp(0.0, 1.0)
 }
 
 // ── 36 切片双世界解剖学网格形变引擎 ────────────────────────────────────────────
@@ -10021,5 +10066,48 @@ mod tests {
             }
         }
         set_active_theme(ThemeId::AstralLiquidGlass);
+    }
+
+    #[test]
+    fn test_issue65_live2d_conserved_crossfade_and_theme_transition_texture_retention() {
+        // 1. 守恒底层 Alpha 防止 300ms 换肤与动作交叉淡入期间出现 25% 透明暗闪
+        for i in 0..=100 {
+            let t = i as f32 / 100.0;
+            let under = live2d_conserved_under_alpha(t);
+            let combined = t + under * (1.0 - t);
+            assert!(
+                combined >= 0.96 && combined <= 1.0001,
+                "live2d crossfade combined alpha at t={t} must be >= 0.96, got {combined}"
+            );
+        }
+        assert_eq!(live2d_conserved_under_alpha(1.0), 0.0);
+
+        // 2. 主题切换交叉淡入期间（keep_prev = Some(prev)），旧主题纹理槽不得提前释放；淡入结束后立即释放
+        let ctx = egui::Context::default();
+        let mut bank = Live2DTextureBank::new(None);
+        let dummy = ColorImage::new([4, 4], Color32::from_rgb(100, 140, 220));
+        let prev_tex = ctx.load_texture("prev_starcat_bg", dummy.clone(), TextureOptions::LINEAR);
+        let cur_tex = ctx.load_texture("cur_p3r_bg", dummy, TextureOptions::LINEAR);
+
+        let prev_idx = theme_slot(ThemeId::GeminiStarcat);
+        let cur_idx = theme_slot(ThemeId::P3rReload);
+        bank.theme_loaded[prev_idx] = true;
+        bank.theme_backdrops[prev_idx] = Some(prev_tex);
+        bank.theme_loaded[cur_idx] = true;
+        bank.theme_backdrops[cur_idx] = Some(cur_tex);
+
+        bank.release_inactive_theme_textures_keeping(ThemeId::P3rReload, Some(ThemeId::GeminiStarcat));
+        assert!(
+            bank.theme_backdrops[prev_idx].is_some(),
+            "交叉淡入进行中必须保留 prev_theme 背景纹理，避免 300ms 暗底闪屏"
+        );
+        assert!(bank.theme_backdrops[cur_idx].is_some());
+
+        bank.release_inactive_theme_textures_keeping(ThemeId::P3rReload, None);
+        assert!(
+            bank.theme_backdrops[prev_idx].is_none(),
+            "交叉淡入完成后必须及时释放非当前主题背景纹理"
+        );
+        assert!(bank.theme_backdrops[cur_idx].is_some());
     }
 }

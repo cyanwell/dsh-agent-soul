@@ -17,6 +17,7 @@ pub mod tool_group;
 
 use crate::affective::AffectiveDirector;
 use crate::api::{ApiExtEvent, ApiHub};
+use crate::ion::IonWindowMode;
 use crate::live2d::{Live2DAction, Live2DState, Live2DTextureBank};
 use crate::models::{
     CacheTelemetrySnapshot, ContextVitalsResponse, HarnessPresetItem, HealthResponse, ImageView,
@@ -37,7 +38,8 @@ use crate::ui_assets::{
 };
 use crate::ui_kit::{
     action_pill_button, bold_text, interactive_chip, mono_meta, paint_icon,
-    paint_obsidian_micro_brackets, semantic_badge, serif_heading, IconKind,
+    paint_obsidian_micro_brackets, semantic_badge, serif_heading, styled_dropdown,
+    styled_dropdown_option, IconKind,
 };
 use crate::ui_motion::{SpringConfig, SpringPool};
 use composer::{render_composer, ComposerAction, ComposerUiState};
@@ -1055,6 +1057,22 @@ pub struct ChatPanelState {
     compact_layout: bool,
     compact_inspector: bool,
     pub zen_mode: bool,
+    /// ION 04 三态工作窗。仅由工作台消费，协议层保持不变。
+    pub ion_window_mode: IonWindowMode,
+    pub ion_previous_mode: Option<IonWindowMode>,
+    pub workspace_project_filter: String,
+    pub workspace_round_filter: String,
+    pub workspace_group_filter: String,
+    pub workspace_version_filter: String,
+    pub continue_last_project: String,
+    pub continue_last_session: String,
+    pub continue_last_mode: IonWindowMode,
+    pub comparison_candidates: Vec<String>,
+    pub selected_candidate: Option<usize>,
+    pub region_annotation: String,
+    pub annotation_region: Option<(usize, usize)>,
+    pub retry_draft: Option<String>,
+    pub retry_notice: Option<String>,
     pub layout_springs: SpringPool,
 
     // 子模块 UI 状态
@@ -1168,6 +1186,7 @@ pub struct ChatPanelState {
 
     // v2.2 资产缓存（公私双轨 Welcome Hero + 徽章 Atlas）与动态输入舱高度测量
     asset_locator: V22AssetLocator,
+    prefs_dir: Option<std::path::PathBuf>,
     asset_cache: TextureLruCache,
     last_composer_height: f32,
     last_focus_height: f32,
@@ -1217,6 +1236,21 @@ impl Default for ChatPanelState {
             compact_layout: false,
             compact_inspector: false,
             zen_mode: false,
+            ion_window_mode: IonWindowMode::Together,
+            ion_previous_mode: None,
+            workspace_project_filter: String::new(),
+            workspace_round_filter: String::new(),
+            workspace_group_filter: String::new(),
+            workspace_version_filter: String::new(),
+            continue_last_project: String::new(),
+            continue_last_session: String::new(),
+            continue_last_mode: IonWindowMode::Together,
+            comparison_candidates: Vec::new(),
+            selected_candidate: None,
+            region_annotation: String::new(),
+            annotation_region: None,
+            retry_draft: None,
+            retry_notice: None,
             layout_springs: SpringPool::new(),
             left_rail_ui: LeftRailUiState::default(),
             tool_group_ui: ToolGroupUiState::default(),
@@ -1303,6 +1337,7 @@ impl Default for ChatPanelState {
             session_menu_pos: None,
             pending_session_action: None,
             asset_locator: V22AssetLocator::discover(None),
+            prefs_dir: None,
             asset_cache: TextureLruCache::new(),
             last_composer_height: 152.0,
             last_focus_height: 0.0,
@@ -1317,6 +1352,54 @@ impl Default for ChatPanelState {
 }
 
 impl ChatPanelState {
+    pub fn set_ion_window_mode(&mut self, mode: IonWindowMode) {
+        self.ion_window_mode = mode;
+        self.continue_last_mode = mode;
+        self.zen_mode = mode == IonWindowMode::Focus;
+    }
+
+    pub fn toggle_ion_focus(&mut self) {
+        self.set_ion_window_mode(self.ion_window_mode.toggle_together_focus());
+    }
+
+    pub fn enter_focus_for_review(&mut self) {
+        if self.ion_window_mode != IonWindowMode::Focus {
+            self.ion_previous_mode = Some(self.ion_window_mode);
+            self.set_ion_window_mode(IonWindowMode::Focus);
+        }
+    }
+
+    pub fn exit_review_focus(&mut self) {
+        if let Some(previous) = self.ion_previous_mode.take() {
+            self.set_ion_window_mode(previous);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_comparison_candidates<I, S>(&mut self, candidates: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.comparison_candidates = candidates.into_iter().map(Into::into).take(3).collect();
+        self.selected_candidate = self.comparison_candidates.first().map(|_| 0);
+        if self.comparison_candidates.len() > 1 {
+            self.enter_focus_for_review();
+        }
+    }
+
+    pub fn bind_region_annotation(&mut self, start: usize, end: usize, note: impl Into<String>) {
+        self.annotation_region = Some((start.min(end), start.max(end)));
+        self.region_annotation = note.into();
+    }
+
+    pub fn retry_last_draft(&mut self, api: &ApiHub) -> bool {
+        let Some(text) = self.retry_draft.take() else { return false };
+        self.retry_notice = None;
+        self.submit_turn(api, text, false);
+        true
+    }
+
     /// 绑定应用根目录与配置根以启用 v2.2 公私双轨资产自动探测。
     pub fn configure_assets(
         &mut self,
@@ -1324,6 +1407,13 @@ impl ChatPanelState {
         soul_root: Option<&std::path::Path>,
     ) {
         self.asset_locator = V22AssetLocator::discover_with_options(app_root, None, soul_root);
+        let prefs_dir = crate::lifecycle::resolve_desktop_prefs_dir(app_root);
+        let prefs_path = prefs_dir.join("desktop-prefs.json");
+        self.prefs_dir = Some(prefs_dir);
+        if let Ok(raw) = std::fs::read_to_string(&prefs_path) {
+            let prefs = crate::config::decode_desktop_prefs(&raw);
+            self.set_ion_window_mode(prefs.ion_window_mode);
+        }
     }
 
     /// 启动时应用持久化的三栏宽度与显隐偏好。
@@ -1601,9 +1691,9 @@ impl ChatPanelState {
     /// In a narrow window history and inspector share space. The user's
     /// full-width arrangement is restored when the window grows again.
     pub(crate) fn panel_targets(&self, total_w: f32, splitter_w: f32) -> (f32, f32) {
-        let compact_right = total_w < 1160. && self.compact_inspector && self.inspector.open;
+        let compact_right = total_w < 1280. && self.compact_inspector && self.inspector.open;
         let left_target =
-            if self.zen_mode || !self.left_rail_open || total_w < 780.0 || compact_right {
+            if self.zen_mode || !self.left_rail_open || total_w < 960.0 || total_w < 1280.0 || compact_right {
                 0.0
             } else if total_w < 1260.0 {
                 self.left_rail_width.clamp(196.0, 224.0)
@@ -1611,7 +1701,7 @@ impl ChatPanelState {
                 self.left_rail_width.clamp(206.0, 320.0)
             };
         let right_target =
-            if self.zen_mode || !self.inspector.open || (total_w < 1160.0 && !compact_right) {
+            if self.zen_mode || !self.inspector.open || total_w < 960.0 || (total_w < 1280.0 && !compact_right) {
                 0.0
             } else {
                 let max_for_center = (total_w - left_target - 520.0 - splitter_w * 2.0).max(0.0);
@@ -3960,6 +4050,10 @@ impl ChatPanelState {
 
             TurnStreamEvent::Error { message } => {
                 self.finish_streaming_assistant();
+                if let Some(draft) = self.retry_draft.clone() {
+                    self.input_text = draft;
+                    self.retry_notice = Some("发送失败，草稿已保留，可一键重试".to_string());
+                }
                 self.affective.on_turn_success(true);
                 self.messages.push(ChatEntry::SystemNotice {
                     kind: NoticeKind::Error,
@@ -3983,6 +4077,8 @@ impl ChatPanelState {
                 can_continue,
                 ..
             } => {
+                self.retry_draft = None;
+                self.retry_notice = None;
                 self.streaming = false;
                 self.abort_busy = false;
                 self.finish_streaming_assistant();
@@ -4448,6 +4544,8 @@ impl ChatPanelState {
         text: String,
         drained_pending: Vec<PendingImage>,
     ) {
+        self.retry_draft = Some(text.clone());
+        self.retry_notice = None;
         self.step_limit_banner = None;
         self.viewing_archived_session = None;
         let mut sent_images: Vec<UserImage> = Vec::with_capacity(drained_pending.len());
@@ -4584,6 +4682,85 @@ pub struct ChatCompanionContext<'a> {
 }
 
 /// 兼容渲染入口（无伴随上下文）。
+fn render_wave2b_workspace_surface(ui: &mut Ui, api: &ApiHub, state: &mut ChatPanelState, elapsed: f32) {
+    let tp = active_palette();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(crate::ui_kit::bold_text("工作台", 12.0, tp.text_primary));
+        for mode in IonWindowMode::ALL {
+            let active = state.ion_window_mode == mode;
+            if crate::ui_kit::interactive_chip(ui, &tp, mode.label(), active, mode_accent(mode, &tp)).clicked() {
+                state.set_ion_window_mode(mode);
+                let dir = state
+                    .prefs_dir
+                    .clone()
+                    .unwrap_or_else(|| crate::lifecycle::resolve_desktop_prefs_dir(None));
+                let _ = crate::lifecycle::save_desktop_ion_window_mode_pref(&dir, mode);
+            }
+        }
+        ui.label(crate::ui_kit::mono_meta("Alt+F 切换协作 / 专注", 11.0, tp.text_muted));
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        for (label, value) in [("项目", &mut state.workspace_project_filter), ("轮次", &mut state.workspace_round_filter), ("组别", &mut state.workspace_group_filter), ("版本", &mut state.workspace_version_filter)] {
+            ui.label(crate::ui_kit::mono_meta(label, 11.0, tp.text_muted));
+            ui.add(egui::TextEdit::singleline(value).desired_width(92.0).hint_text("筛选"));
+        }
+    });
+    if state.selected_session_id.is_none() {
+        Frame::NONE.fill(palette::with_alpha(tp.surface_1, 180)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(crate::ui_kit::bold_text("继续上次", 12.0, tp.accent_primary));
+                let project = if state.continue_last_project.is_empty() { "最近项目" } else { &state.continue_last_project };
+                let session = if state.continue_last_session.is_empty() { "最近会话" } else { &state.continue_last_session };
+                ui.label(format!("{project} · {session} · {}", state.continue_last_mode.label()));
+                if crate::ui_kit::action_pill_button(ui, None, "一键续作", tp.accent_primary, true, elapsed).clicked() {
+                    state.set_ion_window_mode(state.continue_last_mode);
+                    if !state.continue_last_session.is_empty() {
+                        state.selected_session_id = Some(state.continue_last_session.clone());
+                        api.fetch_session_frames(state.continue_last_session.clone(), state.frames_tail_limit);
+                    }
+                }
+            });
+        });
+    }
+    if !state.comparison_candidates.is_empty() {
+        state.enter_focus_for_review();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(crate::ui_kit::bold_text("三稿评选", 12.0, tp.accent_secondary));
+            for (idx, candidate) in state.comparison_candidates.iter().enumerate() {
+                let selected = state.selected_candidate == Some(idx);
+                if crate::ui_kit::interactive_chip(ui, &tp, candidate, selected, tp.accent_secondary).clicked() {
+                    state.selected_candidate = Some(idx);
+                }
+            }
+            if state.annotation_region.is_some() { ui.label(crate::ui_kit::mono_meta("区域批注已绑定", 11.0, tp.semantic_ok)); }
+            if crate::ui_kit::action_pill_button(ui, None, "退出评选", tp.text_muted, true, elapsed).clicked() {
+                state.comparison_candidates.clear();
+                state.selected_candidate = None;
+                state.exit_review_focus();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut state.region_annotation).desired_width(260.0).hint_text("选中段落后输入修改意见"));
+            if crate::ui_kit::action_pill_button(ui, None, "绑定批注", tp.accent_secondary, !state.region_annotation.trim().is_empty(), elapsed).clicked() {
+                let end = state.region_annotation.chars().count();
+                state.bind_region_annotation(0, end, state.region_annotation.clone());
+            }
+        });
+    }
+    if let Some(notice) = state.retry_notice.clone() {
+        ui.horizontal(|ui| {
+            ui.label(crate::ui_kit::mono_meta(&notice, 11.0, tp.semantic_warn));
+            if crate::ui_kit::action_pill_button(ui, None, "一键重试", tp.accent_primary, true, elapsed).clicked() { state.retry_last_draft(api); }
+        });
+    }
+}
+
+fn mode_accent(mode: IonWindowMode, tp: &crate::theme::ThemePalette) -> Color32 {
+    match mode { IonWindowMode::Home => tp.accent_highlight, IonWindowMode::Together => tp.accent_primary, IonWindowMode::Focus => tp.accent_secondary }
+}
+
 pub fn render_chat_panel(
     ui: &mut Ui,
     api: &ApiHub,
@@ -4606,7 +4783,11 @@ pub fn render_chat_panel_with_companion(
     mut companion: Option<ChatCompanionContext<'_>>,
 ) {
     let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.05);
+    if ui.ctx().input(|i| i.modifiers.alt && i.key_pressed(Key::F)) {
+        state.toggle_ion_focus();
+    }
     state.ensure_loaded(api);
+    render_wave2b_workspace_surface(ui, api, state, elapsed);
     state.drain_async_image_workers(ui.ctx());
     state.focus_capsule.tick(ui.ctx(), dt);
 
@@ -4706,8 +4887,10 @@ pub fn render_chat_panel_with_companion(
     );
     let splitter_w = if is_structural { 5.0_f32 } else { 8.0_f32 };
 
-    state.compact_layout = total_w < 1160.;
-    if !state.compact_layout || !state.inspector.open {
+    state.compact_layout = total_w < 1280.;
+    if state.compact_layout && total_w >= 960. && state.inspector.open {
+        state.compact_inspector = true;
+    } else if !state.compact_layout || !state.inspector.open || total_w < 960. {
         state.compact_inspector = false;
     }
     let (left_target, right_target) = state.panel_targets(total_w, splitter_w);
@@ -6010,44 +6193,36 @@ fn render_center_column(
                         .unwrap_or("选择工作区");
                     let mut picked: Option<Option<String>> = None;
                     ui.horizontal(|ui| {
-                        ui.scope(|ui| {
-                            let mut style = (**ui.style()).clone();
-                            style.visuals = crate::theme::build_visuals_for_palette(tp);
-                            ui.set_style(style);
-
-                            egui::ComboBox::from_id_salt("composer_workspace_picker")
-                                .selected_text(
-                                    RichText::new(selected_label)
-                                        .size(type_scale::CAPTION)
-                                        .color(if need_workspace_choice {
-                                            tp.semantic_warn
-                                        } else {
-                                            tp.text_primary
-                                        }),
-                                )
-                                .width(160.0)
-                                .show_ui(ui, |ui| {
-                                    for (workspace_id, name) in &workspace_options {
-                                        if ui
-                                            .selectable_label(
-                                                current_workspace.as_deref() == Some(workspace_id),
-                                                name,
-                                            )
-                                            .clicked()
-                                        {
-                                            picked = Some(Some(workspace_id.clone()));
-                                        }
-                                    }
-                                    ui.separator();
-                                    if ui.selectable_label(temp_chosen, "临时会话").clicked() {
-                                        picked = Some(None);
-                                    }
-                                    if ui.selectable_label(false, "+ 添加工作区...").clicked()
+                        styled_dropdown(
+                            ui,
+                            "composer_workspace_picker",
+                            selected_label,
+                            160.0,
+                            if need_workspace_choice { tp.semantic_warn } else { tp.accent_primary },
+                            |ui, is_open| {
+                                for (workspace_id, name) in &workspace_options {
+                                    if styled_dropdown_option(
+                                        ui,
+                                        name,
+                                        current_workspace.as_deref() == Some(workspace_id),
+                                        tp.accent_primary,
+                                    )
+                                    .clicked()
                                     {
-                                        state.left_rail_ui.trigger_folder_picker();
+                                        picked = Some(Some(workspace_id.clone()));
+                                        *is_open = false;
                                     }
-                                });
-                        });
+                                }
+                                if styled_dropdown_option(ui, "临时会话", temp_chosen, tp.accent_primary).clicked() {
+                                    picked = Some(None);
+                                    *is_open = false;
+                                }
+                                if styled_dropdown_option(ui, "+ 添加工作区...", false, tp.accent_primary).clicked() {
+                                    state.left_rail_ui.trigger_folder_picker();
+                                    *is_open = false;
+                                }
+                            },
+                        );
                         if need_workspace_choice {
                             ui.add_space(8.0);
                             ui.label(
@@ -8808,23 +8983,22 @@ mod ion_delivery_tests {
     }
 
     #[test]
-    fn narrow_inspector_can_be_reached_without_losing_the_history_preference() {
+    fn responsive_workspace_uses_three_width_bands_and_preserves_preferences() {
         let mut state = ChatPanelState::default();
         state.inspector.open = true;
         state.left_rail_open = true;
         state.compact_layout = true;
-        let wide = state.panel_targets(1360., 8.);
+        state.compact_inspector = true;
+        let wide = state.panel_targets(1280., 8.);
         assert!(wide.0 > 0. && wide.1 > 0.);
-        assert_eq!(state.panel_targets(930., 8.).1, 0.);
-        state.toggle_inspector();
-        let target = state.panel_targets(930., 8.);
-        assert_eq!(target.0, 0.);
-        assert!(target.1 >= 300. && 930. - target.1 - 8. >= 520.);
+        let mid = state.panel_targets(1100., 8.);
+        assert_eq!(mid.0, 0.);
+        assert!(mid.1 >= 300. && 1100. - mid.1 - 8. >= 520.);
+        assert_eq!(state.panel_targets(959., 8.), (0.0, 0.0));
         assert!(state.inspector_is_visible());
-        state.toggle_left_rail();
-        assert!(!state.inspector_is_visible());
-        assert!(state.panel_targets(930., 8.).0 >= 196.);
-        assert_eq!(wide, state.panel_targets(1360., 8.));
+        state.toggle_inspector();
+        assert_eq!(state.panel_targets(1100., 8.).1, 0.);
+        assert_eq!(wide, state.panel_targets(1280., 8.));
     }
 
     #[test]

@@ -740,7 +740,7 @@ fn render_ask_prompt(
                         ui.label(
                             RichText::new("✦ 欢迎来到 AgentSoul")
                                 .size(17.0)
-                                .strong()
+                                .text_style(egui::TextStyle::Button)
                                 .color(tp.accent_primary),
                         );
                     });
@@ -757,7 +757,7 @@ fn render_ask_prompt(
                         let start_btn = egui::Button::new(
                             RichText::new("开始指引")
                                 .size(13.0)
-                                .strong()
+                                .text_style(egui::TextStyle::Button)
                                 .color(Color32::WHITE),
                         )
                         .fill(tp.accent_primary)
@@ -882,7 +882,7 @@ fn render_guiding_overlay(
                         ui.label(
                             RichText::new(format!("步骤 {} / {}", idx + 1, total))
                                 .size(11.5)
-                                .strong()
+                                .text_style(egui::TextStyle::Button)
                                 .color(tp.accent_primary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -890,7 +890,7 @@ fn render_guiding_overlay(
                                 ui.label(
                                     RichText::new("● 互动实操")
                                         .size(11.0)
-                                        .strong()
+                                        .text_style(egui::TextStyle::Button)
                                         .color(tp.semantic_warn),
                                 );
                             } else {
@@ -906,7 +906,7 @@ fn render_guiding_overlay(
                     ui.label(
                         RichText::new(spec.title)
                             .size(15.5)
-                            .strong()
+                            .text_style(egui::TextStyle::Button)
                             .color(tp.text_primary),
                     );
                     ui.add_space(6.0);
@@ -934,7 +934,7 @@ fn render_guiding_overlay(
                                 ui.label(
                                     RichText::new(prompt_text)
                                         .size(12.5)
-                                        .strong()
+                                        .text_style(egui::TextStyle::Button)
                                         .color(tp.accent_primary),
                                 );
                             });
@@ -961,7 +961,7 @@ fn render_guiding_overlay(
                                 let next_btn = egui::Button::new(
                                     RichText::new(next_label)
                                         .size(12.5)
-                                        .strong()
+                                        .text_style(egui::TextStyle::Button)
                                         .color(Color32::WHITE),
                                 )
                                 .fill(tp.accent_primary)
@@ -1065,7 +1065,7 @@ fn render_finish_reminder(
                     ui.label(
                         RichText::new("✦ 随时可以再次查看指引")
                             .size(15.5)
-                            .strong()
+                            .text_style(egui::TextStyle::Button)
                             .color(tp.accent_primary),
                     );
                     ui.add_space(8.0);
@@ -1081,7 +1081,7 @@ fn render_finish_reminder(
                         let done_btn = egui::Button::new(
                             RichText::new("知道了，开始使用")
                                 .size(13.0)
-                                .strong()
+                                .text_style(egui::TextStyle::Button)
                                 .color(Color32::WHITE),
                         )
                         .fill(tp.accent_primary)

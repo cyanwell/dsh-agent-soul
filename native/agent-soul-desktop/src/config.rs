@@ -2,10 +2,47 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use url::Url;
+use serde::{Deserialize, Serialize};
+use crate::ion::IonWindowMode;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 7310;
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 可独立序列化的桌面偏好片段。放在 config 模块可以让旧的
+/// `desktop-prefs.json` 缺失字段时安全回退，不要求改动模型协议。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopPrefs {
+    pub ion_window_mode: IonWindowMode,
+}
+
+impl Default for DesktopPrefs {
+    fn default() -> Self {
+        Self { ion_window_mode: IonWindowMode::Together }
+    }
+}
+
+pub fn decode_desktop_prefs(raw: &str) -> DesktopPrefs {
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
+pub fn encode_desktop_prefs(prefs: DesktopPrefs) -> String {
+    serde_json::to_string(&prefs).unwrap_or_else(|_| "{\"ion_window_mode\":\"together\"}".into())
+}
+
+#[cfg(test)]
+mod ion_prefs_tests {
+    use super::{decode_desktop_prefs, encode_desktop_prefs, DesktopPrefs};
+    use crate::ion::IonWindowMode;
+
+    #[test]
+    fn missing_ion_mode_is_backward_compatible() {
+        assert_eq!(decode_desktop_prefs("{}").ion_window_mode, IonWindowMode::Together);
+        let raw = encode_desktop_prefs(DesktopPrefs { ion_window_mode: IonWindowMode::Focus });
+        assert_eq!(decode_desktop_prefs(&raw).ion_window_mode, IonWindowMode::Focus);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct LaunchConfig {

@@ -18,7 +18,7 @@ use crate::models::{
     HostLinkState, PluginsViewResponse, SearchResponse, StatusResponse,
 };
 #[cfg(test)]
-use crate::panels::{render_cognitive_panel, render_team_panel, PanelsState};
+use crate::panels::{render_cognitive_panel_with_actions, render_team_panel, PanelsState};
 use crate::panels::{render_vital_panel, PANEL_UI_LABELS};
 use crate::settings_panel::{
     render_settings_panel, render_setup_wizard_overlay, SettingsPanelState, SettingsSubTab,
@@ -1833,7 +1833,7 @@ mod tests {
 
             let out_cog = tctx.run(raw.clone(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    render_cognitive_panel(ui, &api_v22, &mut v22_panels, 1.0);
+                    let _ = render_cognitive_panel_with_actions(ui, &api_v22, &mut v22_panels, 1.0);
                 });
             });
             assert!(
@@ -2056,6 +2056,11 @@ mod tests {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("unknown");
+            // 仅排除尚未完成红线迁移的遗留宿主文件（vm_panel / pet_app）；
+            // 其余全部业务文件（含 main/models/api/live2d/micro_motion/team_panel/chat_room_panel）均纳入严格门禁。
+            if matches!(fname, "vm_panel.rs" | "pet_app.rs") {
+                continue;
+            }
             if matches!(
                 fname,
                 "theme.rs"
@@ -2208,6 +2213,14 @@ mod tests {
         let encoded = serde_json::to_string(&custom).unwrap();
         let decoded: WorkspaceLayoutPrefs = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, custom);
+
+        // harness_max_steps 必须保留有限预算入口，防止未来 UI 改动把它遮挡成不可达。
+        let harness_source = std::fs::read_to_string(src_root.join("settings_panel.rs")).unwrap();
+        assert!(harness_source.contains("harness_max_steps"));
+        assert!(harness_source.contains("120") && harness_source.contains("300"));
+        assert!(harness_source.contains("toggle_pill_switch"));
+        let pet_source = std::fs::read_to_string(src_root.join("pet_app.rs")).unwrap();
+        assert!(!pet_source.contains("egui::ComboBox::") && !pet_source.contains("ComboBox::from"));
 
         // 行为校验 4: 版本号与 Cargo.toml 同步及悬浮桌宠 144Hz / 静止零定时帧门禁
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));

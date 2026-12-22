@@ -603,6 +603,15 @@ export class SwarmManager {
     const inst = this._instantiateSwarm(swarmMeta);
     await mkdir(inst.dir, { recursive: true });
     await inst.roster.save();
+    if (tpl && Array.isArray(tpl.roles)) {
+      const tplChs = [...new Set(tpl.roles.map((r) => r && r.channel).filter(Boolean))];
+      for (const chName of tplChs) {
+        await inst.channels.ensure(chName, {
+          description: `模板 ${tpl.id} 默认工作频道`,
+          createdBy: swarmMeta.owner || 'coordinator',
+        });
+      }
+    }
     if (Array.isArray(channels)) {
       for (const chItem of channels) {
         if (typeof chItem === 'string') {

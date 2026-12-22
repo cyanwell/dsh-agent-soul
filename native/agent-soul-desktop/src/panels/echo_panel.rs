@@ -123,6 +123,7 @@ pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
         },
     );
     super::render_tide_r2_page_marker(ui, "02", "MEMORY ARCHIVE   /   ECHO");
+    render_memory_receipt_and_governance(ui, state, elapsed);
     ui.add_space(8.0);
 
     let in_tide_arc_shell = ui
@@ -154,6 +155,43 @@ pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
         render_echo_active_subtab(ui, api, state, elapsed);
     }
     let _ = tp;
+}
+
+fn render_memory_receipt_and_governance(ui: &mut Ui, state: &mut PanelsState, elapsed: f32) {
+    let tp = active_palette();
+    Frame::NONE.fill(palette::with_alpha(tp.surface_1, 180)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(crate::ui_kit::bold_text("记忆回执", 12.0, tp.text_primary));
+            for (status, label, accent) in [
+                (super::MemoryReceiptStatus::Remembered, "已记住", tp.semantic_ok),
+                (super::MemoryReceiptStatus::Pending, "待确认", tp.semantic_warn),
+                (super::MemoryReceiptStatus::Forgotten, "已遗忘", tp.text_muted),
+            ] {
+                if crate::ui_kit::interactive_chip(ui, &tp, label, state.echo_memory_receipt.status == status, accent).clicked() {
+                    state.echo_memory_receipt.status = status;
+                }
+            }
+            ui.label(crate::ui_kit::mono_meta(&format!("范围 · {}", state.echo_memory_receipt.scope), 11.0, tp.text_secondary));
+            if crate::ui_kit::action_pill_button(ui, None, "撤销", tp.accent_secondary, true, elapsed).clicked() {
+                state.echo_memory_receipt.status = super::MemoryReceiptStatus::Pending;
+                state.echo_memory_receipt.last_detail = "已撤销本次记忆动作".into();
+            }
+        });
+        ui.label(crate::ui_kit::mono_meta(&state.echo_memory_receipt.last_detail, 11.0, tp.text_muted));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(crate::ui_kit::bold_text("治理台账", 12.0, tp.text_primary));
+            for (view, label) in [
+                (super::GovernanceLedgerView::Constraints, "约束规则"),
+                (super::GovernanceLedgerView::Permissions, "权限边界"),
+                (super::GovernanceLedgerView::Receipts, "记忆回执"),
+                (super::GovernanceLedgerView::Audit, "审计流水"),
+            ] {
+                if crate::ui_kit::interactive_chip(ui, &tp, label, state.governance_ledger_view == view, tp.accent_primary).clicked() {
+                    state.governance_ledger_view = view;
+                }
+            }
+        });
+    });
 }
 
 fn render_echo_narrow_navigation(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState) {

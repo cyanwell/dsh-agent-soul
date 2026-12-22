@@ -11,11 +11,60 @@ use egui::{
 };
 use std::f32::consts::{PI, TAU};
 
+/// ION 04 的三态工作窗。`Home` 是欢迎/入口表面，`Together` 是完整三栏协作，
+/// `Focus` 收拢边栏并为评选、Diff 与审查保留最大内容宽度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IonWindowMode {
+    Home,
+    Together,
+    Focus,
+}
+
+impl Default for IonWindowMode {
+    fn default() -> Self {
+        Self::Together
+    }
+}
+
+impl IonWindowMode {
+    pub const ALL: [Self; 3] = [Self::Home, Self::Together, Self::Focus];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Home => "首页",
+            Self::Together => "协作",
+            Self::Focus => "专注",
+        }
+    }
+
+    pub fn toggle_together_focus(self) -> Self {
+        match self {
+            Self::Focus => Self::Together,
+            Self::Together | Self::Home => Self::Focus,
+        }
+    }
+}
+
 pub fn active(tp: &ThemePalette) -> bool {
     tp.id == ThemeId::IonTide
         && !tp.use_chamfer
         && !theme::is_low_power_lite_mode()
         && theme::active_theme_overrides().surface_style.is_none()
+}
+
+#[cfg(test)]
+mod ion_04_tests {
+    use super::IonWindowMode;
+
+    #[test]
+    fn ion_04_modes_roundtrip_and_focus_toggle() {
+        assert_eq!(IonWindowMode::default(), IonWindowMode::Together);
+        assert_eq!(IonWindowMode::Together.toggle_together_focus(), IonWindowMode::Focus);
+        assert_eq!(IonWindowMode::Focus.toggle_together_focus(), IonWindowMode::Together);
+        let encoded = serde_json::to_string(&IonWindowMode::Focus).unwrap();
+        assert_eq!(serde_json::from_str::<IonWindowMode>(&encoded).unwrap(), IonWindowMode::Focus);
+    }
 }
 
 /// Place a foreground line on a high-contrast rounded key. Reflect the accent

@@ -1020,6 +1020,7 @@ impl MicroMotionGlRenderer {
 
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, guard.target_draw_fbo());
             gl.viewport(vp.x, vp.y, vp.width, vp.height);
+            gl.color_mask(true, true, true, true);
             gl.disable(glow::CULL_FACE);
             gl.disable(glow::DEPTH_TEST);
             gl.enable(glow::BLEND);
@@ -1958,9 +1959,8 @@ impl MicroMotionActor {
                 Some(decoded)
             }
             Err(_) => {
-                self.decoded_clip_key = None;
-                self.decoded_clip_frame = None;
-                None
+                // 保留上一帧已解码的过渡帧（而非清空回落到旧静态姿势），杜绝单帧回闪
+                self.decoded_clip_frame.clone()
             }
         }
     }
@@ -2134,13 +2134,9 @@ impl MicroMotionActor {
     }
 
     fn roi_layer_opacity(&self, role: RoiPatchRole, action: Live2DAction) -> f32 {
-        let happy_like = matches!(action, Live2DAction::Happy | Live2DAction::Butterfly);
-        let effective_smile = if happy_like {
-            self.smile_smooth.max(0.75)
-        } else {
-            self.smile_smooth
-        }
-        .clamp(0.0, 1.0);
+        // 使用平滑追踪后的 `smile_smooth`（`step()` 在 Happy/Butterfly 态已将目标设为 0.82），
+        // 避免切入/退出动作首帧从 0.0 瞬跳 0.75 造成眼/口贴片闪烁
+        let effective_smile = self.smile_smooth.clamp(0.0, 1.0);
 
         let sleepy_floor = if action == Live2DAction::Sleepy {
             0.52
@@ -2373,6 +2369,8 @@ impl StageActor for MicroMotionActor {
         }
         self.active_clip.is_some()
             || self.blink_active
+            || self.blink_value > 0.001
+            || (self.double_blink_pending && self.blink_cooldown <= 0.25)
             || self.lip_smooth > 0.02
             || self.active_motion_timer > 0.01
             || self.pat_blush_timer > 0.01
@@ -2712,13 +2710,13 @@ impl StageActor for MicroMotionActor {
                 (
                     t,
                     Some(self.pose_tex_key(clip.from_pose).to_string()),
-                    (1.0 - t).clamp(0.0, 1.0),
+                    conserved_under_alpha(t),
                     true,
                 )
             } else if pos_f > total_f - seam_f {
                 let t = smoothstep01((pos_f - (total_f - seam_f)) / seam_f);
                 (
-                    (1.0 - t).clamp(0.0, 1.0),
+                    conserved_under_alpha(t),
                     Some(self.pose_tex_key(clip.to_pose).to_string()),
                     t,
                     false,
@@ -2781,7 +2779,7 @@ impl StageActor for MicroMotionActor {
                 }
             }
         } else if self.prev_pose != self.curr_pose && pose_t < 0.999 {
-            let prev_opacity = (1.0 - pose_t).clamp(0.0, 1.0);
+            let prev_opacity = conserved_under_alpha(pose_t);
             let curr_opacity = pose_t.clamp(0.0, 1.0);
             if prev_opacity > 0.001 {
                 batches.push(DrawBatch {
@@ -3202,6 +3200,18 @@ fn smoothstep_range(edge0: f32, edge1: f32, x: f32) -> f32 {
         return if x >= edge1 { 1.0 } else { 0.0 };
     }
     smoothstep01((x - edge0) / (edge1 - edge0))
+}
+
+/// Porter-Duff Premultiplied `SRC_OVER` (`ONE, ONE_MINUS_SRC_ALPHA`) 守恒底层不透明度：
+/// 在双层交叉淡入期间消除线性 `(1-t) + t*(1-(1-t)) = 0.75` 的 25% 全身透底暗闪，
+/// 使重叠主体合成总 Alpha 全程稳定 `>= 0.96`，同时在 `over_t -> 1.0` 时平滑归零杜绝轮廓突跳。
+#[inline]
+pub(crate) fn conserved_under_alpha(over_t: f32) -> f32 {
+    let t = over_t.clamp(0.0, 1.0);
+    if t >= 0.9999 {
+        return 0.0;
+    }
+    ((1.0 - t) / (1.0 - 0.96 * t).max(1e-4)).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
@@ -3942,9 +3952,11 @@ mod tests {
                     .iter()
                     .find(|b| b.tex_key == "tex:poses/happy.png")
                     .expect("curr happy batch should be present mid-crossfade");
+                let combined_alpha =
+                    happy_b.opacity + master_b.opacity * (1.0 - happy_b.opacity);
                 assert!(
-                    ((master_b.opacity + happy_b.opacity) - 1.0).abs() < 1e-4,
-                    "zero-black-flash crossfade opacities must sum to 1.0: {} + {}",
+                    combined_alpha >= 0.96 && combined_alpha <= 1.001,
+                    "Porter-Duff SRC_OVER combined crossfade alpha must stay >= 0.96 (no 25% dip flash): under={} over={} combined={combined_alpha}",
                     master_b.opacity,
                     happy_b.opacity
                 );
@@ -4560,5 +4572,42 @@ mod tests {
         assert!(!actor.is_playing_transition_clip());
         assert_eq!(actor.active_pose_id(), None);
         assert!((actor.master_weight() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_issue65_conserved_crossfade_clip_seam_and_double_blink_no_flicker() {
+        // 1. Porter-Duff SRC_OVER 合成总 Alpha 在全 [0, 1] 区间绝不跌破 0.96（彻底根治 0.75 暗闪）
+        for step in 0..=100 {
+            let t = step as f32 / 100.0;
+            let under = conserved_under_alpha(t);
+            let combined = t + under * (1.0 - t);
+            assert!(
+                combined >= 0.96 && combined <= 1.0001,
+                "t={t}: under={under}, combined={combined} must stay >= 0.96"
+            );
+        }
+        assert_eq!(conserved_under_alpha(1.0), 0.0);
+        assert!((conserved_under_alpha(0.0) - 1.0).abs() < 1e-5);
+
+        // 2. 双眨眼间隔期 needs_continuous_60fps 必须保持 true，防止第二眨卡帧闪烁
+        let png = make_synthetic_rgba_png(128, 192, [80, 120, 210, 255]);
+        let mut actor =
+            MicroMotionActor::from_single_portrait_png("starcat-issue65", &png).unwrap();
+        actor.blink_active = false;
+        actor.blink_value = 0.0;
+        actor.double_blink_pending = true;
+        actor.blink_cooldown = 0.11;
+        assert!(
+            actor.needs_continuous_60fps(),
+            "double-blink inter-blink gap must stay at 60fps"
+        );
+
+        // 3. 切换至 Happy 首帧未步进前，EyeSmile 不透明度不得从 0.0 瞬跳至 0.75 造成表情闪跳
+        actor.smile_smooth = 0.0;
+        assert_eq!(
+            actor.roi_layer_opacity(RoiPatchRole::EyeSmile, Live2DAction::Happy),
+            0.0,
+            "Happy ROI smile must ramp via smile_smooth instead of hard jumping to 0.75"
+        );
     }
 }
