@@ -12,6 +12,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { DEFAULT_ECHO_GENOME, GENOME_BOUNDS, validateAndClampGenome } from '../db/echo-evolution.mjs';
 import { openDatabase } from '../db/engine.mjs';
 import { loadConfig } from '../config.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
@@ -31,9 +33,9 @@ export const RSI_PARAMETER_SPECS = Object.freeze({
   rrfK: Object.freeze({
     name: 'rrfK',
     type: 'integer',
-    min: 10,
-    max: 120,
-    default: 60,
+    min: GENOME_BOUNDS.rrfK.min,
+    max: GENOME_BOUNDS.rrfK.max,
+    default: DEFAULT_ECHO_GENOME.rrfK,
     description: 'Reciprocal Rank Fusion constant k',
   }),
   softWhiteAlpha: Object.freeze({
@@ -93,6 +95,9 @@ export const RSI_PARAMETER_SPECS = Object.freeze({
     description: 'CRAG confidence minimum margin gap',
   }),
 });
+
+// 其余七项仅供研究。特别是 cragMinGap 在 ECHO 中是固定约束。
+export const ECHO_RSI_PARAMETER_SPECS = Object.freeze({ rrfK: RSI_PARAMETER_SPECS.rrfK });
 
 export const FORBIDDEN_SAFETY_PARAM_NAMES = Object.freeze([
   'disableScopeCheck',
@@ -386,6 +391,16 @@ export function assertSafeParameterSpecs(specs = RSI_PARAMETER_SPECS) {
     }
     if (!spec || typeof spec !== 'object') {
       throw makeCodedError(`Invalid spec for parameter "${key}"`, 'INVALID_PARAM_SPECS', TypeError);
+    }
+    if (key === 'rrfK') {
+      const { min, max } = GENOME_BOUNDS.rrfK;
+      const valid = value => Number.isInteger(value) && value >= min && value <= max;
+      const bounded = spec.type === 'discrete'
+        ? Array.isArray(spec.values) && spec.values.every(valid)
+        : spec.type === 'integer' && valid(spec.min) && valid(spec.max);
+      if (!bounded || (spec.default !== undefined && !valid(spec.default))) {
+        throw makeCodedError('rrfK must respect ECHO integer bounds', 'INVALID_PARAM_SPECS', RangeError);
+      }
     }
     if (spec.type === 'discrete') {
       if (!Array.isArray(spec.values) || spec.values.length === 0) {
@@ -1067,6 +1082,7 @@ export async function runSafeOfflineRsiSearch({
   );
 
   // Step 1: 评估基线（仅 dev）
+  Object.freeze(baseParams);
   const baseDevEval = await evaluator(baseParams, partition.dev, {
     split: 'dev',
     isBaseline: true,
@@ -1134,6 +1150,7 @@ export async function runSafeOfflineRsiSearch({
     if (seenHashes.has(finalHash)) continue;
     seenHashes.add(finalHash);
 
+    Object.freeze(candParams);
     const evalRes = await evaluator(candParams, partition.dev, {
       split: 'dev',
       isBaseline: false,
@@ -1219,6 +1236,7 @@ export async function runSafeOfflineRsiSearch({
 
   const selected = passedVal.length > 0 ? passedVal[0] : null;
   const frozenConfigHash = selected ? selected.paramsHash : null;
+  const frozenParams = selected?.params;
 
   // Step 4: 仅当显式 unlockHoldout === true 且 val 过门时，一次性解封 lockedHoldout
   let holdoutReport = null;
@@ -1232,7 +1250,7 @@ export async function runSafeOfflineRsiSearch({
       sourceClusters: partition.clusters.lockedHoldout,
       lockedHoldout: partition.lockedHoldout,
       baselineParams: baseParams,
-      candidateParams: selected.params,
+      candidateParams: frozenParams,
       candidateConfigHash: frozenConfigHash,
       valGateResult: selected.gateResult,
       evaluator,
@@ -1569,7 +1587,46 @@ export function rollbackCalibratedProfile(filePath, { parameterSpecs = RSI_PARAM
   };
 }
 
+// 离线专用。每一轮传给 evaluator 的都是完整 ECHO genome，绝不写入运行目录。
+export async function runEchoGenomeRsiSearch({
+  baselineGenome = DEFAULT_ECHO_GENOME, evaluator,
+  parameterSpecs = ECHO_RSI_PARAMETER_SPECS, baselineParams, ...options
+} = {}) {
+  if (typeof evaluator !== 'function') {
+    throw makeCodedError('evaluator must be a function', 'INVALID_EVALUATOR', TypeError);
+  }
+  if (baselineParams !== undefined || !isDeepStrictEqual(parameterSpecs, ECHO_RSI_PARAMETER_SPECS)) {
+    throw makeCodedError('Use baselineGenome and the ECHO rrfK contract only', 'ECHO_PARAM_MISMATCH');
+  }
+  const base = validateAndClampGenome(baselineGenome);
+  if (!isDeepStrictEqual(base, baselineGenome)) {
+    throw makeCodedError('ECHO would rewrite the baseline genome', 'ECHO_BASELINE_MISMATCH');
+  }
+  for (const weights of Object.values(base.intentWeights)) Object.freeze(weights);
+  Object.freeze(base.intentWeights);
+  Object.freeze(base);
+  const genomeFor = ({ rrfK }) => Object.freeze({ ...base, rrfK });
+  const result = await runSafeOfflineRsiSearch({
+    ...options,
+    parameterSpecs: ECHO_RSI_PARAMETER_SPECS,
+    baselineParams: { rrfK: base.rrfK },
+    evaluator(params, items, meta) {
+      const genome = genomeFor(params);
+      return evaluator(genome, items, { ...meta, genomeHash: sha256Hex(canonicalJson(genome)) });
+    },
+  });
+  // 保留原结果的动态 getter，延后终检通过后才能取出对应的完整配置。
+  const candidate = result.selectedCandidate && genomeFor(result.selectedCandidate.params);
+  Object.defineProperty(result, 'promotedGenome', {
+    enumerable: true,
+    get: () => result.promoted ? candidate : null,
+  });
+  return result;
+}
+
 export default {
+  ECHO_RSI_PARAMETER_SPECS,
+  runEchoGenomeRsiSearch,
   PROFILE_SCHEMA_VERSION,
   DEFAULT_FEATURE_ORDER,
   RSI_PARAMETER_SPECS,
