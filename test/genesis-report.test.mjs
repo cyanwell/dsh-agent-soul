@@ -25,7 +25,8 @@ test('manual experiment requires authorization, preserves report and supports re
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'genesis-api-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   async function serve(readonly) {
-    const deps = { config: { dataDir: dir }, readonly, auth: { ok: req => req.headers['x-soul-token'] === 'test' } };
+    const deps = { config: { dataDir: dir }, readonly, auth: { ok: req => req.headers['x-soul-token'] === 'test' },
+      liveSession:id => id === 'demo', isLoopbackReq:req => req.socket.remoteAddress === '127.0.0.1' };
     const server = http.createServer((req, res) => handleEchoQueryHttp(req, res, deps));
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
@@ -67,4 +68,17 @@ test('manual experiment requires authorization, preserves report and supports re
   assert.deepEqual(fs.readdirSync(path.join(dir, 'genesis')), ['latest.json']);
   fs.writeFileSync(path.join(dir, 'genesis', 'latest.json'), 'bad');
   assert.equal((await reload('report')).status, 500);
+  assert.equal((await request('state','GET',undefined,'bad')).status,401);
+  const enable = JSON.stringify({ action:'enable', sessionId:'demo', mode:'tray', revision:0 });
+  assert.equal((await reload('action','POST',enable)).status,403);
+  assert.equal((await request('action','POST',enable,'bad')).status,401);
+  assert.equal((await request('action','POST',enable)).status,200);
+  assert.equal((await request('action','POST',enable)).status,400);
+  assert.equal((await request('presence','POST','{"tray":true,"onBattery":false}')).status,200);
+  const state = (await (await request('state')).json()).state;
+  assert.equal(state.mode,'tray');
+  assert.equal(state.sessionId,'demo');
+  assert.equal((await request('action','POST',JSON.stringify({
+    sessionId:state.sessionId, revision:state.revision, action:'revoke',
+  }))).status,200);
 });

@@ -476,6 +476,8 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/echo/kernel/fitness/action': '人工生态位干预：置顶 L0 金牌 (pin) / 唤醒 L2 休眠 (wake) / 手动降噪休眠 (dormant) 并落盘 echo-fitness.json',
   'POST /api/echo/darwin/evolve': '手动启动一轮 Darwin-ECHO 权重竞争进化并按双闸门落盘 echo-genome.json',
   'POST /api/echo/genesis/run': '手动运行内置开发集并保存最近一次创生实验报告',
+  'POST /api/echo/genesis/action': '管理本地会话纠偏授权、研究与试用',
+  'POST /api/echo/genesis/presence': '更新桌面端托盘和电源状态（仅内存）',
   'POST /api/echo/darwin/rollback': '将 Darwin-ECHO 参数基因组一键原子回滚至历史任意一代',
   'POST /api/echo/darwin/policy': '更新 Darwin-ECHO 每周空闲自动进化开关与单轮判官题数上限',
   // ★ v4.0 Wave 4：GeneVault 只追加版本仓受控激活与回滚写面
@@ -954,6 +956,7 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/echo/kernel/fitness',
   '/api/echo/darwin/status',
   '/api/echo/genesis/report',
+  '/api/echo/genesis/state',
   '/api/echo/vault/status',
   '/api/echo/vault/history',
   '/api/echo/vault/proposals',

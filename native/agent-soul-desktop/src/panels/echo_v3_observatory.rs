@@ -128,8 +128,202 @@ fn render_genesis_report(ui: &mut Ui, report: &Value) {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct GenesisResearch {
+    state: Option<Value>,
+    pending: bool,
+    error: Option<String>,
+    session: String,
+    mode: String,
+    query: String,
+    correction: String,
+    confirm_revoke: bool,
+    submitted: bool,
+}
+
+impl GenesisResearch {
+    pub fn receive(&mut self, result: Result<Value, String>) {
+        self.pending = false;
+        self.confirm_revoke = false;
+        match result {
+            Ok(mut reply) if reply["ok"] == true && reply["state"]["revision"].is_u64() => {
+                let state = reply["state"].take();
+                let session = state["sessionId"].as_str().unwrap_or_default();
+                let mode = state["mode"].as_str().unwrap_or("energy");
+                if self.submitted || state["enabled"] != true || self.state.as_ref().is_none_or(|old| {
+                    old["mode"] != state["mode"] || old["sessionId"] != state["sessionId"]
+                }) {
+                    self.query.clear();
+                    self.correction.clear();
+                }
+                self.session = session.to_owned();
+                self.mode = mode.to_owned();
+                self.state = Some(state);
+                self.error = None;
+            }
+            other => {
+                let msg = match other {
+                    Ok(v) => v["error"].as_str().unwrap_or("研究状态异常").to_owned(),
+                    Err(err) => err,
+                };
+                *self = Self { error: Some(msg), ..Default::default() };
+            }
+        }
+        self.submitted = false;
+    }
+
+    fn refresh(&mut self, api: &ApiHub) {
+        if !self.pending {
+            self.pending = true;
+            api.genesis_research(None);
+        }
+    }
+
+    fn render(&mut self, ui: &mut Ui, api: &ApiHub) {
+        let tp = active_palette();
+        ui.label("授权后，仅在本机保存指定会话中检索未命中的问题。确认后进行研究，通过后仍需手动应用。");
+        if self.pending {
+            ui.spinner();
+            return;
+        }
+        if let Some(err) = &self.error {
+            ui.colored_label(tp.semantic_warn, err);
+        }
+        if micro_pill_button(ui, "刷新研究状态", tp.accent_primary, false).clicked() {
+            self.refresh(api);
+            return;
+        }
+        let Some(state) = &self.state else { return };
+        let enabled = state["enabled"] == true;
+        let paused = state["paused"] == true;
+        let mut action = None;
+        if enabled {
+            ui.label(format!("授权会话  {}", self.session));
+        } else {
+            ui.add(egui::TextEdit::singleline(&mut self.session).hint_text("填写要授权的会话 ID"));
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (key, label) in [("energy", "节能"), ("tray", "托盘常驻"), ("independent", "独立研究")] {
+                ui.radio_value(&mut self.mode, key.to_string(), label);
+            }
+        });
+        match self.mode.as_str() {
+            "independent" => {
+                ui.label("还需单独启动研究进程。在源码目录运行以下命令，将占位符换成同一个数据目录。");
+                ui.code("node tools/genesis-research.mjs --data-dir \"<数据目录>\"");
+            }
+            "tray" => { ui.label("桌面程序隐藏到托盘后仍可研究。"); }
+            _ => { ui.label("仅桌面程序打开且空闲时研究。"); }
+        }
+        if !enabled || state["mode"].as_str() != Some(&self.mode) {
+            let label = if enabled { "保存运行模式" } else { "授权此会话 30 天" };
+            if !self.session.trim().is_empty() && micro_pill_button(ui, label, tp.accent_primary, true).clicked() {
+                action = Some(json!({ "action": "enable", "mode": self.mode }));
+            }
+        }
+        if enabled {
+            ui.separator();
+            let progress = state["progress"].as_str().unwrap_or_default();
+            let status = if paused { "已暂停研究和应用" } else if state["active"] == true {
+                "已启用精确匹配纠偏"
+            } else { "已授权" };
+            ui.strong(format!("{status}  {progress}"));
+            if let Some(summary) = state["summary"].as_str().filter(|s| !s.is_empty()) {
+                ui.label(summary);
+            }
+            if let (Some(q), Some(symbol)) = (
+                state["candidate"]["query"].as_str(),
+                state["candidate"]["correction"].as_str(),
+            ) {
+                ui.label(format!("待应用  「{q}」补充 {symbol}，仅限本会话原查询精确匹配。"));
+            }
+            ui.horizontal_wrapped(|ui| {
+                let (button, name) = if paused { ("继续", "resume") } else { ("暂停", "pause") };
+                if micro_pill_button(ui, button, tp.accent_primary, false).clicked() {
+                    action = Some(json!({ "action": name }));
+                }
+                if !paused && state["ready"] == true &&
+                    micro_pill_button(ui, "应用已验证纠偏", tp.accent_primary, true).clicked() {
+                    action = Some(json!({ "action": "apply" }));
+                }
+                if state["active"] == true &&
+                    micro_pill_button(ui, "回滚最近一次纠偏", tp.accent_primary, false).clicked() {
+                    action = Some(json!({ "action": "rollback" }));
+                }
+                if state["pending"].as_u64().unwrap_or(0) > 0 &&
+                    micro_pill_button(ui, "放弃当前课题", tp.accent_primary, false).clicked() {
+                    action = Some(json!({ "action": "discard" }));
+                }
+                if micro_pill_button(ui, "撤销授权并清除", tp.semantic_warn, false).clicked() {
+                    self.confirm_revoke = true;
+                }
+            });
+            if self.confirm_revoke {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("确定清除此会话的 G2 研究数据？");
+                    if ui.button("确认撤销").clicked() { action = Some(json!({ "action": "revoke" })); }
+                    if ui.button("取消").clicked() { self.confirm_revoke = false; }
+                });
+            } else if !paused {
+                if let Some(clue) = state["clue"].as_str().filter(|s| !s.is_empty()) {
+                    ui.label(format!("待确认  {clue}"));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("填入原查询").clicked() {
+                            self.query = clue.to_owned();
+                            self.correction.clear();
+                        }
+                        if ui.button("忽略线索").clicked() {
+                            self.submitted = true;
+                            action = Some(json!({ "action": "dismiss" }));
+                        }
+                    });
+                }
+                ui.label("仅试用原查询精确匹配。请填写其中被空格拆开的标识符的标准写法。");
+                ui.add(egui::TextEdit::singleline(&mut self.query).desired_width(f32::INFINITY)
+                    .hint_text("原查询（2 至 160 字），例如 echo vector stale 怎么办"));
+                ui.add(egui::TextEdit::singleline(&mut self.correction).desired_width(f32::INFINITY)
+                    .hint_text("标识符，例如 ECHO_VECTOR_STALE"));
+                if (2..=160).contains(&self.query.trim().encode_utf16().count()) && !self.correction.trim().is_empty()
+                    && micro_pill_button(ui, "确认纠偏并研究", tp.accent_primary, true).clicked() {
+                    self.submitted = true;
+                    action = Some(json!({ "action": "confirm", "query": self.query.trim(), "correction": self.correction.trim() }));
+                }
+            }
+        }
+        if let Some(mut payload) = action {
+            payload["sessionId"] = json!(self.session.trim());
+            payload["revision"] = state["revision"].clone();
+            self.pending = true;
+            api.genesis_research(Some(payload));
+        }
+    }
+}
+
+#[test]
+fn genesis_research_clears_private_text_on_scope_changes_and_errors() {
+    let mut ui = GenesisResearch::default();
+    let snapshot = |session: &str, mode: &str| {
+        Ok(json!({"ok":true,"state":{
+            "sessionId":session, "revision":1, "mode":mode, "enabled":true
+        }}))
+    };
+    ui.receive(snapshot("a", "energy"));
+    ui.query = "original".into();
+    ui.receive(snapshot("a", "energy"));
+    assert_eq!(ui.query, "original");
+    ui.receive(snapshot("a", "tray"));
+    assert!(ui.query.is_empty());
+    ui.correction = "PRIVATE".into();
+    ui.receive(snapshot("b", "tray"));
+    assert!(ui.correction.is_empty());
+    ui.query = "private".into();
+    ui.receive(Err("offline".into()));
+    assert!(ui.query.is_empty() && ui.session.is_empty() && ui.state.is_none());
+}
+
 #[derive(Debug, Clone)]
 pub struct EchoV3ObservatoryState {
+    pub research: GenesisResearch,
     pub loaded: bool,
     pub loading: bool,
     pub snapshot: Option<Value>,
@@ -185,6 +379,7 @@ impl Default for EchoV3ObservatoryState {
             action_busy: false,
             action_message: None,
             genesis_busy: false,
+            research: GenesisResearch::default(),
             genesis_message: None,
             genesis_report: None,
             v31_loading: false,
@@ -277,6 +472,7 @@ pub fn render_echo_v3_observatory_subtab(
         api.fetch_echo_v31_overview();
         api.fetch_echo_embedder_status();
         api.fetch_echo_v4_governance();
+        state.echo_v3.research.refresh(api);
     }
 
     ScrollArea::vertical()
@@ -322,6 +518,7 @@ pub fn render_echo_v3_observatory_subtab(
                             api.fetch_echo_v31_overview();
                             api.fetch_echo_embedder_status();
                             api.fetch_echo_v4_governance();
+                            state.echo_v3.research.refresh(api);
                         }
                     });
                 });
@@ -628,6 +825,12 @@ pub fn render_echo_v3_observatory_subtab(
                 if let Some(report) = &state.echo_v3.genesis_report {
                     render_genesis_report(ui, report);
                 }
+            });
+            ui.add_space(10.0);
+
+            themed_glass_card(ui, Some(tp.accent_primary), |ui| {
+                render_section_title(ui, IconKind::VitalPulse, "创生计划 · G2 记忆检索纠偏", tp.accent_primary, elapsed);
+                state.echo_v3.research.render(ui, api);
             });
             ui.add_space(10.0);
 

@@ -120,6 +120,99 @@ export function renderGenesisReport(report, esc) {
     </details>`;
 }
 
+// Keep user queries out of HTML strings, including stale drafts after a scope change.
+export function bindGenesisResearch(panel, { apiGet, apiPost }) {
+  const el = name => panel.querySelector('#g2' + name);
+  const session = el('Session'), mode = el('Mode'), query = el('Query'), correction = el('Correction');
+  const status = el('Status');
+  const buttons = [...panel.querySelectorAll('button[data-action]')];
+  let state, busy = false;
+  function clearInput() {
+    query.value = correction.value = '';
+  }
+  function controls() {
+    const enabled = state?.enabled === true;
+    session.disabled = busy || !state || enabled;
+    mode.disabled = busy || !state;
+    el('Independent').hidden = mode.value !== 'independent';
+    el('Editor').hidden = !enabled;
+    el('Editor').disabled = busy || !!state?.paused;
+    el('Enable').textContent = enabled ? '保存模式' : '授权此会话';
+    const visible = {
+      refresh: true, enable: !!state, revoke: enabled,
+      pause: enabled && !state.paused, resume: enabled && state.paused,
+      apply: enabled && state.ready && !state.paused, rollback: enabled && state.active,
+      discard: enabled && state.pending > 0,
+      confirm: enabled, dismiss: enabled && state.clue, use: enabled && state.clue,
+    };
+    for (const button of buttons) {
+      const action = button.dataset.action;
+      button.style.display = visible[action] ? '' : 'none';
+      button.disabled = busy || !visible[action] || (action === 'enable' && enabled && mode.value === state.mode);
+    }
+  }
+  function render(next) {
+    if (!next?.enabled || next.sessionId !== state?.sessionId) clearInput();
+    state = next;
+    session.value = state?.sessionId || '';
+    mode.value = state?.mode || 'energy';
+    el('Progress').textContent = state?.enabled
+      ? [state.paused ? '研究已暂停' : '已授权', state.progress, state.active && '已启用纠偏', state.ready && '有候选待应用'].filter(Boolean).join(' · ')
+      : '';
+    el('Summary').textContent = state?.enabled ? state.summary || '暂无研究简报。' : '';
+    el('Clue').textContent = state?.enabled && state.clue ? '待确认问题　' + state.clue : '';
+  }
+  async function send(action) {
+    if (busy) return;
+    if (action === 'use') {
+      query.value = state.clue;
+      correction.value = '';
+      correction.focus();
+      return;
+    }
+    const body = { action };
+    if (action === 'enable') {
+      body.sessionId = session.value.trim();
+      body.revision = state.revision;
+      body.mode = mode.value;
+      if (!body.sessionId) { status.textContent = '请填写要授权的会话 ID。'; return; }
+    } else if (action !== 'refresh') {
+      body.sessionId = state.sessionId;
+      body.revision = state.revision;
+      if (action === 'confirm') {
+        body.query = query.value.trim();
+        body.correction = correction.value.trim();
+        if (body.query.length < 2 || body.query.length > 160 || !body.correction) {
+          status.textContent = '请填写 2 至 160 字的原问题和正确的标识符。';
+          return;
+        }
+      }
+      if (action === 'revoke' && !window.confirm('撤销此会话的研究授权并清除纠偏记录？')) return;
+    }
+    busy = true;
+    controls();
+    status.textContent = '正在同步…';
+    try {
+      const response = action === 'refresh' ? await apiGet('/api/echo/genesis/state')
+        : await apiPost('/api/echo/genesis/action', body);
+      const data = response?.data ?? response;
+      if (!data?.ok || !data.state) throw new Error(data?.error || '无法获取研究状态');
+      if (action === 'confirm' || action === 'dismiss') clearInput();
+      render(data.state);
+      status.textContent = action === 'confirm' ? '已提交研究。刷新可查看进度。' : '';
+    } catch (error) {
+      render(null);
+      status.textContent = String(error.message || error) + '，请刷新后重试。';
+    } finally {
+      busy = false;
+      controls();
+    }
+  }
+  mode.addEventListener('change', controls);
+  for (const button of buttons) button.addEventListener('click', () => send(button.dataset.action));
+  return () => send('refresh');
+}
+
 export function mountEchoV3Observatory(rootEl, deps = {}) {
   if (!rootEl) return { refresh: async () => {} };
   const { apiGet, apiPost, toast, escapeHtml } = deps;
@@ -231,6 +324,42 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
           <p>用内置开发题比较原查询和符号扩展。实验在临时库运行，不读取个人记忆，不更换现用参数。</p>
           <div id="genesisStatus" role="status"></div>
           <div id="genesisReport"></div>
+        </section>
+
+        <section id="g2Research" class="as-card" style="padding:14px 16px;min-width:0;font-size:12px;color:var(--text-secondary);overflow-wrap:anywhere">
+          <div style="display:flex;align-items:center;justify-content:space-between">
+            <strong style="font-size:13px;color:var(--text-primary)">创生计划 G2 · 记忆检索纠偏</strong>
+            <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-action="refresh">刷新研究状态</button>
+          </div>
+          <p>授权 30 天，仅在本机保存指定会话的未命中问题与纠偏记录。仅用内置开发语料验证，需手动应用。暂停时停用纠偏，回滚撤销最近一次应用。节能和常驻模式需桌面端在线。</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <label>会话 ID <input id="g2Session" class="as-input" autocomplete="off" placeholder="输入一个会话 ID"></label>
+            <label>研究模式 <select id="g2Mode">
+              <option value="energy">节能</option><option value="tray">常驻</option><option value="independent">独立研究</option>
+            </select></label>
+            <button id="g2Enable" type="button" class="as-btn as-btn-primary as-btn-sm" data-action="enable">授权此会话</button>
+            <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-action="pause">暂停研究</button>
+            <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-action="resume">继续研究</button>
+            <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-action="revoke">撤销并清除</button>
+          </div>
+          <p id="g2Independent" hidden>独立模式需另启研究进程。源码目录中运行 <code>node tools/genesis-research.mjs --data-dir "&lt;数据目录&gt;"</code>，请替换为当前数据目录。</p>
+          <p id="g2Status" role="status"></p>
+          <div id="g2Progress"></div>
+          <p id="g2Summary" style="white-space:pre-wrap"></p>
+          <button type="button" class="as-btn as-btn-primary as-btn-sm" data-action="apply">试用本条纠偏</button>
+          <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-action="discard">放弃当前课题</button>
+          <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-action="rollback">回滚纠偏</button>
+          <fieldset id="g2Editor" hidden style="min-width:0;border:0;padding:0;margin:10px 0 0">
+            <div id="g2Clue"></div>
+            <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-action="use">填入此问题</button>
+            <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-action="dismiss">忽略线索</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
+              <label style="flex:1;min-width:180px">原问题 <input id="g2Query" class="as-input" style="width:100%" autocomplete="off" maxlength="160" placeholder="echo vector stale 怎么办"></label>
+              <label>正确标识符 <input id="g2Correction" class="as-input" autocomplete="off" placeholder="ECHO_VECTOR_STALE"></label>
+              <button type="button" class="as-btn as-btn-primary as-btn-sm" data-action="confirm">确认纠偏并研究</button>
+            </div>
+            <p>请将问题中以空格拆开的词还原为唯一标识符，保留原问题的其他内容。</p>
+          </fieldset>
         </section>
 
         <!-- 3. Darwin-ECHO 权重竞争进化实验室 -->
@@ -961,8 +1090,10 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
     scheduleEmbedderPoll(emb);
   }
 
+  const refreshResearch = bindGenesisResearch(rootEl.querySelector('#g2Research'), deps);
   let refreshEpoch=0;
   async function refresh() {
+    void refreshResearch();
     const epoch=++refreshEpoch;
     const [stRes, trRes, fitRes, darRes, v31Res, embRes] = await Promise.all([
       apiGet('/api/echo/kernel/status'),

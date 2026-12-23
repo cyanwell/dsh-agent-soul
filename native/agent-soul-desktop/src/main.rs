@@ -6411,6 +6411,7 @@ impl AgentSoulApp {
                     | ApiEvent::EchoV3Recall(Ok(_))
                     | ApiEvent::EchoV3Action(Ok(_))
                     | ApiEvent::GenesisReport(Ok(_))
+                    | ApiEvent::GenesisResearch(Ok(_))
                     | ApiEvent::EchoV31Overview(Ok(_))
                     | ApiEvent::EchoV31HygieneScan(Ok(_))
                     | ApiEvent::EchoV31HygienePurify(Ok(_))
@@ -6890,6 +6891,7 @@ impl AgentSoulApp {
                         }
                     }
                 }
+                ApiEvent::GenesisResearch(res) => self.panels.echo_v3.research.receive(res),
                 ApiEvent::GenesisReport(res) => {
                     let lab = &mut self.panels.echo_v3;
                     lab.genesis_busy = false;
@@ -14397,6 +14399,7 @@ impl eframe::App for AgentSoulApp {
         let main_sleeping =
             self.hidden_to_tray || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         self.api.set_background_sleeping(main_sleeping);
+        self.api.set_genesis_tray(main_sleeping);
         if self.was_sleeping_in_tray && !main_sleeping {
             self.was_sleeping_in_tray = false;
             self.sync_realtime_now();

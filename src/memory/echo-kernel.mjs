@@ -80,6 +80,7 @@ import { createEchoEmbedder, getEmbedderProfile } from '../../tools/echo-embed.m
 import { compileEvidenceQuery, compileAnswerRequirement, answerRequirement, compileDeliveryRequirement, missingDeliveryEvidence, focusedVectorBudget, REFLEX_EXCERPT_CHARS } from './echo-evidence-policy.mjs';
 import { matchesRegisteredSpace } from '../db/echo-vector-space.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
+import { createResearch } from './genesis-research.mjs';
 import { estimateTokens } from '../agent/context-budget.mjs';
 import {
   createPtrResolutionRecord,
@@ -878,6 +879,7 @@ export function createEchoMemoryKernel(options = {}) {
   const isReadonly = options.readonly === true || readonlyEnabled();
   const effectiveReadonly = () => isReadonly || readonlyEnabled();
   const dataDir = isReadonly ? null : (options.dataDir || null);
+  const research = dataDir && path.isAbsolute(dataDir) ? createResearch(dataDir) : null;
   const pulseReview = createPulseReview({dataDir:options.dataDir || null,readonly:effectiveReadonly});
   const config = options.config || {};
   const metaPathResolver = typeof options.resolveMetaPath === 'function'
@@ -1875,7 +1877,29 @@ export function createEchoMemoryKernel(options = {}) {
    * 统一神经召回入口：L0 (<5ms) -> L1 (四路 RRF + CRAG) -> (按需 L2 + P1 Reranker)
    * 同时执行换气 v3 双向契约（过滤已在热窗的 activePtrs、标记刚换出的 pagedOutPtrs）。
    */
-  async function recall({
+  async function recall(input = {}) {
+    if (!research || effectiveReadonly() || input.genesisUserTurn !== true ||
+        !input.sessionId || typeof input.query !== 'string') return recallOnce(input);
+    const original = input.query.trim();
+    let expanded = original;
+    try { expanded = research.expand(input.sessionId, original); } catch { /* keep normal retrieval */ }
+    const result = await recallOnce(expanded === original ? input : { ...input, query:expanded });
+    if (input.signal?.aborted) return result;
+    if (effectiveReadonly()) return expanded === original ? result : recallOnce(input);
+    if (expanded !== original) {
+      // A pause, rollback or revocation during retrieval invalidates the trial.
+      try {
+        if (research.expand(input.sessionId, original) === expanded && result?.ok && !result.abstained) {
+          return { ...result, genesisApplied:true };
+        }
+      } catch { /* use original */ }
+      return recallOnce(input);
+    }
+    try { research.observe(input.sessionId, original, result); } catch { /* optional research */ }
+    return result;
+  }
+
+  async function recallOnce({
     sessionId = 'default',
     query = '',
     stage = 'auto',

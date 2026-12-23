@@ -67,6 +67,8 @@ import { diagnoseEventSidecar } from '../memory/echo-event-sidecar.mjs';
 import { buildTopicCardFromLedger } from '../memory/echo-topic-card.mjs';
 import { getLastTurnEchoReceipt } from '../memory/echo-kernel.mjs';
 import { readGenesisReport, runGenesisReport } from '../memory/genesis-report.mjs';
+import { createResearch } from '../memory/genesis-research.mjs';
+import { notePresence } from '../memory/genesis-scheduler.mjs';
 
 const MAX_BODY_BYTES = 256 * 1024;
 const DEFAULT_SNIPPET_CHARS = 280;
@@ -101,6 +103,7 @@ export const ECHO_QUERY_READ_ROUTES = Object.freeze([
   '/api/echo/kernel/fitness',
   '/api/echo/darwin/status',
   '/api/echo/genesis/report',
+  '/api/echo/genesis/state',
   '/api/echo/vault/status',
   '/api/echo/vault/history',
   '/api/echo/vault/proposals',
@@ -124,6 +127,8 @@ export const ECHO_QUERY_WRITE_ROUTES = Object.freeze({
   'POST /api/echo/kernel/fitness/action': '人工生态位干预：置顶 L0 金牌 (pin) / 唤醒 L2 休眠 (wake) / 手动降噪休眠 (dormant)',
   'POST /api/echo/darwin/evolve': '手动启动一轮 Darwin-ECHO 权重竞争进化（可选双序 LLM 判官盲评，强制脱敏且单轮 ≤ 20 题）',
   'POST /api/echo/genesis/run': '手动运行内置开发集并保存最近一次创生实验报告',
+  'POST /api/echo/genesis/action': '管理本地会话纠偏授权、研究与试用',
+  'POST /api/echo/genesis/presence': '更新桌面端托盘和电源状态（仅内存）',
   'POST /api/echo/darwin/rollback': '将 Darwin-ECHO 参数基因组一键原子回滚至历史任意一代',
   'POST /api/echo/darwin/policy': '更新 Darwin-ECHO 每周空闲自动进化开关与单轮判官题数上限（默认关闭）',
   'POST /api/echo/vault/approve': '受发布票与主体签认保护的 GeneVault 事务化激活（支持 expectedActiveEpoch CAS）',
@@ -1780,6 +1785,35 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
       sendJson(res, 200, Object.assign(result, { ms: Date.now() - t0 }));
     } catch (e) {
       sendJson(res, 400, { ok: false, code: e.code || 'FITNESS_ACTION_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+    }
+    return true;
+  }
+
+  if (['/api/echo/genesis/state','/api/echo/genesis/action','/api/echo/genesis/presence'].includes(p)) {
+    const dir = deps.dataDir || deps.config?.dataDir;
+    if (!dir || typeof deps.auth?.ok !== 'function' || !deps.isLoopbackReq?.(req) || process.env.AGENT_SOUL_PREFLIGHT === '1') {
+      sendJson(res, 403, { ok:false, error:'研究需要已鉴权的本机 Core' }, isHead);
+      return true;
+    }
+    try {
+      const lab = createResearch(dir);
+      if (p.endsWith('/state')) {
+        if (!isGetOrHead) return rejectMethod(res, 'GET');
+        if (!checkAuth(req, res, url, deps)) return true;
+        sendJson(res, 200, { ok:true, state:lab.state() }, isHead);
+      } else {
+        const body = await guardPost(req, res, url, deps, { method, readonlyMsg:'只读模式禁止研究' });
+        if (!body) return true;
+        if (p.endsWith('/presence')) {
+          const ok = notePresence(dir, body);
+          sendJson(res, ok ? 200 : 400, { ok });
+        } else if (body.action === 'enable' && (typeof body.sessionId !== 'string' || !deps.liveSession?.(body.sessionId))) {
+          sendJson(res, 400, { ok:false, error:'请填写本机未归档的会话 ID' });
+        } else sendJson(res, 200, { ok:true, state:lab.action(body) });
+      }
+    } catch (e) {
+      const invalid = e.code === 'GENESIS_INPUT';
+      sendJson(res, invalid ? 400 : 503, { ok:false, error:invalid ? e.message : '研究状态不可用，请稍后刷新' }, isHead);
     }
     return true;
   }

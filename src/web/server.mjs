@@ -22,6 +22,7 @@ import {
 import { loadConfig, appRoot, resolvePath, DEFAULTS, statusDirOf, wakerDeliveredFileOf, secretStorePath, describeApiKeyRef, devPathOr, diaryDirOf } from '../config.mjs';
 // ★ 2026-11-10（G2a）：写面的判据不在这张路由表里 —— 只有一份，在 security/write-manifest.mjs。
 import { readonlyEnabled, classifyHttp, rejection } from '../security/write-manifest.mjs';
+import { startResearch } from '../memory/genesis-scheduler.mjs';
 // ★ 2026-11-10：事件接入的只读口（不新开路由，并进现有的 GET /api/events）。
 import { eventsIngressPayload } from '../adapters/events-http.mjs';
 // ★ 2026-11-11：出站的只读视图（发了几条 / 最近发了什么）。与 events 同一个形状：只读、脱敏。
@@ -3554,6 +3555,8 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         };
         const vaultTicketSecret = resolveVaultTicketSecret();
         const handled = await handleEchoQueryHttp(req, res, {
+          isLoopbackReq,
+          liveSession: id => store?.locateSession?.(id) === 'live',
           config,
           hmmTracker,
           hmmDispatcher: globalThis.__hmmActiveDispatcher || null,
@@ -6736,6 +6739,15 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
     }
   };
   server.on('close', cleanupOwnedResources);
+  if (typeof config?.dataDir === 'string' && path.isAbsolute(config.dataDir) && !readonlyEnabled() && process.env.AGENT_SOUL_PREFLIGHT !== '1') {
+    server.once('listening', () => {
+      const stop = startResearch(config.dataDir, {
+        busy: () => Boolean(harnessRuntime?.activeTurns?.size),
+        liveSession: id => typeof store?.locateSession === 'function' ? store.locateSession(id) === 'live' : undefined,
+      });
+      server.once('close', stop);
+    });
+  }
   const origServerClose = server.close.bind(server);
   server.close = function closeWithOwnedCleanup(cb) {
     cleanupOwnedResources();

@@ -364,6 +364,7 @@ pub enum ApiEvent {
     PulseReview(Result<serde_json::Value, String>),
     EchoV3Action(Result<serde_json::Value, String>),
     GenesisReport(Result<serde_json::Value, String>),
+    GenesisResearch(Result<Value, String>),
     EchoV31Overview(Result<EchoV31OverviewResponse, String>),
     EchoV31HygieneScan(Result<EchoV31HygieneScanResponse, String>),
     EchoV31HygienePurify(Result<EchoV31HygienePurifyResponse, String>),
@@ -879,6 +880,33 @@ impl ApiClientConfig {
     }
 }
 
+// SYSTEM_POWER_STATUS starts with ACLineStatus. Unknown power never grants
+// permission to start background research.
+#[cfg(windows)]
+fn genesis_on_battery() -> bool {
+    #[repr(C)]
+    #[derive(Default)]
+    struct PowerStatus {
+        ac_line: u8,
+        battery_flag: u8,
+        battery_percent: u8,
+        system_status: u8,
+        battery_life: u32,
+        full_life: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemPowerStatus(status: *mut PowerStatus) -> i32;
+    }
+    let mut status = PowerStatus::default();
+    // SAFETY: PowerStatus matches the 12-byte Windows ABI and remains live for this call.
+    let ok = unsafe { GetSystemPowerStatus(&mut status) };
+    ok == 0 || status.ac_line != 1
+}
+
+#[cfg(not(windows))]
+fn genesis_on_battery() -> bool { true }
+
 #[derive(Default)]
 struct ApiRepaintSignal {
     context: Mutex<Option<egui::Context>>,
@@ -888,6 +916,8 @@ struct ApiRepaintSignal {
     health_fingerprint: Mutex<Option<u64>>,
     themes_fingerprint: Mutex<Option<u64>>,
     sleeping: AtomicBool,
+    in_tray: AtomicBool,
+    presence_changed: tokio::sync::Notify,
     health_online: AtomicBool,
 }
 
@@ -1324,6 +1354,12 @@ impl ApiHub {
         self.repaint_ctx.sleeping.store(sleeping, Ordering::Release);
     }
 
+    pub fn set_genesis_tray(&self, tray: bool) {
+        if self.repaint_ctx.in_tray.swap(tray, Ordering::AcqRel) != tray {
+            self.repaint_ctx.presence_changed.notify_one();
+        }
+    }
+
     pub fn set_initial_health_online(&self, online: bool) {
         self.repaint_ctx.health_online.store(online, Ordering::Release);
     }
@@ -1440,6 +1476,25 @@ impl ApiHub {
     }
 
     fn start_background_state_pollers(&self) {
+        // Keep tray state current even when egui has stopped repainting. No session data.
+        let cfg = Arc::clone(&self.cfg);
+        let signal = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            loop {
+                if signal.health_online.load(Ordering::Acquire) {
+                    let tray = signal.in_tray.load(Ordering::Acquire);
+                    let _ = http_request(
+                        &cfg, Method::POST, "/api/echo/genesis/presence",
+                        Some(serde_json::json!({ "tray": tray, "onBattery": genesis_on_battery() }).to_string().into_bytes()),
+                        Duration::from_secs(3),
+                    ).await;
+                }
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(30), signal.presence_changed.notified(),
+                ).await;
+            }
+        });
+
         let cfg = Arc::clone(&self.cfg);
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -7331,6 +7386,24 @@ impl ApiHub {
             .await;
             let _ = tx.send(ApiEvent::EchoV3Action(res));
             notify_repaint(&repaint);
+        });
+    }
+
+    pub fn genesis_research(&self, action: Option<Value>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let (method, path, body) = match action {
+                Some(payload) => (Method::POST, "/api/echo/genesis/action", Some(payload.to_string().into_bytes())),
+                None => (Method::GET, "/api/echo/genesis/state", None),
+            };
+            let res = request_json_lenient::<Value>(
+                &cfg, method, path, body, Duration::from_secs(15),
+            ).await;
+            if res.as_ref().is_ok_and(|v| v["state"]["enabled"] == true) {
+                tx.repaint.presence_changed.notify_one();
+            }
+            let _ = tx.send(ApiEvent::GenesisResearch(res));
         });
     }
 
