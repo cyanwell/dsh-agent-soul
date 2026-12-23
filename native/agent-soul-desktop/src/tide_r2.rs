@@ -1802,29 +1802,29 @@ pub fn render_arc_home(
         );
         let active = selected || response.hovered();
 
-        // Subtle airy halo (not an opaque white plate) + crisp engraving ring
+        // Subtle airy halo (JOUSKA frame_001 organic unboxed nautical emblems) + ultra-light hairline ring
         let mist_alpha = if active {
-            if tokens.is_light { 112 } else { 96 }
+            if tokens.is_light { 92 } else { 82 }
         } else if tokens.is_light {
-            58
+            30
         } else {
-            52
+            26
         };
         painter.circle_filled(
             center,
             radius + 1.0,
             palette::with_alpha(tokens.paper, mist_alpha),
         );
-        // Fine engraved outer arc ticks
+        // Fine engraved outer hairline ring (restrained at rest, crisp accent on focus/hover)
         painter.circle_stroke(
             center,
             radius + 3.0,
             Stroke::new(
-                if active { 1.6_f32 } else { 0.9_f32 },
+                if active { 1.35_f32 } else { 0.75_f32 },
                 if active {
                     accent
                 } else {
-                    palette::with_alpha(tokens.steel_decor, 150)
+                    palette::with_alpha(tokens.steel_decor, if tokens.is_light { 82 } else { 104 })
                 },
             ),
         );
@@ -1856,7 +1856,7 @@ pub fn render_arc_home(
         painter.rect_filled(
             caption_bg,
             CornerRadius::same(2),
-            palette::with_alpha(tokens.paper, if tokens.is_light { 148 } else { 156 }),
+            palette::with_alpha(tokens.paper, if tokens.is_light { 112 } else { 122 }),
         );
         painter.text(
             text_pos,
@@ -3622,18 +3622,19 @@ pub fn render_character_archive(
 /// Prompt suggestion item for [`render_chat_welcome_letter_deck`].
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
-pub struct WelcomePromptItem<'a> {
-    pub code: &'a str,
-    pub title: &'a str,
-    pub hint: &'a str,
-    pub icon_kind: ArcDomainIcon,
+pub(crate) struct WelcomePromptItem<'a> {
+    pub(crate) code: &'a str,
+    pub(crate) title: &'a str,
+    pub(crate) hint: &'a str,
+    pub(crate) icon_kind: ArcDomainIcon,
 }
 
 /// JOUSKA `frame_010` Dialogue Welcome Letter Deck:
 /// left close-up portrait plate + diagonal light beam + blueprint crosshair,
 /// right `AGENT SOUL / OUTGOING` + `写一封信` + swallow mail seal + 3 chamfered prompt strips.
+/// Exposed as `pub(crate)` for `workspace/mod.rs` Tide Arc welcome integration.
 #[allow(dead_code)]
-pub fn render_chat_welcome_letter_deck(
+pub(crate) fn render_chat_welcome_letter_deck(
     ui: &mut Ui,
     assets: &mut TideR2Assets,
     theme: ThemeId,
@@ -3862,8 +3863,9 @@ pub fn render_chat_welcome_letter_deck(
 
 /// JOUSKA `frame_010` razor-thin 2px breathing & cache telemetry strip (`Cache XX% · 省 X · 肺活量 XX% · 换气`).
 /// Returns `true` when the user clicks the inline `换气` action.
+/// Exposed as `pub(crate)` for `workspace/mod.rs` Tide Arc composer integration.
 #[allow(dead_code)]
-pub fn render_chat_breathing_bar(
+pub(crate) fn render_chat_breathing_bar(
     ui: &mut Ui,
     cache_hit_pct: f32,
     saved_tokens_label: &str,

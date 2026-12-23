@@ -6,7 +6,7 @@
 
 import { resolveEffectiveContextWindow, computeEffectiveContextBudget } from '../../llm/context-window.mjs';
 import { estimateTokens, frameTokens } from '../../agent/context-budget.mjs';
-import { compactNativeSession, buildSixSlotsTelemetry } from '../../agent/context-manager.mjs';
+import { compactNativeSession, buildSixSlotsTelemetry, selectActiveWindowFrames } from '../../agent/context-manager.mjs';
 import { createCheckpoint, diffCheckpoints, listCheckpoints, rewindToCheckpoint } from '../../agent/checkpoint-timeline.mjs';
 import {
   computeWorkingSetBreakdown,
@@ -117,12 +117,10 @@ export function buildSessionVitalsPayload({ targetSid = '', config, llm, store, 
         : (typeof store.recent === 'function' ? store.recent(resolvedSid, Math.max(maxFrames, 200)) : []);
       if (Array.isArray(frames)) {
         frameCount = frames.length;
-        let startIdx = 0;
-        for (let i = frames.length - 1; i >= 0; i--) {
-          if (frames[i] && frames[i].type === 'summary') { startIdx = i; break; }
-        }
-        for (let i = startIdx; i < frames.length; i++) {
-          historyTokens += frameTokens(frames[i]);
+        const win = selectActiveWindowFrames(frames);
+        const activeFrames = Array.isArray(win && win.frames) ? win.frames : frames;
+        for (let i = 0; i < activeFrames.length; i++) {
+          historyTokens += frameTokens(activeFrames[i]);
         }
       }
     } catch { /* ignore */ }
@@ -222,6 +220,7 @@ export function buildSessionVitalsPayload({ targetSid = '', config, llm, store, 
     model: winInfo.modelId || (llm && llm.model) || (config && config.llm && config.llm.model) || null,
     contextWindowSource,
     source,
+    sampledAt: (liveBudget && liveBudget.at) || (engineSnap && engineSnap.updatedAt) || new Date().toISOString(),
     estimatedTokens,
     historyTokens,
     systemPrefixTokens,
@@ -259,6 +258,32 @@ const FIDELITY_REASON_LABELS = Object.freeze({
   empty_summary: '候选摘要为空',
 });
 
+const INTERNAL_COMPACT_TRIGGER_REASONS = new Set([
+  'manual',
+  'manual-compact',
+  'manual-lung-huanqi',
+  'desktop-vitals-bar',
+  'watermark',
+  'huanqi-intervene',
+  'huanqi-break',
+]);
+
+export function invalidateSessionBudgetCache(loop, sessionId) {
+  const sid = String(sessionId || '').trim();
+  if (!loop || !sid) return false;
+  let cleared = false;
+  if (loop.__sessionBudgets instanceof Map && loop.__sessionBudgets.has(sid)) {
+    loop.__sessionBudgets.delete(sid);
+    cleared = true;
+  }
+  if (loop.__budgetSession === sid) {
+    loop.__lastBudget = null;
+    loop.__budgetSession = null;
+    cleared = true;
+  }
+  return cleared;
+}
+
 export function formatHuanqiCompactMessage(cRes) {
   if (!cRes || cRes.ok === false) {
     return (cRes && (cRes.error || cRes.message)) || '换气整理未执行';
@@ -268,7 +293,10 @@ export function formatHuanqiCompactMessage(cRes) {
     const folded = Math.max(0, Number(cRes.compactedFrames || 0));
     return `换气整理完成：折叠 ${folded} 帧，释放约 ${saved} tokens`;
   }
-  const skippedReason = cRes.skippedReason || cRes.reason || null;
+  const rawReason = cRes.reason && !INTERNAL_COMPACT_TRIGGER_REASONS.has(String(cRes.reason))
+    ? String(cRes.reason)
+    : null;
+  const skippedReason = cRes.skippedReason || rawReason || null;
   if (skippedReason === 'fidelity-blocked') {
     const rawReasons = (cRes.fidelityBlockDetails && Array.isArray(cRes.fidelityBlockDetails.reasons) && cRes.fidelityBlockDetails.reasons.length)
       ? cRes.fidelityBlockDetails.reasons
@@ -480,6 +508,7 @@ export async function handleHuanqiRoutes(req, res, url, deps = {}) {
 
     let pagedOutRecorded = 0;
     if (cRes && cRes.ok && cRes.compacted && loop) {
+      invalidateSessionBudgetCache(loop, sessionId);
       if (!loop.__pagedOutRegistry) loop.__pagedOutRegistry = createPagedOutRegistry();
       const coveredToSeq = Number(cRes.coveredToSeq);
       const actualCompactedFrames = Number.isFinite(coveredToSeq)
@@ -492,12 +521,21 @@ export async function handleHuanqiRoutes(req, res, url, deps = {}) {
     const compacted = Boolean(cRes && cRes.compacted === true);
     const wouldCommit = Boolean(cRes && (cRes.wouldCommit !== undefined ? cRes.wouldCommit : compacted));
     const skipped = Boolean(cRes && cRes.ok && !compacted && !dryRun);
-    const skippedReason = (cRes && cRes.skippedReason) || (skipped && cRes && cRes.reason) || null;
+    const skippedReason = (cRes && cRes.skippedReason)
+      || (skipped && cRes && cRes.reason && !INTERNAL_COMPACT_TRIGGER_REASONS.has(String(cRes.reason)) ? String(cRes.reason) : null);
     const fidelityBlockDetails = (cRes && cRes.fidelityBlockDetails) || null;
     const reportedSavedTokens = (compacted || (dryRun && wouldCommit))
       ? Math.max(0, Number((cRes && cRes.savedTokens) || 0))
       : 0;
-    const message = formatHuanqiCompactMessage(cRes);
+    const message = formatHuanqiCompactMessage({
+      ...cRes,
+      compacted,
+      wouldCommit,
+      dryRun,
+      skippedReason,
+      fidelityBlockDetails,
+      savedTokens: reportedSavedTokens,
+    });
 
     json(res, cRes && cRes.ok ? 200 : 400, {
       ...cRes,
@@ -518,4 +556,11 @@ export async function handleHuanqiRoutes(req, res, url, deps = {}) {
   return false;
 }
 
-export default { isHuanqiRoutePath, extractSessionVitalsId, buildSessionVitalsPayload, formatHuanqiCompactMessage, handleHuanqiRoutes };
+export default {
+  isHuanqiRoutePath,
+  extractSessionVitalsId,
+  buildSessionVitalsPayload,
+  invalidateSessionBudgetCache,
+  formatHuanqiCompactMessage,
+  handleHuanqiRoutes,
+};

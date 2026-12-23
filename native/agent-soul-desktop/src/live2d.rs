@@ -255,6 +255,24 @@ impl Live2DAction {
                 Self::Alert => "协议终端触发橙红告警，请立即检查体征与安全栈。",
                 Self::Sleepy => "协议矩阵进入静默 0Hz 待机，随时响应唤醒。",
             },
+            ThemeId::WeaveLinenDay => match self {
+                Self::Idle => "暖亚麻昼织书房已铺展，虚线织面静候你的长文与思绪。",
+                Self::Happy => "今天的日光与纸色恰好，记忆经纬一针一线都很清晰。",
+                Self::Think => "正在沿织我时间线梳理本轮想起与上下文证据……",
+                Self::Focus => "进入暖亚麻纸墨专注态，静心读写、零背景干扰。",
+                Self::Butterfly => "织蓝信笺沿经线掠过，跨端联邦消息同步中。",
+                Self::Alert => "检测到需要留意的异常信号，请先核对体征与证据。",
+                Self::Sleepy => "午后日光柔和下来……先收起多余动效，安静候着你。",
+            },
+            ThemeId::WeaveIndigoNight => match self {
+                Self::Idle => "深海靛夜织书房已点亮暖灯，静谧护眼陪你夜读。",
+                Self::Happy => "深夜织机运转平稳，记忆针脚与证据都已妥善收好。",
+                Self::Think => "正在月光靛经纬里回溯本轮记忆命中与引用来源……",
+                Self::Focus => "深海靛专注态已锁定，高对比暖白字面护眼守望。",
+                Self::Butterfly => "月光靛讯息已送达联邦节点，同步状态平稳。",
+                Self::Alert => "珊瑚告警亮起，请先查看体征与治理台账回执。",
+                Self::Sleepy => "夜深了……暖灯调低、动效归静，随时等你回来。",
+            },
         }
     }
 }
@@ -901,6 +919,12 @@ impl Live2DState {
                     }
                     ThemeId::EndfieldIndustrial => {
                         "终末纪元 · Endfield 已部署——工业协议标尺与战术终端已就绪。"
+                    }
+                    ThemeId::WeaveLinenDay => {
+                        "暖亚麻昼织已铺展——WCAG AAA 温润纸墨与虚线织面就绪。"
+                    }
+                    ThemeId::WeaveIndigoNight => {
+                        "深海靛夜织已点亮——护眼月光靛与暖灯书房伴你夜读。"
                     }
                     ThemeId::AbyssalBiolume => "深海鲸歌已响起。",
                 };
@@ -3024,6 +3048,12 @@ pub fn render_live2d_stage_v24(
             }
             ThemeId::EndfieldIndustrial => {
                 "AgentSoul 灵境 · 终末纪元\n（未发现本地立绘 PNG，已启用矢量守护形态）"
+            }
+            ThemeId::WeaveLinenDay => {
+                "AgentSoul 灵境 · 暖亚麻昼织\n（纸墨书房纯静模式，已启用矢量守护形态）"
+            }
+            ThemeId::WeaveIndigoNight => {
+                "AgentSoul 灵境 · 深海靛夜织\n（深夜护眼纯静模式，已启用矢量守护形态）"
             }
         };
         painter.text(
@@ -6097,7 +6127,9 @@ fn render_golden_stage_left_deck(
         | ThemeId::HorizonPorcelain
         | ThemeId::HorizonVoid
         | ThemeId::TideLetterR2
-        | ThemeId::EndfieldIndustrial => {
+        | ThemeId::EndfieldIndustrial
+        | ThemeId::WeaveLinenDay
+        | ThemeId::WeaveIndigoNight => {
             let star_h = (deck_h * 0.52).clamp(168.0, 218.0);
             let star_r = Rect::from_min_size(pos2(deck_left, top_y + 8.0), vec2(deck_w, star_h));
             let star_resp = ui.interact(
@@ -6710,6 +6742,8 @@ fn draw_stage_status_card(
         ThemeId::HorizonVoid => "事件视界",
         ThemeId::TideLetterR2 => "潮汐来信",
         ThemeId::EndfieldIndustrial => "终末纪元",
+        ThemeId::WeaveLinenDay => "暖亚麻昼织",
+        ThemeId::WeaveIndigoNight => "深海靛夜织",
     };
     painter.text(
         card.left_top() + vec2(26.0, 12.0),
@@ -8887,7 +8921,9 @@ fn draw_ambient_starfield(painter: &Painter, rect: Rect, t: f32, focus_shift: f3
             | ThemeId::HorizonVoid
             | ThemeId::TideLetterR2
             | ThemeId::IonTide
-            | ThemeId::EndfieldIndustrial => {
+            | ThemeId::EndfieldIndustrial
+            | ThemeId::WeaveLinenDay
+            | ThemeId::WeaveIndigoNight => {
                 let tp = theme.palette();
                 match i % 4 {
                     0 => with_alpha(tp.text_primary, alpha),

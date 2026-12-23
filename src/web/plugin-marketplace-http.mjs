@@ -63,7 +63,7 @@ export async function handlePluginMarketplaceApi(req, res, urlOrPath, deps = {})
       const query = new URLSearchParams();
       for (const key of ['cursor', 'q', 'tag']) { const value = url.searchParams.get(key); if (value) query.set(key, value.slice(0, 100)); }
       try { json(res, 200, { ok: true, ...(await officialCatalog(deps, query.size ? `?${query}` : '')), mock: false }, head); }
-      catch { json(res, 200, { ok: true, items: MOCK_CATALOG, nextCursor: null, mock: true }, head); }
+      catch (err) { json(res, 200, { ok: true, items: MOCK_CATALOG, nextCursor: null, mock: true, degraded: true, errorCode: (err && err.code) || 'CLOUD_UNAVAILABLE' }, head); }
       return true;
     }
     if (method !== 'POST') { json(res, 405, { ok: false, error: '仅支持 POST' }); return true; }

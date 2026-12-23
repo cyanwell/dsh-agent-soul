@@ -15,7 +15,7 @@ use crate::models::{
     ContextVitalsResponse, HarnessSubtaskItem, SessionEngineSnapshot, SixSlotBreakdown,
 };
 use crate::powertools::PowertoolsNav;
-use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
+use crate::soul_gfx::{self, SdfSurfaceStyle};
 use crate::stage::{compute_grounded_contain_rect, BottomFeather, StageAffectiveInput};
 use crate::theme::{active_palette, active_theme, palette, type_scale, ThemeId};
 use crate::ui_assets::{compute_cover_uv, paint_rounded_image};
@@ -453,11 +453,13 @@ pub fn render_right_inspector(
             ThemeId::ObsidianPrism
             | ThemeId::P3rReload
             | ThemeId::EndfieldIndustrial
-            | ThemeId::IonTide => palette::with_alpha(tp.surface_0, 215),
+            | ThemeId::IonTide
+            | ThemeId::WeaveIndigoNight => palette::with_alpha(tp.surface_0, 215),
             ThemeId::NeoCeladonEditorial
             | ThemeId::SunlitConservatory
             | ThemeId::HorizonPorcelain
-            | ThemeId::TideLetterR2 => palette::with_alpha(tp.surface_0, 232),
+            | ThemeId::TideLetterR2
+            | ThemeId::WeaveLinenDay => palette::with_alpha(tp.surface_0, 232),
         }
     } else {
         Color32::TRANSPARENT
@@ -506,14 +508,9 @@ pub fn render_right_inspector(
         }
     };
 
-    Frame::NONE
-        .fill(if ion { tp.bg_glass_strong } else { tab_bar_bg })
-        .corner_radius(CornerRadius::same(if ion { 15 } else { 0 }))
-        .stroke(if ion {
-            Stroke::new(0.8_f32, palette::with_alpha(tp.specular_rim, 48))
-        } else {
-            Stroke::NONE
-        })
+    let tab_bar_slot = ui.painter().add(Shape::Noop);
+    let mut active_tab_blade: Option<(Rect, Color32)> = None;
+    let tab_bar_inner = Frame::NONE
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -544,6 +541,9 @@ pub fn render_right_inspector(
                         (galley.size().x + 14.0).max(42.0).ceil()
                     };
                     let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+                    if active {
+                        active_tab_blade = Some((rect, tab_accent));
+                    }
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
@@ -617,6 +617,9 @@ pub fn render_right_inspector(
                 let more_w = (more_galley.size().x + 24.0).max(52.0).ceil();
                 let (mrect, mresp) = ui.allocate_exact_size(vec2(more_w, 26.0), Sense::click());
                 more_btn_rect = Some(mrect);
+                if overflow_active {
+                    active_tab_blade = Some((mrect, more_accent));
+                }
                 let mresp = mresp.on_hover_text("展开更多检查器页签（媒体 / 遥测 / 工程）");
                 if mresp.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -718,6 +721,56 @@ pub fn render_right_inspector(
                 });
             });
         });
+
+    // 右翼顶栏玻璃底面 + 145ms SNAPPY_TAB 滑动指示光刃（Full 物理弹簧 / Reduced 90ms / Focus 0ms 休眠）
+    let bar_rect = tab_bar_inner.response.rect;
+    let ion_focus_solid = crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode());
+    if ion || tab_bar_bg.a() > 0 {
+        let mut bar_st = SdfSurfaceStyle::from_theme(
+            &tp,
+            Some(if ion { 15.0 } else { 0.0 }),
+            Some(if ion { tp.bg_glass_strong } else { tab_bar_bg }),
+            None,
+            None,
+            false,
+            None,
+        );
+        if ion {
+            bar_st.border_width = 0.8;
+            bar_st.border_color = palette::with_alpha(tp.specular_rim, 48);
+        } else {
+            bar_st.border_width = 0.0;
+        }
+        bar_st.shadow_blur = 0.0;
+        bar_st.shadow_color = Color32::TRANSPARENT;
+        if !ion_focus_solid && tp.glass_refraction > 0.005 {
+            bar_st = bar_st.with_inner_l1_glass(&tp, 0.78);
+        }
+        soul_gfx::paint_sdf_surface_into_slot(ui.painter(), tab_bar_slot, bar_rect, &bar_st);
+    }
+    if let Some((target_r, blade_col)) = active_tab_blade {
+        let motion_mode = crate::theme::active_motion_mode();
+        let (bx, _) = crate::ui_motion::spring_value(
+            ui.ctx(),
+            Id::new("ws_inspector_tab_blade_x"),
+            target_r.left() + 6.0,
+            target_r.left() + 6.0,
+            crate::ui_motion::SpringConfig::SNAPPY_TAB,
+            motion_mode,
+        );
+        let (bw, _) = crate::ui_motion::spring_value(
+            ui.ctx(),
+            Id::new("ws_inspector_tab_blade_w"),
+            (target_r.width() - 12.0).max(14.0),
+            (target_r.width() - 12.0).max(14.0),
+            crate::ui_motion::SpringConfig::SNAPPY_TAB,
+            motion_mode,
+        );
+        let blade_y = target_r.bottom() - 2.0;
+        let blade_rect = Rect::from_min_size(pos2(bx, blade_y), vec2(bw, 2.0));
+        ui.painter()
+            .rect_filled(blade_rect, CornerRadius::same(1), blade_col);
+    }
 
     // 渲染「更多」轻量下拉菜单（媒体 / 遥测 / 工程）
     if let (true, Some(btn_rect)) = (more_open, more_btn_rect) {
@@ -3278,7 +3331,10 @@ fn render_soulrig_wide_stage_tab(
             st.shadow_color,
             (st.shadow_color.a() as f32 * dock_alpha) as u8,
         );
-        st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+        st = st.with_outer_l1_glass(&tp);
+        if dock_alpha < 0.995 {
+            st.refraction_strength *= dock_alpha;
+        }
         soul_gfx::paint_sdf_surface(&stage_painter, dock_rect, &st);
 
         let btn_specs: [(&str, Color32, bool); 3] = [
@@ -4102,9 +4158,33 @@ fn render_runs_tab(
                 inspector.coding_loading = true;
                 inspector.coding_error = None;
                 api.fetch_coding_cockpit();
+                api.fetch_harness_projects(true);
             }
         });
     });
+    ui.add_space(6.0);
+
+    // 首次进入工程控制面自动懒加载（消除“进页空态还要手点刷新”的割裂感）
+    {
+        let mut hp_store = ui.ctx().data_mut(|d| {
+            d.get_temp::<HarnessProjectsStore>(egui::Id::new("c1_harness_projects_store"))
+                .unwrap_or_default()
+        });
+        if !hp_store.loaded_once {
+            hp_store.loaded_once = true;
+            hp_store.loading = true;
+            api.fetch_harness_projects(true);
+            if inspector.coding_cockpit.is_none() && !inspector.coding_loading {
+                inspector.coding_loading = true;
+                api.fetch_coding_cockpit();
+            }
+        }
+        hp_store.drain(api);
+        render_harness_projects_ledger_card(ui, api, &mut hp_store);
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::new("c1_harness_projects_store"), hp_store);
+        });
+    }
     ui.add_space(6.0);
 
     if let Some(err) = inspector.coding_error.as_deref() {
@@ -4153,6 +4233,7 @@ fn render_runs_tab(
 
     ScrollArea::vertical()
         .id_salt("inspector_runs_cockpit_scroll")
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             // ── 1. 工程任务列表 + 步骤时间轴 ─────────────────────────────────
@@ -4569,6 +4650,245 @@ fn render_runs_tab(
 
     let _ = elapsed;
     toast_out
+}
+
+#[derive(Clone, Default)]
+struct HarnessProjectsStore {
+    loaded_once: bool,
+    loading: bool,
+    detail_loading: bool,
+    available: bool,
+    projects: Vec<serde_json::Value>,
+    workspace_map: Option<serde_json::Value>,
+    selected_project_id: Option<String>,
+    selected_events: Vec<serde_json::Value>,
+    error: Option<String>,
+}
+
+impl HarnessProjectsStore {
+    fn drain(&mut self, api: &ApiHub) {
+        use serde_json::Value;
+        for ev in api.drain_harness_projects_events() {
+            match ev {
+                crate::api::HarnessProjectsEvent::List(res) => {
+                    self.loading = false;
+                    match res {
+                        Ok(v) if v.get("ok").and_then(Value::as_bool).unwrap_or(false) => {
+                            self.available = v
+                                .get("available")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true);
+                            self.projects = v
+                                .get("projects")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            self.workspace_map = v.get("workspaceMap").cloned();
+                            self.error = None;
+                        }
+                        Ok(v) => {
+                            self.error = Some(
+                                v.get("error")
+                                    .or_else(|| v.get("message"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("读取项目账本失败")
+                                    .to_string(),
+                            );
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                crate::api::HarnessProjectsEvent::Detail { project_id, result } => {
+                    self.detail_loading = false;
+                    if self.selected_project_id.as_deref() == Some(project_id.as_str()) {
+                        if let Ok(v) = result {
+                            if v.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                                self.selected_events = v
+                                    .get("events")
+                                    .and_then(Value::as_array)
+                                    .cloned()
+                                    .unwrap_or_default();
+                            }
+                        }
+                    }
+                }
+                crate::api::HarnessProjectsEvent::Approvals(_) => {}
+            }
+        }
+    }
+}
+
+fn render_harness_projects_ledger_card(
+    ui: &mut Ui,
+    api: &ApiHub,
+    store: &mut HarnessProjectsStore,
+) {
+    use serde_json::Value;
+    let tp = active_palette();
+    let header_txt = format!(
+        "项目执行账本 · Harness Projects ({})",
+        store.projects.len()
+    );
+    egui::CollapsingHeader::new(bold_text(header_txt, type_scale::CAPTION, tp.text_primary))
+        .id_salt("c1_harness_projects_ledger_collapse")
+        .default_open(!store.projects.is_empty())
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                semantic_badge(
+                    ui,
+                    &tp,
+                    if store.available {
+                        "只读账本在线"
+                    } else {
+                        "未初始化账本"
+                    },
+                    if store.available {
+                        tp.semantic_ok
+                    } else {
+                        tp.text_muted
+                    },
+                );
+                if let Some(wm) = store.workspace_map.as_ref() {
+                    let root_name = wm
+                        .get("name")
+                        .or_else(|| wm.get("root"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("workspace");
+                    let files_cnt = wm
+                        .get("fileCount")
+                        .or_else(|| wm.pointer("/summary/files"))
+                        .and_then(Value::as_u64);
+                    let map_lbl = match files_cnt {
+                        Some(n) => format!("工作区映射: {root_name} ({n} 项)"),
+                        None => format!("工作区映射: {root_name}"),
+                    };
+                    semantic_badge(ui, &tp, &map_lbl, tp.accent_secondary);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if crate::ui_kit::micro_pill_button(
+                        ui,
+                        if store.loading { "同步中..." } else { "刷新账本" },
+                        tp.accent_secondary,
+                        false,
+                    )
+                    .clicked()
+                        && !store.loading
+                    {
+                        store.loading = true;
+                        api.fetch_harness_projects(true);
+                    }
+                });
+            });
+
+            if let Some(err) = store.error.as_deref() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("账本提示：{err}"))
+                        .size(type_scale::MICRO)
+                        .color(tp.semantic_warn),
+                );
+            }
+
+            ui.add_space(4.0);
+            if store.projects.is_empty() {
+                ui.label(
+                    RichText::new("当前暂无持久化项目记录（执行 Harness 任务后将自动沉淀至 project-ledger.sqlite）。")
+                        .size(type_scale::MICRO)
+                        .color(tp.text_muted),
+                );
+            } else {
+                let list = store.projects.clone();
+                for proj in list.iter().take(6) {
+                    let pid = proj
+                        .get("projectId")
+                        .or_else(|| proj.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("project");
+                    let pname = proj
+                        .get("name")
+                        .or_else(|| proj.get("title"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(pid);
+                    let pstatus = proj
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("active");
+                    let selected = store.selected_project_id.as_deref() == Some(pid);
+                    Frame::NONE
+                        .fill(palette::with_alpha(tp.surface_1, 200))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            palette::with_alpha(
+                                if selected { tp.accent_primary } else { tp.hairline },
+                                130,
+                            ),
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(bold_text(pname, type_scale::MICRO + 0.5, tp.text_primary));
+                                semantic_badge(ui, &tp, pstatus, tp.accent_secondary);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if crate::ui_kit::micro_pill_button(
+                                        ui,
+                                        if selected { "收起事件" } else { "查看时间线" },
+                                        tp.accent_primary,
+                                        selected,
+                                    )
+                                    .clicked()
+                                    {
+                                        if selected {
+                                            store.selected_project_id = None;
+                                            store.selected_events.clear();
+                                        } else {
+                                            store.selected_project_id = Some(pid.to_string());
+                                            store.selected_events.clear();
+                                            store.detail_loading = true;
+                                            api.fetch_harness_project_detail(pid.to_string(), true);
+                                        }
+                                    }
+                                });
+                            });
+                            if selected {
+                                ui.add_space(4.0);
+                                if store.detail_loading {
+                                    ui.label(
+                                        RichText::new("正在拉取项目事件时间线...")
+                                            .size(type_scale::MICRO)
+                                            .color(tp.text_muted),
+                                    );
+                                } else if store.selected_events.is_empty() {
+                                    ui.label(
+                                        RichText::new("该项目暂无事件记录。")
+                                            .size(type_scale::MICRO)
+                                            .color(tp.text_muted),
+                                    );
+                                } else {
+                                    for ev in store.selected_events.iter().take(6) {
+                                        let kind = ev
+                                            .get("kind")
+                                            .or_else(|| ev.get("type"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("event");
+                                        let summary = ev
+                                            .get("summary")
+                                            .or_else(|| ev.get("message"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("-");
+                                        ui.label(
+                                            RichText::new(format!("· [{kind}] {summary}"))
+                                                .size(type_scale::MICRO)
+                                                .color(tp.text_secondary),
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+            }
+        });
 }
 
 #[cfg(test)]

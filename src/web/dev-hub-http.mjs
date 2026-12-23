@@ -82,7 +82,7 @@ export async function handleDevHubApi(req, res, urlOrPath, deps = {}) {
       }
       const endpoint = path.endsWith('/feed') ? '/api/dev/feed' : '/api/hub/posts?topic=general';
       try { json(res, 200, { ok: true, ...(await cloudJson(deps, endpoint)), mock: false }, head); }
-      catch { json(res, 200, { ok: true, items: path.endsWith('/feed') ? MOCK_FEED : MOCK_MESSAGES, nextCursor: null, retryAfterMs: 30000, serverTime: new Date().toISOString(), mock: true }, head); }
+      catch (err) { json(res, 200, { ok: true, items: path.endsWith('/feed') ? MOCK_FEED : MOCK_MESSAGES, nextCursor: null, retryAfterMs: 30000, serverTime: new Date().toISOString(), mock: true, degraded: true, errorCode: (err && err.code) || 'CLOUD_UNAVAILABLE' }, head); }
       return true;
     }
     if (path === '/api/dev/debug/status') {

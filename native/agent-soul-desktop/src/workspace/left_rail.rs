@@ -132,6 +132,7 @@ pub enum LeftRailAction {
         round_id: String,
         group_id: String,
     },
+    CollapseRail,
     #[allow(dead_code)]
     OpenHubTarget(String),
 }
@@ -577,6 +578,49 @@ pub fn render_left_rail(
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // 4.5.1 极轻 28x28 折叠左栏矢量图标（单聊收起 38px 顶栏后的无损入口）
+            let (col_rect, col_resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+            if col_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if ui.is_rect_visible(col_rect) {
+                if col_resp.hovered() {
+                    let hov_bg = if tp.is_light {
+                        palette::with_alpha(tp.text_primary, 16)
+                    } else {
+                        Color32::from_rgba_unmultiplied(119, 177, 245, 24)
+                    };
+                    ui.painter()
+                        .rect_filled(col_rect, CornerRadius::same(7), hov_bg);
+                }
+                let ic = if col_resp.hovered() {
+                    tp.text_primary
+                } else {
+                    tp.text_muted
+                };
+                let c = col_rect.center();
+                // 纯矢量侧栏收起标（竖线 + 向左折箭，零豆腐块）
+                ui.painter().line_segment(
+                    [pos2(c.x - 5.5, c.y - 5.5), pos2(c.x - 5.5, c.y + 5.5)],
+                    Stroke::new(1.3_f32, ic),
+                );
+                ui.painter().add(Shape::line(
+                    vec![
+                        pos2(c.x + 2.5, c.y - 4.0),
+                        pos2(c.x - 1.5, c.y),
+                        pos2(c.x + 2.5, c.y + 4.0),
+                    ],
+                    Stroke::new(1.35_f32, ic),
+                ));
+                ui.painter().line_segment(
+                    [pos2(c.x - 1.0, c.y), pos2(c.x + 5.5, c.y)],
+                    Stroke::new(1.3_f32, ic),
+                );
+            }
+            if col_resp.on_hover_text("收起左侧会话栏").clicked() {
+                actions.push(LeftRailAction::CollapseRail);
+            }
+
             if action_pill_button(
                 ui,
                 Some(IconKind::RefreshSync),

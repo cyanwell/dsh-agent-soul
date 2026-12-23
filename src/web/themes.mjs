@@ -2545,7 +2545,14 @@ export async function handleThemesApi(req, res, pathname, { dataDir, installHook
       }
     }
 
-    const DESKTOP_ONLY_THEME_IDS = new Set(['tide-letter-r2', 'tide-r2']);
+    const DESKTOP_ONLY_THEME_IDS = new Set([
+  'tide-letter-r2',
+  'tide-r2',
+  'weave-linen-day',
+  'weave-indigo-night',
+  'weave-day',
+  'weave-night',
+]);
     let nextActiveId = cur.activeThemeId;
     let targetTheme = resolveThemeByIdOrAlias(all, nextActiveId);
     const themeChangedRequested = typeof body.activeThemeId === 'string' && body.activeThemeId.trim() !== '';

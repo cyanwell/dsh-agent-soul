@@ -1182,8 +1182,8 @@ fn render_highlighted_code_block(ui: &mut Ui, id_salt: &str, lang: &str, code: &
         code_st.shadow_color = Color32::TRANSPARENT;
         code_st.border_width = 0.65;
     }
-    if !is_editorial && tp.glass_refraction > 0.02 {
-        code_st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+    if !is_editorial && tp.glass_refraction > 0.005 {
+        code_st = code_st.with_inner_l1_glass(&tp, 0.62);
     }
     soul_gfx::paint_sdf_surface_into_slot(
         ui.painter(),

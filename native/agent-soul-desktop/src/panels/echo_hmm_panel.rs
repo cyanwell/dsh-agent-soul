@@ -53,7 +53,7 @@ pub(super) fn render_echo_hmm_subtab(
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("会话 ID:").size(11.0).color(tp.text_muted));
+                        ui.label(RichText::new("会话 ID:").size(12.0).color(tp.text_muted));
                         ui.add(
                             egui::TextEdit::singleline(&mut state.hmm_session_id)
                                 .hint_text("如 desktop-live")
@@ -194,7 +194,7 @@ pub(super) fn render_echo_hmm_subtab(
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("实时话题连贯度")
-                                .size(11.0)
+                                .size(12.0)
                                 .color(tp.text_secondary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -240,7 +240,7 @@ pub(super) fn render_echo_hmm_subtab(
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    RichText::new("提取词项:").size(11.0).color(tp.text_muted),
+                                    RichText::new("提取词项:").size(12.0).color(tp.text_muted),
                                 );
                                 for t in o.terms.iter().take(8) {
                                     render_chip_badge(ui, t, crate::theme::active_palette().accent_highlight);
@@ -257,13 +257,13 @@ pub(super) fn render_echo_hmm_subtab(
                                     .and_then(|c| c.min_turns_for_push)
                                     .unwrap_or(2)
                             ))
-                            .size(11.0)
+                            .size(12.0)
                             .color(tp.text_secondary),
                         );
                     } else {
                         ui.label(
                             RichText::new("等待同步 /api/echo/hmm/state 或在左侧喂入观测文本…")
-                                .size(11.0)
+                                .size(12.0)
                                 .color(tp.text_muted),
                         );
                     }
@@ -339,7 +339,7 @@ pub(super) fn render_echo_hmm_subtab(
                             RichText::new(
                                 "暂无候选激活节点，连续喂入同话题观测后将展示图扩散热度。",
                             )
-                            .size(11.0)
+                            .size(12.0)
                             .color(tp.text_muted),
                         );
                     } else {
@@ -357,7 +357,7 @@ pub(super) fn render_echo_hmm_subtab(
                                 ui.label(
                                     RichText::new(c.ptr.as_deref().unwrap_or(&c.node_id))
                                         .monospace()
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(tp.text_primary),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -366,7 +366,7 @@ pub(super) fn render_echo_hmm_subtab(
                                             "w={:.3} · {} 轮",
                                             c.ephemeral_weight, c.turns_accumulated
                                         ))
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(col),
                                     );
                                 });
@@ -392,7 +392,7 @@ pub(super) fn render_echo_hmm_subtab(
                             RichText::new(
                                 "当前没有驻留中的 HMM 会话，喂入第一轮观测后将自动创建。",
                             )
-                            .size(11.0)
+                            .size(12.0)
                             .color(tp.text_muted),
                         );
                     } else {
@@ -475,7 +475,7 @@ pub(super) fn render_echo_hmm_subtab(
                                                 sess.total_acks
                                             ))
                                             .monospace()
-                                            .size(11.0)
+                                            .size(12.0)
                                             .color(tp.accent_primary),
                                         );
                                     }
@@ -663,7 +663,7 @@ fn render_hmm_candidates_queue_card(
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(format!("候选《墨》队列异常: {err}"))
-                        .size(11.0)
+                        .size(12.0)
                         .color(crate::theme::active_palette().semantic_err),
                 );
             }
@@ -748,7 +748,7 @@ fn render_hmm_candidates_queue_card(
                             ui.label(
                                 RichText::new(format!("会话 {}", cand.session_id))
                                     .monospace()
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(tp.text_muted),
                             );
                         }
@@ -819,7 +819,7 @@ fn render_hmm_candidates_queue_card(
                             RichText::new(
                                 "安全红线提示: promise 类型受人签双闸硬保护，后端决策接口将拒绝自动落库。",
                             )
-                            .size(11.0)
+                            .size(12.0)
                             .color(crate::theme::active_palette().semantic_err),
                         );
                     });
@@ -833,14 +833,14 @@ fn render_hmm_candidates_queue_card(
                             ui.label(
                                 RichText::new(format!("primary_ptr: {ptr}"))
                                     .monospace()
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(crate::theme::active_palette().semantic_ok),
                             );
                         }
                         if let Some(feel) = cand.feel.as_deref().filter(|s| !s.trim().is_empty()) {
                             ui.label(
                                 RichText::new(format!("感受: {feel}"))
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(crate::theme::active_palette().seal_red),
                             );
                         }
@@ -1012,14 +1012,14 @@ fn render_hmm_session_windows_board(
                                         win.active_node_id.as_deref().unwrap_or("node")
                                     ))
                                     .monospace()
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(tp.accent_secondary),
                                 );
                                 if let Some(snip) = win.active_snippet.as_deref() {
                                     ui.add_space(3.0);
                                     ui.label(
                                         RichText::new(truncate_chars(snip, 120))
-                                            .size(11.0)
+                                            .size(12.0)
                                             .color(tp.text_primary),
                                     );
                                 }
@@ -1056,7 +1056,7 @@ fn render_hmm_session_windows_board(
                                         RichText::new(
                                             "已锁定单锚点链，下轮脉冲到达时自动展开多跳轨迹。",
                                         )
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(tp.text_muted),
                                     );
                                 }
@@ -1067,7 +1067,7 @@ fn render_hmm_session_windows_board(
                                     }
                                     _ => "观察累积中 (observing)，尚未跨过装载阈值。",
                                 };
-                                ui.label(RichText::new(empty_hint).size(11.0).color(tp.text_muted));
+                                ui.label(RichText::new(empty_hint).size(12.0).color(tp.text_muted));
                             }
 
                             if !win.active_terms.is_empty() {
@@ -1082,7 +1082,7 @@ fn render_hmm_session_windows_board(
                                             .collect::<Vec<_>>()
                                             .join(" · ")
                                     ))
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(crate::theme::active_palette().accent_highlight),
                                 );
                             }
@@ -1107,7 +1107,7 @@ fn render_hmm_session_windows_board(
                             if win.history.is_empty() {
                                 ui.label(
                                     RichText::new("尚未发生窗口投递事件。")
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(tp.text_muted),
                                 );
                             } else {
@@ -1127,7 +1127,7 @@ fn render_hmm_session_windows_board(
                                             ui.label(
                                                 RichText::new(truncate_chars(p, 26))
                                                     .monospace()
-                                                    .size(11.0)
+                                                    .size(12.0)
                                                     .color(
                                                         crate::theme::active_palette().semantic_ok,
                                                     ),
@@ -1136,7 +1136,7 @@ fn render_hmm_session_windows_board(
                                             ui.label(
                                                 RichText::new(nid)
                                                     .monospace()
-                                                    .size(11.0)
+                                                    .size(12.0)
                                                     .color(tp.accent_secondary),
                                             );
                                         }
@@ -1150,13 +1150,13 @@ fn render_hmm_session_windows_board(
                                     });
                                     ui.label(
                                         RichText::new(&rec.note)
-                                            .size(11.0)
+                                            .size(12.0)
                                             .color(tp.text_secondary),
                                     );
                                     if let Some(snip) = rec.snippet.as_deref() {
                                         ui.label(
                                             RichText::new(truncate_chars(snip, 78))
-                                                .size(11.0)
+                                                .size(12.0)
                                                 .color(tp.text_muted),
                                         );
                                     }
@@ -1233,7 +1233,7 @@ fn render_hmm_top1_push_card(
                         pushed.node_id
                     ))
                     .monospace()
-                    .size(11.0)
+                    .size(12.0)
                     .color(crate::theme::active_palette().semantic_ok),
                 );
             });
@@ -1395,7 +1395,7 @@ fn render_hmm_reasoning_timeline(ui: &mut Ui, steps: &[HmmTraceStep]) {
                             ui.label(
                                 RichText::new(ptr)
                                     .monospace()
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(tp.text_secondary),
                             );
                         }
@@ -1403,14 +1403,14 @@ fn render_hmm_reasoning_timeline(ui: &mut Ui, steps: &[HmmTraceStep]) {
                     if !step.terms.is_empty() {
                         ui.label(
                             RichText::new(format!("触发词: {}", step.terms.join(" / ")))
-                                .size(11.0)
+                                .size(12.0)
                                 .color(crate::theme::active_palette().accent_highlight),
                         );
                     }
                     if let Some(snip) = step.snippet.as_deref() {
                         ui.label(
                             RichText::new(truncate_chars(snip, 140))
-                                .size(11.0)
+                                .size(12.0)
                                 .color(tp.text_primary),
                         );
                     }
@@ -1508,7 +1508,7 @@ pub(super) fn render_echo_index_sync_subtab(
                                     .or(trig.error.as_deref())
                                     .or(trig.hint.as_deref())
                                     .unwrap_or("已向 Core 发送 POST /api/index/sync");
-                                ui.label(RichText::new(detail).size(11.0).color(tp.text_primary));
+                                ui.label(RichText::new(detail).size(12.0).color(tp.text_primary));
                             });
                         });
                 }
@@ -1517,7 +1517,7 @@ pub(super) fn render_echo_index_sync_subtab(
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(format!("索引同步异常: {err}"))
-                            .size(11.0)
+                            .size(12.0)
                             .color(crate::theme::active_palette().semantic_err),
                     );
                 }
@@ -1756,7 +1756,7 @@ pub(super) fn render_echo_index_sync_subtab(
                                                 .or(row.built_at.as_deref())
                                                 .unwrap_or("—")
                                         ))
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(tp.text_muted),
                                     );
                                 });
@@ -1844,7 +1844,7 @@ pub(super) fn render_echo_index_sync_subtab(
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(format!("最近增量时间: {at}"))
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(tp.text_muted),
                             );
                         }
@@ -1865,13 +1865,13 @@ pub(super) fn render_echo_index_sync_subtab(
                                     .map(|c| c.to_string())
                                     .unwrap_or_else(|| "—".into())
                             ))
-                            .size(11.0)
+                            .size(12.0)
                             .color(tp.text_secondary),
                         );
                         if let Some(reason) = ist.last_reason.as_deref() {
                             ui.label(
                                 RichText::new(format!("触发原因: {reason}"))
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(tp.text_muted),
                             );
                         }
@@ -1891,7 +1891,7 @@ pub(super) fn render_echo_index_sync_subtab(
                                     ui.label(
                                         RichText::new(truncate_chars(sum, 260))
                                             .monospace()
-                                            .size(11.0)
+                                            .size(12.0)
                                             .color(tp.text_primary),
                                     );
                                 });
@@ -1900,14 +1900,14 @@ pub(super) fn render_echo_index_sync_subtab(
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(format!("最近错误: {err}"))
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(crate::theme::active_palette().semantic_err),
                             );
                         }
                         if let Some(off) = ist.schedule_off_reason.as_deref() {
                             ui.label(
                                 RichText::new(format!("定时关闭说明: {off}"))
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(crate::theme::active_palette().semantic_warn),
                             );
                         }

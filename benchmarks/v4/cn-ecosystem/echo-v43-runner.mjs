@@ -239,12 +239,13 @@ export async function runEchoV43GenericTrack({
         selectionLimit: packedTopK,
       });
       const fusedItems = Array.isArray(fused) ? fused : (fused?.items || []);
-      const items = temporalSpec.ordinalAnchor
-        ? filterByOrdinalVisibility(fusedItems, temporalSpec, { topK: packedTopK })
-        : fusedItems.slice(0, packedTopK);
+      const visibleItems = temporalSpec.ordinalAnchor
+        ? filterByOrdinalVisibility(fusedItems, temporalSpec, { topK: Number.MAX_SAFE_INTEGER })
+        : fusedItems;
+      const items = visibleItems.slice(0, packedTopK);
       const topVecScore = vectorItems.length ? vectorItems[0].vectorScore : 0;
 
-      // Production CRAG gate evaluation
+      // Production CRAG gate evaluation (align full visible pool + temporalSpec before packedTopK truncation)
       let cragAbstained = false;
       let verdict='abstain';
       try {
@@ -252,7 +253,8 @@ export async function runEchoV43GenericTrack({
           evidenceRoute,
           query: q.query,
           intent,
-          candidates: items,
+          temporalSpec,
+          candidates: visibleItems,
           channels: { ftsCount: ftsItems.length, vectorCount: vectorItems.length },
         });
         verdict=crag?.verdict || 'abstain';

@@ -5,6 +5,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { minimumProof } from './echo-proof.mjs';
+import { treeCosts, chances } from './echo-pulse-math.mjs';
 
 const clean = (v,n) => typeof v==='string'?v.normalize('NFKC').replace(/[\p{Cc}\p{Cf}]/gu,' ').trim().slice(0,n):'';
 const norm = s => clean(s,16384).toLowerCase().replace(/\s+/g,' ');
@@ -49,6 +50,43 @@ export function inspectDraft(checks,text,{complete=false,budget=640}={}) {
       absent.length?'gap':proof.state,missing:full?absent:[],unverified,
     coverage:matched.size/checks.length,proof:{lines:proof.selected.map(id=>Number(id)+1),
       optimal:proof.optimal,cost:proof.cost}};
+}
+
+/**
+ * AgentSoul 4.5.1 · Codex Issue 03 two-stage evidence planner:
+ * 1) Linear-time join-tree pruning via treeCosts();
+ * 2) Optional exact shared-root union refinement via minimumProof() ONLY on surviving roots.
+ */
+export function planPulseEvidenceTree(
+  bags,
+  edges,
+  { complete = true, maxRows = 100000, readBudget = Infinity, requirements = null, sharedUnits = null, proofBudget = Infinity } = {},
+) {
+  const tree = treeCosts(bags, edges, { complete, maxRows, readBudget });
+  let proof = null;
+  if (tree.status === 'candidate' && Array.isArray(requirements) && requirements.length && Array.isArray(sharedUnits)) {
+    const survivingIds = new Set();
+    for (const [id, cost] of tree.through.entries()) {
+      if (Number.isFinite(cost)) survivingIds.add(id);
+    }
+    const filteredUnits = sharedUnits.filter((u) => u && survivingIds.has(u.id));
+    proof = minimumProof(requirements, filteredUnits, { budget: proofBudget });
+  }
+  return { ...tree, proof, conclusion: 'unverified', write: false };
+}
+
+/**
+ * Read-only analytical coverage forecast for non-repeating stateful sweeps (Codex Issue 03 §8).
+ */
+export function coverageForecast(poolSize, batchSize, k, rounds) {
+  if (![poolSize, batchSize, k, rounds].every(Number.isSafeInteger) || poolSize < 1 || batchSize < 1 || k < 1 || k > poolSize || rounds < 0) {
+    return null;
+  }
+  try {
+    return chances(poolSize, Math.min(batchSize, poolSize), k, rounds);
+  } catch {
+    return null;
+  }
 }
 
 export function createPulseReview({dataDir=null, now=Date.now, readonly=()=>false}={}) {
@@ -242,7 +280,7 @@ export function createPulseReview({dataDir=null, now=Date.now, readonly=()=>fals
     });
     return {...snapshot(caller),...result};
   }
-  return {snapshot,dispatch,nominate,current,close(){db?.close();db=null;}};
+  return {snapshot,dispatch,nominate,current,planEvidenceTree:planPulseEvidenceTree,coverageForecast,close(){db?.close();db=null;}};
 }
 
 export function pulseReply(board,command,caller) {

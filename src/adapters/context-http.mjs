@@ -342,7 +342,10 @@ function savePurged () {
     const obj = {}
     for (const [sid, set] of purgedSeqs) obj[sid] = [...set]
     fs.writeFileSync(_purgedFile, JSON.stringify(obj, null, 2), 'utf8')
-  } catch { /* 写不进去不影响主流程 */ }
+  } catch (err) {
+    // 写不进去不影响主流程，但记录告警便于观测磁盘落盘异常
+    console.warn('[adapters/context-http] purged 记录落盘失败:', String((err && err.message) || err).slice(0, 160))
+  }
 }
 
 function markPurged (sessionId, seq) {

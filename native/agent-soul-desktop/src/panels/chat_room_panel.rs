@@ -415,15 +415,17 @@ pub fn render_chat_room_panel(
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
                                                 let title_disp = if pinned {
-                                                    format!("Pinned: {title}")
+                                                    format!("置顶 · {title}")
                                                 } else {
                                                     title.to_string()
                                                 };
+                                                let title_short = super::truncate_chars(&title_disp, 11);
                                                 if ui
                                                     .selectable_label(
                                                         selected,
-                                                        RichText::new(title_disp).size(13.0).color(tp.text_primary),
+                                                        RichText::new(title_short).size(13.0).color(tp.text_primary),
                                                     )
+                                                    .on_hover_text(&title_disp)
                                                     .clicked()
                                                 {
                                                     state.selected_room_id = Some(rid.to_string());
@@ -590,10 +592,10 @@ pub fn render_chat_room_panel(
                                 if ui.button("刷新").clicked() {
                                     api.fetch_chat_room_detail(rid.clone());
                                 }
-                                let tier_lbl = if model_tier == "work" { "Work 干活模式" } else { "Low-cost 省钱闲聊" };
+                                let tier_lbl = if model_tier == "work" { "主力模型" } else { "轻量闲聊" };
                                 if ui
                                     .button(tier_lbl)
-                                    .on_hover_text("点击切换：省钱闲聊(便宜模型) to 干活模式(常规项目主模型)")
+                                    .on_hover_text("点击切换：轻量闲聊 / 主力模型")
                                     .clicked()
                                 {
                                     let next_tier = if model_tier == "work" { "cheap" } else { "work" };
@@ -634,7 +636,7 @@ pub fn render_chat_room_panel(
                                                 .size(12.0)
                                                 .color(tp.accent_primary),
                                         );
-                                        if ui.selectable_label(state.reply_as_active_turn, "Reply as active turn").clicked() {
+                                        if ui.selectable_label(state.reply_as_active_turn, "代当前轮次成员发言").clicked() {
                                             state.reply_as_active_turn = !state.reply_as_active_turn;
                                         }
                                     });
@@ -729,7 +731,7 @@ pub fn render_chat_room_panel(
                                                                 .show(ui, |ui| {
                                                                     ui.horizontal(|ui| {
                                                                         ui.label(
-                                                                            RichText::new(format!("File: {fname}  (v{ver} · {size_str})"))
+                                                                            RichText::new(format!("文件 · {fname}  (v{ver} · {size_str})"))
                                                                                 .size(12.0)
                                                                                 .color(tp.text_primary),
                                                                         );
@@ -738,6 +740,18 @@ pub fn render_chat_room_panel(
                                                                             {
                                                                                 let _ = std::process::Command::new("cmd")
                                                                                     .args(["/C", "start", "", fpath])
+                                                                                    .spawn();
+                                                                            }
+                                                                            #[cfg(target_os = "macos")]
+                                                                            {
+                                                                                let _ = std::process::Command::new("open")
+                                                                                    .arg(fpath)
+                                                                                    .spawn();
+                                                                            }
+                                                                            #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+                                                                            {
+                                                                                let _ = std::process::Command::new("xdg-open")
+                                                                                    .arg(fpath)
                                                                                     .spawn();
                                                                             }
                                                                         }
@@ -780,7 +794,7 @@ pub fn render_chat_room_panel(
                         // 底部输入框 + 发文件 + 发送按钮
                         ui.horizontal(|ui| {
                             if ui
-                                .add_sized(Vec2::new(72.0, 46.0), egui::Button::new("File 文件"))
+                                .add_sized(Vec2::new(72.0, 46.0), egui::Button::new("发文件"))
                                 .on_hover_text("选择本地 .docx/.txt/.md/.pdf 等文件发进群（也支持直接拖文件进窗口）")
                                 .clicked()
                             {
@@ -791,11 +805,18 @@ pub fn render_chat_room_panel(
                                         state.input_text.trim().to_string(),
                                     );
                                 }
+                                #[cfg(not(target_os = "windows"))]
+                                {
+                                    state.status_msg = Some((
+                                        "当前平台请直接将文件拖入聊天室窗口发送。".to_string(),
+                                        true,
+                                    ));
+                                }
                             }
                             let te = ui.add_sized(
                                 Vec2::new((ui.available_width() - 78.0).max(120.0), 46.0),
                                 egui::TextEdit::multiline(&mut state.input_text)
-                                    .hint_text("输入消息发送给群里，或点左侧「File 文件」/ 直接拖文件进窗口…"),
+                                    .hint_text("输入消息发送给群里，或点左侧「发文件」/ 直接拖文件进窗口…"),
                             );
                             let enter_send = te.has_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
@@ -881,7 +902,7 @@ pub fn render_chat_room_panel(
                                             ui.horizontal(|ui| {
                                                 ui.label(RichText::new(dname).size(12.5).color(tp.text_primary));
                                                 if speaking {
-                                                    ui.label(RichText::new("Active 发言中").size(11.0).color(tp.accent_primary));
+                                                    ui.label(RichText::new("发言中").size(11.0).color(tp.accent_primary));
                                                 }
                                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                     if ui.button("改名").clicked() {
@@ -968,7 +989,7 @@ pub fn render_chat_room_panel(
                         if ui
                             .add_sized(
                                 Vec2::new(ui.available_width(), 26.0),
-                                egui::Button::new("Quick 一键启用反重力自动唤醒"),
+                                egui::Button::new("一键启用 Antigravity 自动唤醒"),
                             )
                             .on_hover_text("自动写入 ~/.gemini/antigravity/hooks.json，重启反重力开新对话自动同步令牌")
                             .clicked()

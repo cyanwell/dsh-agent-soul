@@ -5,11 +5,12 @@ use super::{
 };
 use crate::api::ApiHub;
 use crate::models::DejaVuCard;
-use crate::theme::active_palette;
-use crate::ui_kit::{
-    action_pill_button, nav_pill_button, paint_pill_tray_into_slot, status_beacon, IconKind,
+use crate::theme::{active_palette, palette, scaled_px, type_scale};
+use crate::ui_kit::{action_pill_button, status_beacon, IconKind};
+use egui::{
+    pos2, vec2, Align, Align2, CornerRadius, FontId, Layout, Rect, RichText,
+    ScrollArea, Sense, Stroke, TextEdit, Ui,
 };
-use egui::{vec2, Align, Frame, Layout, Margin, RichText, ScrollArea, Shape, TextEdit, Ui};
 use serde_json::json;
 
 fn host_label_zh(host: &str) -> &'static str {
@@ -233,45 +234,73 @@ pub fn render_dejavu_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, e
 
     ui.add_space(10.0);
 
-    // 子页分段器
-    let sub_accent = state.dejavu_sub_tab.accent();
-    let tray_slot = ui.painter().add(Shape::Noop);
-    let tray_inner = Frame::NONE
-        .inner_margin(Margin::symmetric(6, 5))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
-                for sub in DejaVuSubTab::ALL {
-                    let active = state.dejavu_sub_tab == sub;
-                    if nav_pill_button(
-                        ui,
-                        sub.icon(),
-                        sub.label_zh(),
-                        active,
-                        sub.accent(),
-                        elapsed,
-                    )
-                    .clicked()
-                    {
-                        state.dejavu_sub_tab = sub;
-                        match sub {
-                            DejaVuSubTab::Cards => api.fetch_dejavu_cards(),
-                            DejaVuSubTab::Continuity => api.fetch_dejavu_continuity_status(),
-                            DejaVuSubTab::SeedsEvents => {
-                                api.fetch_dejavu_seeds();
-                                api.fetch_dejavu_events(80);
-                            }
-                        }
+    // 无框轻底雾 + 2px 底光刃子页切换条（清零旧版 nav_pill_button 框中框）
+    let tp = active_palette();
+    let font_px = scaled_px(type_scale::CAPTION);
+    let strip = ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+        for sub in DejaVuSubTab::ALL {
+            let active = state.dejavu_sub_tab == sub;
+            let accent = sub.accent();
+            let font = FontId::proportional(font_px);
+            let galley = ui
+                .painter()
+                .layout_no_wrap(sub.label_zh().to_string(), font.clone(), tp.text_primary);
+            let w = (galley.size().x + 20.0).max(64.0);
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, 29.0), Sense::click());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if ui.is_rect_visible(rect) {
+                if active || resp.hovered() {
+                    ui.painter().rect_filled(
+                        rect,
+                        CornerRadius::same(3),
+                        palette::with_alpha(accent, if active { 20 } else { 10 }),
+                    );
+                }
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    sub.label_zh(),
+                    font,
+                    if active {
+                        tp.text_primary
+                    } else {
+                        tp.text_secondary
+                    },
+                );
+                if active {
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(
+                            pos2(rect.left() + 5.0, rect.bottom() - 2.0),
+                            vec2((rect.width() - 10.0).max(8.0), 2.0),
+                        ),
+                        CornerRadius::ZERO,
+                        accent,
+                    );
+                }
+                if resp.has_focus() {
+                    crate::ui_kit::paint_focus_ring(ui.painter(), rect, 3.0, &tp);
+                }
+            }
+            if resp.clicked() {
+                state.dejavu_sub_tab = sub;
+                match sub {
+                    DejaVuSubTab::Cards => api.fetch_dejavu_cards(),
+                    DejaVuSubTab::Continuity => api.fetch_dejavu_continuity_status(),
+                    DejaVuSubTab::SeedsEvents => {
+                        api.fetch_dejavu_seeds();
+                        api.fetch_dejavu_events(80);
                     }
                 }
-            });
-        });
-    paint_pill_tray_into_slot(
-        ui.painter(),
-        tray_slot,
-        tray_inner.response.rect,
-        13.0,
-        sub_accent,
+            }
+        }
+    });
+    let sr = strip.response.rect;
+    ui.painter().line_segment(
+        [pos2(sr.left(), sr.bottom() + 1.0), pos2(sr.right(), sr.bottom() + 1.0)],
+        Stroke::new(0.75_f32, palette::with_alpha(tp.hairline, 130)),
     );
 
     ui.add_space(10.0);
@@ -377,7 +406,7 @@ fn render_dejavu_cards_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, e
                                     "原因: {reason}{top_info} | {}ms",
                                     res.ms.unwrap_or(0)
                                 ))
-                                .size(11.0)
+                                .size(12.0)
                                 .color(tp.text_secondary),
                             );
                         });
@@ -631,7 +660,7 @@ fn render_dejavu_cards_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, e
                                             card.confirm_count,
                                             short_time(&card.updated_at)
                                         ))
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(tp.text_muted),
                                     );
                                 });
@@ -658,7 +687,7 @@ fn render_dejavu_cards_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, e
                                 ui.add_space(3.0);
                                 ui.label(
                                     RichText::new(format!("边界: {}", card.scope))
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(tp.text_muted),
                                 );
                             }
@@ -671,7 +700,7 @@ fn render_dejavu_cards_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, e
                                     } else {
                                         "冲突累积槽"
                                     })
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(if is_warn {
                                         crate::theme::active_palette().semantic_warn
                                     } else {
@@ -685,7 +714,7 @@ fn render_dejavu_cards_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, e
                                             card.conflict_score, th
                                         ))
                                         .monospace()
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(tp.text_secondary),
                                     );
                                 });
@@ -705,7 +734,7 @@ fn render_dejavu_cards_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, e
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new(format!("待定新动向: {}", card.pending_text))
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(crate::theme::active_palette().semantic_warn),
                                 );
                             }
@@ -807,7 +836,7 @@ fn render_dejavu_cards_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, e
                                         ui.vertical(|ui| {
                                             ui.label(
                                                 RichText::new(truncate_chars(&h.text, 64))
-                                                    .size(11.0)
+                                                    .size(12.0)
                                                     .color(tp.text_secondary),
                                             );
                                             ui.label(
@@ -816,7 +845,7 @@ fn render_dejavu_cards_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, e
                                                     h.reason,
                                                     short_time(&h.valid_until)
                                                 ))
-                                                .size(11.0)
+                                                .size(12.0)
                                                 .color(tp.text_muted),
                                             );
                                         });
@@ -933,7 +962,7 @@ fn render_dejavu_continuity_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
                                             c.arm.est_tokens,
                                             rem
                                         ))
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(tp.text_secondary),
                                     );
                                 });
@@ -1002,7 +1031,7 @@ fn render_dejavu_continuity_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
                     if state.dejavu_init_mode == "cards" {
                         ui.label(
                             RichText::new("已选认识卡 (最多 3 张，可在卡片页点「+ 用来初始化」):")
-                                .size(11.0)
+                                .size(12.0)
                                 .color(tp.text_secondary),
                         );
                         let mut remove_id: Option<String> = None;
@@ -1010,7 +1039,7 @@ fn render_dejavu_continuity_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
                             if state.dejavu_init_picked_cards.is_empty() {
                                 ui.label(
                                     RichText::new("尚未选择认识卡")
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(tp.text_muted),
                                 );
                             } else {
@@ -1097,7 +1126,7 @@ fn render_dejavu_continuity_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new("目标宿主:")
-                                .size(11.0)
+                                .size(12.0)
                                 .color(tp.text_secondary),
                         );
                         for (h, lbl) in [
@@ -1119,7 +1148,7 @@ fn render_dejavu_continuity_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new("热尾轮数:")
-                                .size(11.0)
+                                .size(12.0)
                                 .color(tp.text_secondary),
                         );
                         crate::ui_kit::styled_stepper(
@@ -1133,7 +1162,7 @@ fn render_dejavu_continuity_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new("字数预算:")
-                                .size(11.0)
+                                .size(12.0)
                                 .color(tp.text_secondary),
                         );
                         crate::ui_kit::styled_stepper(
@@ -1147,7 +1176,7 @@ fn render_dejavu_continuity_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new("TTL(分):")
-                                .size(11.0)
+                                .size(12.0)
                                 .color(tp.text_secondary),
                         );
                         crate::ui_kit::styled_stepper(
@@ -1247,7 +1276,7 @@ fn render_dejavu_continuity_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
                         if !state.dejavu_preview_summary.is_empty() {
                             ui.label(
                                 RichText::new(format!("来源: {}", state.dejavu_preview_summary))
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(tp.text_muted),
                             );
                         }
@@ -1300,7 +1329,7 @@ fn render_dejavu_continuity_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
                                 ui.label(
                                     RichText::new(truncate_chars(&l.session_id, 22))
                                         .monospace()
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(tp.text_secondary),
                                 );
                                 ui.label(
@@ -1310,7 +1339,7 @@ fn render_dejavu_continuity_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
                                         l.chars,
                                         l.est_tokens
                                     ))
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(tp.text_primary),
                                 );
                             });
@@ -1352,7 +1381,7 @@ fn render_dejavu_seeds_events_tab(
                                 RichText::new(
                                     "孵化池为空（新话题跨 2 个不同会话复现后自动转正为认识卡）",
                                 )
-                                .size(11.0)
+                                .size(12.0)
                                 .color(tp.text_muted),
                             );
                         } else {
@@ -1367,7 +1396,7 @@ fn render_dejavu_seeds_events_tab(
                                         ));
                                         ui.label(
                                             RichText::new(&s.note)
-                                                .size(11.0)
+                                                .size(12.0)
                                                 .color(tp.text_secondary),
                                         );
                                         ui.label(
@@ -1377,7 +1406,7 @@ fn render_dejavu_seeds_events_tab(
                                                 truncate_chars(&s.trigger_ptr, 36)
                                             ))
                                             .monospace()
-                                            .size(11.0)
+                                            .size(12.0)
                                             .color(tp.text_muted),
                                         );
                                     });
@@ -1425,7 +1454,7 @@ fn render_dejavu_seeds_events_tab(
                         if state.dejavu_events.is_empty() {
                             ui.label(
                                 RichText::new("暂无异步提炼审计事件")
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(tp.text_muted),
                             );
                         } else {
@@ -1451,14 +1480,14 @@ fn render_dejavu_seeds_events_tab(
                                             e.threshold
                                         ))
                                         .monospace()
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(tp.text_secondary),
                                     );
                                 });
                                 if !e.candidate.is_empty() {
                                     ui.label(
                                         RichText::new(truncate_chars(&e.candidate, 80))
-                                            .size(11.0)
+                                            .size(12.0)
                                             .color(tp.text_primary),
                                     );
                                 }

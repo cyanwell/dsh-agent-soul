@@ -67,6 +67,7 @@ export function createRuntime({ post }) {
     };
     scope.interval = (fn, ms) => {
       const t = setInterval(fn, Number(ms));
+      t.unref?.();
       scope.add(() => clearInterval(t));
       return t;
     };

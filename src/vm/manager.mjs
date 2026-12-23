@@ -22,6 +22,125 @@ export const VM_OS_PRESETS = Object.freeze(['linux', 'windows']);
 const VM_ID_RE = /^[a-z0-9][a-z0-9_-]{1,39}$/;
 const MIN_HOST_FREE_BYTES = 2 * 1024 * 1024 * 1024; // 宿主机磁盘剩余红线 2GB
 
+export const DEFAULT_QEMU_INSTALLER_URL = 'https://qemu.weilnetz.de/w64/2025/qemu-w64-setup-20251224.exe';
+export const ALLOWED_QEMU_DOWNLOAD_HOSTS = Object.freeze([
+  'qemu.weilnetz.de',
+  'download.qemu.org',
+  'agentsoul.ink',
+  'www.agentsoul.ink',
+  'github.com',
+  'objects.githubusercontent.com',
+]);
+const ALLOWED_QEMU_HOST_SET = new Set(ALLOWED_QEMU_DOWNLOAD_HOSTS);
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const QEMU_INSTALLER_NAME_RE = /^qemu[-_.a-z0-9]+\.exe$/i;
+const BLOCKED_STORAGE_FRAGMENTS = [
+  '/.ssh/',
+  '/.gnupg/',
+  '/.aws/',
+  '/.kube/',
+  '/.azure/',
+  '/appdata/roaming/',
+  '/appdata/locallow/',
+  '/appdata/local/microsoft/credentials/',
+  '/appdata/local/microsoft/vault/',
+  '/appdata/local/microsoft/protect/',
+  '/windows/system32/',
+  '/windows/syswow64/',
+  '/program files/',
+  '/program files (x86)/',
+  '/etc/',
+  '/usr/',
+  '/bin/',
+  '/sbin/',
+  '/var/run/',
+];
+
+function isUncOrDevicePath(raw) {
+  const s = String(raw || '').trim();
+  return /^(?:\\\\|\/\/|\\\?\?\\|\/\?\?\/)/.test(s);
+}
+
+function isBlockedStoragePath(raw) {
+  if (!raw || typeof raw !== 'string') return false;
+  if (isUncOrDevicePath(raw)) return true;
+  const resolved = path.resolve(raw);
+  const parsed = path.parse(resolved);
+  // 禁止直接指向盘符根目录或文件系统根目录（如 C:\ 或 /）
+  if (resolved === parsed.root) return true;
+  const norm = '/' + resolved.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase() + '/';
+  for (const frag of BLOCKED_STORAGE_FRAGMENTS) {
+    if (norm.includes(frag)) return true;
+  }
+  return false;
+}
+
+export function validateEngineDownloadUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return { ok: true, url: DEFAULT_QEMU_INSTALLER_URL };
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch {
+    return { ok: false, code: 'UNTRUSTED_ENGINE_URL', error: 'QEMU 引擎下载地址格式无效' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, code: 'UNTRUSTED_ENGINE_URL', error: '仅允许通过 HTTPS 协议下载官方 QEMU 引擎' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, code: 'UNTRUSTED_ENGINE_URL', error: '下载地址禁止包含认证凭据' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!ALLOWED_QEMU_HOST_SET.has(host)) {
+    return {
+      ok: false,
+      code: 'UNTRUSTED_ENGINE_URL',
+      error: `拒绝非官方白名单域名下载 QEMU 引擎：${host}（仅允许 ${ALLOWED_QEMU_DOWNLOAD_HOSTS.join(', ')}）`,
+    };
+  }
+  if (!/\.exe$/i.test(parsed.pathname)) {
+    return { ok: false, code: 'UNTRUSTED_ENGINE_URL', error: 'QEMU 引擎安装包地址必须以 .exe 结尾' };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+function hasPeMagicHeader(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(2);
+    const n = fs.readSync(fd, buf, 0, 2, 0);
+    return n === 2 && buf[0] === 0x4d && buf[1] === 0x5a; // 'MZ'
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+function sha256FileHex(filePath) {
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(64 * 1024);
+    let n = 0;
+    while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(buf.subarray(0, n));
+    }
+    return hash.digest('hex');
+  } finally {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+function sanitizeEngineName(raw) {
+  const clean = String(raw || '').trim().replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
+  if (!clean || clean.includes('..') || clean.length > 80) return '';
+  return clean;
+}
+
 export class SoulVmManager {
   constructor(opts = {}) {
     if (!opts.dataDir) throw new Error('SoulVmManager requires dataDir');
@@ -50,17 +169,22 @@ export class SoulVmManager {
       return { ok: true, alreadyInstalled: true, status: this.getEngineInstallStatus() };
     }
 
+    const urlCheck = validateEngineDownloadUrl(opts.url);
+    if (!urlCheck.ok) {
+      return { ok: false, code: urlCheck.code, error: urlCheck.error, status: this.getEngineInstallStatus() };
+    }
+    const expectedSha256 = typeof opts.sha256 === 'string' && opts.sha256.trim() ? opts.sha256.trim().toLowerCase() : '';
+    if (expectedSha256 && !SHA256_HEX_RE.test(expectedSha256)) {
+      return { ok: false, code: 'INVALID_SHA256', error: 'SHA-256 校验值格式无效（需 64 位十六进制）', status: this.getEngineInstallStatus() };
+    }
+
+    const url = urlCheck.url;
     this._engineInstall = { state: 'resolving', percent: 0, downloadedBytes: 0, totalBytes: 0, message: '正在获取官方最新 QEMU 下载地址…', error: null };
 
     (async () => {
       const tmpSetup = path.join(this.dataDir, 'runtime', 'qemu-setup.tmp.exe');
       try {
         fs.mkdirSync(this.qemuDir, { recursive: true });
-        let url = typeof opts.url === 'string' && opts.url.trim() ? opts.url.trim() : '';
-        if (!url) {
-          // 默认锁定 2025 正式稳定版（避免 2026 RC 开发版漏打包运行库 DLL 导致 0xC0000135）
-          url = 'https://qemu.weilnetz.de/w64/2025/qemu-w64-setup-20251224.exe';
-        }
 
         this._engineInstall = { ...this._engineInstall, state: 'downloading', message: `正在连接 ${path.basename(url)}…` };
         let totalBytes = 0;
@@ -72,7 +196,7 @@ export class SoulVmManager {
         // 使用系统原生 curl.exe 单线程稳定下载 + 自动断点续传（彻底避免 Node fetch 长连接 terminated）
         await new Promise((resolve, reject) => {
           const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
-          const p = spawn(curlBin, ['-fL', '-C', '-', '--retry', '5', '--retry-delay', '2', '-sS', '-o', tmpSetup, url], {
+          const p = spawn(curlBin, ['-fL', '-C', '-', '--proto', '=https', '--retry', '5', '--retry-delay', '2', '-sS', '-o', tmpSetup, url], {
             windowsHide: true,
             stdio: ['ignore', 'ignore', 'pipe'],
           });
@@ -96,6 +220,7 @@ export class SoulVmManager {
               }
             } catch { /* ignore */ }
           }, 500);
+          timer.unref?.();
           p.once('error', (err) => { clearInterval(timer); reject(err); });
           p.once('exit', (code) => {
             clearInterval(timer);
@@ -104,11 +229,24 @@ export class SoulVmManager {
           });
         });
         const downloadedBytes = fs.existsSync(tmpSetup) ? fs.statSync(tmpSetup).size : 0;
+        if (downloadedBytes < 1024 || !hasPeMagicHeader(tmpSetup)) {
+          throw new Error('下载的 QEMU 安装包不是有效的 Windows PE 可执行文件');
+        }
+        if (expectedSha256) {
+          const actualSha256 = sha256FileHex(tmpSetup);
+          if (actualSha256 !== expectedSha256) {
+            throw new Error(`QEMU 安装包 SHA-256 校验失败（期望 ${expectedSha256.slice(0, 12)}…，实际 ${actualSha256.slice(0, 12)}…）`);
+          }
+        }
 
-        this._engineInstall = { ...this._engineInstall, state: 'installing', percent: 96, message: '正在静默释放 QEMU 引擎到独立运行目录…' };
+        // 安全执行：目标目录为用户可写的 <dataDir>/runtime/qemu，直接非提权静默释放（严禁 UAC 提权执行）
+        this._engineInstall = { ...this._engineInstall, state: 'installing', percent: 96, message: '正在非提权静默释放 QEMU 引擎到独立运行目录…' };
         await new Promise((resolve, reject) => {
-          const psCmd = `Start-Process -FilePath '${tmpSetup.replace(/'/g, "''")}' -ArgumentList '/S','/D=${this.qemuDir.replace(/'/g, "''")}' -Verb RunAs -Wait`;
-          const p = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psCmd], { windowsHide: true, stdio: 'ignore' });
+          const p = spawn(tmpSetup, ['/S', `/D=${this.qemuDir}`], {
+            windowsHide: true,
+            stdio: 'ignore',
+            shell: false,
+          });
           p.once('error', reject);
           p.once('exit', (code) => (code === 0 ? resolve() : reject(new Error(`安装器退出码: ${code}`))));
         });
@@ -276,16 +414,32 @@ export class SoulVmManager {
   }
 
   /** 从用户手动下载的本地 .exe 安装包或已解压 QEMU 目录直接导入引擎（支持多引擎共存，同名询问是否替换） */
-  importLocalEngine(rawPath, { overwrite = false } = {}) {
+  importLocalEngine(rawPath, { overwrite = false, sha256 = '' } = {}) {
     const clean = typeof rawPath === 'string' ? rawPath.trim().replace(/^["']|["']$/g, '') : '';
     if (!clean) return { ok: false, error: '请输入本地 QEMU 安装包 (.exe) 或目录路径' };
+    if (isUncOrDevicePath(clean)) {
+      return { ok: false, code: 'UNSAFE_ENGINE_PATH', error: '禁止从 UNC 网络共享或设备路径导入 QEMU 引擎' };
+    }
     const abs = path.resolve(clean);
     if (!fs.existsSync(abs)) return { ok: false, error: `路径不存在：${abs}` };
+    const realAbs = (() => { try { return fs.realpathSync(abs); } catch { return abs; } })();
+    if (isBlockedStoragePath(realAbs)) {
+      return { ok: false, code: 'UNSAFE_ENGINE_PATH', error: '禁止从系统或敏感目录导入 QEMU 引擎' };
+    }
 
-    const st = fs.statSync(abs);
-    const engineName = st.isDirectory()
-      ? (path.basename(abs) || 'qemu-local')
-      : path.basename(abs, path.extname(abs));
+    const expectedSha256 = typeof sha256 === 'string' && sha256.trim() ? sha256.trim().toLowerCase() : '';
+    if (expectedSha256 && !SHA256_HEX_RE.test(expectedSha256)) {
+      return { ok: false, code: 'INVALID_SHA256', error: 'SHA-256 校验值格式无效（需 64 位十六进制）' };
+    }
+
+    const st = fs.statSync(realAbs);
+    const rawEngineName = st.isDirectory()
+      ? (path.basename(realAbs) || 'qemu-local')
+      : path.basename(realAbs, path.extname(realAbs));
+    const engineName = sanitizeEngineName(rawEngineName);
+    if (!engineName) {
+      return { ok: false, code: 'INVALID_ENGINE_NAME', error: '无效的 QEMU 引擎名称' };
+    }
     const cur = this.getSettings();
     const conflictIdx = cur.qemuEngines.findIndex((e) => e.name.toLowerCase() === engineName.toLowerCase());
     if (conflictIdx >= 0 && !overwrite) {
@@ -294,7 +448,7 @@ export class SoulVmManager {
         code: 'ENGINE_NAME_CONFLICT',
         name: engineName,
         existingPath: cur.qemuEngines[conflictIdx].path,
-        newPath: abs,
+        newPath: realAbs,
         message: `已存在同名 QEMU 引擎「${engineName}」，是否替换？`,
       };
     }
@@ -313,28 +467,53 @@ export class SoulVmManager {
 
     if (st.isDirectory()) {
       const exe = process.platform === 'win32' ? '.exe' : '';
-      const sys = path.join(abs, `qemu-system-x86_64${exe}`);
-      if (!fs.existsSync(sys)) {
+      const sys = path.join(realAbs, `qemu-system-x86_64${exe}`);
+      if (!fs.existsSync(sys) || !fs.statSync(sys).isFile()) {
         return { ok: false, error: `该目录下未找到 qemu-system-x86_64${exe}` };
       }
-      upsertEngine(engineName, abs);
+      upsertEngine(engineName, realAbs);
       this._engineInstall = { state: 'done', percent: 100, downloadedBytes: 0, totalBytes: 0, message: `已添加并切换 QEMU 引擎「${engineName}」`, error: null };
       return { ok: true, mode: 'directory', engineName, status: this.getEngineInstallStatus() };
     }
 
-    if (!abs.toLowerCase().endsWith('.exe')) {
-      return { ok: false, error: '仅支持导入 .exe 安装包或已解压的 QEMU 文件夹' };
+    const fileBase = path.basename(realAbs);
+    if (!QEMU_INSTALLER_NAME_RE.test(fileBase)) {
+      return {
+        ok: false,
+        code: 'UNTRUSTED_ENGINE_INSTALLER',
+        error: '仅支持导入官方 QEMU 安装包（文件名须匹配 qemu-*.exe）或已解压的 QEMU 文件夹',
+      };
+    }
+    if (!hasPeMagicHeader(realAbs)) {
+      return { ok: false, code: 'INVALID_PE_BINARY', error: '所选文件不是有效的 Windows PE 安装包' };
+    }
+    if (expectedSha256) {
+      const actualSha256 = sha256FileHex(realAbs);
+      if (actualSha256 !== expectedSha256) {
+        return {
+          ok: false,
+          code: 'SHA256_MISMATCH',
+          error: `本地 QEMU 安装包 SHA-256 校验失败（期望 ${expectedSha256.slice(0, 12)}…，实际 ${actualSha256.slice(0, 12)}…）`,
+        };
+      }
     }
 
-    // 多引擎共存：每个 .exe 安装包释放到独立子目录 runtime/qemu-engines/<engineName>
-    const targetDir = path.join(this.dataDir, 'runtime', 'qemu-engines', engineName);
-    this._engineInstall = { state: 'installing', percent: 50, downloadedBytes: 0, totalBytes: 0, message: `正在静默导入本地安装包 ${path.basename(abs)}…`, error: null };
+    // 多引擎共存：每个 .exe 安装包直接非提权释放到独立子目录 runtime/qemu-engines/<engineName>（严禁 UAC 提权执行）
+    const enginesRoot = path.resolve(this.dataDir, 'runtime', 'qemu-engines');
+    const targetDir = path.resolve(enginesRoot, engineName);
+    if (!targetDir.startsWith(enginesRoot + path.sep)) {
+      return { ok: false, code: 'INVALID_ENGINE_NAME', error: '引擎目标路径越界' };
+    }
+    this._engineInstall = { state: 'installing', percent: 50, downloadedBytes: 0, totalBytes: 0, message: `正在非提权静默导入本地安装包 ${fileBase}…`, error: null };
     (async () => {
       try {
         fs.mkdirSync(targetDir, { recursive: true });
         await new Promise((resolve, reject) => {
-          const psCmd = `Start-Process -FilePath '${abs.replace(/'/g, "''")}' -ArgumentList '/S','/D=${targetDir.replace(/'/g, "''")}' -Verb RunAs -Wait`;
-          const p = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psCmd], { windowsHide: true, stdio: 'ignore' });
+          const p = spawn(realAbs, ['/S', `/D=${targetDir}`], {
+            windowsHide: true,
+            stdio: 'ignore',
+            shell: false,
+          });
           p.once('error', reject);
           p.once('exit', (code) => (code === 0 ? resolve() : reject(new Error(`安装器退出码: ${code}`))));
         });
@@ -352,7 +531,11 @@ export class SoulVmManager {
   }
 
   setStorageRoot(nextDir) {
-    const clean = typeof nextDir === 'string' && nextDir.trim() ? path.resolve(nextDir.trim()) : this.defaultStorageRoot;
+    const hasCustom = typeof nextDir === 'string' && nextDir.trim();
+    if (hasCustom && isBlockedStoragePath(nextDir.trim())) {
+      throw new Error('禁止将虚拟机存储目录设置为系统、根目录、网络共享或敏感目录');
+    }
+    const clean = hasCustom ? path.resolve(nextDir.trim()) : this.defaultStorageRoot;
     fs.mkdirSync(path.dirname(this.configFile), { recursive: true });
     fs.mkdirSync(clean, { recursive: true });
     let cur = {};
@@ -725,8 +908,30 @@ export class SoulVmManager {
     const entry = this._running.get(id);
     if (!entry) return { ok: true, alreadyStopped: true };
     try { entry.proc.kill('SIGTERM'); } catch {}
+    if (process.platform === 'win32' && Number.isInteger(entry.pid) && entry.pid > 0) {
+      try {
+        if (entry.proc && entry.proc.exitCode === null) {
+          execFileSync('taskkill', ['/F', '/T', '/PID', String(entry.pid)], {
+            stdio: 'ignore',
+            windowsHide: true,
+            timeout: 3000,
+          });
+        }
+      } catch { /* 进程可能已正常退出 */ }
+    }
     this._running.delete(id);
     return { ok: true, id };
+  }
+
+  /** 优雅清理本管理器名下全部运行中的 QEMU 子进程（供 Core shutdown 调用，防止孤儿进程残留） */
+  stopAll() {
+    const ids = [...this._running.keys()];
+    let stoppedCount = 0;
+    for (const id of ids) {
+      const r = this.stopVm(id);
+      if (r && r.ok && !r.alreadyStopped) stoppedCount += 1;
+    }
+    return { ok: true, stoppedCount };
   }
 
   /** 缺省 id 时自动解析为当前运行中的 VM（或唯一/首台 VM），避免空值报错 */

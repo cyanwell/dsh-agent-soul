@@ -2060,6 +2060,7 @@ impl CoreLifecycle {
             .env("AGENT_SOUL_HOME", root)
             .env("AGENT_SOUL_CHAT", "off")
             .env("AGENT_SOUL_PORT", cfg.port.to_string())
+            .env("AGENT_SOUL_SUPERVISED", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -2172,6 +2173,86 @@ impl CoreLifecycle {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+
+    /// 轮询等待旧 Core 的监听端口与单实例锁（`data/core.lock`）释放，避免新 Core 命中 `EADDRINUSE` 或锁冲突秒退。
+    pub fn wait_for_core_release(cfg: &LaunchConfig, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], cfg.port));
+        let lock_path = resolve_desktop_prefs_dir(cfg.app_root.as_deref()).join("core.lock");
+        loop {
+            let port_busy = std::net::TcpStream::connect_timeout(
+                &addr,
+                Duration::from_millis(60),
+            )
+            .is_ok();
+            let lock_exists = lock_path.exists();
+            if !port_busy && !lock_exists {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// 重启专用收尾（P0-2 根治）：无视 `stop_on_exit` 偏好，先等待既有托管子进程优雅退出（超时兜底强杀），
+    /// 再轮询等待旧 Core 端口与 `core.lock` 彻底释放（总上限 3s），确保紧接着的 `spawn_managed` 不会双双退出。
+    pub fn stop_for_restart(&mut self, cfg: &LaunchConfig) {
+        let started = Instant::now();
+        let total_budget = Duration::from_secs(3);
+        if let Some(mut child) = self.child.take() {
+            let child_deadline = started + Duration::from_millis(1800);
+            loop {
+                if let Ok(Some(_)) = child.try_wait() {
+                    break;
+                }
+                if Instant::now() >= child_deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        #[cfg(windows)]
+        {
+            // 显式释放旧 JobObject（旧子进程已退出或被终止，清标后丢弃避免误伤无关句柄）
+            if let Some(job) = self.job.take() {
+                let _ = job.clear_kill_on_close();
+                drop(job);
+            }
+        }
+        let remaining = total_budget.saturating_sub(started.elapsed());
+        if !remaining.is_zero() {
+            let _ = Self::wait_for_core_release(cfg, remaining);
+        }
+        self.ownership = CoreOwnership::Offline {
+            reason: "正在重启 Core".to_string(),
+        };
+    }
+
+    /// 非阻塞探测受托管 Core 是否以约定退出码 `75`（`/api/system/restart-core` 在 `AGENT_SOUL_SUPERVISED=1` 下）请求拉起。
+    pub fn poll_supervised_restart_exit(&mut self) -> bool {
+        let exited_75 = match self.child.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(Some(status)) if status.code() == Some(75)),
+            None => false,
+        };
+        if exited_75 {
+            self.child = None;
+            #[cfg(windows)]
+            {
+                if let Some(job) = self.job.take() {
+                    let _ = job.clear_kill_on_close();
+                    drop(job);
+                }
+            }
+            self.ownership = CoreOwnership::Offline {
+                reason: "Core 请求托管重启 (exit 75)".to_string(),
+            };
+        }
+        exited_75
     }
 }
 
@@ -3018,6 +3099,58 @@ mod tests {
         .is_err());
         assert_eq!(fs::read_to_string(&prefs_path).unwrap(), "{corrupt-json");
 
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn stop_for_restart_ignores_stop_on_exit_and_waits_for_port_and_lock_release() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "as-stop-for-restart-test-{}",
+            std::process::id()
+        ));
+        let data_dir = tmp_root.join("data");
+        let _ = fs::remove_dir_all(&tmp_root);
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let lock_path = data_dir.join("core.lock");
+        fs::write(&lock_path, r#"{"pid":999999}"#).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let lock_for_thread = lock_path.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(140));
+            drop(listener);
+            let _ = fs::remove_file(&lock_for_thread);
+        });
+
+        let cfg = LaunchConfig {
+            port,
+            base_url: format!("http://127.0.0.1:{port}"),
+            token: None,
+            self_check: false,
+            auto_start_core: false,
+            app_root: Some(tmp_root.clone()),
+        };
+        let mut lc = CoreLifecycle::attached_existing();
+        lc.stop_on_exit = false; // 明确验证 stop_on_exit=false 时重启仍等待释放
+
+        let t0 = Instant::now();
+        lc.stop_for_restart(&cfg);
+        let elapsed = t0.elapsed();
+        releaser.join().unwrap();
+
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "stop_for_restart must wait until port & core.lock are released (got {:?})",
+            elapsed
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "stop_for_restart should return promptly once released (got {:?})",
+            elapsed
+        );
+        assert!(!lock_path.exists());
         let _ = fs::remove_dir_all(&tmp_root);
     }
 }

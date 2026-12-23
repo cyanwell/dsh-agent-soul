@@ -63,7 +63,12 @@ import {
   settleTurnBudgetGeneration,
 } from '../vctx/budget-arbiter.mjs';
 import { createHuanqiAuditor } from '../memory/echo-information-inheritance.mjs';
-import { originSeqs, prepareOriginLedger, verifyOrigins } from '../memory/huanqi/origin-ledger.mjs';
+import { originSeqs, prepareOriginLedger, verifyOrigins, normalizeLedgerVisibleText } from '../memory/huanqi/origin-ledger.mjs';
+import {
+  openQuestionOriginSeqs,
+  prepareOpenQuestionsHandoff,
+  verifyOpenQuestionsHandoff,
+} from '../memory/huanqi/open-questions-ledger.mjs';
 
 export const SIX_SLOT_ORDER = Object.freeze([
   'persona',
@@ -1364,6 +1369,7 @@ function readActiveFramesPaged(store, sessionId) {
   const coveredToSeq = checkpoint ? Number(checkpoint.coveredToSeq) : NaN;
   const boundary = checkpoint ? (Number.isFinite(coveredToSeq) ? coveredToSeq : Number(checkpoint.seq)) : -Infinity;
   const referenced = originSeqs(checkpoint);
+  for (const seq of openQuestionOriginSeqs(checkpoint)) referenced.add(seq);
   scan((frame) => {
     if (!frame || frame.type === FRAME.SESSION) return;
     if (frame.type === SUMMARY_FRAME_TYPE) {
@@ -1869,8 +1875,14 @@ export function applyHuanqiCompactionFidelityGate({
     return baseRaw;
   };
 
-  // Collect dropped/partial high-weight units and flipped/contradicted facts
-  const candidatesToRestore = [];
+  // Collect dropped/partial high-weight units and flipped/contradicted facts.
+  // Priority within strict maxRestoreAnchors budget (never overrun budget, never lower thresholds):
+  //   1. conflict_restore  — flipped / contradicted original facts
+  //   2. source_condition  — verbatim mandatory user constraints from origin-ledger (untruncated <= 180 chars)
+  //   3. critical_restore  — dropped / degraded critical units (paths, metrics, ports, error codes, versions)
+  //   4. retention_restore — remaining high-weight units to lift overall retention >= minRetention
+  const conflictCandidates = [];
+  const criticalCandidates = [];
   const seenKeys = new Set();
   const seenFacts = new Set();
 
@@ -1885,7 +1897,7 @@ export function applyHuanqiCompactionFidelityGate({
       seenKeys.add(dedupKey);
       seenFacts.add(factLow);
       const loc = locateSourcePointerForUnit(c, frameEntries, sessionId, coveredFromSeq, coveredToSeq);
-      candidatesToRestore.push({
+      conflictCandidates.push({
         kind: 'conflict_restore',
         type: c.type || 'fact',
         status: c.status || 'contradicted',
@@ -1896,8 +1908,34 @@ export function applyHuanqiCompactionFidelityGate({
         reason: c.reason || 'summary_conflict_flip',
       });
     }
+  }
 
-    // 2. Dropped or degraded critical units (file paths, metrics, ports, error codes, rules, versions)
+  // 2. Mandatory verbatim user obligations (strictly within maxRestoreAnchors budget, before critical/retention anchors)
+  const normalizedRawSummary = normalizeLedgerVisibleText(rawSummary);
+  const obligationCandidates = [];
+  for (const row of (original.obligations || [])) {
+    const rawClause = normalizeLedgerVisibleText(row && row.raw);
+    if (!rawClause) continue;
+    if (normalizedRawSummary.includes(rawClause)) continue;
+    const factLow = rawClause.toLowerCase();
+    const dedupKey = `condition:${factLow}`;
+    if (seenKeys.has(dedupKey) || seenFacts.has(factLow)) continue;
+    seenKeys.add(dedupKey);
+    seenFacts.add(factLow);
+    obligationCandidates.push({
+      seq: row.seq,
+      raw: rawClause,
+      kind: 'source_condition',
+      type: 'condition',
+      status: 'missing',
+      weight: 9,
+      ptr: `v4log:${sessionId}#seq=${row.seq}`,
+      reason: 'mandatory_source_condition',
+    });
+  }
+
+  if (!preAudit.pass) {
+    // 3. Dropped or degraded critical units (file paths, metrics, ports, error codes, rules, versions)
     const criticalList = Array.isArray(preAudit.restoreRequired) && preAudit.restoreRequired.length > 0
       ? preAudit.restoreRequired
       : (preAudit.missingCritical || []);
@@ -1908,10 +1946,12 @@ export function applyHuanqiCompactionFidelityGate({
       const factLow = fact.toLowerCase();
       const dedupKey = u.key || JSON.stringify([u.type, u.subject, u.value ?? fact, u.polarity]);
       if (seenKeys.has(dedupKey) || seenFacts.has(factLow)) continue;
+      // Skip if already verbatim-contained in a scheduled source_condition clause
+      if (obligationCandidates.some((ob) => ob.raw.toLowerCase().includes(factLow))) continue;
       seenKeys.add(dedupKey);
       seenFacts.add(factLow);
       const loc = locateSourcePointerForUnit(u, frameEntries, sessionId, coveredFromSeq, coveredToSeq);
-      candidatesToRestore.push({
+      criticalCandidates.push({
         kind: 'critical_restore',
         type: u.type || 'critical',
         status: u.status || 'missing',
@@ -1925,28 +1965,37 @@ export function applyHuanqiCompactionFidelityGate({
   }
 
   // Share one source pointer across adjacent scalar facts from the SAME
-  // frame. Keep different frames and different unit types separate.
+  // frame. Keep different frames, conditions, and different unit types separate.
   // The auditor re-extracts each unit from the final compact representation.
-  const grouped = [];
-  const bundles = new Map();
-  const packableTypes = new Set(['identifier','metric','file_path','version','error_code']);
-  for (const item of candidatesToRestore) {
-    const canGroup = item.seq!=null && packableTypes.has(item.type)
-      && (item.kind==='critical_restore' || item.type==='metric')
-      && !/[;；\n]/.test(item.raw);
-    const key = canGroup ? item.ptr + '\0' + item.type : null;
-    const bundle = key ? bundles.get(key) : null;
-    if (bundle && bundle.unitCount < 6 && bundle.raw.length + item.raw.length + 3 <= 150) {
-      bundle.raw += ' ; ' + item.raw;
-      bundle.unitCount++;
-      if (item.kind === 'conflict_restore') bundle.kind='conflict_restore';
-    } else {
-      const next = { ...item, unitCount: 1 };
-      grouped.push(next);
-      if (key) bundles.set(key, next);
+  const groupCandidates = (items) => {
+    const groupedOut = [];
+    const bundles = new Map();
+    const packableTypes = new Set(['identifier', 'metric', 'file_path', 'version', 'error_code']);
+    for (const item of items) {
+      const canGroup = item.seq != null && packableTypes.has(item.type)
+        && (item.kind === 'critical_restore' || item.type === 'metric')
+        && !/[;；\n]/.test(item.raw);
+      const key = canGroup ? item.ptr + '\0' + item.type : null;
+      const bundle = key ? bundles.get(key) : null;
+      if (bundle && bundle.unitCount < 6 && bundle.raw.length + item.raw.length + 3 <= 150) {
+        bundle.raw += ' ; ' + item.raw;
+        bundle.unitCount++;
+        if (item.kind === 'conflict_restore') bundle.kind = 'conflict_restore';
+      } else {
+        const next = { ...item, unitCount: 1 };
+        groupedOut.push(next);
+        if (key) bundles.set(key, next);
+      }
     }
-  }
-  const restoredItems = grouped.slice(0, maxRestoreAnchors);
+    return groupedOut;
+  };
+
+  const groupedPriority = [
+    ...groupCandidates(conflictCandidates),
+    ...obligationCandidates.map((it) => ({ ...it, unitCount: 1 })),
+    ...groupCandidates(criticalCandidates),
+  ];
+  const restoredItems = groupedPriority.slice(0, maxRestoreAnchors);
   let finalSummaryText = rawSummary;
   let finalAudit = preAudit;
   let applied = false;
@@ -1968,9 +2017,9 @@ export function applyHuanqiCompactionFidelityGate({
     applied = true;
   }
 
-  // Second pass: if all high-weight critical anchors were restored yet overall retention I(orig -> summary)
-  // still sits below minRetention, promote the highest-weight remaining missing units (e.g. kv_fact/proposition)
-  // within maxRestoreAnchors budget to satisfy the retention lower bound cleanly.
+  // Second pass: if all high-weight critical & obligation anchors were scheduled yet overall
+  // retention I(orig -> summary) still sits below minRetention, promote the highest-weight
+  // remaining missing units within remaining maxRestoreAnchors budget (never starving obligations).
   const effectiveMinRetention = Number.isFinite(Number(auditOpts.minRetention))
     ? Number(auditOpts.minRetention)
     : (finalAudit.thresholds?.minRetention ?? 0.75);
@@ -2013,26 +2062,66 @@ export function applyHuanqiCompactionFidelityGate({
   if (!rawSummary.trim()) {
     finalAudit = { ...finalAudit, pass: false, reasons: ['empty_summary', ...finalAudit.reasons] };
   }
-  // Repair explicit user constraints even if the average passed.
-  for (const row of original.obligations) {
-    if (finalSummaryText.replace(/\s+/g,' ').includes(row.raw)) continue;
-    if (restoredItems.length>=maxRestoreAnchors) break;
-    const restored={...row,kind:'source_condition',type:'condition',ptr:`v4log:${sessionId}#seq=${row.seq}`};
+
+  // Final pass: if any obligation still remained absent and budget still has room (e.g. edge formatting),
+  // repair strictly within maxRestoreAnchors budget before final check.
+  let lateConditionAdded = false;
+  for (const row of (original.obligations || [])) {
+    const rawClause = normalizeLedgerVisibleText(row && row.raw);
+    if (!rawClause || normalizeLedgerVisibleText(finalSummaryText).includes(rawClause)) continue;
+    if (restoredItems.length >= maxRestoreAnchors) break;
+    const restored = { ...row, raw: rawClause, kind: 'source_condition', type: 'condition', ptr: `v4log:${sessionId}#seq=${row.seq}` };
     restoredItems.push(restored);
-    finalSummaryText=appendAnchorLines(finalSummaryText,[restored]);
-    applied=true;
+    finalSummaryText = appendAnchorLines(finalSummaryText, [restored]);
+    applied = true;
+    lateConditionAdded = true;
   }
-  if (rawSummary.trim() && restoredItems.some(row=>row.kind==='source_condition')) finalAudit=audit(finalSummaryText);
-  const reverseFailure = original.check(finalSummaryText);
-  if (reverseFailure) finalAudit = {...finalAudit,pass:false,reasons:[...finalAudit.reasons,reverseFailure]};
+  if (rawSummary.trim() && lateConditionAdded) finalAudit = audit(finalSummaryText);
+
+  const reverseCheck = typeof original.inspect === 'function'
+    ? original.inspect(finalSummaryText)
+    : {
+        failure: original.check(finalSummaryText),
+        obligationCount: Array.isArray(original.obligations) ? original.obligations.length : 0,
+        missingObligationCount: 0,
+        missingObligationSeqs: [],
+      };
+  if (reverseCheck.failure) {
+    finalAudit = { ...finalAudit, pass: false, reasons: [...finalAudit.reasons, reverseCheck.failure] };
+  }
+  const restoreBudgetRemaining = Math.max(0, maxRestoreAnchors - restoredItems.length);
+  const hasPrevOpenQuestions = Boolean(
+    opts?.previousOpenQuestionsManifest ||
+    (Array.isArray(frames) && frames.some((f) => f?.type === 'summary' && f.kind !== 'dejavu-continuity' && f?.compactionFidelity?.openQuestions))
+  );
+  const hasIncomingOpenQuestions = Array.isArray(opts?.openQuestions) && opts.openQuestions.length > 0;
+  // Cross-generation Open-Questions handoff runs strictly as a metadata-only sidecar:
+  //   - NEVER modifies finalSummaryText (guards Issue #80 stable prefix cache);
+  //   - NEVER consumes maxRestoreAnchors conservation anchor slots;
+  //   - ALWAYS re-verifies every origin frame against live integrity & permit(frame).
+  const openQuestionsOut = (hasPrevOpenQuestions || hasIncomingOpenQuestions)
+    ? prepareOpenQuestionsHandoff({
+        frames: frames || [],
+        available: opts.originFrames ?? frames ?? [],
+        previousManifest: opts?.previousOpenQuestionsManifest ?? null,
+        incomingQuestions: hasIncomingOpenQuestions ? opts.openQuestions : [],
+        sid: sessionId,
+        clean: stripRuntimeInjectForFidelity,
+        permit: opts.canReadOrigin,
+        evidenceView: opts?.openQuestionsEvidenceView ?? null,
+        nowTick: opts?.openQuestionsNowTick ?? null,
+      })
+    : null;
   return {
     enabled: true,
     applied,
     summaryText: finalSummaryText,
     fidelity: {
       enabled: true,
-      gateVersion: 'v4.4.0',
-      ...(original.origins ? {origins:original.origins} : {}),
+      gateVersion: 'v4.5.1',
+      ...(original.origins ? { origins: original.origins } : {}),
+      ...(openQuestionsOut?.ok && openQuestionsOut.manifest ? { openQuestions: openQuestionsOut.manifest } : {}),
+      ...(openQuestionsOut && !openQuestionsOut.ok ? { openQuestionsError: openQuestionsOut.reason } : {}),
       preRetention: preAudit.retention,
       retention: finalAudit.retention,
       preCriticalRetention: preAudit.criticalRetention,
@@ -2043,8 +2132,12 @@ export function applyHuanqiCompactionFidelityGate({
       netEfficiency: finalAudit.netEfficiency,
       prePass: preAudit.pass,
       pass: finalAudit.pass,
-      restoreBudget:maxRestoreAnchors,
+      restoreBudget: maxRestoreAnchors,
       restoredAnchors: restoredItems.length,
+      restoreBudgetRemaining,
+      obligationCount: reverseCheck.obligationCount,
+      missingObligationCount: reverseCheck.missingObligationCount,
+      missingObligationSeqs: reverseCheck.missingObligationSeqs,
       restoredItems,
       preConflictCount: preAudit.conflicts.length,
       conflictCount: finalAudit.conflicts.length,
@@ -2253,6 +2346,11 @@ const UNRECOVERABLE_ORIGIN_REASONS = new Set([
 
 function buildFidelityBlockDetails(fidelity, plan, proposedAfterTokens = null, adaptiveFallback = null) {
   if (!fidelity || !fidelity.enabled || fidelity.pass) return null;
+  const restoreBudget = Number(fidelity.restoreBudget || 0);
+  const restoredAnchors = Number(fidelity.restoredAnchors || 0);
+  const restoreBudgetRemaining = Number.isFinite(Number(fidelity.restoreBudgetRemaining))
+    ? Math.max(0, Number(fidelity.restoreBudgetRemaining))
+    : Math.max(0, restoreBudget - restoredAnchors);
   return {
     blocked: true,
     reasons: Array.isArray(fidelity.reasons) ? fidelity.reasons.slice() : [],
@@ -2262,8 +2360,12 @@ function buildFidelityBlockDetails(fidelity, plan, proposedAfterTokens = null, a
     preCriticalRetention: fidelity.preCriticalRetention ?? null,
     conflictCount: Number(fidelity.conflictCount || 0),
     missingCriticalCount: Number(fidelity.missingCriticalCount || 0),
-    restoredAnchors: Number(fidelity.restoredAnchors || 0),
-    restoreBudget: Number(fidelity.restoreBudget || 0),
+    restoredAnchors,
+    restoreBudget,
+    restoreBudgetRemaining,
+    obligationCount: Number(fidelity.obligationCount || 0),
+    missingObligationCount: Number(fidelity.missingObligationCount || 0),
+    missingObligationSeqs: Array.isArray(fidelity.missingObligationSeqs) ? fidelity.missingObligationSeqs.slice(0, 32) : [],
     proposedCompactFrames: Array.isArray(plan?.toCompact) ? plan.toCompact.length : 0,
     proposedBeforeTokens: Number(plan?.beforeTokens || 0),
     proposedAfterTokens: Number.isFinite(Number(proposedAfterTokens)) ? Number(proposedAfterTokens) : null,
@@ -2394,6 +2496,16 @@ function tryAdaptiveSafeBatchFallback(store, initialCandidate, { threadState, no
       fidelityPass: Boolean(!cand.fidelity.enabled || cand.fidelity.pass),
       savedTokens: accepted ? cand.rawSavedTokens : 0,
       proposedSavedTokens: cand.rawSavedTokens,
+      restoreBudget: Number(cand.fidelity?.restoreBudget || 0),
+      restoredAnchors: Number(cand.fidelity?.restoredAnchors || 0),
+      restoreBudgetRemaining: Number.isFinite(Number(cand.fidelity?.restoreBudgetRemaining))
+        ? Math.max(0, Number(cand.fidelity.restoreBudgetRemaining))
+        : Math.max(0, Number(cand.fidelity?.restoreBudget || 0) - Number(cand.fidelity?.restoredAnchors || 0)),
+      obligationCount: Number(cand.fidelity?.obligationCount || 0),
+      missingObligationCount: Number(cand.fidelity?.missingObligationCount || 0),
+      missingObligationSeqs: Array.isArray(cand.fidelity?.missingObligationSeqs)
+        ? cand.fidelity.missingObligationSeqs.slice(0, 16)
+        : [],
       accepted,
       reasons: Array.isArray(cand.fidelity?.reasons) ? cand.fidelity.reasons.slice(0, 6) : [],
     });
@@ -4737,6 +4849,17 @@ export function prepareHarnessContext({
       win.frames=win.frames.filter(f=>f!==win.checkpoint);
       win.checkpoint=null;
     }
+    // Fault-isolated Open-Questions re-verification: revoking or mutating a single
+    // open question's origin quarantines only that entry and NEVER discards a valid checkpoint.
+    const openQuestionsState = win.checkpoint?.compactionFidelity?.openQuestions
+      ? verifyOpenQuestionsHandoff(
+          win.checkpoint.compactionFidelity.openQuestions,
+          raw,
+          sid,
+          stripRuntimeInjectForFidelity,
+          store?.canReadOrigin?.bind(store)
+        )
+      : null;
     if (paged) win.skippedBeforeCheckpoint = paged.skippedBeforeCheckpoint;
     const projected = effectiveCacheMode === 'sliding-fold'
       ? foldOldToolResultFrames(win.frames, {
@@ -4816,7 +4939,7 @@ export function prepareHarnessContext({
       deferCommit: true,
       tokenizerId: effectiveTokenizerId,
     });
-    return { raw, win, folded: projected, dialogMeta, assembled };
+    return { raw, win, openQuestionsState, folded: projected, dialogMeta, assembled };
   };
 
   let pass = loadAndProject(false);
@@ -4928,6 +5051,7 @@ export function prepareHarnessContext({
     checkpoint: pass.win.checkpoint,
     epochCheckpointSeq: pass.win.checkpoint ? pass.win.checkpoint.seq : null,
     skippedBeforeCheckpoint: pass.win.skippedBeforeCheckpoint,
+    ...(pass.openQuestionsState ? { openQuestionsState: pass.openQuestionsState } : {}),
     prefixCacheMode: effectiveCacheMode,
     anchorUserIndex: pass.dialogMeta.anchorUserIndex,
     foldedTools: foldedToolsObj,

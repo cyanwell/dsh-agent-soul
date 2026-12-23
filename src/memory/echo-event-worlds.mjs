@@ -224,14 +224,14 @@ export function inspectUtterance(row){
   if(row.allowed===false)return {state:'not-in-scope'};
   const s=String(row.text??'').normalize('NFKC').trim();
   const clocks=[...s.matchAll(/(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)/gu)].map(m=>m[0]);
-  const actions=[...s.matchAll(/签到|开场|散场|改址|提交|批准|撤回|恢复|回滚|重试|发布|切换|重启|报警/gu)];
+  const actions=[...s.matchAll(/签到|开场|散场|改址|提交|批准|撤回|恢复|回滚|重试|发布|切换|重启|报警|确立|设立|变更|改为|转为|调整|改回|退回|撤销|废弃|废止|退役|下线|停用|更名|改名|并存|冲突|未决|搁置|暂定/gu)];
   const terms=actions.map(m=>m[0]);
   const question=/[?？]|是不是|是否|为何|为什么/u.test(s);
   const negative=/没|不|未曾|未能|未必|并非|无关|否认|无法/u.test(s);
   const denied=negative||actions.some(a=>/未(?:再|被|完成|正常|成功|及时|按时)?$/u.test(s.slice(0,a.index)))||
     /未(?:导致|造成|引发|触发|完成|执行|成功)/u.test(s);
   const uncertain=/可能|也许|或许|怀疑|据说|猜测|似乎|未确认|假如|如果|计划|打算|预计|预期|准备|提议/u.test(s);
-  const claim=/因为|因此|导致|使得|从而|引发|造成|归因于/u.test(s);
+  const claim=/因为|因此|导致|使得|从而|引发|造成|归因于|起因是|源于|致使/u.test(s);
   const sequence=/之后|之前|以前|随后|先.+再|然后|后来|接着|后.*才/u.test(s)||actions.some((action,i)=>{
     if(i+1===actions.length)return false;
     const middle=s.slice(action.index+action[0].length,actions[i+1].index);
@@ -240,6 +240,91 @@ export function inspectUtterance(row){
   const attribution=question?'question':denied?'denied':uncertain?'tentative':claim?'attributed':sequence?'narrated-order':'no-link';
   return {ref:row.ref, speaker:row.speaker,terms,clocks,attribution,
     causalEffect:'unidentified',hardConstraints:[]};
+}
+
+const ZH_STATE_WITHDRAWN_RE=/(?:被?撤销|已?撤回|已?废弃|已?废止|已?退役|已?下线|已?停用|不再适用|不再有效|已?取消|已?移除|\b(?:withdrawn|revoked|retired|deprecated|cancelled|canceled)\b)/iu;
+const ZH_STATE_UNRESOLVED_RE=/(?:两种并存|并存的?取值|存在冲突|未决|待定|暂未确定|搁置|悬而未决|争议|尚无定论|\b(?:unresolved|disputed|conflicting|pending|tbd)\b)/iu;
+const ZH_STATE_REVISED_RE=/(?:变更为|调整为|改为|转为|改回为?|回退为|更新为|更名为|改名为|改称为|替换为|取代为|\b(?:changed to|updated to|reverted to|renamed to|replaced by)\b)/iu;
+const ZH_STATE_ESTABLISHED_RE=/(?:首次确立为|此后确立为|确立为|设立为|设为|正式启用|正式上线|\b(?:established as|set to|initialized to)\b)/iu;
+
+/**
+ * Pure read-only Chinese/English state transition classifier for evolution timeline projections.
+ * Never mutates records and never upgrades textual attribution to causal identification.
+ */
+export function classifyChineseStateTransition(text){
+  const s=String(text??'').normalize('NFKC').trim();
+  if(!s)return {status:'active',transition:'none',causalEffect:'unidentified'};
+  if(ZH_STATE_WITHDRAWN_RE.test(s))return {status:'withdrawn',transition:'withdraw',causalEffect:'unidentified'};
+  if(ZH_STATE_UNRESOLVED_RE.test(s))return {status:'unresolved',transition:'conflict',causalEffect:'unidentified'};
+  if(ZH_STATE_REVISED_RE.test(s))return {status:'active',transition:'revise',causalEffect:'unidentified'};
+  if(ZH_STATE_ESTABLISHED_RE.test(s))return {status:'active',transition:'establish',causalEffect:'unidentified'};
+  return {status:'active',transition:'none',causalEffect:'unidentified'};
+}
+
+function timelineOrderKey(row){
+  if(!row||typeof row!=='object')return null;
+  if(Number.isFinite(Number(row.seq)))return {kind:'seq',val:Number(row.seq)};
+  const ptrMatch=/#seq=(\d+)/i.exec(String(row.ptr??row.key??row.id??''));
+  if(ptrMatch)return {kind:'seq',val:Number(ptrMatch[1])};
+  const rawTs=row.ts??row.t??row.createdAt;
+  if(rawTs!=null&&rawTs!==''){
+    if(typeof rawTs==='number'&&Number.isFinite(rawTs))return {kind:'ts',val:rawTs>=1e11?rawTs:rawTs*1000};
+    const ms=Date.parse(String(rawTs));
+    if(Number.isFinite(ms))return {kind:'ts',val:ms};
+  }
+  return null;
+}
+
+/**
+ * Build a pure read-only, same-source chronological evolution timeline projection.
+ * Enforces non-resurrection semantics: once a later record in the same source withdraws or marks
+ * unresolved, earlier states in the projection are tagged superseded/historical without mutating originals.
+ */
+export function buildReadOnlyEvolutionTimeline(records,{maxEntries=6}={}){
+  const rows=(Array.isArray(records)?records:[]).filter(r=>r&&typeof r==='object'&&r.allowed!==false);
+  if(rows.length<2)return null;
+  const keyed=[];
+  const sources=new Set();
+  const orderKinds=new Set();
+  for(let i=0;i<rows.length;i++){
+    const r=rows[i];
+    const src=String(r.echoSourceId??r.sourceId??'').trim();
+    const ord=timelineOrderKey(r);
+    if(!src||!ord)return null;
+    sources.add(src);
+    orderKinds.add(ord.kind);
+    const cls=classifyChineseStateTransition(r.snippet??r.text??'');
+    keyed.push({index:i,ptr:String(r.ptr??r.key??r.id??`item:${i}`),sourceId:src,ord,cls});
+  }
+  if(sources.size!==1||orderKinds.size!==1)return null;
+  const sorted=[...keyed].sort((a,b)=>a.ord.val-b.ord.val||a.index-b.index);
+  const distinctOrders=new Set(sorted.map(x=>x.ord.val));
+  if(distinctOrders.size<2)return null;
+  const hasTransition=sorted.some(x=>x.cls.transition!=='none');
+  const entries=sorted.slice(0,Math.max(2,maxEntries)).map((x,idx)=>{
+    const isLatest=idx===sorted.length-1;
+    let effectiveStatus=x.cls.status;
+    if(!isLatest&&x.cls.status==='active'&&hasTransition)effectiveStatus='historical';
+    return {
+      index:x.index,
+      ptr:x.ptr,
+      orderValue:x.ord.val,
+      orderKind:x.ord.kind,
+      transition:x.cls.transition,
+      status:effectiveStatus,
+    };
+  });
+  const latest=entries[entries.length-1];
+  return {
+    readOnly:true,
+    affectsRecall:false,
+    causalEffect:'unidentified',
+    sourceId:[...sources][0],
+    hasTransition,
+    terminalStatus:latest?.status??'active',
+    orderedIndices:sorted.map(x=>x.index),
+    entries,
+  };
 }
 
 // No side-effects on application ranking, record identity, or context
@@ -366,8 +451,8 @@ export function proposedEdge(row){
   if(/[“”「」"；;!?。]/u.test(before+between)||/但是|不一定|并未|没有证据|否认|未必|不代表|不能|反驳|不说明|无法证明|更正/u.test(text))return base;
   const arrow=(from,to,type)=>({...base,reported:{from,to,type}});
   if(parsed.attribution==='attributed'){
-    const forward=/导致|因此|使得|从而|引发|造成/u.test(between)||/因为/u.test(before)&&/所以/u.test(between);
-    const reverse=/因为|归因于/u.test(between);
+    const forward=/导致|因此|使得|从而|引发|造成|致使/u.test(between)||/因为/u.test(before)&&/所以/u.test(between);
+    const reverse=/因为|归因于|起因是|源于/u.test(between);
     if(forward===reverse)return base;
     return forward?arrow(a,b,'speaker-cause'):arrow(b,a,'speaker-cause');
   }

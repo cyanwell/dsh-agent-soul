@@ -333,7 +333,9 @@ export function createTeamHub(deps = {}) {
         const set = new Set(arr.map((x) => String(x || '').trim()).filter(Boolean));
         if (set.size > 0) dualLinks.set(sid, set);
       }
-    } catch {}
+    } catch (err) {
+      try { log('[team] 读取双引擎关联记录失败：' + String((err && err.message) || err).slice(0, 160), 'warn'); } catch {}
+    }
   }
 
   function saveDualLinks() {
@@ -357,7 +359,9 @@ export function createTeamHub(deps = {}) {
         fs.copyFileSync(tmp, dualLinksPath);
         try { fs.unlinkSync(tmp); } catch {}
       }
-    } catch {}
+    } catch (err) {
+      try { log('[team] 持久化双引擎关联记录失败：' + String((err && err.message) || err).slice(0, 160), 'warn'); } catch {}
+    }
   }
 
   function checkSwarmMutable(swarmId) {

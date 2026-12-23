@@ -468,7 +468,10 @@ pub fn render_update_modal(
     if !state.modal_open && pop_t <= 0.01 {
         return Vec::new();
     }
-    let (modal_opacity, modal_scale, modal_dy) = crate::ui_kit::modal_pop_anim_values(pop_t);
+    let ion_focus = crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode());
+    let has_err = state.apply_error.is_some();
+    let (modal_opacity, modal_scale, modal_dy) =
+        crate::ui_kit::modal_pop_anim_capped(pop_t, 0.0, ion_focus || has_err);
     let mut actions = Vec::new();
     if state.modal_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         state.modal_open = false;
@@ -899,17 +902,30 @@ pub fn render_update_modal(
 
             let modal_rect = inner.response.rect;
             let hover_pos = mouse_pos.filter(|&m| modal_rect.expand(48.0).contains(m));
+            let lite_or_focus = crate::theme::is_low_power_lite_mode() || ion_focus;
             let mut style = SdfSurfaceStyle::from_theme(
                 &tp,
                 None,
-                Some(tp.bg_elevated),
+                Some(if lite_or_focus {
+                    tp.bg_elevated
+                } else {
+                    palette::with_alpha(tp.bg_elevated, if tp.is_light { 228 } else { 208 })
+                }),
                 Some(accent),
                 Some(tp.accent_primary),
-                true,
+                !lite_or_focus,
                 hover_pos,
             );
-            style.blur_layer = BlurSourceLayer::L2ModalRackFocus;
-            style.refraction_strength = style.refraction_strength.min(0.06);
+            if lite_or_focus {
+                style.blur_layer = BlurSourceLayer::None;
+                style.refraction_strength = 0.0;
+            } else {
+                style.blur_layer = BlurSourceLayer::L2ModalRackFocus;
+                style.refraction_strength = tp
+                    .glass_refraction
+                    .max(if tp.is_light { 0.30 } else { 0.36 });
+                style.shimmer_strength = style.shimmer_strength.max(0.42);
+            }
             soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, modal_rect, &style);
         });
 

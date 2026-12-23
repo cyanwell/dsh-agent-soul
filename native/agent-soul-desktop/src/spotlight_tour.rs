@@ -203,7 +203,10 @@ impl TourAnchors {
             TourTarget::NewSessionBtn => self.new_session_btn.or(self.left_rail),
             TourTarget::WorkspaceToolbar => self.workspace_toolbar.or(self.left_rail),
             TourTarget::LeftRail => self.left_rail,
-            TourTarget::ChatHeaderBar => self.chat_header_bar,
+            TourTarget::ChatHeaderBar => self
+                .chat_header_bar
+                .or(self.top_right_tools)
+                .or(self.composer),
             TourTarget::ChatCenterArea => self.chat_center_area,
             TourTarget::Composer => self.composer,
             TourTarget::TabStage => self.avatar_btn.or(self.tab_stage).or(self.top_nav),
@@ -270,16 +273,16 @@ pub const TOUR_STEPS: &[TourStepSpec] = &[
     TourStepSpec {
         target: TourTarget::ChatHeaderBar,
         gate: StepGate::ManualNext,
-        title: "对话 · 顶部快捷工具栏",
-        body: "这一行按钮用来随时调整聊天视野和 AI 模式：\n• 收左栏：把左边会话列表折叠隐藏，让中间聊天区更宽敞；\n• 专家团队：一键切入多 AI 协作群聊；\n• 预设：切换 AI 的工作风格（如全能探索/专注模式）；\n• PTC / Zen：PTC 是代码执行沙箱开关，Zen 是沉浸极简模式；\n• 右翼：打开或收起右侧信息栏（查看任务进度、文件和工具调用记录）。",
+        title: "对话 · 极简视野与三态切换",
+        body: "普通单聊自动收起多余次级顶栏，把垂直空间完全还给对话与画布：\n• 边角微标：左上角随时展开/收起左侧会话栏，右上角按需唤出右翼面板（Ctrl+\\）；\n• 顶栏三态胶囊：随时切换「回家 / 陪伴 / 专注（Alt+F）」，专注态自动收拢边栏并切为纯色护眼底；\n• 项目多稿轮次：当开启多组评选或归档浏览时，上方会自动浮现极简「正在看 / 发往 / 看三稿」细带，绝不发错组。",
         sync_tab: TourTabId::Chat,
         sync_sub_view: TourSubView::None,
     },
     TourStepSpec {
         target: TourTarget::ChatCenterArea,
         gate: StepGate::ManualNext,
-        title: "对话 · 聊天主舞台与快捷开场卡",
-        body: "这里用来显示你和 AI 的所有对话内容。\n刚打开不知道问什么时，直接点中间这三张快捷卡片（体征与记忆巡检 / ECHO 脉络深挖 / 今日节奏梳理），就能一键让 AI 展示拿手本领！",
+        title: "对话 · 聊天主舞台与轻盈开场丸",
+        body: "这里用来展示你和 AI 的纯净无框对话正文（长阅读时背景自动柔和压暗，不抢视线）。\n新对话首屏右侧完整留出伴侣画布，左侧轻点任意一枚圆角开场建议丸，就能一键发起巡检、找回记忆或梳理今日待办！",
         sync_tab: TourTabId::Chat,
         sync_sub_view: TourSubView::None,
     },

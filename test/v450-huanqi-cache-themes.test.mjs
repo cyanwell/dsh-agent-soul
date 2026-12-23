@@ -13,8 +13,13 @@ import { FRAME } from '../src/session/frame.mjs';
 import {
   compactNativeSession,
   compactNativeSessionAsync,
+  applyHuanqiCompactionFidelityGate,
 } from '../src/agent/context-manager.mjs';
-import { handleHuanqiRoutes } from '../src/web/routes/huanqi-routes.mjs';
+import {
+  handleHuanqiRoutes,
+  buildSessionVitalsPayload,
+} from '../src/web/routes/huanqi-routes.mjs';
+import { handleHarnessCompactApi } from '../src/organs/huanqi-native-compact.mjs';
 import {
   LlmClient,
   appendTailToOpenAIMessages,
@@ -816,6 +821,271 @@ test('7. Issue #34: context-http.mjs 未连桥接且未扫到会话时明确提�
   } finally {
     setHostScanner(null);
     setHuanqiRunsFile(null);
+    rmDir(dir);
+  }
+});
+
+// ─── 8. 换气 4.5.0 回归 A：额度充足 + 重复义务去重 + 151-180 字长义务不截断 ───
+
+test('8. 换气条件补救 A：额度充足时去重并完整保留 <=180 字硬条件，全门槛与正净收益通过才提交', () => {
+  const dir = makeTmpDir('as-v450-cond-ok-');
+  const store = new SessionStore(dir);
+  try {
+    const sid = store.create(dir, 'cond-ok-fixture').id;
+    const longCondition = '必须严格保持对外接口响应字段名称与历史版本号完全一致并在灰度阶段保留原只读校验开关不得擅自跳过任何鉴权步骤同时将每次重试退避上限固定在三十秒以内并记录完整审计门牌以便后续核对与复盘验收无遗漏且不破坏兼容性';
+    assert.ok(longCondition.length <= 180, `test condition length=${longCondition.length}`);
+    const cond1 = longCondition.slice(0, 165); // 165 字：超过 150 字旧截断上限，但在 180 字义务上限内
+    store.append(sid, FRAME.USER, { text: `${cond1}。` + '额外背景描述文字。'.repeat(25) });
+    store.append(sid, FRAME.ASSISTANT, { text: '收到约束条件，已理解。' + '常规确认背景说明。'.repeat(25) });
+    // 重复同一条件，验证去重不浪费双倍预算
+    store.append(sid, FRAME.USER, { text: `${cond1}。` + '重复补充上下文说明。'.repeat(20) });
+    store.append(sid, FRAME.ASSISTANT, { text: '再次确认遵守该约束。' + '一般性推进过程描述。'.repeat(20) });
+    for (let i = 0; i < 6; i++) {
+      store.append(sid, FRAME.USER, { text: `普通讨论回合 ${i}：` + '这是一般性的非约束背景说明。'.repeat(16) });
+      store.append(sid, FRAME.ASSISTANT, { text: `普通答复回合 ${i}：` + '这是一般性的推进回复内容。'.repeat(16) });
+    }
+
+    const res = compactNativeSession({
+      store,
+      sessionId: sid,
+      reason: 'manual-compact',
+      force: true,
+      ratio: 0.5,
+      keepTailFrames: 4,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.compacted, true);
+    assert.equal(res.wouldCommit, true);
+    assert.equal(res.skippedReason, null);
+    assert.ok(res.savedTokens > 0, `净收益必须 > 0，实际=${res.savedTokens}`);
+    assert.equal(res.fidelity.obligationCount, 1, '重复义务应去重为 1 条');
+    assert.equal(res.fidelity.missingObligationCount, 0);
+    assert.deepEqual(res.fidelity.missingObligationSeqs, []);
+    assert.ok(res.fidelity.restoreBudgetRemaining >= 0);
+
+    const summaryFrame = store.load(sid).frames.find((f) => f.seq === res.summarySeq);
+    assert.ok(summaryFrame && summaryFrame.text.includes(cond1), '165 字硬义务必须逐字完整保留而不被 150 字截断');
+  } finally {
+    store.closeAll();
+    rmDir(dir);
+  }
+});
+
+// ─── 9. 换气 4.5.0 回归 B：普通锚点不再挤占并饿死必要条件原文（复现 16/8 帧根因） ──
+
+test('9. 换气条件补救 B：普通锚点原本会占满额度时，优先保障硬义务原文且严守预算上限', () => {
+  const sid = 'fictional-priority-sid';
+  const frames = [
+    { seq: 1, type: FRAME.USER, text: '必须保持灰度开关开启。禁止跳过只读校验。' },
+    { seq: 2, type: FRAME.ASSISTANT, text: '已确认。' },
+  ];
+  for (let i = 0; i < 12; i++) {
+    frames.push({
+      seq: 3 + i,
+      type: FRAME.USER,
+      text: `参考模块 src/demo/part_${i}.mjs 的样本延迟 metric_${i} = ${100 + i}ms，错误码 ERR_SAMPLE_${i}。`,
+    });
+  }
+  // 设 maxRestoreAnchors=6：远小于 12 组普通 critical/retention 锚点数量，
+  // 旧逻辑中 Pass 1/Pass 2 会把 6 个槽全部抢光导致 Pass 3 义务原文 0 额度饿死；
+  // 新优先级必须优先保住 2 条硬义务原文（且绝不超 maxRestoreAnchors=6）！
+  const out = applyHuanqiCompactionFidelityGate({
+    frames,
+    summaryText: '已完成早期模块排查与讨论。',
+    sessionId: sid,
+    coveredFromSeq: 1,
+    coveredToSeq: 14,
+    opts: { maxRestoreAnchors: 6, originFrames: frames },
+  });
+  assert.ok(out.fidelity.restoredAnchors <= 6, '绝不可突破 maxRestoreAnchors 预算');
+  assert.equal(out.fidelity.obligationCount, 2);
+  assert.equal(out.fidelity.missingObligationCount, 0, '2 条硬义务必须优先补回，不得被普通锚点饿死');
+  assert.deepEqual(out.fidelity.missingObligationSeqs, []);
+  assert.equal(out.fidelity.reasons.includes('condition_missing'), false);
+  assert.ok(out.summaryText.includes('必须保持灰度开关开启'));
+  assert.ok(out.summaryText.includes('禁止跳过只读校验'));
+});
+
+// ─── 10. 换气 4.5.0 回归 C：条件本身超预算时严守红线 + 零私聊正文匿名诊断 ───────
+
+test('10. 换气条件补救 C：条件数超过预算时 force 绝不绕过、不超预算、零写盘、诊断仅含匿名计数与 seq', () => {
+  const dir = makeTmpDir('as-v450-cond-overbudget-');
+  const store = new SessionStore(dir);
+  try {
+    const sid = store.create(dir, 'cond-overbudget-fixture').id;
+    const PRIVATE_SECRET_SENTENCE = '禁止外传绝密私聊口令ALPHA_999';
+    const pad = '这是一段足够长的前置说明文本用于确保时间线骨架不会直接把末尾硬约束整句拷贝进初始摘要。'.repeat(4);
+    const f1 = store.append(sid, FRAME.USER, {
+      text: `${pad}${PRIVATE_SECRET_SENTENCE}。必须保留第一条规则。禁止修改第二条规则。不得跳过第三条规则。`,
+    });
+    store.append(sid, FRAME.ASSISTANT, { text: '好的，全部记下。' });
+    for (let i = 0; i < 8; i++) {
+      store.append(sid, FRAME.USER, { text: `后续普通消息 ${i}` });
+      store.append(sid, FRAME.ASSISTANT, { text: `后续普通答复 ${i}` });
+    }
+    const framesBefore = store.load(sid).frames;
+
+    const res = compactNativeSession({
+      store,
+      sessionId: sid,
+      reason: 'manual-compact',
+      force: true,
+      ratio: 0.5,
+      keepTailFrames: 4,
+      checkpointOpts: { maxRestoreAnchors: 2 },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.compacted, false);
+    assert.equal(res.wouldCommit, false);
+    assert.equal(res.skippedReason, 'fidelity-blocked');
+    assert.equal(res.savedTokens, 0);
+    assert.ok(res.fidelity.restoredAnchors <= 2, '绝不可突破 maxRestoreAnchors=2');
+    assert.ok(res.fidelityBlockDetails && res.fidelityBlockDetails.blocked === true);
+    assert.equal(res.fidelityBlockDetails.obligationCount, 4);
+    assert.ok(
+      res.fidelityBlockDetails.missingObligationCount >= 2,
+      `4 条硬义务配 2 预算至少缺 2 条，实际=${res.fidelityBlockDetails.missingObligationCount}`,
+    );
+    assert.deepEqual(res.fidelityBlockDetails.missingObligationSeqs, [f1.seq]);
+    assert.equal(res.fidelityBlockDetails.restoreBudget, 2);
+    assert.equal(res.fidelityBlockDetails.restoreBudgetRemaining, 0);
+    assert.equal(
+      JSON.stringify(res.fidelityBlockDetails).includes(PRIVATE_SECRET_SENTENCE),
+      false,
+      '匿名诊断严禁包含私聊正文',
+    );
+    assert.deepEqual(store.load(sid).frames, framesBefore, '拦截后严禁落盘');
+  } finally {
+    store.closeAll();
+    rmDir(dir);
+  }
+});
+
+// ─── 11. 换气 4.5.0 回归 D：/api/harness/compact 统一契约 + 成功后 vitals 立即下降 ──
+
+test('11. POST /api/harness/compact 统一返回结构化拦截文案，且压缩成功后 vitals 立即失效旧 liveBudget 刷新水位', async () => {
+  const dir = makeTmpDir('as-v450-harness-compact-http-');
+  const store = new SessionStore(dir);
+  try {
+    // 11a. 拦截态（unresolved_binding）：不裸印 manual-compact，明确提示未保存/保真保护拦截/0 tokens
+    const blockedSid = store.create(dir, 'hc-blocked').id;
+    store.append(blockedSid, FRAME.USER, { text: '端口为 8210。' });
+    store.append(blockedSid, FRAME.ASSISTANT, { text: '收到 8210。' });
+    store.append(blockedSid, FRAME.USER, { text: '端口为 9999。' });
+    store.append(blockedSid, FRAME.ASSISTANT, { text: '收到 9999。' });
+    for (let i = 0; i < 10; i++) {
+      store.append(blockedSid, FRAME.USER, { text: `补充 ${i}` });
+      store.append(blockedSid, FRAME.ASSISTANT, { text: `答复 ${i}` });
+    }
+    const resBlocked = makeMockRes();
+    await handleHarnessCompactApi(
+      makeMockReq('POST', '/api/harness/compact', {
+        sessionId: blockedSid,
+        reason: 'manual-compact',
+        force: true,
+        keepTailFrames: 4,
+        ratio: 0.5,
+        modelFill: false,
+      }),
+      resBlocked,
+      '/api/harness/compact',
+      { store, config: { context: {} } },
+    );
+    assert.equal(resBlocked.status, 200);
+    const jBlocked = resBlocked.json();
+    assert.equal(jBlocked.ok, true);
+    assert.equal(jBlocked.compacted, false);
+    assert.equal(jBlocked.wouldCommit, false);
+    assert.equal(jBlocked.skipped, true);
+    assert.equal(jBlocked.skippedReason, 'fidelity-blocked');
+    assert.equal(jBlocked.savedTokens, 0);
+    assert.match(jBlocked.message, /未保存/);
+    assert.match(jBlocked.message, /保真保护拦截/);
+    assert.match(jBlocked.message, /0 tokens/);
+    assert.doesNotMatch(jBlocked.message, /manual-compact/);
+
+    // 11b. 成功态 + dryRun 零写入 + 旧 liveBudget 立即失效使 vitals 水位立刻下降
+    const okSid = store.create(dir, 'hc-ok').id;
+    for (let i = 0; i < 14; i++) {
+      store.append(okSid, FRAME.USER, { text: `第 ${i} 轮讨论：` + '这里是较长的常规对话背景内容。'.repeat(24) });
+      store.append(okSid, FRAME.ASSISTANT, { text: `第 ${i} 轮答复：` + '这里是较长的常规回复分析内容。'.repeat(24) });
+    }
+    const fakeLoop = {
+      __sessionBudgets: new Map([
+        [okSid, { contextWindow: 128000, budgetTokens: 10000, totalTokens: 10000, keptTokens: 9800, calibratedTotalTokens: 10000, at: '2026-12-23T00:00:00.000Z' }],
+      ]),
+      __lastBudget: { contextWindow: 128000, budgetTokens: 10000, totalTokens: 10000, keptTokens: 9800, calibratedTotalTokens: 10000 },
+      __budgetSession: okSid,
+    };
+
+    const vitalsBefore = buildSessionVitalsPayload({
+      targetSid: okSid,
+      config: { context: { maxTokens: 10000 }, llm: { maxTokens: 2048 } },
+      store,
+      loop: fakeLoop,
+    });
+    assert.equal(vitalsBefore.source, 'live-budget');
+    assert.equal(vitalsBefore.usageRatio, 1);
+
+    const framesPreDry = store.load(okSid).frames.length;
+    const resDry = makeMockRes();
+    await handleHarnessCompactApi(
+      makeMockReq('POST', '/api/harness/compact', {
+        sessionId: okSid,
+        reason: 'manual-compact',
+        force: true,
+        dryRun: true,
+        keepTailFrames: 4,
+        ratio: 0.6,
+        modelFill: false,
+      }),
+      resDry,
+      '/api/harness/compact',
+      { store, config: { context: {} }, loop: fakeLoop },
+    );
+    assert.equal(resDry.status, 200);
+    assert.equal(resDry.json().dryRun, true);
+    assert.equal(resDry.json().wouldCommit, true);
+    assert.equal(store.load(okSid).frames.length, framesPreDry, 'dryRun 严禁写盘');
+    assert.equal(fakeLoop.__sessionBudgets.has(okSid), true, 'dryRun 不应清掉 liveBudget');
+
+    const resOk = makeMockRes();
+    await handleHarnessCompactApi(
+      makeMockReq('POST', '/api/harness/compact', {
+        sessionId: okSid,
+        reason: 'manual-compact',
+        force: true,
+        keepTailFrames: 4,
+        ratio: 0.6,
+        modelFill: false,
+      }),
+      resOk,
+      '/api/harness/compact',
+      { store, config: { context: {} }, loop: fakeLoop },
+    );
+    assert.equal(resOk.status, 200);
+    const jOk = resOk.json();
+    assert.equal(jOk.ok, true);
+    assert.equal(jOk.compacted, true);
+    assert.ok(jOk.savedTokens > 0);
+    assert.match(jOk.message, /换气整理完成/);
+    assert.equal(fakeLoop.__sessionBudgets.has(okSid), false, '压缩落盘成功后必须立即失效旧 liveBudget');
+    assert.equal(fakeLoop.__lastBudget, null);
+
+    const vitalsAfter = buildSessionVitalsPayload({
+      targetSid: okSid,
+      config: { context: { maxTokens: 10000 }, llm: { maxTokens: 2048 } },
+      store,
+      loop: fakeLoop,
+    });
+    assert.equal(vitalsAfter.source, 'estimated');
+    assert.ok(typeof vitalsAfter.sampledAt === 'string' && vitalsAfter.sampledAt.length > 0);
+    assert.ok(
+      vitalsAfter.usageRatio < vitalsBefore.usageRatio,
+      `压缩后水位应立即下降：before=${vitalsBefore.usageRatio}, after=${vitalsAfter.usageRatio}`,
+    );
+  } finally {
+    store.closeAll();
     rmDir(dir);
   }
 });

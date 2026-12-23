@@ -1,7 +1,7 @@
 use super::{
     draw_aurora_progress, paint_canvas_latency_badge, paint_canvas_pill, paint_canvas_tech_grid,
     render_chip_badge, render_icon_disc, render_inline_icon, render_mini_stat, render_panel_header,
-    render_section_title, themed_glass_card, truncate_chars, PanelsState,
+    themed_glass_card, truncate_chars, PanelsState,
 };
 use crate::api::ApiHub;
 use crate::models::{
@@ -162,7 +162,8 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
         ui.add_space(8.0);
     }
 
-    // 顶部 KPI 概览卡（含环形活跃率仪表）
+    // JOUSKA 插件图谱无框细线英雄总览带（大号等宽计数 + 诚实未取证态 + 一键钻取刷新）
+    let plugins_loaded = state.plugins.is_some();
     let (active_cnt, total_cnt, disabled_cnt, faulted_cnt, dyn_tools, dyn_mcp, dyn_routes) =
         match &state.plugins {
             Some(pv) => (
@@ -176,79 +177,165 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
             ),
             None => (0, 0, 0, 0, 0, 0, 0),
         };
-    Frame::NONE
-        .fill(palette::with_alpha(
-            tp.surface_1,
-            if tp.is_light { 238 } else { 218 },
-        ))
-        .stroke(Stroke::new(0.75_f32, palette::with_alpha(tp.hairline, 110)))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 5))
-        .show(ui, |ui| {
-            let items = [
-                (
-                    "插件",
-                    format!("{active_cnt}/{total_cnt}"),
-                    format!("活跃 {active_cnt} · 总计 {total_cnt} · 停用 {disabled_cnt} · 故障 {faulted_cnt}"),
-                    if faulted_cnt > 0 {
-                        tp.semantic_err
-                    } else {
-                        tp.semantic_ok
-                    },
-                ),
-                (
-                    "动态工具",
-                    format!("{dyn_tools}"),
-                    format!("动态工具 {dyn_tools} · 动态 MCP {dyn_mcp}"),
-                    tp.accent_primary,
-                ),
-                (
-                    "热挂路由",
-                    format!("{dyn_routes}"),
-                    format!("当前热挂 HTTP 路由 {dyn_routes} 条"),
-                    tp.accent_secondary,
-                ),
-                (
-                    "时光机快照",
-                    format!("{}", state.snapshots.len()),
-                    format!("已保存灵魂时光机快照 {} 份", state.snapshots.len()),
-                    tp.semantic_warn,
-                ),
-            ];
-            let gap = 8.0_f32;
-            let n = items.len() as f32;
-            let avail = ui.available_width().max(120.0);
-            let cell_w = ((avail - gap * (n - 1.0)) / n).max(80.0);
-            if avail >= n * 96.0 + gap * (n - 1.0) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for (label, value, tip, accent) in &items {
-                        ui.allocate_ui_with_layout(
-                            vec2(cell_w, 30.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.label(RichText::new(*label).size(11.5).color(tp.text_muted));
-                                ui.label(crate::ui_kit::bold_text(value.as_str(), 13.0, *accent))
-                                    .on_hover_text(tip.as_str());
-                            },
-                        );
-                    }
-                });
+    let hero_items = [
+        (
+            "01  插件清单",
+            if plugins_loaded {
+                format!("{active_cnt:02}/{total_cnt:02}")
             } else {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(10.0, 4.0);
-                    for (label, value, tip, accent) in &items {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            ui.label(RichText::new(*label).size(11.5).color(tp.text_muted));
-                            ui.label(crate::ui_kit::bold_text(value.as_str(), 13.0, *accent))
-                                .on_hover_text(tip.as_str());
-                        });
-                    }
-                });
-            }
-        });
-    ui.add_space(6.0);
+                "未取证".to_string()
+            },
+            if plugins_loaded {
+                format!("活跃 {active_cnt} · 停用 {disabled_cnt} · 故障 {faulted_cnt}")
+            } else {
+                "点击拉取插件清单".to_string()
+            },
+            if !plugins_loaded {
+                tp.text_muted
+            } else if faulted_cnt > 0 {
+                tp.semantic_err
+            } else {
+                tp.semantic_ok
+            },
+            0usize,
+        ),
+        (
+            "02  可用工具",
+            if plugins_loaded {
+                format!("{dyn_tools:02}")
+            } else {
+                "—".to_string()
+            },
+            if plugins_loaded {
+                format!("动态工具 {dyn_tools} · 动态 MCP {dyn_mcp}")
+            } else {
+                "待连接 Core 获取工具列表".to_string()
+            },
+            if plugins_loaded { tp.accent_primary } else { tp.text_muted },
+            1usize,
+        ),
+        (
+            "03  动态路由",
+            if plugins_loaded {
+                format!("{dyn_routes:02}")
+            } else {
+                "—".to_string()
+            },
+            if plugins_loaded {
+                format!("热挂 HTTP 路由 {dyn_routes} 条")
+            } else {
+                "待连接 Core 获取路由表".to_string()
+            },
+            if plugins_loaded { tp.accent_secondary } else { tp.text_muted },
+            2usize,
+        ),
+        (
+            "04  时光快照",
+            format!("{:02}", state.snapshots.len()),
+            if state.snapshots.is_empty() {
+                "点击拍摄或拉取快照".to_string()
+            } else {
+                format!("已保存灵魂时光机快照 {} 份", state.snapshots.len())
+            },
+            tp.semantic_warn,
+            3usize,
+        ),
+    ];
+    let avail_w = ui.available_width().max(260.0);
+    let hero_h = if avail_w >= 620.0 { 66.0 } else { 128.0 };
+    let (hero_rect, _) = ui.allocate_exact_size(vec2(avail_w, hero_h), Sense::hover());
+    let p = ui.painter();
+    let hero_cr = if tp.use_chamfer {
+        CornerRadius::same(2)
+    } else {
+        CornerRadius::same(tp.chip_radius().max(6))
+    };
+    p.rect_filled(
+        hero_rect,
+        hero_cr,
+        palette::with_alpha(tp.surface_0, if tp.is_light { 210 } else { 172 }),
+    );
+    p.rect_stroke(
+        hero_rect,
+        hero_cr,
+        Stroke::new(0.8_f32, palette::with_alpha(tp.hairline, 130)),
+        StrokeKind::Inside,
+    );
+    let cols = if avail_w >= 620.0 { 4 } else { 2 };
+    let rows = if cols == 4 { 1 } else { 2 };
+    let cell_w = hero_rect.width() / cols as f32;
+    let cell_h = hero_rect.height() / rows as f32;
+    let mut hero_clicked: Option<usize> = None;
+    for (idx, (kicker, value, sub, accent, action_idx)) in hero_items.iter().enumerate() {
+        let col = idx % cols;
+        let row = idx / cols;
+        let cell = Rect::from_min_size(
+            pos2(
+                hero_rect.left() + col as f32 * cell_w,
+                hero_rect.top() + row as f32 * cell_h,
+            ),
+            vec2(cell_w, cell_h),
+        );
+        let resp = ui.interact(
+            cell,
+            ui.id().with(("plugins_hero_cell", idx)),
+            Sense::click(),
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            ui.painter().rect_filled(
+                cell.shrink(2.0),
+                CornerRadius::same(if tp.use_chamfer { 2 } else { 4 }),
+                palette::with_alpha(*accent, 14),
+            );
+        }
+        if resp.has_focus() {
+            crate::ui_kit::paint_focus_ring(ui.painter(), cell.shrink(1.0), 4.0, &tp);
+        }
+        if col > 0 {
+            ui.painter().line_segment(
+                [pos2(cell.left(), cell.top() + 10.0), pos2(cell.left(), cell.bottom() - 10.0)],
+                Stroke::new(0.75_f32, palette::with_alpha(tp.hairline, 110)),
+            );
+        }
+        ui.painter().rect_filled(
+            Rect::from_min_size(pos2(cell.left() + 8.0, cell.top() + 2.0), vec2(18.0, 2.5)),
+            CornerRadius::same(1),
+            *accent,
+        );
+        ui.painter().text(
+            pos2(cell.left() + 12.0, cell.top() + 16.0),
+            Align2::LEFT_CENTER,
+            *kicker,
+            FontId::monospace(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
+            tp.text_muted,
+        );
+        ui.painter().text(
+            pos2(cell.left() + 12.0, cell.top() + 38.0),
+            Align2::LEFT_CENTER,
+            value.as_str(),
+            FontId::monospace(crate::theme::scaled_px(18.0)),
+            *accent,
+        );
+        ui.painter().text(
+            pos2(cell.left() + 12.0, cell.bottom() - 10.0),
+            Align2::LEFT_CENTER,
+            truncate_chars(sub, 24),
+            FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
+            tp.text_secondary,
+        );
+        if resp.clicked() {
+            hero_clicked = Some(*action_idx);
+        }
+    }
+    if let Some(act) = hero_clicked {
+        match act {
+            0 | 1 | 2 => api.fetch_plugins(),
+            3 => api.fetch_plugin_snapshots(),
+            _ => {}
+        }
+    }
+    ui.add_space(8.0);
 
     // 主区域：当灵魂时光机快照为空时，插件网格自动全宽展开，快照空态收成紧凑底部横带；
     // 当快照非空且宽屏 (>= 820px) 时呈现左 62% 插件网格 + 右 38% 快照时间轴；
@@ -258,16 +345,16 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
 
     if !has_snapshots {
         let grid_cols = calc_plugin_grid_cols(total_w);
-        ScrollArea::vertical()
+        ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .id_salt("plugins_full_scroll")
             .auto_shrink([false; 2])
             .show(ui, |ui| {
-                render_section_title(
+                crate::ui_kit::fading_section_header(
                     ui,
-                    IconKind::PluginCube,
+                    &tp,
+                    "01",
                     "微内核插件网格",
-                    tp.accent_primary,
-                    elapsed,
+                    "活跃扩展与原生面板路由",
                 );
                 ui.add_space(8.0);
                 render_plugins_card_grid(ui, api, state, grid_cols, elapsed);
@@ -314,15 +401,15 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                 vec2(left_w, avail_h),
                 Layout::top_down(Align::LEFT),
                 |ui| {
-                    render_section_title(
+                    crate::ui_kit::fading_section_header(
                         ui,
-                        IconKind::PluginCube,
+                        &tp,
+                        "01",
                         "微内核插件网格",
-                        tp.accent_primary,
-                        elapsed,
+                        "活跃扩展与原生面板路由",
                     );
                     ui.add_space(8.0);
-                    ScrollArea::vertical()
+                    ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                         .id_salt("plugins_grid_scroll")
                         .auto_shrink([false; 2])
                         .show(ui, |ui| {
@@ -337,15 +424,15 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                 vec2(right_w, avail_h),
                 Layout::top_down(Align::LEFT),
                 |ui| {
-                    render_section_title(
+                    crate::ui_kit::fading_section_header(
                         ui,
-                        IconKind::Layers,
+                        &tp,
+                        "02",
                         "灵魂时光机快照时间轴",
-                        crate::theme::active_palette().semantic_warn,
-                        elapsed,
+                        "拓扑检查点与秒级回滚",
                     );
                     ui.add_space(8.0);
-                    ScrollArea::vertical()
+                    ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                         .id_salt("snapshots_timeline_scroll")
                         .auto_shrink([false; 2])
                         .show(ui, |ui| {
@@ -356,27 +443,27 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
         });
     } else {
         let stacked_cols = calc_plugin_grid_cols(total_w);
-        ScrollArea::vertical()
+        ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .id_salt("plugins_stacked_scroll")
             .auto_shrink([false; 2])
             .show(ui, |ui| {
-                render_section_title(
+                crate::ui_kit::fading_section_header(
                     ui,
-                    IconKind::PluginCube,
+                    &tp,
+                    "01",
                     "微内核插件网格",
-                    tp.accent_primary,
-                    elapsed,
+                    "活跃扩展与原生面板路由",
                 );
                 ui.add_space(8.0);
                 render_plugins_card_grid(ui, api, state, stacked_cols, elapsed);
 
                 ui.add_space(12.0);
-                render_section_title(
+                crate::ui_kit::fading_section_header(
                     ui,
-                    IconKind::Layers,
+                    &tp,
+                    "02",
                     "灵魂时光机快照时间轴",
-                    crate::theme::active_palette().semantic_warn,
-                    elapsed,
+                    "拓扑检查点与秒级回滚",
                 );
                 ui.add_space(8.0);
                 render_plugin_snapshots_timeline(ui, api, state, elapsed);
@@ -869,19 +956,19 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
     );
     ui.add_space(10.0);
 
-    ScrollArea::vertical()
+    ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .id_salt("dualcore_panel_scroll")
         .auto_shrink([false; 2])
         .show(ui, |ui| {
             // ── 顶部：原生 GPU 矢量「AgentSoul Core 双轨 DSH Turbo 拓扑星轨图」 ──
             themed_glass_card(ui, Some(tp.accent_secondary), |ui| {
                 ui.horizontal(|ui| {
-                    render_section_title(
+                    crate::ui_kit::fading_section_header(
                         ui,
-                        IconKind::Galaxy,
-                        "双核拓扑星轨 (AgentSoul Core / DSH Turbo & PeerWatchdog)",
-                        tp.accent_secondary,
-                        elapsed,
+                        &tp,
+                        "01",
+                        "双核拓扑星轨",
+                        "AgentSoul Core / DSH Turbo & PeerWatchdog",
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let turbo_on = state.dsh_turbo.as_ref().map(|d| d.running).unwrap_or(false);
@@ -918,12 +1005,12 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
             ui.columns(2, |cols| {
                 // 左栏：原生 Harness 完全体运行态 + DSH Turbo 控制卡
                 themed_glass_card(&mut cols[0], Some(tp.accent_secondary), |ui| {
-                    render_section_title(
+                    crate::ui_kit::fading_section_header(
                         ui,
-                        IconKind::Sparkles,
+                        &tp,
+                        "02",
                         "原生 Harness 完全体运行态",
-                        tp.accent_secondary,
-                        elapsed,
+                        "",
                     );
                     ui.add_space(8.0);
                     if let Some(hs) = &state.harness_status {
@@ -999,14 +1086,14 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                     "当前活跃执行流 ({} 条)",
                                     hs.active_turns.len()
                                 ))
-                                .size(11.0)
+                                .size(12.0)
                                 .color(tp.text_muted),
                             );
                         }
                     } else {
                         ui.label(
                             RichText::new("正在同步 /api/harness/status 运行态…")
-                                .size(11.0)
+                                .size(12.0)
                                 .color(tp.text_muted),
                         );
                     }
@@ -1025,12 +1112,12 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                     }),
                     |ui| {
                         ui.horizontal(|ui| {
-                            render_section_title(
+                            crate::ui_kit::fading_section_header(
                                 ui,
-                                IconKind::Layers,
+                                &tp,
+                                "03",
                                 "Rust DSH Turbo 极速反代",
-                                crate::theme::active_palette().semantic_ok,
-                                elapsed,
+                                "",
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 status_beacon(
@@ -1083,7 +1170,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                                 .filter(|s| !s.is_empty())
                                                 .unwrap_or("—")
                                         ))
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(tp.text_primary),
                                     );
                                     ui.label(
@@ -1095,12 +1182,12 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                             dt.cache_bytes as f64 / 1024.0,
                                             dt.cold_start_served
                                         ))
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(tp.text_secondary),
                                     );
                                     if let Some(note) = dt.note.as_deref() {
                                         ui.label(
-                                            RichText::new(note).size(11.0).color(crate::theme::active_palette().semantic_warn),
+                                            RichText::new(note).size(12.0).color(crate::theme::active_palette().semantic_warn),
                                         );
                                     }
                                 });
@@ -1108,14 +1195,14 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                         } else {
                             ui.label(
                                 RichText::new("正在同步 /api/dsh-turbo/status…")
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(tp.text_muted),
                             );
                         }
 
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("监听端口:").size(11.0).color(tp.text_muted));
+                            ui.label(RichText::new("监听端口:").size(12.0).color(tp.text_muted));
                             crate::ui_kit::styled_stepper(
                                 ui,
                                 &mut state.turbo_listen_port,
@@ -1125,7 +1212,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                 tp.accent_primary,
                             );
                             ui.add_space(8.0);
-                            ui.label(RichText::new("上游端口:").size(11.0).color(tp.text_muted));
+                            ui.label(RichText::new("上游端口:").size(12.0).color(tp.text_muted));
                             crate::ui_kit::styled_stepper(
                                 ui,
                                 &mut state.turbo_upstream_port,
@@ -1192,12 +1279,12 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                 // 右栏：PeerWatchdog 双核互备自愈看护卡
                 themed_glass_card(&mut cols[1], Some(tp.accent_primary), |ui| {
                     ui.horizontal(|ui| {
-                        render_section_title(
+                        crate::ui_kit::fading_section_header(
                             ui,
-                            IconKind::DualCoreShield,
+                            &tp,
+                            "04",
                             "双核互备自愈看护 (PeerWatchdog)",
-                            tp.accent_primary,
-                            elapsed,
+                            "",
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if let Some(pol) = state
@@ -1224,7 +1311,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                         if peers.is_empty() {
                             ui.label(
                                 RichText::new("当前暂无受监控对端节点。")
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(tp.text_muted),
                             );
                         } else {
@@ -1278,7 +1365,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                                     p.heals_in_window,
                                                     p.max_heals_in_window
                                                 ))
-                                                .size(11.0)
+                                                .size(12.0)
                                                 .color(tp.text_secondary),
                                             );
                                             ui.with_layout(
@@ -1311,13 +1398,13 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                                     None => "未知",
                                                 }
                                             ))
-                                            .size(11.0)
+                                            .size(12.0)
                                             .color(tp.text_muted),
                                         );
                                         if let Some(err) = p.last_error.as_deref() {
                                             ui.label(
                                                 RichText::new(format!("最近探测: {err}"))
-                                                    .size(11.0)
+                                                    .size(12.0)
                                                     .color(crate::theme::active_palette().semantic_warn),
                                             );
                                         }
@@ -1338,7 +1425,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                     } else {
                         ui.label(
                             RichText::new("正在同步双核自愈看护状态…")
-                                .size(11.0)
+                                .size(12.0)
                                 .color(tp.text_muted),
                         );
                     }
@@ -1417,12 +1504,12 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
 
     themed_glass_card(ui, Some(tp.accent_highlight), |ui| {
         ui.horizontal_wrapped(|ui| {
-            render_section_title(
+            crate::ui_kit::fading_section_header(
                 ui,
-                IconKind::PluginCube,
+                &tp,
+                "05",
                 "MCP Client Hub 外部服务器管理",
-                tp.accent_highlight,
-                elapsed,
+                "",
             );
             if let Some(hub) = &state.mcp_hub {
                 render_chip_badge(ui, &format!("总计 {}", hub.total), tp.text_primary);
@@ -1532,7 +1619,7 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                             12.5,
                             tp.text_primary,
                         ));
-                        ui.label(RichText::new("传输协议:").size(11.0).color(tp.text_muted));
+                        ui.label(RichText::new("传输协议:").size(12.0).color(tp.text_muted));
                         for proto in ["stdio", "http", "sse"] {
                             let active = state.mcp_add_transport == proto;
                             if crate::ui_kit::interactive_chip(
@@ -1552,7 +1639,7 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                     ui.columns(2, |cols| {
                         cols[0].label(
                             RichText::new("服务器标识 (ID，必填，字母/数字/连字符)")
-                                .size(11.0)
+                                .size(12.0)
                                 .color(tp.text_secondary),
                         );
                         cols[0].add(
@@ -1562,7 +1649,7 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                         );
                         cols[1].label(
                             RichText::new("显示名称 (可选)")
-                                .size(11.0)
+                                .size(12.0)
                                 .color(tp.text_secondary),
                         );
                         cols[1].add(
@@ -1579,7 +1666,7 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                         } else {
                             "服务端地址 (URL，必填)"
                         })
-                        .size(11.0)
+                        .size(12.0)
                         .color(tp.text_secondary),
                     );
                     ui.add(
@@ -1596,7 +1683,7 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                         ui.columns(2, |cols| {
                             cols[0].label(
                                 RichText::new("命令参数 (args，空格或换行分隔)")
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(tp.text_secondary),
                             );
                             cols[0].add(
@@ -1608,7 +1695,7 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                             );
                             cols[1].label(
                                 RichText::new("环境变量 (可选，逗号或换行分隔 KEY=VAL)")
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(tp.text_secondary),
                             );
                             cols[1].add(
@@ -1620,7 +1707,7 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                     }
                     if let Some(err) = state.mcp_add_error.as_deref() {
                         ui.add_space(5.0);
-                        ui.label(RichText::new(err).size(11.0).color(tp.semantic_err));
+                        ui.label(RichText::new(err).size(12.0).color(tp.semantic_err));
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -1715,7 +1802,7 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
             ui.add_space(6.0);
             ui.label(
                 RichText::new(format!("MCP Hub 状态提示: {err}"))
-                    .size(11.0)
+                    .size(12.0)
                     .color(tp.semantic_warn),
             );
         }
@@ -1805,7 +1892,7 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                                             srv.protocol_version.as_deref().unwrap_or("—")
                                         ))
                                         .monospace()
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(tp.text_muted),
                                     );
                                     if !srv.tools.is_empty() {
@@ -1819,7 +1906,7 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                                             .join(" , ");
                                         ui.label(
                                             RichText::new(format!("已注册工具: {preview}"))
-                                                .size(11.0)
+                                                .size(12.0)
                                                 .color(tp.text_secondary),
                                         );
                                     }
@@ -1830,7 +1917,7 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                                                 "最近异常: {}",
                                                 truncate_chars(err, 120)
                                             ))
-                                            .size(11.0)
+                                            .size(12.0)
                                             .color(crate::theme::active_palette().semantic_err),
                                         );
                                     }
@@ -2097,7 +2184,7 @@ fn paint_topology_node_card(
         pos2(card_rect.left() + 28.0, card_rect.bottom() - 18.0),
         Align2::LEFT_CENTER,
         badge,
-        FontId::proportional(11.5),
+        FontId::proportional(12.0),
         accent,
     );
 }
@@ -2184,14 +2271,14 @@ fn paint_dualcore_topology_canvas(
             pos2(center.x, y_top - 12.0),
             Align2::CENTER_CENTER,
             "CORE  ->  DSH",
-            FontId::monospace(11.5),
+            FontId::monospace(12.0),
             tp.text_muted,
         );
         p.text(
             pos2(center.x, y_bot + 13.0),
             Align2::CENTER_CENTER,
             "WATCHDOG  <-  HOST",
-            FontId::monospace(11.5),
+            FontId::monospace(12.0),
             tp.text_muted,
         );
     }

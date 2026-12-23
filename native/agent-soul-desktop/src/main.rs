@@ -42,6 +42,7 @@ mod ui_motion;
 mod ui_recovery;
 mod update_ui;
 mod updater_ui;
+mod vm_panel;
 mod wallpaper;
 mod workspace;
 // Powertools 设计稿融合：Onyx Token + 嵌入遥测 + 仪表盘浮窗
@@ -627,16 +628,23 @@ pub(crate) enum PluginsHubSubTab {
     Plugins,
     DualCore,
     Federation,
+    SoulVm,
 }
 
 impl PluginsHubSubTab {
-    pub(crate) const ALL: [Self; 3] = [Self::Plugins, Self::DualCore, Self::Federation];
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Plugins,
+        Self::DualCore,
+        Self::Federation,
+        Self::SoulVm,
+    ];
 
     pub(crate) fn label_zh(self) -> &'static str {
         match self {
             Self::Plugins => "微内核插件工坊",
             Self::DualCore => "Harness · 双核自愈 & MCP Hub",
             Self::Federation => "跨平台联邦星图 & 自愈直投",
+            Self::SoulVm => "灵境虚拟机",
         }
     }
 
@@ -645,6 +653,7 @@ impl PluginsHubSubTab {
             Self::Plugins => IconKind::PluginCube,
             Self::DualCore => IconKind::DualCoreShield,
             Self::Federation => IconKind::FederationMesh,
+            Self::SoulVm => IconKind::Layers,
         }
     }
 
@@ -653,6 +662,7 @@ impl PluginsHubSubTab {
             Self::Plugins => crate::theme::active_palette().accent_secondary,
             Self::DualCore => crate::theme::active_palette().semantic_warn,
             Self::Federation => crate::theme::active_palette().seal_red,
+            Self::SoulVm => crate::theme::active_palette().accent_primary,
         }
     }
 }
@@ -877,7 +887,59 @@ fn theme_icon_for(theme: ThemeId) -> IconKind {
         ThemeId::HorizonVoid => IconKind::Galaxy,
         ThemeId::TideLetterR2 => IconKind::SearchEcho,
         ThemeId::EndfieldIndustrial => IconKind::Layers,
+        ThemeId::WeaveLinenDay => IconKind::CeladonLeaf,
+        ThemeId::WeaveIndigoNight => IconKind::MoonGlass,
     }
+}
+
+/// 为动态着色器背景（Horizon / Endfield）与无壁纸主题合成并缓存一张轻量 96×54 多色柔光渐变纹理，
+/// 确保 L1 Dual-Kawase 模糊金字塔永不退化为死单色块。
+fn ensure_procedural_l1_ambient_tex(
+    ctx: &egui::Context,
+    tp: &theme::ThemePalette,
+) -> (egui::TextureId, [usize; 2]) {
+    let key = format!(
+        "v45_l1_ambient_grad_{}_{}",
+        tp.id.as_str(),
+        if tp.is_light { "l" } else { "d" }
+    );
+    let cache_id = Id::new(&key);
+    if let Some(h) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(cache_id)) {
+        return (h.id(), h.size());
+    }
+    const W: usize = 96;
+    const H: usize = 54;
+    let mut pixels = Vec::with_capacity(W * H);
+    let base = if tp.is_light { tp.surface_0 } else { tp.bg_void };
+    let deep = if tp.is_light { tp.surface_1 } else { tp.bg_deep };
+    let p_gain = if tp.is_light { 0.22_f32 } else { 0.34_f32 };
+    let s_gain = if tp.is_light { 0.18_f32 } else { 0.28_f32 };
+    for y in 0..H {
+        let v = y as f32 / (H - 1) as f32;
+        for x in 0..W {
+            let u = x as f32 / (W - 1) as f32;
+            let mut col = palette::mix_color(base, deep, (u * 0.35 + v * 0.65).clamp(0.0, 1.0), 255);
+            let d1 = ((u - 0.24).powi(2) + (v - 0.22).powi(2)).sqrt();
+            let w1 = (1.0 - (d1 / 0.68)).clamp(0.0, 1.0).powi(2) * p_gain;
+            if w1 > 0.002 {
+                col = palette::mix_color(col, tp.accent_primary, w1, 255);
+            }
+            let d2 = ((u - 0.78).powi(2) + (v - 0.74).powi(2)).sqrt();
+            let w2 = (1.0 - (d2 / 0.72)).clamp(0.0, 1.0).powi(2) * s_gain;
+            if w2 > 0.002 {
+                col = palette::mix_color(col, tp.accent_secondary, w2, 255);
+            }
+            pixels.push(col);
+        }
+    }
+    let img = egui::ColorImage {
+        size: [W, H],
+        pixels,
+    };
+    let handle = ctx.load_texture(&key, img, egui::TextureOptions::LINEAR);
+    let id = handle.id();
+    ctx.data_mut(|d| d.insert_temp(cache_id, handle));
+    (id, [W, H])
 }
 
 /// 查询系统当前鼠标指针物理屏幕坐标（用于已开启 `MousePassthrough(true)` 的浮窗仍可感知指针回到角色不透明区）。
@@ -1281,6 +1343,8 @@ struct AgentSoulApp {
     frame_scheduler: Arc<Mutex<frame_scheduler::FrameScheduler>>,
     frame_profiler: frame_profiler::FrameTimeProfiler,
     saved_layout_prefs: WorkspaceLayoutPrefs,
+    saved_ui_prefs: config::DesktopUiPrefs,
+    vm_panel: vm_panel::VmPanelState,
     tab: WorkspaceTab,
     /// 方向性切 Tab 方向符（`+1.0` 向右切页 / `-1.0` 向左切页），驱动 `SNAPPY_TAB` `±18px` 微位移
     tab_transition_dir: f32,
@@ -1813,6 +1877,8 @@ impl AgentSoulApp {
             frame_scheduler: Arc::new(Mutex::new(frame_scheduler::FrameScheduler::default())),
             frame_profiler: frame_profiler::FrameTimeProfiler::new(),
             saved_layout_prefs,
+            saved_ui_prefs: config::DesktopUiPrefs::default(),
+            vm_panel: vm_panel::VmPanelState::default(),
             tab: WorkspaceTab::Chat,
             tab_transition_dir: 1.0,
             last_panel_rect: Rect::from_min_size(pos2(0.0, 44.0), vec2(1360.0, 790.0)),
@@ -1932,13 +1998,31 @@ impl AgentSoulApp {
             toast: initial_toast,
             powertools,
         };
-        app.apply_start_view_from_env();
+        // Wave C1: 启动加载 4 项扩展高频偏好（右翼展开态 / 侧栏折叠态 / ECHO 默认检索模式 / 协作页默认视图）
+        {
+            let loaded_ui_prefs = config::load_desktop_ui_prefs(&app.prefs_dir);
+            app.chat.inspector.open = loaded_ui_prefs.right_inspector_open;
+            app.chat.left_rail_open = !loaded_ui_prefs.left_rail_collapsed;
+            app.panels.search_mode = match loaded_ui_prefs.echo_search_mode.as_str() {
+                "graph" => api::SearchMode::EchoGraph,
+                "frames" => api::SearchMode::SessionFrames,
+                "rust" => api::SearchMode::RustKernel,
+                _ => api::SearchMode::EchoFts,
+            };
+            app.team_view_tab = match loaded_ui_prefs.team_default_view.as_str() {
+                "committee" => TeamViewTab::Committee,
+                "chat_room" => TeamViewTab::ChatRoom,
+                _ => TeamViewTab::Unified,
+            };
+            app.saved_ui_prefs = loaded_ui_prefs;
+        }
+        app.apply_start_view_from_env(&cc.egui_ctx);
         app
     }
 
     /// 只读确定性视觉回归钩子：仅当 `AGENT_SOUL_NO_SINGLE_INSTANCE=1` 时读取一次 `AGENT_SOUL_START_VIEW`，
-    /// 将初始窗口精准定位到目标页面/三态/弹层，零写盘、不影响常规单实例启动路径。
-    fn apply_start_view_from_env(&mut self) {
+    /// 将初始窗口精准定位到目标页面/三态/弹层/主题，零写盘、不影响常规单实例启动路径。
+    fn apply_start_view_from_env(&mut self, ctx: &egui::Context) {
         if std::env::var("AGENT_SOUL_NO_SINGLE_INSTANCE")
             .ok()
             .as_deref()
@@ -1949,7 +2033,7 @@ impl AgentSoulApp {
         let Ok(raw_view) = std::env::var("AGENT_SOUL_START_VIEW") else {
             return;
         };
-        let view = raw_view.trim().to_ascii_lowercase();
+        let view = raw_view.trim().to_ascii_lowercase().replace('_', "-");
         if view.is_empty() {
             return;
         }
@@ -1957,6 +2041,7 @@ impl AgentSoulApp {
         self.spotlight_tour.completed = true;
         self.spotlight_tour.prompted_this_launch = true;
         self.setup_wizard_auto_prompted = true;
+        self.tools_governance_active = false;
         match view.as_str() {
             "workbench" => {
                 self.switch_to_tab(WorkspaceTab::Chat);
@@ -1988,23 +2073,55 @@ impl AgentSoulApp {
                 self.memory_view_tab = MemoryViewTab::Echo;
                 self.switch_to_tab(WorkspaceTab::Echo);
             }
-            "tools-automation" => {
+            "tools-automation" | "automation" | "events" => {
+                self.tools_governance_active = false;
+                self.tools_sub_section = ToolsSubSection::Automation;
                 self.select_tools_sub_section(ToolsSubSection::Automation);
             }
-            "tools-collab" => {
+            "tools-collab" | "collab" | "team" => {
+                self.tools_governance_active = false;
                 self.select_tools_sub_section(ToolsSubSection::Collaboration);
             }
-            "tools-extensions" => {
+            "tools-extensions" | "extensions" | "plugins" => {
+                self.tools_governance_active = false;
                 self.select_tools_sub_section(ToolsSubSection::Extensions);
             }
-            "tools-governance" => {
+            "tools-governance" | "governance" => {
                 self.select_tools_sub_section(ToolsSubSection::Governance);
             }
             "settings" => {
                 self.switch_to_tab(WorkspaceTab::Settings);
             }
+            "theme-center" => {
+                self.settings.open_theme_center();
+                self.switch_to_tab(WorkspaceTab::Settings);
+            }
+            "weave-day" => {
+                let mut ov = ThemeOverrides::default();
+                ov.motion_mode = theme::MotionMode::Off;
+                self.apply_theme_live(ctx, ThemeId::WeaveLinenDay, &ov);
+                self.theme_center
+                    .sync_external_committed(ThemeId::WeaveLinenDay, ov);
+                self.switch_to_tab(WorkspaceTab::Chat);
+                self.chat.set_ion_window_mode(ion::IonWindowMode::Together);
+                theme::set_active_ion_window_mode(ion::IonWindowMode::Together);
+                self.chat.inspector.open = false;
+            }
+            "weave-night" => {
+                let mut ov = ThemeOverrides::default();
+                ov.motion_mode = theme::MotionMode::Off;
+                self.apply_theme_live(ctx, ThemeId::WeaveIndigoNight, &ov);
+                self.theme_center
+                    .sync_external_committed(ThemeId::WeaveIndigoNight, ov);
+                self.switch_to_tab(WorkspaceTab::Chat);
+                self.chat.set_ion_window_mode(ion::IonWindowMode::Together);
+                theme::set_active_ion_window_mode(ion::IonWindowMode::Together);
+                self.chat.inspector.open = false;
+            }
             _ => {}
         }
+        // 启动直达视图立刻落稳，防止首帧捕获落在切页动画半途
+        self.spring_pool.snap("tab_enter_t", 1.0);
     }
 
     /// 惰性初始化舞台活体与纹理（常规模式按需加载，低功耗模式下物理跳过）。
@@ -2290,12 +2407,8 @@ impl AgentSoulApp {
     /// 再拉起最新 `app/current.txt` 的托管 Core 并触发自动重连与全量刷新。
     fn upgrade_restart_core(&mut self) {
         self.api.request_graceful_shutdown_blocking();
-        if self.lifecycle.is_spawned_by_self() {
-            self.lifecycle.shutdown_if_managed();
-        } else {
-            // 给外部旧 Core 留出优雅关闭与释放 7310 端口的缓冲时间
-            std::thread::sleep(Duration::from_millis(450));
-        }
+        // P0-2 根治：无论 stop_on_exit 或外部 Core，均等待旧进程退出且端口与 core.lock 释放（上限 3s）后再拉起新实例
+        self.lifecycle.stop_for_restart(&self.cfg);
         self.lifecycle = CoreLifecycle::spawn_managed(&self.cfg);
         self.recovery.mark_restarting();
         self.online = false;
@@ -2726,16 +2839,19 @@ impl AgentSoulApp {
         } else {
             self.tide_r2.set_view(tide_r2::TideR2View::Workspace);
         }
+        let prev_theme = active_theme();
         let clean = overrides.clone().sanitized();
         let was_custom = theme::active_custom_theme_id().is_some()
             || self.theme_runtime_v11.active().key.is_custom()
             || self.theme_center.active_theme_key().is_custom();
         self.theme_runtime_v11 = theme_runtime_v11::DynamicThemeRuntime::new(target);
         if was_custom {
-            // Wave 9 P1-19 / P1-21：切回内置主题时干净还原基础 CJK 字体、SVG 覆盖缓存与自定义场景纹理
-            ctx.set_fonts(self.base_font_defs.clone());
+            // Wave 9 P1-19 / P1-21 + P2-3：切回内置主题时按目标主题还原字体（含 Tide R2 专属衬线/Display 字体）、SVG 覆盖缓存与自定义场景纹理
+            ctx.set_fonts(self.font_defs_for_theme(target).clone());
             theme::set_active_theme_icon_svgs(std::collections::HashMap::new());
             self.custom_scene_home_tex = None;
+        } else if (prev_theme == ThemeId::TideLetterR2) != (target == ThemeId::TideLetterR2) {
+            ctx.set_fonts(self.font_defs_for_theme(target).clone());
         }
         self.begin_theme_crossfade(ctx, target, &clean);
         if target != ThemeId::EndfieldIndustrial {
@@ -5426,6 +5542,10 @@ impl AgentSoulApp {
                 self.api
                     .fetch_federation_inbox(self.panels.fed_inbox_peer.clone());
                 self.api.fetch_federation_workspaces();
+                self.api.fetch_federation_jobs();
+            }
+            PluginsHubSubTab::SoulVm => {
+                self.api.vm_refresh();
             }
         }
     }
@@ -5528,6 +5648,8 @@ impl AgentSoulApp {
 
     /// 切换方案 B「工具」容器内部 4 个直觉子区（自动化 / 协作 / 扩展 / 治理）。
     fn select_tools_sub_section(&mut self, section: ToolsSubSection) {
+        let prev_sec = self.tools_sub_section;
+        let was_gov = self.tools_governance_active;
         self.tools_sub_section = section;
         match section {
             ToolsSubSection::Automation => {
@@ -5545,6 +5667,21 @@ impl AgentSoulApp {
             ToolsSubSection::Governance => {
                 self.tools_governance_active = true;
                 self.api.fetch_health();
+            }
+        }
+        if prev_sec != section || was_gov != self.tools_governance_active {
+            let mode = theme::active_motion_mode();
+            let ion_focus = ion::is_focus_solid_canvas(self.effective_ion_window_mode());
+            if !ion_focus && !self.low_power_lite_mode && mode != theme::MotionMode::Off {
+                self.spring_pool.restart_channel(
+                    "tab_enter_t",
+                    0.0,
+                    1.0,
+                    ui_motion::SpringConfig::SNAPPY_TAB,
+                    ui_motion::MotionChannel::OpacityOrColor,
+                );
+            } else {
+                self.spring_pool.snap("tab_enter_t", 1.0);
             }
         }
     }
@@ -5650,14 +5787,15 @@ impl AgentSoulApp {
                 self.live2d_state.hero_morph_overlay_active = false;
             }
 
-            // 方向性 SNAPPY_TAB 入场弹簧（取代旧 160ms 全屏纯色黑幕）
-            if mode == theme::MotionMode::Full && !self.low_power_lite_mode {
+            // 方向性 SNAPPY_TAB 入场弹簧（Full: 180ms 淡入+微滑；Reduced: 90ms 纯淡入；Focus/Off: 0ms 瞬切）
+            let ion_focus = ion::is_focus_solid_canvas(self.effective_ion_window_mode());
+            if !ion_focus && !self.low_power_lite_mode && mode != theme::MotionMode::Off {
                 self.spring_pool.restart_channel(
                     "tab_enter_t",
                     0.0,
                     1.0,
                     ui_motion::SpringConfig::SNAPPY_TAB,
-                    ui_motion::MotionChannel::SpatialGeometry,
+                    ui_motion::MotionChannel::OpacityOrColor,
                 );
             } else {
                 self.spring_pool.snap("tab_enter_t", 1.0);
@@ -5911,7 +6049,9 @@ impl AgentSoulApp {
         if !self.close_prompt_open && pop_t <= 0.01 {
             return;
         }
-        let (modal_opacity, modal_scale, modal_dy) = ui_kit::modal_pop_anim_values(pop_t);
+        let ion_focus = ion::is_focus_solid_canvas(self.effective_ion_window_mode());
+        let (modal_opacity, modal_scale, modal_dy) =
+            ui_kit::modal_pop_anim_capped(pop_t, 0.0, ion_focus);
         let tp = active_palette();
         let screen = ctx.screen_rect();
         let base_w = 420.0_f32.min((screen.width() - 32.0).max(300.0));
@@ -6015,13 +6155,26 @@ impl AgentSoulApp {
                 let mut style = soul_gfx::SdfSurfaceStyle::from_theme(
                     &tp,
                     None,
-                    Some(tp.bg_elevated),
+                    Some(if ion_focus || self.low_power_lite_mode {
+                        tp.bg_elevated
+                    } else {
+                        palette::with_alpha(tp.bg_elevated, if tp.is_light { 228 } else { 210 })
+                    }),
                     Some(tp.accent_primary),
                     None,
-                    true,
+                    !ion_focus && !self.low_power_lite_mode,
                     None,
                 );
-                style.blur_layer = soul_gfx::BlurSourceLayer::L2ModalRackFocus;
+                if ion_focus || self.low_power_lite_mode {
+                    style.blur_layer = soul_gfx::BlurSourceLayer::None;
+                    style.refraction_strength = 0.0;
+                } else {
+                    style.blur_layer = soul_gfx::BlurSourceLayer::L2ModalRackFocus;
+                    style.refraction_strength = tp
+                        .glass_refraction
+                        .max(if tp.is_light { 0.30 } else { 0.36 });
+                    style.shimmer_strength = style.shimmer_strength.max(0.42);
+                }
                 soul_gfx::paint_sdf_surface_into_slot(
                     ui.painter(),
                     bg_slot,
@@ -8490,6 +8643,10 @@ impl AgentSoulApp {
                 PluginsHubSubTab::Federation => {
                     self.api.fetch_federation_peers();
                     self.api.fetch_federation_messages();
+                    self.api.fetch_federation_jobs();
+                }
+                PluginsHubSubTab::SoulVm => {
+                    self.vm_panel.trigger_refresh(&self.api);
                 }
             },
             WorkspaceTab::Settings => {
@@ -8503,6 +8660,37 @@ impl AgentSoulApp {
         }
     }
 
+    fn is_ion_reading_context(&self) -> bool {
+        let overrides = theme::active_theme_overrides();
+        if !overrides.reading_dim_backdrop {
+            return false;
+        }
+        if self.tab == WorkspaceTab::Stage && self.stage_sub_tab == StageSubTab::Live2D {
+            return false;
+        }
+        if self.tab == WorkspaceTab::Chat {
+            !self.chat.messages.is_empty()
+        } else {
+            true
+        }
+    }
+
+    fn current_ion_backdrop_scale(&self, mode: ion::IonWindowMode) -> f32 {
+        if ion::is_focus_solid_canvas(mode) {
+            0.0
+        } else {
+            let is_light = active_palette().is_light;
+            let fallback = ion::backdrop_opacity_for_state(
+                mode,
+                self.is_ion_reading_context(),
+                is_light,
+            );
+            self.spring_pool
+                .get_or("ion_backdrop_scale", fallback)
+                .clamp(0.0, 1.0)
+        }
+    }
+
     /// 渲染激进方案 B 极简 3 域无框光刃灵动岛顶栏：
     /// - 最左侧：角色圆角微头像与名称（点击弹出角色快调轻弹层，直达换角色/称呼/回应偏好/桌宠/全屏灵境舞台与系统体征）；
     /// - 正中央：44px HORIZON 无框光刃灵动岛，收敛为 3 大直觉主域（`工作台 / 记忆 / 工具`）+ Core 状态呼吸点与 G-059 版本角标；
@@ -8513,7 +8701,7 @@ impl AgentSoulApp {
         let cur_theme = active_theme();
         let effective_ion_mode = self.effective_ion_window_mode();
         let ion_focus_solid = ion::is_focus_solid_canvas(effective_ion_mode);
-        let ion_backdrop_scale = ion::backdrop_opacity_for_mode(effective_ion_mode);
+        let ion_backdrop_scale = self.current_ion_backdrop_scale(effective_ion_mode);
         let ion_surface_alpha = ion::panel_surface_alpha_for_mode(effective_ion_mode, !tp.is_light);
         let active_domain = self.active_primary_domain();
         let active_accent = active_domain
@@ -8555,7 +8743,10 @@ impl AgentSoulApp {
         let is_obsidian = cur_theme == ThemeId::ObsidianPrism;
         let is_paper_editorial = matches!(
             cur_theme,
-            ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+            ThemeId::NeoCeladonEditorial
+                | ThemeId::SunlitConservatory
+                | ThemeId::WeaveLinenDay
+                | ThemeId::WeaveIndigoNight
         );
         let is_astrolabe = cur_theme == ThemeId::AstrolabeLattice;
 
@@ -8654,12 +8845,12 @@ impl AgentSoulApp {
             .frame(
                 Frame::NONE
                     .fill(top_fill)
-                    .inner_margin(Margin::symmetric(12, if is_astral_island { 5 } else { 4 })),
+                    .inner_margin(Margin::symmetric(12, if is_astral_island { 6 } else { 4 })),
             )
             .show(ctx, |ui| {
                 let bar_rect = ui
                     .max_rect()
-                    .expand2(vec2(12.0, if is_astral_island { 5.0 } else { 4.0 }));
+                    .expand2(vec2(12.0, if is_astral_island { 6.0 } else { 4.0 }));
                 let screen_rect = ctx.screen_rect();
 
                 // 背景铺底：ION Focus 100% 纯色实底；非 Focus 遵循主题与 ION 背景通透度
@@ -8819,7 +9010,12 @@ impl AgentSoulApp {
                         .max_rect(slots.left)
                         .layout(Layout::left_to_right(Align::Center)),
                     |ui| {
-                        ui.set_clip_rect(slots.left);
+                        let left_clip = Rect::from_min_max(
+                            pos2(slots.left.left(), bar_rect.top()),
+                            pos2(slots.left.right(), bar_rect.bottom()),
+                        )
+                        .intersect(bar_rect);
+                        ui.set_clip_rect(left_clip);
                         let avatar_active =
                             self.role_quick_popover_open || self.tab == WorkspaceTab::Stage;
                         let show_name = !ultra_compact;
@@ -8911,6 +9107,26 @@ impl AgentSoulApp {
                                     self.elapsed,
                                 );
                             }
+                            let avatar_motion = theme::active_motion_mode();
+                            let avatar_breathing = !ion_focus_solid
+                                && !self.low_power_lite_mode
+                                && avatar_motion != theme::MotionMode::Off
+                                && (av_resp.hovered() || self.chat.streaming);
+                            if avatar_breathing {
+                                let breath = if avatar_motion == theme::MotionMode::Full {
+                                    ctx.request_repaint();
+                                    0.5 + 0.5 * (self.elapsed * 3.6).sin()
+                                } else {
+                                    0.65
+                                };
+                                let halo_a = ((28.0 + 38.0 * breath) as u8).clamp(20, 74);
+                                ui.painter().rect_stroke(
+                                    icon_r.expand(2.2),
+                                    CornerRadius::same(10),
+                                    Stroke::new(1.5_f32, palette::with_alpha(tp.accent_primary, halo_a)),
+                                    StrokeKind::Outside,
+                                );
+                            }
                             ui.painter().rect_stroke(
                                 icon_r,
                                 CornerRadius::same(8),
@@ -8918,7 +9134,7 @@ impl AgentSoulApp {
                                     1.0_f32,
                                     palette::with_alpha(
                                         tp.accent_primary,
-                                        if avatar_active { 210 } else { 115 },
+                                        if avatar_active || avatar_breathing { 220 } else { 115 },
                                     ),
                                 ),
                                 StrokeKind::Inside,
@@ -8954,13 +9170,25 @@ impl AgentSoulApp {
                         .max_rect(slots.center)
                         .layout(Layout::left_to_right(Align::Center)),
                     |ui| {
+                        let island_bg_clip = Rect::from_min_max(
+                            pos2(
+                                (slots.left.right() + 2.0).min(slots.center.left()),
+                                bar_rect.top(),
+                            ),
+                            pos2(
+                                (slots.right.left() - 2.0).max(slots.center.right()),
+                                bar_rect.bottom(),
+                            ),
+                        )
+                        .intersect(bar_rect);
+                        let bg_painter = ui.painter().with_clip_rect(island_bg_clip);
+                        let island_slot = bg_painter.add(Shape::Noop);
                         ui.set_clip_rect(slots.center);
-                        let island_slot = ui.painter().add(Shape::Noop);
                         let capsule_slot = ui.painter().add(Shape::Noop);
                         let mut active_tab_rect: Option<Rect> = None;
 
                         let island_inner = Frame::NONE
-                            .inner_margin(Margin::symmetric(if nav_compact { 8 } else { 12 }, 3))
+                            .inner_margin(Margin::symmetric(if nav_compact { 8 } else { 12 }, 2))
                             .show(ui, |ui| {
                                 ui.horizontal_centered(|ui| {
                                     ui.spacing_mut().item_spacing.x =
@@ -9114,72 +9342,80 @@ impl AgentSoulApp {
                             let fill_alpha = if ion_focus_solid {
                                 255
                             } else if is_p3r {
-                                ion_surface_alpha.saturating_sub(32).max(166)
+                                ion_surface_alpha.saturating_sub(54).max(142)
                             } else {
-                                ion_surface_alpha.saturating_sub(24).max(174)
+                                ion_surface_alpha.saturating_sub(48).max(148)
                             };
                             let fill_base = if ion_focus_solid {
                                 tp.surface_1
                             } else {
                                 tp.bg_glass_strong
                             };
-                            let mut island_style = soul_gfx::SdfSurfaceStyle::from_theme(
-                                &tp,
-                                Some((island_rect.height() * 0.5).clamp(14.0, 18.0)),
-                                Some(palette::with_alpha(fill_base, fill_alpha)),
-                                Some(if is_p3r {
-                                    tp.accent_primary
-                                } else {
-                                    active_accent
-                                }),
-                                None,
-                                !ion_focus_solid,
-                                island_hover,
-                            );
-                            island_style.shape = soul_gfx::ClipShape::RoundedRect {
-                                radius: (island_rect.height() * 0.5).clamp(14.0, 18.0),
-                            };
-                            if ion_focus_solid {
-                                island_style.blur_layer = soul_gfx::BlurSourceLayer::None;
-                                island_style.refraction_strength = 0.0;
-                                island_style.shadow_blur = 0.0;
-                                island_style.border_width = 0.85;
-                                island_style.border_color = palette::with_alpha(tp.hairline, 110);
+                            let radius = (island_rect.height() * 0.5).clamp(14.0, 18.0);
+                            let island_accent = Some(if is_p3r {
+                                tp.accent_primary
                             } else {
-                                island_style.blur_layer =
-                                    soul_gfx::BlurSourceLayer::L1StageBackdrop;
-                                if is_ion {
-                                    island_style = island_style.with_outer_l1_glass(&tp);
-                                } else {
-                                    island_style.refraction_strength =
-                                        tp.glass_refraction.min(0.06);
-                                }
-                                island_style.shadow_blur = if is_ion { 6.0 } else { 14.0 };
-                                // HORIZON 纯无框玻璃去粗描边
-                                island_style.border_width = 0.0;
-                            }
+                                active_accent
+                            });
+                            let island_style = if ion_focus_solid {
+                                let mut st = soul_gfx::SdfSurfaceStyle::for_surface(
+                                    &tp,
+                                    soul_gfx::SurfaceRole::Solid,
+                                    Some(radius),
+                                    Some(palette::with_alpha(fill_base, fill_alpha)),
+                                    island_accent,
+                                    None,
+                                );
+                                st.shape = soul_gfx::ClipShape::RoundedRect { radius };
+                                st.blur_layer = soul_gfx::BlurSourceLayer::None;
+                                st.blur_mix = 0.0;
+                                st.refraction_strength = 0.0;
+                                st.glass_gloss = 0.0;
+                                st.top_border_boost = 0.0;
+                                st.shadow_blur = 0.0;
+                                st.border_width = 0.85;
+                                st.border_color = palette::with_alpha(tp.hairline, 110);
+                                st
+                            } else {
+                                let mut st = soul_gfx::SdfSurfaceStyle::for_surface(
+                                    &tp,
+                                    soul_gfx::SurfaceRole::FloatingChrome,
+                                    Some(radius),
+                                    Some(palette::with_alpha(fill_base, fill_alpha)),
+                                    island_accent,
+                                    island_hover,
+                                );
+                                st.shape = soul_gfx::ClipShape::RoundedRect { radius };
+                                st.blur_layer = soul_gfx::BlurSourceLayer::L1StageBackdrop;
+                                st.blur_mix = if is_ion { 0.44 } else { 0.42 };
+                                // ST-LG-1：折射严格限制在边缘透镜 <= 0.06，避免文字区水波畸变
+                                st.refraction_strength = tp.glass_refraction.clamp(0.0, 0.06);
+                                st.glass_gloss = 0.88;
+                                st.top_border_boost = 1.0;
+                                st.shimmer_strength = st.shimmer_strength.max(0.38);
+                                // 柔和贴顶悬空影：在 6px 顶栏垂直留白内自然归零，杜绝矩形黑框裁剪
+                                st.shadow_blur = 3.2;
+                                st.shadow_offset = vec2(0.0, 1.0);
+                                st.shadow_color = palette::with_alpha(
+                                    tp.bg_deep,
+                                    if tp.is_light { 22 } else { 40 },
+                                );
+                                st.border_width = 0.85;
+                                st.border_color = palette::with_alpha(
+                                    tp.specular_rim,
+                                    if tp.is_light { 76 } else { 52 },
+                                );
+                                st
+                            };
                             soul_gfx::paint_sdf_surface_into_slot(
-                                ui.painter(),
+                                &bg_painter,
                                 island_slot,
                                 island_rect,
                                 &island_style,
                             );
-                            // HORIZON 无框光刃灵动岛底部流动光刃芯（Focus/Off 零动画）
-                            if !is_ion && !ion_focus_solid {
-                                let blade_motion = theme::active_motion_mode();
-                                liquid_glass::paint_horizon_island_lightblade(
-                                    ui.painter(),
-                                    island_rect,
-                                    tp.accent_primary,
-                                    tp.accent_secondary,
-                                    if is_p3r { Some(tp.decor_seal) } else { None },
-                                    self.elapsed,
-                                    blade_motion,
-                                );
-                            }
                         } else if !is_obsidian && !is_paper_editorial && !is_astrolabe {
                             paint_pill_tray_into_slot(
-                                ui.painter(),
+                                &bg_painter,
                                 island_slot,
                                 island_rect,
                                 (island_rect.height() * 0.5).clamp(12.0, 16.0),
@@ -9218,20 +9454,6 @@ impl AgentSoulApp {
                                 cap_rect,
                                 active_accent,
                             );
-                            let prism_y = cap_rect.bottom() - 1.5;
-                            let prism = Rect::from_min_max(
-                                pos2(cap_rect.left() + 8.0, prism_y),
-                                pos2(cap_rect.right() - 8.0, prism_y + 1.0),
-                            );
-                            ui.painter().rect_filled(
-                                prism,
-                                CornerRadius::same(1),
-                                palette::with_alpha(tp.accent_secondary, 235),
-                            );
-                            ui.painter().line_segment(
-                                [prism.left_top(), prism.right_top()],
-                                Stroke::new(0.7_f32, palette::with_alpha(tp.accent_primary, 245)),
-                            );
                         }
                     },
                 );
@@ -9243,7 +9465,12 @@ impl AgentSoulApp {
                         .max_rect(slots.right)
                         .layout(Layout::right_to_left(Align::Center)),
                     |ui| {
-                        ui.set_clip_rect(slots.right);
+                        let right_clip = Rect::from_min_max(
+                            pos2(slots.right.left(), bar_rect.top()),
+                            pos2(slots.right.right(), bar_rect.bottom()),
+                        )
+                        .intersect(bar_rect);
+                        ui.set_clip_rect(right_clip);
                         ui.spacing_mut().item_spacing.x = density.astral_right_spacing();
 
                         // 锚 4：「···」更多菜单（居中↔全宽 1180px、悬浮桌宠、纯白极简低功耗、Powertools、F5 刷新、关窗偏好）
@@ -9691,23 +9918,39 @@ impl AgentSoulApp {
     /// 换角色/人设、调整称呼、回应方式偏好、声音/桌宠开关（仅作用于当前角色不改项目与权限），
     /// 并附醒目「进入全屏灵境舞台」与「系统体征」直达入口。
     fn render_role_quick_popover(&mut self, ctx: &egui::Context) {
-        if !self.role_quick_popover_open {
+        let ion_mode = self.effective_ion_window_mode();
+        let ion_focus = ion::is_focus_solid_canvas(ion_mode);
+        let pop_t = if ion_focus || self.low_power_lite_mode {
+            if self.role_quick_popover_open { 1.0 } else { 0.0 }
+        } else {
+            ui_motion::animate_bool(
+                ctx,
+                Id::new("plan_b_role_quick_pop"),
+                self.role_quick_popover_open,
+                if self.role_quick_popover_open { 0.17 } else { 0.11 },
+            )
+        };
+        if !self.role_quick_popover_open && pop_t <= 0.01 {
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if self.role_quick_popover_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.role_quick_popover_open = false;
             return;
         }
+        let (pop_opacity, pop_scale, pop_dy) =
+            ui_kit::modal_pop_anim_capped(pop_t, 0.0, ion_focus || self.low_power_lite_mode);
         let tp = active_palette();
         let screen = ctx.screen_rect();
         let anchor_rect = self
             .last_avatar_anchor_rect
             .unwrap_or_else(|| Rect::from_min_size(pos2(12.0, 4.0), vec2(96.0, 34.0)));
-        let pop_w = 324.0_f32.min((screen.width() - 24.0).max(260.0));
+        let base_pop_w = 324.0_f32.min((screen.width() - 24.0).max(260.0));
+        let pop_w = (base_pop_w * pop_scale).max(250.0);
         let pop_x = anchor_rect
             .left()
             .clamp(screen.left() + 10.0, (screen.right() - pop_w - 10.0).max(screen.left() + 10.0));
-        let pop_y = (anchor_rect.bottom() + 6.0).clamp(44.0, (screen.bottom() - 260.0).max(44.0));
+        let pop_y = (anchor_rect.bottom() + 6.0 + pop_dy)
+            .clamp(44.0, (screen.bottom() - 260.0).max(44.0));
 
         let mut close_popover = false;
         let mut pick_avatar: Option<String> = None;
@@ -9717,27 +9960,24 @@ impl AgentSoulApp {
         let mut trigger_voice_test = false;
         let mut prefs_dirty = false;
 
-        let ion_mode = self.effective_ion_window_mode();
-        let card_alpha = ion::panel_surface_alpha_for_mode(ion_mode, !tp.is_light).max(238);
+        let card_alpha = if ion_focus || self.low_power_lite_mode {
+            255
+        } else if tp.is_light {
+            218
+        } else {
+            194
+        };
         let card_bg = palette::with_alpha(tp.surface_1, card_alpha);
-        let border_col = palette::with_alpha(tp.border_glass, if tp.is_light { 165 } else { 140 });
 
         let area_resp = egui::Area::new(Id::new("plan_b_role_quick_popover"))
             .order(Order::Tooltip)
             .fixed_pos(pos2(pop_x, pop_y))
-            .interactable(true)
+            .interactable(self.role_quick_popover_open)
             .show(ctx, |ui| {
-                Frame::NONE
-                    .fill(card_bg)
-                    .stroke(Stroke::new(1.0_f32, border_col))
-                    .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 14 }))
+                ui.multiply_opacity(pop_opacity);
+                let bg_slot = ui.painter().add(Shape::Noop);
+                let inner = Frame::NONE
                     .inner_margin(Margin::same(14))
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 8],
-                        blur: 18,
-                        spread: 0,
-                        color: Color32::from_rgba_unmultiplied(0, 0, 0, if tp.is_light { 42 } else { 96 }),
-                    })
                     .show(ui, |ui| {
                         ui.set_width(pop_w - 28.0);
 
@@ -9977,6 +10217,35 @@ impl AgentSoulApp {
                             }
                         });
                     });
+                let pop_rect = inner.response.rect;
+                let hover_pos = ctx
+                    .input(|i| i.pointer.hover_pos())
+                    .filter(|&m| pop_rect.expand(36.0).contains(m));
+                let mut pop_st = soul_gfx::SdfSurfaceStyle::from_theme(
+                    &tp,
+                    Some(if tp.use_chamfer { 4.0 } else { 14.0 }),
+                    Some(card_bg),
+                    Some(tp.accent_primary),
+                    None,
+                    !ion_focus && !self.low_power_lite_mode,
+                    hover_pos,
+                );
+                if ion_focus || self.low_power_lite_mode {
+                    pop_st.blur_layer = soul_gfx::BlurSourceLayer::None;
+                    pop_st.refraction_strength = 0.0;
+                    pop_st.shadow_blur = 0.0;
+                } else {
+                    pop_st.blur_layer = soul_gfx::BlurSourceLayer::L1StageBackdrop;
+                    pop_st.refraction_strength = tp
+                        .glass_refraction
+                        .max(if tp.is_light { 0.28 } else { 0.38 });
+                    pop_st.shimmer_strength = pop_st.shimmer_strength.max(0.46);
+                    pop_st.shadow_blur = 18.0;
+                }
+                pop_st.border_width = 0.9;
+                pop_st.border_color =
+                    palette::with_alpha(tp.border_glass, if tp.is_light { 156 } else { 112 });
+                soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, pop_rect, &pop_st);
             });
 
         // 点击弹层与头像触发区之外自动收起
@@ -10035,41 +10304,59 @@ impl AgentSoulApp {
         let mut pick_sec: Option<ToolsSubSection> = None;
 
         if avail.width() >= 780.0 {
-            const RAIL_W: f32 = 180.0;
-            const GAP: f32 = 12.0;
+            // 协作区自带左栏群聊列或视口偏窄（< 1280pt）时，工具左轨自动收为 64px 紧凑图标轨，立省 116px 横向呼吸空间
+            let compact_tools_rail =
+                active_sec == ToolsSubSection::Collaboration || avail.width() < 1280.0;
+            let rail_w: f32 = if compact_tools_rail { 64.0 } else { 180.0 };
+            let gap: f32 = if compact_tools_rail { 8.0 } else { 12.0 };
             let rail_rect =
-                Rect::from_min_size(avail.min, vec2(RAIL_W, avail.height().max(120.0)));
+                Rect::from_min_size(avail.min, vec2(rail_w, avail.height().max(120.0)));
             let body_rect = Rect::from_min_max(
-                pos2(rail_rect.right() + GAP, avail.top()),
+                pos2(rail_rect.right() + gap, avail.top()),
                 avail.max,
             );
             spotlight_tour::record_module_subtab_rect(ctx, rail_rect);
 
             let ion_mode = self.effective_ion_window_mode();
-            let rail_alpha = ion::panel_surface_alpha_for_mode(ion_mode, !tp.is_light);
+            let ion_focus = ion::is_focus_solid_canvas(ion_mode);
+            let rail_alpha = if ion_focus || self.low_power_lite_mode {
+                255
+            } else if tp.is_light {
+                214
+            } else {
+                182
+            };
             ui.allocate_new_ui(
                 egui::UiBuilder::new()
                     .max_rect(rail_rect)
                     .layout(Layout::top_down(Align::Min)),
                 |ui| {
-                    Frame::NONE
-                        .fill(palette::with_alpha(tp.surface_0, rail_alpha))
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            palette::with_alpha(tp.hairline, if tp.is_light { 130 } else { 96 }),
-                        ))
-                        .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 12 }))
-                        .inner_margin(Margin::symmetric(10, 12))
+                    let rail_bg_slot = ui.painter().add(Shape::Noop);
+                    let rail_ind_slot = ui.painter().add(Shape::Noop);
+                    let mut active_row_rect: Option<(Rect, Color32)> = None;
+                    let rail_inner = Frame::NONE
+                        .inner_margin(if compact_tools_rail {
+                            Margin::symmetric(5, 10)
+                        } else {
+                            Margin::symmetric(10, 12)
+                        })
                         .show(ui, |ui| {
                             ui.set_min_height((rail_rect.height() - 24.0).max(80.0));
-                            ui.label(ui_kit::bold_text("工具", 15.0, tp.text_primary));
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new("自动化 · 协作 · 扩展 · 治理")
-                                    .size(theme::scaled_px(11.5))
-                                    .color(tp.text_muted),
-                            );
-                            ui.add_space(10.0);
+                            if compact_tools_rail {
+                                ui.vertical_centered(|ui| {
+                                    ui.label(ui_kit::bold_text("工具", 12.5, tp.text_primary));
+                                });
+                                ui.add_space(8.0);
+                            } else {
+                                ui.label(ui_kit::bold_text("工具", 15.0, tp.text_primary));
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("自动化 · 协作 · 扩展 · 治理")
+                                        .size(theme::scaled_px(12.0))
+                                        .color(tp.text_muted),
+                                );
+                                ui.add_space(10.0);
+                            }
                             for sec in ToolsSubSection::ALL {
                                 let is_cur = active_sec == sec;
                                 let accent = sec.accent();
@@ -10079,60 +10366,84 @@ impl AgentSoulApp {
                                 if resp.hovered() {
                                     ctx.set_cursor_icon(CursorIcon::PointingHand);
                                 }
+                                if is_cur {
+                                    active_row_rect = Some((r, accent));
+                                }
                                 if ui.is_rect_visible(r) {
-                                    let bg_a = if is_cur {
-                                        if tp.is_light { 26 } else { 36 }
-                                    } else if resp.hovered() {
-                                        if tp.is_light { 14 } else { 20 }
-                                    } else {
-                                        0
-                                    };
-                                    if bg_a > 0 {
+                                    if !is_cur && resp.hovered() {
+                                        let hover_a = if tp.is_light { 14 } else { 22 };
                                         ui.painter().rect_filled(
                                             r,
                                             CornerRadius::same(if tp.use_chamfer { 3 } else { 9 }),
-                                            palette::with_alpha(accent, bg_a),
+                                            palette::with_alpha(accent, hover_a),
                                         );
                                     }
-                                    if is_cur {
-                                        let bar = Rect::from_min_max(
-                                            pos2(r.left() + 2.0, r.top() + 9.0),
-                                            pos2(r.left() + 5.0, r.bottom() - 9.0),
+                                    if compact_tools_rail {
+                                        paint_icon(
+                                            ui.painter(),
+                                            pos2(r.center().x, r.top() + 17.0),
+                                            15.5,
+                                            sec.icon(),
+                                            if is_cur { accent } else { tp.text_secondary },
+                                            self.elapsed,
                                         );
-                                        ui.painter().rect_filled(bar, CornerRadius::same(2), accent);
+                                        ui.painter().text(
+                                            pos2(r.center().x, r.top() + 36.0),
+                                            Align2::CENTER_CENTER,
+                                            sec.label_zh(),
+                                            FontId::new(
+                                                theme::scaled_px(12.0),
+                                                if is_cur {
+                                                    theme::bold_family_for(ctx)
+                                                } else {
+                                                    egui::FontFamily::Proportional
+                                                },
+                                            ),
+                                            if is_cur { tp.text_primary } else { tp.text_secondary },
+                                        );
+                                    } else {
+                                        let icon_c = pos2(r.left() + 20.0, r.center().y);
+                                        paint_icon(
+                                            ui.painter(),
+                                            icon_c,
+                                            15.5,
+                                            sec.icon(),
+                                            if is_cur { accent } else { tp.text_secondary },
+                                            self.elapsed,
+                                        );
+                                        let tx = r.left() + 34.0;
+                                        ui.painter().text(
+                                            pos2(tx, r.top() + 16.0),
+                                            Align2::LEFT_CENTER,
+                                            sec.label_zh(),
+                                            FontId::new(
+                                                theme::scaled_px(13.5),
+                                                if is_cur {
+                                                    theme::bold_family_for(ctx)
+                                                } else {
+                                                    egui::FontFamily::Proportional
+                                                },
+                                            ),
+                                            if is_cur { tp.text_primary } else { tp.text_secondary },
+                                        );
+                                        ui.painter().text(
+                                            pos2(tx, r.top() + 33.5),
+                                            Align2::LEFT_CENTER,
+                                            sec.subtitle_zh(),
+                                            FontId::proportional(theme::scaled_px(12.0)),
+                                            tp.text_muted,
+                                        );
                                     }
-                                    let icon_c = pos2(r.left() + 20.0, r.center().y);
-                                    paint_icon(
-                                        ui.painter(),
-                                        icon_c,
-                                        15.5,
-                                        sec.icon(),
-                                        if is_cur { accent } else { tp.text_secondary },
-                                        self.elapsed,
-                                    );
-                                    let tx = r.left() + 34.0;
-                                    ui.painter().text(
-                                        pos2(tx, r.top() + 16.0),
-                                        Align2::LEFT_CENTER,
-                                        sec.label_zh(),
-                                        FontId::new(
-                                            theme::scaled_px(13.5),
-                                            if is_cur {
-                                                theme::bold_family_for(ctx)
-                                            } else {
-                                                egui::FontFamily::Proportional
-                                            },
-                                        ),
-                                        if is_cur { tp.text_primary } else { tp.text_secondary },
-                                    );
-                                    ui.painter().text(
-                                        pos2(tx, r.top() + 33.5),
-                                        Align2::LEFT_CENTER,
-                                        sec.subtitle_zh(),
-                                        FontId::proportional(theme::scaled_px(11.0)),
-                                        tp.text_muted,
-                                    );
                                 }
+                                let resp = if compact_tools_rail {
+                                    resp.on_hover_text(format!(
+                                        "{} — {}",
+                                        sec.label_zh(),
+                                        sec.subtitle_zh()
+                                    ))
+                                } else {
+                                    resp
+                                };
                                 match sec {
                                     ToolsSubSection::Automation => {
                                         self.spotlight_tour.anchors.tab_events = Some(r);
@@ -10151,6 +10462,83 @@ impl AgentSoulApp {
                                 ui.add_space(4.0);
                             }
                         });
+                    // 145ms SpringPool(SNAPPY_TAB) 滑动光刃与轻底雾指示器（Focus/Off 0ms 瞬切）
+                    if let Some((target_r, accent)) = active_row_rect {
+                        let motion = theme::active_motion_mode();
+                        let (ind_y, ind_h) = if ion_focus
+                            || self.low_power_lite_mode
+                            || motion != theme::MotionMode::Full
+                        {
+                            self.spring_pool.snap("tools_rail_ind_y", target_r.top());
+                            self.spring_pool.snap("tools_rail_ind_h", target_r.height());
+                            (target_r.top(), target_r.height())
+                        } else {
+                            (
+                                self.spring_pool.animate_channel(
+                                    "tools_rail_ind_y",
+                                    target_r.top(),
+                                    target_r.top(),
+                                    ui_motion::SpringConfig::SNAPPY_TAB,
+                                    ui_motion::MotionChannel::SpatialGeometry,
+                                ),
+                                self.spring_pool.animate_channel(
+                                    "tools_rail_ind_h",
+                                    target_r.height(),
+                                    target_r.height(),
+                                    ui_motion::SpringConfig::SNAPPY_TAB,
+                                    ui_motion::MotionChannel::SpatialGeometry,
+                                ),
+                            )
+                        };
+                        let ind_rect = Rect::from_min_size(
+                            pos2(target_r.left(), ind_y),
+                            vec2(target_r.width(), ind_h.max(24.0)),
+                        );
+                        let bg_a = if tp.is_light { 26 } else { 36 };
+                        let blade = Rect::from_min_max(
+                            pos2(ind_rect.left() + 2.0, ind_rect.top() + 9.0),
+                            pos2(ind_rect.left() + 5.0, ind_rect.bottom() - 9.0),
+                        );
+                        ui.painter().set(
+                            rail_ind_slot,
+                            Shape::Vec(vec![
+                                Shape::rect_filled(
+                                    ind_rect,
+                                    CornerRadius::same(if tp.use_chamfer { 3 } else { 9 }),
+                                    palette::with_alpha(accent, bg_a),
+                                ),
+                                Shape::rect_filled(blade, CornerRadius::same(2), accent),
+                            ]),
+                        );
+                    }
+                    let mut rail_st = soul_gfx::SdfSurfaceStyle::from_theme(
+                        &tp,
+                        Some(if tp.use_chamfer { 4.0 } else { 12.0 }),
+                        Some(palette::with_alpha(tp.surface_0, rail_alpha)),
+                        Some(tp.accent_primary),
+                        None,
+                        !ion_focus && !self.low_power_lite_mode,
+                        None,
+                    );
+                    if ion_focus || self.low_power_lite_mode {
+                        rail_st.blur_layer = soul_gfx::BlurSourceLayer::None;
+                        rail_st.refraction_strength = 0.0;
+                    } else {
+                        rail_st.blur_layer = soul_gfx::BlurSourceLayer::L1StageBackdrop;
+                        rail_st.refraction_strength = tp
+                            .glass_refraction
+                            .max(if tp.is_light { 0.24 } else { 0.34 });
+                        rail_st.shimmer_strength = rail_st.shimmer_strength.max(0.36);
+                    }
+                    rail_st.border_width = 0.85;
+                    rail_st.border_color =
+                        palette::with_alpha(tp.hairline, if tp.is_light { 112 } else { 72 });
+                    soul_gfx::paint_sdf_surface_into_slot(
+                        ui.painter(),
+                        rail_bg_slot,
+                        rail_inner.response.rect,
+                        &rail_st,
+                    );
                 },
             );
 
@@ -10453,7 +10841,7 @@ impl AgentSoulApp {
                 let mut dst = soul_gfx::SdfSurfaceStyle::from_theme(
                     &tp,
                     Some(16.0),
-                    Some(palette::with_alpha(tp.bg_glass_strong, 178)),
+                    Some(palette::with_alpha(tp.bg_glass_strong, 156)),
                     Some(tp.accent_primary),
                     None,
                     true,
@@ -10462,10 +10850,11 @@ impl AgentSoulApp {
                 );
                 dst.shape = soul_gfx::ClipShape::RoundedRect { radius: 16.0 };
                 dst.blur_layer = soul_gfx::BlurSourceLayer::L1StageBackdrop;
-                dst.refraction_strength = tp.glass_refraction.min(0.06);
+                dst.refraction_strength = tp.glass_refraction.max(0.36);
+                dst.shimmer_strength = dst.shimmer_strength.max(0.40);
                 dst.border_width = 0.75;
-                dst.border_color = palette::with_alpha(tp.border_glass, 68);
-                dst.shadow_blur = 10.0;
+                dst.border_color = palette::with_alpha(tp.border_glass, 78);
+                dst.shadow_blur = 12.0;
                 soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, dock_rect, &dst);
             });
 
@@ -10540,7 +10929,10 @@ impl AgentSoulApp {
                 st.shape = soul_gfx::ClipShape::RoundedRect {
                     radius: (pill_rect.height() * 0.5).clamp(12.0, 18.0),
                 };
-                st.shadow_blur = 10.0;
+                st.blur_layer = soul_gfx::BlurSourceLayer::L1StageBackdrop;
+                st.refraction_strength = tp.glass_refraction.max(0.34);
+                st.shimmer_strength = st.shimmer_strength.max(0.38);
+                st.shadow_blur = 12.0;
                 soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, pill_rect, &st);
             });
 
@@ -10561,7 +10953,10 @@ impl AgentSoulApp {
         let is_obsidian = cur_theme == ThemeId::ObsidianPrism;
         let is_paper = matches!(
             cur_theme,
-            ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+            ThemeId::NeoCeladonEditorial
+                | ThemeId::SunlitConservatory
+                | ThemeId::WeaveLinenDay
+                | ThemeId::WeaveIndigoNight
         );
         let is_astrolabe = cur_theme == ThemeId::AstrolabeLattice;
 
@@ -12582,7 +12977,9 @@ impl AgentSoulApp {
         if !self.kernel_diag_open && pop_t <= 0.01 {
             return;
         }
-        let (modal_opacity, modal_scale, modal_dy) = ui_kit::modal_pop_anim_values(pop_t);
+        let ion_focus = ion::is_focus_solid_canvas(self.effective_ion_window_mode());
+        let (modal_opacity, modal_scale, modal_dy) =
+            ui_kit::modal_pop_anim_capped(pop_t, 0.0, ion_focus || !self.online);
         let tp = active_palette();
         let cur_theme = active_theme();
         let screen = ctx.screen_rect();
@@ -13123,18 +13520,30 @@ impl AgentSoulApp {
 
                 let modal_rect = inner.response.rect;
                 let hover_pos = mouse_pos.filter(|&m| modal_rect.expand(56.0).contains(m));
-                let modal_fill = tp.bg_glass_strong;
+                let modal_fill = if ion_focus || self.low_power_lite_mode {
+                    tp.bg_glass_strong
+                } else {
+                    palette::with_alpha(tp.bg_glass_strong, if tp.is_light { 228 } else { 206 })
+                };
                 let mut modal_style = soul_gfx::SdfSurfaceStyle::from_theme(
                     &tp,
                     None,
                     Some(modal_fill),
                     Some(tp.accent_primary),
                     None,
-                    !tp.is_light,
+                    !ion_focus && !self.low_power_lite_mode,
                     hover_pos,
                 );
-                modal_style.refraction_strength = 0.0;
-                modal_style.blur_layer = soul_gfx::BlurSourceLayer::None;
+                if ion_focus || self.low_power_lite_mode {
+                    modal_style.refraction_strength = 0.0;
+                    modal_style.blur_layer = soul_gfx::BlurSourceLayer::None;
+                } else {
+                    modal_style.blur_layer = soul_gfx::BlurSourceLayer::L2ModalRackFocus;
+                    modal_style.refraction_strength = tp
+                        .glass_refraction
+                        .max(if tp.is_light { 0.30 } else { 0.36 });
+                    modal_style.shimmer_strength = modal_style.shimmer_strength.max(0.42);
+                }
                 modal_style.border_width = if cur_theme == ThemeId::ObsidianPrism && !tp.is_light {
                     1.65
                 } else {
@@ -13184,10 +13593,14 @@ impl AgentSoulApp {
                             modal_style.border_width = 1.15;
                             modal_style.blur_layer = soul_gfx::BlurSourceLayer::None;
                         }
+                        ThemeId::WeaveIndigoNight => {
+                            modal_style = modal_style.with_dual_rail(tp.accent_secondary, 0.36);
+                        }
                         ThemeId::NeoCeladonEditorial
                         | ThemeId::SunlitConservatory
                         | ThemeId::HorizonPorcelain
-                        | ThemeId::TideLetterR2 => {}
+                        | ThemeId::TideLetterR2
+                        | ThemeId::WeaveLinenDay => {}
                     }
                 }
 
@@ -13743,6 +14156,43 @@ impl AgentSoulApp {
             PluginsHubSubTab::Federation => {
                 render_federation_panel(ui, &self.api, &mut self.panels, self.elapsed);
             }
+            PluginsHubSubTab::SoulVm => {
+                self.vm_panel.render_embedded(ui, &self.api, self.elapsed);
+            }
+        }
+    }
+
+    /// Wave C1: 仅当 4 项扩展高频偏好发生变化时原子落盘 `desktop-prefs.json`（确定性回归模式下零写盘）。
+    fn sync_desktop_ui_prefs_if_changed(&mut self) {
+        if std::env::var("AGENT_SOUL_NO_SINGLE_INSTANCE")
+            .ok()
+            .as_deref()
+            == Some("1")
+        {
+            return;
+        }
+        let echo_key = match self.panels.search_mode {
+            api::SearchMode::EchoFts => "hybrid",
+            api::SearchMode::EchoGraph => "graph",
+            api::SearchMode::SessionFrames => "frames",
+            api::SearchMode::RustKernel => "rust",
+        };
+        let team_key = match self.team_view_tab {
+            TeamViewTab::Unified => "swarm",
+            TeamViewTab::ChatRoom => "chat_room",
+            TeamViewTab::Committee => "committee",
+        };
+        let current = config::DesktopUiPrefs {
+            ion_window_mode: self.chat.active_ion_mode(),
+            right_inspector_open: self.chat.inspector.open,
+            left_rail_collapsed: !self.chat.left_rail_open,
+            echo_search_mode: echo_key.to_string(),
+            team_default_view: team_key.to_string(),
+        };
+        if current != self.saved_ui_prefs {
+            if config::save_desktop_ui_prefs(&self.prefs_dir, &current).is_ok() {
+                self.saved_ui_prefs = current;
+            }
         }
     }
 }
@@ -13775,13 +14225,18 @@ impl eframe::App for AgentSoulApp {
         let effective_ion_mode = self.effective_ion_window_mode();
         theme::set_active_ion_window_mode(effective_ion_mode);
         let ion_focus_solid = ion::is_focus_solid_canvas(effective_ion_mode);
-        let ion_backdrop_scale = ion::backdrop_opacity_for_mode(effective_ion_mode);
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F8)) {
             if self.low_power_lite_mode {
                 self.show_toast("请先退出低功耗模式，再按 F8 切换界面", false);
             } else {
                 let mode = toggle_f8_shell(self.shell_mode);
-                self.set_desktop_shell_mode(mode);
+                // P1-9 闭环：试穿期间按 F8 仅更新草稿壳快照，非试穿期同步提交主题中心草稿与持久化壳态
+                if self.theme_center.is_previewing() {
+                    self.theme_center.preview_shell_mode(mode);
+                    self.set_desktop_shell_mode_preview(mode);
+                } else {
+                    self.set_desktop_shell_mode(mode);
+                }
                 self.tide_r2.set_view(if mode == DesktopShellMode::TideArc {
                     tide_r2::TideR2View::Home
                 } else {
@@ -13799,6 +14254,16 @@ impl eframe::App for AgentSoulApp {
         }
         if let Some((msg, ok)) = self.soulrig.poll(&mut self.live2d_state) {
             self.show_toast(msg, ok);
+        }
+        // P0-2 托管退出码 75 自动拉起（AGENT_SOUL_SUPERVISED=1 下 Core 通过 /api/system/restart-core 退出后由桌面端统一接管）
+        if self.lifecycle.poll_supervised_restart_exit() {
+            let _ = CoreLifecycle::wait_for_core_release(&self.cfg, Duration::from_secs(3));
+            self.lifecycle = CoreLifecycle::spawn_managed(&self.cfg);
+            self.recovery.mark_restarting();
+            self.online = false;
+            self.api.fetch_health();
+            self.api.fetch_status();
+            self.show_toast("检测到 Core 请求重启，正在重新拉起托管实例…", true);
         }
         self.drain_floating_companion_cmds(ctx);
         self.sync_pet_settings_snapshot();
@@ -13834,20 +14299,7 @@ impl eframe::App for AgentSoulApp {
                 }
             }
         }
-        let alt_space = ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::Space));
-        if alt_space {
-            if self.palette_state.open {
-                if let Some(restored) = self.palette_state.cancel_and_restore_theme() {
-                    apply_theme_for(ctx, restored);
-                    self.live2d_state.sync_theme(restored);
-                    self.live2d_bank.sync_theme(ctx, restored);
-                    self.sync_stage_actor(restored);
-                }
-            } else {
-                self.open_lingxi_launcher();
-            }
-            ctx.request_repaint();
-        }
+        // 灵犀命令面板热键统一收敛于 Ctrl+K，避免与 Windows 系统菜单 Alt+Space 冲突
         if self.tray_icon.take_activate_requested() {
             self.restore_from_tray(ctx);
         }
@@ -14136,7 +14588,32 @@ impl eframe::App for AgentSoulApp {
             layer_cfg,
             ui_motion::MotionChannel::OpacityOrColor,
         );
+        // ION v2.0 三态单源壁纸通透度插值：Home(0.95) <-> Together(非读 0.58 / 阅读 0.31 暗 / 0.25 亮)；进出 Focus 严守 0ms 瞬切
+        let target_ion_backdrop = ion::backdrop_opacity_for_state(
+            effective_ion_mode,
+            self.is_ion_reading_context(),
+            active_palette().is_light,
+        );
+        let prev_ion_backdrop = self
+            .spring_pool
+            .get_or("ion_backdrop_scale", target_ion_backdrop);
+        if ion_focus_solid
+            || prev_ion_backdrop <= 0.01
+            || theme::active_motion_mode() == theme::MotionMode::Off
+        {
+            self.spring_pool
+                .snap("ion_backdrop_scale", target_ion_backdrop);
+        } else {
+            let _ = self.spring_pool.animate_channel(
+                "ion_backdrop_scale",
+                target_ion_backdrop,
+                prev_ion_backdrop,
+                ui_motion::SpringConfig::SNAPPY_TAB,
+                ui_motion::MotionChannel::OpacityOrColor,
+            );
+        }
         let springs_active = self.spring_pool.tick(dt);
+        let ion_backdrop_scale = self.current_ion_backdrop_scale(effective_ion_mode);
 
         // 240ms 主题切换色彩插值（节流刷新 set_visuals，收敛帧清除覆写并触发一次 L1 Blur）
         if self.theme_xfade.active {
@@ -14648,10 +15125,18 @@ impl eframe::App for AgentSoulApp {
                     1.0
                 };
 
-                let is_reading_surface = !(self.tab == WorkspaceTab::Settings
-                    || (self.tab == WorkspaceTab::Stage
-                        && self.stage_sub_tab == StageSubTab::Live2D));
-                let bg_opacity = (overrides.effective_backdrop_opacity(is_reading_surface)
+                let is_reading_surface = !(self.tab == WorkspaceTab::Stage
+                    && self.stage_sub_tab == StageSubTab::Live2D);
+                let is_ion_reading_ctx = self.is_ion_reading_context();
+                let is_dense_ledger_or_form = matches!(
+                    self.tab,
+                    WorkspaceTab::Settings
+                        | WorkspaceTab::Echo
+                        | WorkspaceTab::Events
+                        | WorkspaceTab::PluginsHub
+                ) || self.tools_governance_active;
+                // 单源透明度：禁止与 `effective_backdrop_opacity(true)` 二次相乘导致过暗！
+                let bg_opacity = (overrides.effective_backdrop_opacity(false)
                     * ion_backdrop_scale)
                     .clamp(0.0, 1.0);
                 let use_bg_image =
@@ -14664,20 +15149,34 @@ impl eframe::App for AgentSoulApp {
                     && !self.chat.zen_mode && !wallpaper_zen && !self.hero_morph.active;
                 let effective_bg_src = if use_bg_image && !ion_reading { theme_bg_src } else { None };
 
-                // L1 脏区缓存 Dual-Kawase 舞台背景预模糊（低功耗模式与 ION Focus 实底态物理跳过）
-                if !self.low_power_lite_mode && !ion_focus_solid && tp.glass_refraction > 0.02
-                    && overrides.glass_blur_px != Some(0) && !self.theme_xfade.active {
-                    let veil = palette::with_alpha(tp.bg_void, if tp.is_light { 44 } else { 56 });
+                // L1 脏区缓存 Dual-Kawase 舞台背景预模糊（低功耗模式与 ION Focus 实底态物理跳过）：
+                // 1) 默认模糊偏移提升至 2.5（IonTide 2.7），等效 ~22px 高级奶油磨砂散景；
+                // 2) IonTide 展开右翼舞台时仍保留壁纸作为 L1 模糊源；动态/无壁纸主题（Horizon / Endfield 等）
+                //    注入程序化多色柔光渐变纹理，彻底杜绝 L1 退化成死单色块！
+                if !self.low_power_lite_mode
+                    && !ion_focus_solid
+                    && overrides.glass_blur_px != Some(0)
+                    && !self.theme_xfade.active
+                {
+                    let l1_blur_src = if use_bg_image && theme_bg_src.is_some() {
+                        theme_bg_src
+                    } else {
+                        Some(ensure_procedural_l1_ambient_tex(
+                            ctx,
+                            &tp,
+                        ))
+                    };
+                    let veil = palette::with_alpha(tp.bg_void, if tp.is_light { 36 } else { 48 });
                     let blur_radius = overrides
                         .glass_blur_px
-                        .map(|px| (px as f32 / 14.0).clamp(0.35, 2.6))
-                        .unwrap_or(if tp.id==ThemeId::IonTide {1.65} else {1.4});
+                        .map(|px| (px as f32 / 10.0).clamp(0.45, 3.4))
+                        .unwrap_or(if tp.id == ThemeId::IonTide { 2.7 } else { 2.5 });
                     soul_gfx::ensure_l1_stage_backdrop_blur(
                         ui.painter(),
                         screen_rect,
                         cur_theme,
-                        effective_bg_src.map(|(id, _)| id),
-                        effective_bg_src.map(|(_, sz)| sz),
+                        l1_blur_src.map(|(id, _)| id),
+                        l1_blur_src.map(|(_, sz)| sz),
                         veil,
                         blur_radius,
                     );
@@ -15002,7 +15501,7 @@ impl eframe::App for AgentSoulApp {
                                         }
                                     } else {
                                         let uv = if cur_theme==ThemeId::IonTide {
-                                            ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.72, 0.03)
+                                            ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.81, 0.35)
                                         } else {
                                             ui_assets::compute_backdrop_cover_uv(screen_rect, bg_sz, false)
                                         };
@@ -15018,24 +15517,46 @@ impl eframe::App for AgentSoulApp {
                                         );
                                     }
                                 }
+                                if cur_theme == ThemeId::IonTide {
+                                    if !ion_reading {
+                                        ion::paint_three_state_vignette(
+                                            &bg_painter,
+                                            panel_full_rect,
+                                            effective_ion_mode,
+                                            is_ion_reading_ctx,
+                                            &tp,
+                                        );
+                                    }
+                                } else {
+                                let dense_together_boost = if effective_ion_mode
+                                    == ion::IonWindowMode::Together
+                                    && is_dense_ledger_or_form
+                                {
+                                    58.0_f32
+                                } else {
+                                    0.0_f32
+                                };
                                 let base_veil = match cur_theme {
-                                    ThemeId::SpatialAstralStudy => 128.0_f32,
-                                    ThemeId::IonTide => if ion_reading { 24.0_f32 } else if is_reading_surface { 56.0_f32 } else { 93.0_f32 },
-                                    ThemeId::GeminiStarcat => 126.0_f32,
-                                    ThemeId::GoldenDuskStudy => 136.0_f32,
-                                    ThemeId::AbyssalBiolume => 142.0_f32,
+                                    ThemeId::SpatialAstralStudy => (128.0_f32 + dense_together_boost * 0.5).min(198.0),
+                                    ThemeId::IonTide => 24.0_f32,
+                                    ThemeId::GeminiStarcat => (126.0_f32 + dense_together_boost * 0.5).min(198.0),
+                                    ThemeId::GoldenDuskStudy => (136.0_f32 + dense_together_boost * 0.5).min(204.0),
+                                    ThemeId::AbyssalBiolume => (142.0_f32 + dense_together_boost * 0.5).min(206.0),
                                     ThemeId::P3rReload => {
-                                        if p3r_bg_is_portrait {
+                                        let raw = if p3r_bg_is_portrait {
                                             let edge_col = p3r_bg_visual
                                                 .and_then(|v| v.edge_bg_color)
                                                 .unwrap_or(tp.bg_void);
                                             let lum = ui_assets::relative_luminance_srgb(edge_col);
                                             (62.0 + lum * 92.0).clamp(62.0, 154.0)
+                                        } else if effective_ion_mode == ion::IonWindowMode::Together {
+                                            84.0_f32
                                         } else {
                                             68.0_f32
-                                        }
+                                        };
+                                        (raw + dense_together_boost).min(182.0)
                                     }
-                                    _ => 148.0_f32,
+                                    _ => (148.0_f32 + dense_together_boost * 0.5).min(206.0),
                                 };
                                 // 提案 A 共享背景暗纱平滑插值：Stage(22) <---> Chat(base_veil)
                                 let veil_alpha = if self.hero_morph.active
@@ -15052,6 +15573,7 @@ impl eframe::App for AgentSoulApp {
                                     CornerRadius::ZERO,
                                     palette::with_alpha(tp.bg_void, veil_alpha),
                                 );
+                                }
                                 if ion_reading && use_bg_image {
                                     crate::ion::tide_light(&bg_painter, panel_full_rect, &tp, bg_opacity * xfade_t);
                                 }
@@ -15164,6 +15686,25 @@ impl eframe::App for AgentSoulApp {
                                     Color32::from_rgba_unmultiplied(255, 255, 255, 4),
                                 );
                             }
+                            ThemeId::WeaveLinenDay | ThemeId::WeaveIndigoNight => {
+                                // 18 暖亚麻昼织 / 19 深海靛夜织：纯净织纸实底 + 极轻纸纹肌理，严保 AAA 阅读对比度
+                                bg_painter.rect_filled(
+                                    panel_full_rect,
+                                    CornerRadius::ZERO,
+                                    tp.surface_0,
+                                );
+                                bg_painter.image(
+                                    micro_tex_id,
+                                    panel_full_rect,
+                                    tile_uv,
+                                    Color32::from_rgba_unmultiplied(
+                                        255,
+                                        255,
+                                        255,
+                                        if tp.is_light { 4 } else { 3 },
+                                    ),
+                                );
+                            }
                             ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => {
                                 // 03 暖宣纸 / 08 奶油纸：全面跟随 tp.surface_0（兼容 5 轴混搭）
                                 bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.surface_0);
@@ -15191,20 +15732,26 @@ impl eframe::App for AgentSoulApp {
                     }
                 }
 
-                // 方向性 SNAPPY_TAB 轻盈入场（干掉旧 160ms 全屏纯色黑幕！Full: ±18px + 淡入；Reduced: 仅 90ms 淡入；Off: 0ms 瞬切）
-                let tab_t = self.spring_pool.get_or("tab_enter_t", 1.0).clamp(0.0, 1.0);
-                let apply_dir_slide = tab_t < 0.995
+                // 方向性 SNAPPY_TAB 轻盈入场（Full: 180ms 淡入 + 6px 临界阻尼微滑；Reduced: 90ms 纯淡入 0px 位移；Focus/Off: 0ms 瞬切）
+                let tab_t = if ion_focus_solid {
+                    1.0
+                } else {
+                    self.spring_pool.get_or("tab_enter_t", 1.0).clamp(0.0, 1.0)
+                };
+                let apply_tab_fade = tab_t < 0.995
                     && !self.hero_morph.active
-                    && motion_mode == theme::MotionMode::Full
-                    && !self.low_power_lite_mode;
-                let slide_dx = if apply_dir_slide && motion_mode == theme::MotionMode::Full {
-                    self.tab_transition_dir * 18.0 * (1.0 - tab_t)
+                    && !ion_focus_solid
+                    && !self.low_power_lite_mode
+                    && motion_mode != theme::MotionMode::Off;
+                let apply_dir_slide = apply_tab_fade && motion_mode == theme::MotionMode::Full;
+                let slide_dx = if apply_dir_slide {
+                    self.tab_transition_dir * 6.0 * (1.0 - tab_t)
                 } else {
                     0.0
                 };
                 let slide_dy = if apply_dir_slide { 6.0 * (1.0 - tab_t) } else { 0.0 };
-                let content_opacity = if apply_dir_slide {
-                    tab_t.clamp(0.08, 1.0)
+                let content_opacity = if apply_tab_fade {
+                    tab_t.clamp(0.12, 1.0)
                 } else if self.hero_morph.active && motion_mode == theme::MotionMode::Reduced {
                     self.hero_morph.blend_t.clamp(0.08, 1.0)
                 } else {
@@ -15241,16 +15788,6 @@ impl eframe::App for AgentSoulApp {
                         CornerRadius::same(if tp.use_chamfer { 4 } else { 14 }),
                         Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 56)),
                         StrokeKind::Outside,
-                    );
-                    let blade_motion = theme::active_motion_mode();
-                    liquid_glass::paint_horizon_island_lightblade(
-                        ui.painter(),
-                        frame_rect,
-                        tp.accent_primary,
-                        tp.accent_secondary,
-                        None,
-                        self.elapsed,
-                        blade_motion,
                     );
                 }
                 let mut content_ui = ui.new_child(
@@ -15878,7 +16415,7 @@ impl eframe::App for AgentSoulApp {
                         }
                     }
                     WorkspaceTab::Settings => {
-                        self.settings.sub_tab = match index {
+                        let next_sub = match index {
                             0 => SettingsSubTab::ModelAndCore,
                             1 => SettingsSubTab::ThemeCenter,
                             2 => SettingsSubTab::HostsAndWorkspaces,
@@ -15887,6 +16424,11 @@ impl eframe::App for AgentSoulApp {
                             5 => SettingsSubTab::Notify,
                             _ => SettingsSubTab::DeveloperEcosystem,
                         };
+                        settings_panel::select_settings_subtab(
+                            &self.api,
+                            &mut self.settings,
+                            next_sub,
+                        );
                     }
                     _ => {}
                 }
@@ -16219,7 +16761,10 @@ impl eframe::App for AgentSoulApp {
                 || self.focused_dim.is_some();
             let is_paper_theme = matches!(
                 cur_theme_fg,
-                ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+                ThemeId::NeoCeladonEditorial
+                    | ThemeId::SunlitConservatory
+                    | ThemeId::WeaveLinenDay
+                    | ThemeId::WeaveIndigoNight
             );
             if ov.mood_border_beam && !any_modal_open && !is_paper_theme {
                 let mood_label = self.panels.current_mood_label();
@@ -16489,6 +17034,7 @@ impl eframe::App for AgentSoulApp {
             render_frameless_resize_handles(ctx);
         }
 
+        self.sync_desktop_ui_prefs_if_changed();
         // ── 可选自动化真机 OpenGL 视觉巡检抓屏（仅当显式设置 AGENT_SOUL_VERIFY_SCREENSHOTS_DIR 时激活） ──
         self.tick_automated_visual_verify(ctx);
         self.frame_profiler.end_frame(profile_start, static_frame);
@@ -16804,7 +17350,10 @@ fn render_bottom_link_pill(
     let tp = active_palette();
     let is_paper = matches!(
         tp.id,
-        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+        ThemeId::NeoCeladonEditorial
+            | ThemeId::SunlitConservatory
+            | ThemeId::WeaveLinenDay
+            | ThemeId::WeaveIndigoNight
     );
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),

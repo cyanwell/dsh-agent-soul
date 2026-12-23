@@ -345,7 +345,10 @@ export function createDelegationWorkerManager({
         updatedAt: nowFn(),
       };
       writeAtomicJson(stateFilePath(), payload);
-    } catch { /* 状态持久化失败不中断主任务 */ }
+    } catch (err) {
+      // 状态持久化失败不中断主任务，但记录告警避免静默丢失状态
+      console.warn('[companion/delegation-worker] 状态持久化失败:', String((err && err.message) || err).slice(0, 160));
+    }
   }
 
   function syncWatcherArbitration() {

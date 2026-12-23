@@ -97,13 +97,15 @@ export function focusedVectorBudget(opts = {}) {
     .trim().toLowerCase() === 'focused';
 }
 
+const EVOLUTION_CAUSAL_RE = /(?:变更|演变|演进|历次|历程|起因|缘由|改名|更名|原名|改回|回退|撤销|废止|退役|并存|(?<!端口|地址|合并|文件|依赖|锁|键|命名|符号)冲突|先后|\b(?:evolution|timeline|renamed|revoked|superseded|history of|how did .+ change)\b)/iu;
+
 export function planVectorUse(compiled, fts = [], ledger = [], opts = {}) {
   const route=compiled.route;
   const result=(role,reason)=>({route,role,reason,constrained:compiled.constrained,historical:compiled.historical});
   if (route==='lexical') return result('off','explicit-no-vector');
   if (route==='hybrid') return result('hybrid','compatibility');
   if (route==='proposal') return result('proposal','candidate-only');
-  if (compiled.historical || opts.forceDeep || opts.enableHopfield || opts.enableResidualSecondHop || opts.enableRelational || opts.queryVector || opts.relationalMode === 'on' || opts.relationalMode === 'shadow' || opts.preserveSemanticSearch) {
+  if (compiled.historical || EVOLUTION_CAUSAL_RE.test(compiled.text || '') || opts.forceDeep || opts.enableHopfield || opts.enableResidualSecondHop || opts.enableRelational || opts.queryVector || opts.relationalMode === 'on' || opts.relationalMode === 'shadow' || opts.preserveSemanticSearch) {
     return result('hybrid','historical-or-explicit-deep');
   }
   const head = [...ledger.slice(0,4),...fts.slice(0,6)].filter(c=>!c.superseded && !c.temporalSuperseded && !c.isStale);
@@ -147,6 +149,37 @@ export function planVectorUse(compiled, fts = [], ledger = [], opts = {}) {
   if (!compiled.constrained && head.some(c=>!c.overlap?.onlyGenericHits
     && Number(c.overlap?.weightedLexicalCoverage||0)>=.45)) return result('proposal','lexical-topic-located');
   return result('hybrid','fuzzy-recall');
+}
+
+// Model-agnostic anisotropy guard: when long-context ambiguity invites vectors
+// to vote, check whether the returned shortlist has real geometric contrast.
+// If top-1 through top-10 collapse into a narrow cone (tiny relative and
+// absolute cosine drop), demote vectors to proposal-only so lexical anchors
+// are not outvoted by flat cosine noise; high-contrast spaces stay hybrid.
+export const LOW_CONTRAST_MIN_ITEMS = 6;
+export const LOW_CONTRAST_MAX_REL_GAP = 0.09;
+export const LOW_CONTRAST_MAX_ABS_GAP = 0.055;
+
+export function guardVectorContrast(plan, vectorItems = []) {
+  if (!plan || plan.route !== 'adaptive' || plan.role !== 'hybrid' || plan.reason !== 'long-context-ambiguity') {
+    return plan;
+  }
+  if (!Array.isArray(vectorItems) || vectorItems.length < LOW_CONTRAST_MIN_ITEMS) return plan;
+  const scores = [];
+  for (const item of vectorItems) {
+    const s = Number(item?.vectorScore ?? item?.cosine ?? item?.score);
+    if (Number.isFinite(s)) scores.push(s);
+  }
+  if (scores.length < LOW_CONTRAST_MIN_ITEMS) return plan;
+  scores.sort((a, b) => b - a);
+  const top1 = scores[0];
+  const ref = scores[Math.min(9, scores.length - 1)];
+  const gap = top1 - ref;
+  const relGap = top1 > 1e-6 ? gap / top1 : 0;
+  if (relGap < LOW_CONTRAST_MAX_REL_GAP && gap < LOW_CONTRAST_MAX_ABS_GAP) {
+    return { ...plan, role: 'proposal', reason: 'low-vector-contrast' };
+  }
+  return plan;
 }
 
 

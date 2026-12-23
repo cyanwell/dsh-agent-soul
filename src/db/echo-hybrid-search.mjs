@@ -30,9 +30,10 @@ import {
   estimateTokensLite,
 } from '../memory/echo-information-inheritance.mjs';
 import { speakerEvidence, conflictingSpeaker } from '../memory/echo-speaker-evidence.mjs';
-import { compileSelectors, checkSelectors, compileEvidenceQuery, planVectorUse, assessEvidence, directionalAdjustment, evidenceRoute, answerRequirement } from '../memory/echo-evidence-policy.mjs';
+import { compileSelectors, checkSelectors, compileEvidenceQuery, planVectorUse, guardVectorContrast, assessEvidence, directionalAdjustment, evidenceRoute, answerRequirement } from '../memory/echo-evidence-policy.mjs';
 import * as echoTemporal from './echo-temporal.mjs';
-const { extractTemporalQuerySpec, filterByOrdinalVisibility, computeBitemporalBoost, computeBitemporalConflictProvenance } = echoTemporal;
+const { extractTemporalQuerySpec, filterByOrdinalVisibility, computeBitemporalBoost, computeBitemporalConflictProvenance, extractScopedAliases } = echoTemporal;
+import { buildReadOnlyEvolutionTimeline } from '../memory/echo-event-worlds.mjs';
 const resolveBitemporalOptional = typeof echoTemporal.resolveBitemporal === 'function'
   ? echoTemporal.resolveBitemporal
   : null;
@@ -151,14 +152,20 @@ export function resolveRelationalMode(opts = {}) {
  *   3) 环境变量 `AGENT_SOUL_ECHO_RESIDUAL_HOP=on|1|true` 开启；
  *   4) 可选联动：当 `opts.autoResidualSecondHop === true` 且开启关系算子或命中多跳复杂查询时自动开启。
  */
+const CAUSAL_EVOLUTION_MULTIHOP_RE = /(?:变更|演变|演进|历次|历程|起因|缘由|改名|更名|原名|回退|改回|撤销|废止|退役|并存|(?<!端口|地址|合并|文件|依赖|锁|键|命名|符号)冲突|为何|为什么|导致|引起|跨会话|先后|\b(?:evolution|timeline|renamed|revoked|superseded|change history|revision history|how did .+ change)\b)/iu;
+
 export function isResidualSecondHopEnabled(opts = {}, intent = null, query = '') {
   if (opts && opts.enableResidualSecondHop === false) return false;
   if (opts && opts.enableResidualSecondHop === true) return true;
   const rawEnv = String(process.env.AGENT_SOUL_ECHO_RESIDUAL_HOP || '').trim().toLowerCase();
   if (rawEnv === 'on' || rawEnv === '1' || rawEnv === 'true') return true;
+  const qStr = String(query || opts?.query || '').trim();
+  if (qStr && opts?.autoResidualSecondHop !== false && opts?.enableVector !== false && CAUSAL_EVOLUTION_MULTIHOP_RE.test(qStr)) {
+    return true;
+  }
   if (opts && opts.autoResidualSecondHop === true) {
     const relOn = resolveRelationalMode(opts) === 'on' || opts.enableRelational === true;
-    const isComplexMultiHop = MULTIHOP_REL_RE.test(String(query || '')) || intent?.intent === 'semantic';
+    const isComplexMultiHop = MULTIHOP_REL_RE.test(qStr) || intent?.intent === 'semantic';
     if (relOn && isComplexMultiHop) return true;
   }
   return false;
@@ -240,7 +247,7 @@ const GENERIC_EN_TECH_TERMS = new Set([
 ]);
 
 // 显式多跳关系词（路 4 触发门控之一）
-export const MULTIHOP_REL_RE = /(?:指向|别名|代号|底层|依赖|驱动|负责|对应|映射|关联|所属|上游|下游|谁负责|属于哪个|挂载在|引用了|背后是|实际是|\b(?:both|all|how many|total|compare|across|mentioned|every|list|difference|combine|between|first and last|which sessions|in each session|across sessions)\b|全部|都提到|多少次|总共|比较|跨会话|每次|分别|列出|差异|合并|先后)/iu;
+export const MULTIHOP_REL_RE = /(?:指向|别名|代号|底层|依赖|驱动|负责|对应|映射|关联|所属|上游|下游|谁负责|属于哪个|挂载在|引用了|背后是|实际是|变更|演变|演进|历次|历程|起因|缘由|改名|更名|原名|回退|改回|撤销|废止|退役|并存|(?<!端口|地址|合并|文件|依赖|锁|键|命名|符号)冲突|为何|为什么|导致|引起|\b(?:both|all|how many|total|compare|across|mentioned|every|list|difference|combine|between|first and last|which sessions|in each session|across sessions|evolution|timeline|renamed|revoked|superseded|change history)\b|全部|都提到|多少次|总共|比较|跨会话|每次|分别|列出|差异|合并|先后)/iu;
 export const MULTI_SESSION_AGG_RE = /\b(?:both|all|how many|total|across|every|list|combine|between|first and last|which sessions|in each session|across sessions)\b|跨会话|所有会话|每次|分别|都提到|总共|列出/iu;
 
 export function applySessionDiversityQuota(candidates, { query = '', limit = 10, maxPerSession } = {}) {
@@ -439,12 +446,46 @@ export function classifyQueryIntent(query) {
   };
 }
 
+const CONVERSATIONAL_EN_FRAME_WORDS = new Set([
+  'kind', 'sort', 'recently', 'lately', 'currently', 'originally', 'previously',
+  'actually', 'really', 'still', 'already', 'ever', 'never', 'mention', 'mentioned',
+  'talk', 'talked', 'discuss', 'discussed', 'say', 'said', 'tell', 'told', 'ask', 'asked',
+  'happen', 'happened', 'change', 'changed', 'become', 'became', 'pick', 'picked',
+  'started', 'decide', 'decided', 'plan', 'planned', 'want', 'wanted', 'think', 'thought',
+  'know', 'knew', 'remember', 'thing', 'things', 'something', 'anything', 'someone', 'anyone',
+  'place', 'person', 'people', 'way', 'part', 'many', 'much', 'often', 'long', 'far',
+  'first', 'last', 'next', 'other', 'another', 'same', 'different', 'between', 'before',
+  'after', 'during', 'since', 'until', 'about', 'around', 'over', 'under', 'into', 'onto',
+  'from', 'with', 'without', 'because', 'reason',
+]);
+const ZH_ORDINAL_FRAME_RE = /(?:截至|截止至?|直到|到|在|于|至|自)?第\s*(?:[零〇一二两三四五六七八九十百千]{1,6}|\d{1,4})\s*[次回章期轮阶段步日天版批](?:提交|记录|变更|修改|更新|版本|会议|对话)?(?:之前|以前|前|之后|以后|后|为止|结束前|结束时|起|时)?/gu;
+const ZH_QUERY_FRAME_RE = /(?:请问|是否已?|是不是|能否|究竟|到底|实际|具体|确切|经历|经过|过程|历程|变化|变更|变动|更迭|演进|演变|状态|状况|情况|归属|现值|现为|现有|现属|仍为|仍是|仍属|仍处于|历史|时点|当时|彼时|迄今|至今|缘由|起因|原因|提交|有效|生效|失效|无效|停用|下线|启用|上线|恢复|回退|改回|调整|修改|更新|替换|取代|替代|沿用|延续|维持|改名|更名|改称|重命名|原名|曾用名|最终|最后|最初|最早|原先|原本|曾经|目前|当前|最新|之前|之后|为止|截至|截止|属于|归谁|由谁|谁来|谁在|是谁|负责|什么|哪些|哪个|哪次|哪几|为何|为什么|如何|怎么|多少|有无|有没有|存在|依然|仍然|还有|已经|还是|或者|以及|并且|而且|但是|如果|假如|关于|针对|对于|根据|按照|依据|相比|对比|区别|差异|联系|关系|影响|导致|引起|造成|产生|触发|发生|出现|变成|变为|改为|转为|设为|处于|保持|成为|显示|说明|提到|提及|说过|记载|记录)/gu;
+const EN_STATUS_ENUM_WORDS = new Set([
+  'active', 'retired', 'unresolved', 'absent', 'revoked',
+  'superseded', 'deprecated', 'pending', 'inactive',
+]);
+const ZH_STATUS_ENUM_ITEM_RE = /(?:现行|生效中|已生效|退役|已退役|已撤销|撤销|已废止|废止|已废弃|废弃|撤回|悬而未决|未决|待确认|待定|不存在|从未记录|未记录|已归档|已停用|已失效|状态归属|变更历程|目前状态)/gu;
+const EN_STATUS_ENUM_ITEM_RE = /\b(?:active|retired|unresolved|absent|revoked|superseded|deprecated|pending|inactive)\b/giu;
+const MULTI_CHOICE_ENUM_CUE_RE = /(?:[\/／|｜]|还是|或者|[（(][^）)]*[\/／|｜、][^）)]*[）)])/u;
+
+function hasMultiChoiceStatusEnum(raw) {
+  const text = String(raw || '');
+  if (!text || !MULTI_CHOICE_ENUM_CUE_RE.test(text)) return false;
+  const hits = new Set();
+  for (const m of text.matchAll(ZH_STATUS_ENUM_ITEM_RE)) hits.add(m[0]);
+  for (const m of text.matchAll(EN_STATUS_ENUM_ITEM_RE)) hits.add(m[0].toLowerCase());
+  return hits.size >= 2;
+}
+
 /**
  * 提取查询中具备领域区分度的专词（过滤通用技术泛词与停用词），供 CRAG OOV 硬锁校验。
+ * 默认 stripFraming=false 严格保持 4.4 基线语义（单调保真零退化）；
+ * 仅在 CRAG 原始 OOV 锁触发且具备独立语义/时序/别名锚点时，以 stripFraming=true 执行二次单调放宽校验。
  */
-export function extractQueryDomainTerms(query, intentArg = null) {
+export function extractQueryDomainTerms(query, intentArg = null, { stripFraming = false } = {}) {
   const raw = String(query || '').trim();
   if (!raw) return [];
+  const stripStatusEnum = stripFraming && hasMultiChoiceStatusEnum(raw);
   const intent = intentArg || classifyQueryIntent(raw);
   const units = extractQueryUnits(raw, intent);
   const terms = [];
@@ -462,15 +503,17 @@ export function extractQueryDomainTerms(query, intentArg = null) {
     pushTerm(sym, 'symbol');
   }
 
-  // 2. 英文专词（剔除通用技术泛词、纯数字端口、已被强符号包含的子串）
+  // 2. 英文专词（剔除通用技术泛词、纯数字端口、已被强符号包含的子串；仅在 stripFraming=true 时剥离对话框架词）
   for (const w of units.asciiWords || []) {
     if (w.length < 3 || isBareNumericTerm(w)) continue;
     if (EN_STOP_WORDS.has(w) || GENERIC_EN_TECH_TERMS.has(w)) continue;
+    if (stripFraming && CONVERSATIONAL_EN_FRAME_WORDS.has(w)) continue;
+    if (stripStatusEnum && EN_STATUS_ENUM_WORDS.has(w)) continue;
     if (terms.some((t) => t.low.includes(w))) continue;
     pushTerm(w, 'en_domain');
   }
 
-  // 3. 中文非泛词领域词段：先剥离通用泛词/虚词/连接词，保留真实语义块（不盲目步长 2 错位乱切）
+  // 3. 中文非泛词领域词段：先剥离通用泛词/虚词，保留真实语义块（不盲目步长 2 错位乱切）
   const zhNoiseSet = new Set([
     ...ZH_NEGATION_TERMS,
     ...ZH_TEMPORAL_LATEST,
@@ -482,11 +525,20 @@ export function extractQueryDomainTerms(query, intentArg = null) {
     const chars = Array.from(seg);
     if (chars.length < 2) continue;
     let cleaned = seg;
+    if (stripFraming) {
+      cleaned = cleaned.replace(ZH_ORDINAL_FRAME_RE, ' ');
+    }
     for (const g of GENERIC_ZH_BIGRAMS) {
       if (cleaned.includes(g)) cleaned = cleaned.split(g).join(' ');
     }
     for (const n of zhNoiseSet) {
       if (cleaned.includes(n)) cleaned = cleaned.split(n).join(' ');
+    }
+    if (stripFraming) {
+      if (stripStatusEnum) {
+        cleaned = cleaned.replace(ZH_STATUS_ENUM_ITEM_RE, ' ');
+      }
+      cleaned = cleaned.replace(ZH_QUERY_FRAME_RE, ' ');
     }
     cleaned = cleaned.replace(ZH_BOUNDARY_FUNC_RE, ' ');
     for (const piece of cleaned.split(/\s+/)) {
@@ -3839,8 +3891,23 @@ function originPtrKey(item) {
   return idx > 0 ? ptr.slice(0, idx).toLowerCase() + ptr.slice(idx) : ptr;
 }
 
+function hasExplicitVersionRelation(item) {
+  if (!item || typeof item !== 'object') return false;
+  return Boolean(
+    item.superseded === true
+    || item.supersededBy
+    || item.supersedesId
+    || item.supersedesIds
+    || item.supersedesPtr
+    || item.supersedesPtrs
+    || item.supersedes
+    || item.conflictsWith,
+  );
+}
+
 function originContentFingerprint(item) {
   if (!item || typeof item !== 'object') return '';
+  if (hasExplicitVersionRelation(item)) return '';
   if (typeof item.contentHash === 'string' && item.contentHash.trim()) {
     return 'h:' + item.contentHash.trim().toLowerCase();
   }
@@ -3932,6 +3999,7 @@ export function fuseHybridCandidates({
   ledgerItems = dedupeSameOriginCandidates(ledgerItems, { includeAttempts });
   bridgeItems = dedupeSameOriginCandidates(bridgeItems, { includeAttempts });
   hopfieldItems = dedupeSameOriginCandidates(hopfieldItems, { includeAttempts });
+  evidencePlan = guardVectorContrast(evidencePlan, vectorItems);
   // In proposal mode geometry can open a door to a missing document but
   // cannot vote for its truth, supply a margin or count twice as a channel.
   const proposals = evidencePlan?.role === 'proposal' ? vectorItems : [];
@@ -4019,6 +4087,7 @@ export function fuseHybridCandidates({
         ranks: { fts: null, vector: null, ledger: null, bridge: null, hopfield: null },
         rrfScore: 0,
         vectorScore: item.vectorScore !== undefined ? item.vectorScore : null,
+        proposalVectorScore: null,
         hopfieldScore: item.hopfieldScore !== undefined ? item.hopfieldScore : null,
         bm25: item.bm25 !== undefined ? item.bm25 : null,
         ledgerScore: item.ledgerScore !== undefined ? item.ledgerScore : null,
@@ -4107,9 +4176,21 @@ export function fuseHybridCandidates({
   activeLists.hopfield.forEach((item, idx) => touch(item, 'hopfield', idx + 1));
   for (const proposal of proposals) {
     if (!proposal?.key) continue;
-    if (map.has(proposal.key)) {
+    const canonicalKey = resolveCanonicalEntryKey(proposal);
+    if (map.has(canonicalKey)) {
+      const existing = map.get(canonicalKey);
       if (proposal.fallbackFromModelKey !== undefined) {
-        map.get(proposal.key).fallbackFromModelKey = proposal.fallbackFromModelKey;
+        existing.fallbackFromModelKey = proposal.fallbackFromModelKey;
+      }
+      // v4.5.1: In proposal mode, attach read-only proposalVectorScore strictly to
+      // already-retrieved FTS entries without mutating channels, vectorScore, or rrfScore.
+      if (evidencePlan?.role === 'proposal' && existing.channels.includes('fts')) {
+        const pScore = Number(proposal.rawScore ?? proposal.vectorScore);
+        if (Number.isFinite(pScore)) {
+          existing.proposalVectorScore = existing.proposalVectorScore == null
+            ? pScore
+            : Math.max(existing.proposalVectorScore, pScore);
+        }
       }
       continue;
     }
@@ -4120,6 +4201,7 @@ export function fuseHybridCandidates({
       ...proposal, overlap, semanticProposal: true, channels: [],
       ranks: { fts: null, vector: null, ledger: null, bridge: null, hopfield: null },
       vectorScore: null, rawScore: null, geometry: null, zScore: null, hopfieldScore: null,
+      proposalVectorScore: null,
     });
   }
 
@@ -5454,6 +5536,7 @@ export function evaluateCragGate({
   rerankerApplied = false,
   thresholds = {},
   k = RRF_K,
+  temporalSpec = null,
   unresolvedConflicts,
   conflicts: explicitConflicts,
   bitemporalCut,
@@ -5673,11 +5756,33 @@ export function evaluateCragGate({
   }
   confidence = Number(Math.max(0, Math.min(1, confidence)).toFixed(4));
 
-  // v3.2.0 CRAG OOV 专词覆盖率硬锁计算
+  // v3.2.0 / v4.5.0 CRAG OOV 专词覆盖率硬锁计算（单调保真：先用 4.4 基线 domainTerms 评估；
+  // 仅当基线触发 OOV 硬锁且存在独立语义向量/时序切点/同源别名锚点时，才执行框架词剥离二次挽救，
+  // 数学上严禁将原本 high/ambiguous 的结果反杀为 abstain！）
   const domainTerms = extractQueryDomainTerms(query, intent);
+  const scopedAliasMap = extractScopedAliases(effectiveCandidates.slice(0, 6));
+  let usedScopedAlias = false;
+  const matchesTermWithScopedAlias = (dt, lowText, cand) => {
+    if (matchesDomainTerm(dt, lowText)) return true;
+    if (dt.kind !== 'zh_domain' && dt.kind !== 'en_domain') return false;
+    const srcKey = cand?.echoSourceId || cand?.sourceId || (cand?.session ? `session:${String(cand.session)}` : '__default__');
+    const srcAliases = scopedAliasMap.get(srcKey);
+    if (!srcAliases) return false;
+    const peers = srcAliases.get(dt.low);
+    if (!peers) return false;
+    for (const peer of peers) {
+      const pLow = String(peer).toLowerCase();
+      if (pLow && pLow !== dt.low && lowText.includes(pLow)) {
+        usedScopedAlias = true;
+        return true;
+      }
+    }
+    return false;
+  };
   let top3DomainBestCov = 1;
   let top3DomainMinMissing = 0;
   let inheritedDomainMatches = 0;
+  const top3UnionMatchedSet = new Set();
   if (domainTerms.length >= 2) {
     top3DomainBestCov = 0;
     top3DomainMinMissing = domainTerms.length;
@@ -5685,8 +5790,12 @@ export function evaluateCragGate({
       if (!cand) continue;
       const low = String(cand.text || cand.snippet || '').toLowerCase();
       let matched = 0;
+      const canJoinUnion = !cand.superseded && !isHopfieldWithoutVector(cand);
       for (const dt of domainTerms) {
-        if (matchesDomainTerm(dt, low)) matched += 1;
+        if (matchesTermWithScopedAlias(dt, low, cand)) {
+          matched += 1;
+          if (canJoinUnion) top3UnionMatchedSet.add(dt.low);
+        }
       }
       // A live, verified replacement may have dropped the subject in prose.
       // The old subject is only a locator. A value, negation or identifier
@@ -5699,6 +5808,7 @@ export function evaluateCragGate({
         const extra = locators.filter(dt => !matchesDomainTerm(dt, low) && matchesDomainTerm(dt, before));
         inheritedDomainMatches = Math.max(inheritedDomainMatches, extra.length);
         matched += extra.length;
+        for (const dt of extra) top3UnionMatchedSet.add(dt.low);
       }
       const cov = matched / domainTerms.length;
       const missing = domainTerms.length - matched;
@@ -5706,6 +5816,17 @@ export function evaluateCragGate({
       if (missing < top3DomainMinMissing) top3DomainMinMissing = missing;
     }
   }
+  const top3UnionMatchedCount = top3UnionMatchedSet.size;
+  const top3UnionDomainCov = domainTerms.length >= 2 ? top3UnionMatchedCount / domainTerms.length : 1;
+
+  const hasSemanticVectorChannel = effectiveCandidates.slice(0, 3).some((c) => {
+    if (!c || c.superseded || isHopfieldWithoutVector(c)) return false;
+    const ch = Array.isArray(c.channels) ? c.channels : [];
+    const rawVec = Number(c.rawScore ?? c.vectorScore ?? 0);
+    return ch.includes('vector') && Number.isFinite(rawVec) && rawVec >= 0.50;
+  });
+  const hasTemporalOrdinalCut = Boolean(temporalSpec?.ordinalAnchor);
+  const hasIndependentAnchorForRescue = hasSemanticVectorChannel || hasTemporalOrdinalCut || usedScopedAlias;
 
   const signals = {
     top1Score: top1.score,
@@ -5736,25 +5857,188 @@ export function evaluateCragGate({
   // Only the retrieved, verified bridge evidence can release this lock. A quote
   // in user text alone is insufficient.
   const verifiedQuotedBridge = top1BridgeHit && /["“”‘’「」『』]/u.test(String(query || ''));
+  const isMultiHopOrEvolution = MULTIHOP_REL_RE.test(String(query || '')) || MULTI_SESSION_AGG_RE.test(String(query || ''));
+
+  // 单调二次框架词剥离校验（仅在具备独立语义向量/时序切点/同源别名锚点时计算，绝不降级任何非弃权判定）
+  const statusEnumStripped = hasMultiChoiceStatusEnum(query);
+  let calibratedTerms = [];
+  let calBestCov = 0;
+  let calMinMissing = Infinity;
+  let calUnionMatchedCount = 0;
+  let calUnionDomainCov = 0;
+  let calibratedTermCount = 0;
+  let framingCalibratedRescue = false;
+  if (hasIndependentAnchorForRescue && domainTerms.length >= 2) {
+    calibratedTerms = extractQueryDomainTerms(query, intent, { stripFraming: true });
+    calibratedTermCount = calibratedTerms.length;
+    if (calibratedTerms.length >= 1 && calibratedTerms.length < domainTerms.length) {
+      calMinMissing = calibratedTerms.length;
+      const calUnionSet = new Set();
+      let hasNonGenericHit = false;
+      for (const cand of effectiveCandidates.slice(0, 3)) {
+        if (!cand || cand.superseded || isHopfieldWithoutVector(cand)) continue;
+        const low = String(cand.text || cand.snippet || '').toLowerCase();
+        let matched = 0;
+        for (const dt of calibratedTerms) {
+          if (matchesTermWithScopedAlias(dt, low, cand)) {
+            matched += 1;
+            calUnionSet.add(dt.low);
+          }
+        }
+        if (matched > 0 && !cand.overlap?.onlyGenericHits) hasNonGenericHit = true;
+        const cov = matched / calibratedTerms.length;
+        const missing = calibratedTerms.length - matched;
+        if (cov > calBestCov) calBestCov = cov;
+        if (missing < calMinMissing) calMinMissing = missing;
+      }
+      calUnionMatchedCount = calUnionSet.size;
+      calUnionDomainCov = calUnionMatchedCount / calibratedTerms.length;
+      if (hasNonGenericHit) {
+        if (calibratedTerms.length === 1) {
+          // Multi-choice status enum stripping down to 1 entity must never unlock rescue alone.
+          framingCalibratedRescue = !statusEnumStripped && calBestCov >= 0.99;
+        } else {
+          framingCalibratedRescue = (calBestCov >= 0.35 || calMinMissing < 2)
+            || (isMultiHopOrEvolution && effectiveCandidates.length >= 2 && calBestCov > 0 && calUnionMatchedCount >= 2 && calUnionDomainCov >= 0.50);
+        }
+      }
+    }
+  }
+
+  const allowCalibratedCov = calibratedTermCount > 0 && !(statusEnumStripped && calibratedTermCount === 1);
+  const effectiveCalibratedCov = allowCalibratedCov ? calBestCov : top3DomainBestCov;
+  const queryHasZhDomain = domainTerms.some((dt) => dt.kind === 'zh_domain') || /[\u4e00-\u9fff]/u.test(String(query || ''));
+  const queryHasEnOrSymDomain = domainTerms.some((dt) => dt.kind === 'en_domain' || dt.kind === 'symbol') || /[a-zA-Z]{3,}/.test(String(query || ''));
   const calibratedCrossChannelSupport = effectiveCandidates.slice(0, 3).some((candidate) => {
+    if (!candidate || candidate.superseded || isHopfieldWithoutVector(candidate)) return false;
     const channels = new Set((Array.isArray(candidate?.channels) ? candidate.channels : [])
       .filter((name) => name === 'fts' || name === 'vector' || name === 'ledger'));
     const overlap = candidate?.overlap;
     const weightedLex = Number(overlap?.weightedLexicalCoverage ?? overlap?.lexicalCoverage ?? 0);
     const channelZScores = candidate?.channelZScores || {};
     const sharpIndependentChannel = Array.from(channels).some((name) => Number(channelZScores[name]) >= 1.5);
-    return channels.size >= 2
-      && weightedLex >= 0.22
+    if (channels.size >= 2 && weightedLex >= 0.22 && !overlap?.onlyGenericHits && sharpIndependentChannel) {
+      return true;
+    }
+    const rawVec = Number(candidate?.rawScore ?? candidate?.vectorScore ?? 0);
+    if (channels.has('fts') && channels.has('vector') && !overlap?.onlyGenericHits) {
+      if (weightedLex >= 0.25 && rawVec >= 0.54 && (effectiveCalibratedCov >= 0.20 || (calibratedTermCount === 0 && domainTerms.length <= 2))) {
+        return true;
+      }
+      if (rawVec >= 0.58 && weightedLex >= 0.12 && effectiveCalibratedCov >= 0.35) {
+        return true;
+      }
+    }
+    // v4.5.1: Read-only proposalVectorScore endorsement (strict per-candidate self-anchor;
+    // never borrows top3DomainBestCov across candidates and never unlocks hasSemanticVectorChannel).
+    const proposalVec = Number(candidate?.proposalVectorScore);
+    if (
+      !channels.has('vector')
+      && channels.has('fts')
       && !overlap?.onlyGenericHits
-      && sharpIndependentChannel;
+      && !(candidate?.selectorSupport?.conflict > 0)
+      && Number.isFinite(proposalVec)
+      && proposalVec >= 0.60
+      && weightedLex >= 0.24
+    ) {
+      const candLow = String(candidate.text || candidate.snippet || '').toLowerCase();
+      let candDomainMatched = 0;
+      let candZhEntityMatched = 0;
+      for (const dt of domainTerms) {
+        if (matchesTermWithScopedAlias(dt, candLow, candidate)) {
+          candDomainMatched += 1;
+          if (dt.kind === 'zh_domain' && Array.from(dt.term).length >= 2) {
+            candZhEntityMatched += 1;
+          }
+        }
+      }
+      const candDomainCov = domainTerms.length > 0 ? candDomainMatched / domainTerms.length : 1;
+      const hasEnSelfAnchor = Number(overlap?.exactAsciiMatched ?? 0) >= 1 || Number(overlap?.exactSymbolCoverage ?? 0) > 0;
+      const hasZhSelfAnchor = candZhEntityMatched >= 1;
+      const hasSelfAnchor = (queryHasZhDomain && !queryHasEnOrSymDomain)
+        ? hasZhSelfAnchor
+        : (queryHasEnOrSymDomain && !queryHasZhDomain)
+          ? hasEnSelfAnchor
+          : (hasEnSelfAnchor || hasZhSelfAnchor);
+      const meetsLargeQueryFloor = domainTerms.length < 4 || candDomainMatched >= 2 || weightedLex >= 0.35;
+      if (hasSelfAnchor && candDomainCov >= 0.25 && meetsLargeQueryFloor) {
+        return true;
+      }
+    }
+    return false;
   });
-  locks.oovLock = domainTerms.length >= 2 && top3DomainBestCov < 0.35 && top3DomainMinMissing >= 2
+  const multiHopUnionDomainSupport = hasIndependentAnchorForRescue
+    && isMultiHopOrEvolution
+    && effectiveCandidates.length >= 2
+    && top3DomainBestCov > 0
+    && top3UnionMatchedCount >= 2
+    && top3UnionDomainCov >= 0.50
+    && effectiveCandidates.slice(0, 3).some((c) => c && !c.superseded && !isHopfieldWithoutVector(c) && !c.overlap?.onlyGenericHits);
+  const hybridDensePoolDualSupport = Boolean(
+    hasIndependentAnchorForRescue
+    && !top1Superseded
+    && !isHopfieldWithoutVector(top1)
+    && !onlyGenericHits
+    && nonHopfieldChannels.includes('fts')
+    && nonHopfieldChannels.includes('vector')
+    && (vectorCosine ?? 0) >= 0.58
+    && (weightedLexicalCoverage >= 0.10 || lexicalCoverage >= 0.10)
+    && (hasTemporalOrdinalCut || effectiveCandidates.length >= 12)
+    && ((effectiveCalibratedCov >= 0.35 && !(statusEnumStripped && calibratedTermCount === 1))
+      || (domainTerms.length === 1 && top3DomainBestCov >= 0.99)),
+  );
+  const top1ProposalVec = Number(top1?.proposalVectorScore);
+  let proposalDensePoolDualSupport = false;
+  if (
+    !hybridDensePoolDualSupport
+    && !top1Superseded
+    && !isHopfieldWithoutVector(top1)
+    && !onlyGenericHits
+    && !(top1?.selectorSupport?.conflict > 0)
+    && nonHopfieldChannels.includes('fts')
+    && !nonHopfieldChannels.includes('vector')
+    && Number.isFinite(top1ProposalVec)
+    && top1ProposalVec >= 0.60
+    && (weightedLexicalCoverage >= 0.10 || lexicalCoverage >= 0.10)
+    && (hasTemporalOrdinalCut || effectiveCandidates.length >= 12)
+  ) {
+    const top1CalTerms = calibratedTerms.length > 0
+      ? calibratedTerms
+      : extractQueryDomainTerms(query, intent, { stripFraming: true });
+    if (top1CalTerms.length >= 2) {
+      const top1Low = String(top1.text || top1.snippet || '').toLowerCase();
+      let top1CalMatched = 0;
+      let top1ZhMatched = 0;
+      for (const dt of top1CalTerms) {
+        if (matchesTermWithScopedAlias(dt, top1Low, top1)) {
+          top1CalMatched += 1;
+          if (dt.kind === 'zh_domain' && Array.from(dt.term).length >= 2) top1ZhMatched += 1;
+        }
+      }
+      const top1CalCov = top1CalMatched / top1CalTerms.length;
+      const top1EnAnchor = Number(overlap?.exactAsciiMatched ?? 0) >= 1 || Number(overlap?.exactSymbolCoverage ?? 0) > 0;
+      const top1SelfAnchor = (queryHasZhDomain && !queryHasEnOrSymDomain)
+        ? top1ZhMatched >= 1
+        : (queryHasEnOrSymDomain && !queryHasZhDomain)
+          ? top1EnAnchor
+          : (top1EnAnchor || top1ZhMatched >= 1);
+      if (top1SelfAnchor && top1CalMatched >= 2 && top1CalCov >= 0.50) {
+        proposalDensePoolDualSupport = true;
+      }
+    }
+  }
+  const densePoolDualEntitySupport = hybridDensePoolDualSupport || proposalDensePoolDualSupport;
+  const effectiveSoftMultichannelSupport = softMultichannelSupport || densePoolDualEntitySupport;
+  const baseOovLock = domainTerms.length >= 2 && top3DomainBestCov < 0.35 && top3DomainMinMissing >= 2
     && !(rerankProb >= 0.85 && !isHopfieldWithoutVector(top1))
-    && !strongSymbol && !verifiedQuotedBridge && !calibratedCrossChannelSupport;
+    && !strongSymbol && !verifiedQuotedBridge && !calibratedCrossChannelSupport
+    && !multiHopUnionDomainSupport && !densePoolDualEntitySupport;
+  locks.oovLock = baseOovLock && !framingCalibratedRescue;
   locks.rerankLock = !strongSymbol && verifiedRerank && Number.isFinite(rerankScore) && rerankScore < 0.10;
   locks.geometryZLock = soft && !strongSymbol && (locks.topZScore ?? -Infinity) < th.abstainZMin
     && (onlyGenericHits || weightedLexicalCoverage < th.minLexicalForKeep)
-    && !(rerankProb >= th.highRerankMin);
+    && !(rerankProb >= th.highRerankMin)
+    && !(densePoolDualEntitySupport && (locks.topZScore ?? -Infinity) >= 1.2);
   const strongest=effectiveCandidates.slice(0,5);
   const conflictSelectors = policy!=='hybrid' && !top1PromotedLedger && !top1BridgeHit
     && strongest.some(c=>c.selectorSupport?.conflict>0)
@@ -5778,6 +6062,7 @@ export function evaluateCragGate({
   if (policy !== 'hybrid' && domainTerms.length === 0 && !intent.hasExactSymbols
       && !top1BridgeHit && !top1PromotedLedger && !intent.hasTemporal
       && weightedLexicalCoverage < th.genericSingleChannelMinWeightedLex
+      && !(nonHopfieldChannels.length >= 2 && !onlyGenericHits && weightedLexicalCoverage >= 0.22 && (vectorCosine ?? 0) >= 0.54)
       && !(verifiedRerank && rerankProb >= th.highRerankMin)) {
     return finalizeCragResult({
       verdict: 'abstain', confidence: Math.min(.24, confidence), abstained: true,
@@ -5832,7 +6117,7 @@ export function evaluateCragGate({
       : vectorCosine === null || vectorCosine < effectiveVecMin;
   const noStrongRerank = rerankScore === null || rerankScore < th.abstainRerankMin;
 
-  if (noLexical && noStrongVector && noStrongRerank && !hasStrongTop3Support && !softMultichannelSupport) {
+  if (noLexical && noStrongVector && noStrongRerank && !hasStrongTop3Support && !effectiveSoftMultichannelSupport) {
     return finalizeCragResult({
       verdict: 'abstain',
       confidence,
@@ -5850,7 +6135,7 @@ export function evaluateCragGate({
     && !top1PromotedLedger
     && !top1BridgeHit
     && !hasStrongTop3Support
-    && !softMultichannelSupport
+    && !effectiveSoftMultichannelSupport
     && !highVector
     && (rerankScore === null || rerankScore < th.highRerankMin)
   ) {
@@ -5886,7 +6171,7 @@ export function evaluateCragGate({
     }, CRAG_STATES.ABSTAIN_NO_EVIDENCE, []);
   }
 
-  if (confidence < th.abstainConfidence && !hasStrongTop3Support && !softMultichannelSupport) {
+  if (confidence < th.abstainConfidence && !hasStrongTop3Support && !effectiveSoftMultichannelSupport) {
     return finalizeCragResult({
       verdict: 'abstain',
       confidence,
@@ -7002,6 +7287,105 @@ async function searchHybridOnConnection(db, q, options) {
     }
   }
 
+  // v4.5.0 同源实体改名别名闭环：严守 echoSourceId 隔离，仅在同一来源内补召回改名前/后记录
+  try {
+    const aliasSeedPool = [...ftsRes.items.slice(0, 10), ...vecRes.items.slice(0, 6)];
+    const aliasBySource = extractScopedAliases(aliasSeedPool);
+    if (aliasBySource.size > 0 && tableExists(db, 'echo_words_fts') && tableExists(db, 'echo_words')) {
+      const qLow = q.toLowerCase();
+      const existingKeys = new Set(ftsRes.items.map((it) => String(it.key || it.ptr || '')));
+      const sourceNsMap = new Map();
+      try {
+        for (const s of db.prepare("SELECT echo_source_id, namespace FROM echo_index_sources WHERE state='committed'").all()) {
+          sourceNsMap.set(String(s.echo_source_id), String(s.namespace || 'log'));
+        }
+      } catch { /* ignore */ }
+      const audCols = optionalAudienceCols(db, 'echo_words', 'w');
+      let aliasAdded = 0;
+      for (const [srcKey, aliasMap] of aliasBySource.entries()) {
+        if (!srcKey || srcKey === '__default__' || srcKey.startsWith('session:')) continue;
+        if (opts.echoSourceId && String(opts.echoSourceId) !== String(srcKey)) continue;
+        const srcNs = sourceNsMap.get(srcKey) || 'log';
+        const extraAliases = new Set();
+        for (const [aliasLow, peers] of aliasMap.entries()) {
+          if (aliasLow.length >= 2 && qLow.includes(aliasLow)) {
+            for (const peer of peers) {
+              const pStr = String(peer).trim();
+              if (pStr.length >= 2 && !qLow.includes(pStr.toLowerCase())) {
+                extraAliases.add(pStr);
+              }
+            }
+          }
+        }
+        for (const aliasTerm of Array.from(extraAliases).slice(0, 3)) {
+          const built = buildSearchText(aliasTerm);
+          const toks = built.tokens.map((x) => quoteFtsToken(x.t));
+          const clause = toks.length === 1 ? toks[0] : (toks.length >= 2 ? '(' + toks.join(' AND ') + ')' : '');
+          if (!clause) continue;
+          let ftsRows = [];
+          try {
+            ftsRows = scopedFtsRows(db, true, clause, 6, { ...opts, echoSourceId: srcKey });
+          } catch {
+            ftsRows = [];
+          }
+          if (ftsRows.length === 0) continue;
+          const rids = ftsRows.map((r) => Number(r.rid));
+          const bm25ByRid = new Map(ftsRows.map((r) => [Number(r.rid), Number(r.bm25_score)]));
+          const rows = db.prepare([
+            'SELECT w.rowid AS rid, w.echo_source_id, w.word_ord, w.session, w.ws, w.seq, w.t, w.role, w.kind, w.content_class, w.text' + audCols,
+            'FROM echo_words w',
+            'WHERE w.rowid IN (' + rids.map(() => '?').join(',') + ') AND w.echo_source_id = ?',
+          ].join(' ')).all(...rids, srcKey);
+          for (const r of rows) {
+            if (!opts.includeNonDialogue && r.content_class && r.content_class !== 'dialogue') continue;
+            if (viewerCtx.hasExplicitViewer && !allowed(inferAudienceFromStorageRow(r), viewerCtx.viewer)) continue;
+            const key = `w:${r.echo_source_id}:${Number(r.word_ord)}`;
+            if (existingKeys.has(key)) continue;
+            const rawText = String(r.text || '');
+            const ptr = makePtr(srcNs, r.session, Number(r.seq));
+            if (!shouldKeepByHygiene(ptr, rawText, hygieneCtx)) continue;
+            const safeText = viewerCtx.nonOwner ? redactForViewer(rawText, viewerCtx.viewer) : rawText;
+            const overlap = evaluateTextOverlap(safeText, intent, units);
+            const bm25 = bm25ByRid.get(Number(r.rid)) ?? 0;
+            const candidate = {
+              key,
+              kind: 'echo_word',
+              surface: 'words',
+              ptr,
+              echoSourceId: r.echo_source_id,
+              namespace: srcNs,
+              wordOrd: Number(r.word_ord),
+              session: r.session,
+              seq: Number(r.seq),
+              t: r.t,
+              role: r.role || null,
+              kindRaw: r.kind,
+              text: safeText,
+              snippet: safeText.length > 280 ? safeText.slice(0, 280) + '…' : safeText,
+              authority: 'echo_word',
+              superseded: false,
+              supersededBy: null,
+              validUntil: null,
+              viaScopedAlias: aliasTerm,
+              bm25,
+              overlap,
+              channelScore: Math.max(0.35, (overlap.exactSymbolCoverage * 3.0) + (overlap.lexicalCoverage * 1.8) + 0.35),
+            };
+            if (!withinRetrievalScope(candidate, opts)) continue;
+            ftsRes.items.push(candidate);
+            existingKeys.add(key);
+            aliasAdded += 1;
+          }
+        }
+      }
+      if (aliasAdded > 0) {
+        ftsRes.status.available = true;
+        ftsRes.status.count = ftsRes.items.length;
+        ftsRes.status.scopedAliasAdded = aliasAdded;
+      }
+    }
+  } catch { /* 同源别名补召回异常绝不阻断主检索 */ }
+
   if (temporalSpec.ordinalAnchor) {
     const visibilityOptions = {
       topK: Number.MAX_SAFE_INTEGER,
@@ -7167,8 +7551,10 @@ async function searchHybridOnConnection(db, q, options) {
 
   if (temporalSpec.ordinalAnchor) {
     const keepUnknown = opts.strictOrdinalCut !== true;
+    // Preserve full visible candidate pool before rerank & CRAG within-query Z calibration;
+    // final slice to `limit` runs cleanly after CRAG & signed rerank.
     const ordinalFiltered = filterByOrdinalVisibility(fusedCandidates, temporalSpec, {
-      topK: Math.min(6, limit),
+      topK: Number.MAX_SAFE_INTEGER,
       keepUnknown,
     });
     if (ordinalFiltered.length > 0 || fusedCandidates.length === 0 || opts.strictOrdinalCut === true) {
@@ -7253,6 +7639,7 @@ async function searchHybridOnConnection(db, q, options) {
     dispersedEvidence: evidencePlan.reason === 'long-context-ambiguity',
     thresholds: { ...genomeCrag, ...opts.cragThresholds },
     k: effRrfK,
+    temporalSpec,
     ...(opts.unresolvedConflicts ? { unresolvedConflicts: opts.unresolvedConflicts } : {}),
     ...(opts.bitemporalCut ? { bitemporalCut: opts.bitemporalCut } : {}),
     ...(opts.bitemporalEdges ? { bitemporalEdges: opts.bitemporalEdges } : {}),
@@ -8168,6 +8555,7 @@ async function searchHybridOnConnection(db, q, options) {
       ledgerChanged,
       hygieneFiltered: { ...hygieneCtx.filtered },
       excludedByNegativeCondition: conditionCtx.excluded,
+      evolution: deliveredResults.length > 0 ? buildReadOnlyEvolutionTimeline(deliveredResults) : null,
     },
     ms: Date.now() - t0,
   };

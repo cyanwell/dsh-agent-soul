@@ -16,6 +16,21 @@ export function getSoulVmManager(dataDir) {
   return _managers.get(key);
 }
 
+/** 清理全部已实例化的 SoulVmManager 及其运行中 QEMU 子进程（供 Core 优雅退出调用）。 */
+export function disposeAllVmManagers() {
+  let disposedManagers = 0;
+  let stoppedVms = 0;
+  for (const mgr of _managers.values()) {
+    disposedManagers += 1;
+    try {
+      const r = typeof mgr.stopAll === 'function' ? mgr.stopAll() : null;
+      if (r && typeof r.stoppedCount === 'number') stoppedVms += r.stoppedCount;
+    } catch { /* ignore */ }
+  }
+  _managers.clear();
+  return { ok: true, disposedManagers, stoppedVms };
+}
+
 /**
  * 尝试处理 /api/vms/* 路由；若不匹配返回 false，已处理返回 true。
  */
@@ -37,11 +52,15 @@ export async function handleVmHttp(req, res, { pathname, dataDir, readBody, json
     }
     if (pathname === '/api/vms/engine/install' && req.method === 'POST') {
       const body = await readBody(req);
-      return json(res, 200, mgr.startEngineInstall(body || {})), true;
+      const r = mgr.startEngineInstall(body || {});
+      return json(res, r.ok ? 200 : 400, r), true;
     }
     if (pathname === '/api/vms/engine/import' && req.method === 'POST') {
       const body = await readBody(req);
-      const r = mgr.importLocalEngine(body && body.path, { overwrite: !!(body && body.overwrite) });
+      const r = mgr.importLocalEngine(body && body.path, {
+        overwrite: !!(body && body.overwrite),
+        sha256: body && body.sha256,
+      });
       return json(res, r.ok ? 200 : (r.code === 'ENGINE_NAME_CONFLICT' ? 409 : 400), r), true;
     }
     if (pathname === '/api/vms/engine/select' && req.method === 'POST') {

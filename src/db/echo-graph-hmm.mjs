@@ -35,6 +35,7 @@ import { compileLocalQuestion, inspectExcerpt } from '../memory/echo-answer-chai
 import { compileSelectors, checkSelectors, compileEvidenceQuery, assessEvidence, directionalAdjustment, evidenceRoute, compileDeliveryRequirement, missingDeliveryEvidence, LONG_EVIDENCE_CHARS, HMM_DELTA_CHARS, HMM_BLOCK_CHARS } from '../memory/echo-evidence-policy.mjs';
 import { isInjectedText } from './echo-injection-guard.mjs';
 import { TOOL_REF_RE, loadBatchTemplateSignatures, isBatchTemplateItem } from './echo-tool-compact.mjs';
+import { makeChainDeltaLedger, treeCosts, beginSweep } from '../memory/echo-pulse-math.mjs';
 
 export const DEFAULT_HMM_CONFIG = Object.freeze({
   topicShiftThreshold: 0.10,
@@ -746,6 +747,19 @@ export function createEchoGraphHmmTracker(opts = {}) {
   const cfg = normalizeConfig(opts);
   const sessions = new Map();
 
+  function disposeSessionResources(s) {
+    if (!s) return;
+    if (s.chainDeltaLedger && typeof s.chainDeltaLedger.clear === 'function') {
+      s.chainDeltaLedger.clear();
+    }
+    if (s.coldSweepCursor && typeof s.coldSweepCursor.invalidate === 'function') {
+      s.coldSweepCursor.invalidate();
+    }
+    s.chainDeltaLedger = null;
+    s.chainDeltaScope = '';
+    s.coldSweepCursor = null;
+  }
+
   function touchSession(sessionId, nowMs) {
     const id = String(sessionId == null ? '' : sessionId).trim() || 'default';
     let s = sessions.get(id);
@@ -759,6 +773,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
     while (sessions.size >= cfg.maxSessions) {
       const oldestKey = sessions.keys().next().value;
       if (oldestKey === undefined) break;
+      disposeSessionResources(sessions.get(oldestKey));
       sessions.delete(oldestKey);
     }
     s = {
@@ -789,6 +804,9 @@ export function createEchoGraphHmmTracker(opts = {}) {
       deliveryHistory: [],      // 真实投递历史（由调度器记账，有界）
       lastPushed: null,
       pushHistory: [],
+      chainDeltaLedger: null,   // Codex 03 有界增量半链台账 (maxRoots=512, maxBuckets=256, maxUnpairedPerKey=64)
+      chainDeltaScope: '',
+      coldSweepCursor: null,    // Codex 03 独立冷轮转配额游标 (<= 4096)
     };
     sessions.set(id, s);
     return s;
@@ -938,7 +956,10 @@ export function createEchoGraphHmmTracker(opts = {}) {
       (prior.sourceScope !== source) ? 'source-changed' :
       !isCurrentLedgerNode(metaDb, prior.activeChain?.primaryNodeId) ? 'evidence-revoked' : null
     );
-    if (resetReason) sessions.delete(id);
+    if (resetReason) {
+      disposeSessionResources(prior);
+      sessions.delete(id);
+    }
     const session = touchSession(id, tsNow);
     session.lastObservationMs = tsNow;
     session.sourceScope = source;
@@ -2610,10 +2631,113 @@ export function createEchoGraphHmmTracker(opts = {}) {
     };
   }
 
+  function ensureSessionDeltaLedger(session, scope) {
+    const sc = String(scope || '').trim();
+    if (!sc) return null;
+    if (!session.chainDeltaLedger || session.chainDeltaScope !== sc) {
+      if (session.chainDeltaLedger) session.chainDeltaLedger.clear();
+      session.chainDeltaLedger = makeChainDeltaLedger(sc, {
+        maxRoots: 512,
+        maxBuckets: 256,
+        maxUnpairedPerKey: 64,
+      });
+      session.chainDeltaScope = sc;
+    }
+    return session.chainDeltaLedger;
+  }
+
+  function recordStructuralDelta({
+    sessionId,
+    scope,
+    id,
+    rev,
+    role,
+    name = null,
+    current = true,
+    allowed = true,
+    nowMs = Date.now(),
+  } = {}) {
+    const tsNow = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const session = touchSession(sessionId, tsNow);
+    const ledger = ensureSessionDeltaLedger(session, scope);
+    if (!ledger) return { ok: false, state: 'invalid-scope', autoPush: false };
+    const res = ledger.update({ scope: session.chainDeltaScope, id, rev, role, name, current, allowed });
+    return {
+      ok: true,
+      ...res,
+      status: ledger.status(),
+      route: name ? ledger.route(name) : null,
+      stats: ledger.stats(),
+      automaticPush: false,
+    };
+  }
+
+  function planStructuralBridge({
+    sessionId,
+    bags,
+    edges,
+    readBudget = 16,
+    maxRows = 512,
+    nowMs = Date.now(),
+  } = {}) {
+    const tsNow = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    touchSession(sessionId, tsNow);
+    const boundedRows = Number.isSafeInteger(maxRows) && maxRows > 0 ? Math.min(512, maxRows) : 512;
+    const boundedRead = Number.isSafeInteger(readBudget) && readBudget > 0 ? Math.min(64, readBudget) : 16;
+    const result = treeCosts(bags, edges, { complete: true, maxRows: boundedRows, readBudget: boundedRead });
+    const structuralBridgeCandidates = result.status === 'candidate'
+      ? result.plan.slice(0, 2).map((rootId, bagIndex) => ({
+        rootId,
+        bagIndex,
+        totalCost: result.through.get(rootId) ?? result.minimum,
+        automaticPush: false,
+        conclusion: 'unverified',
+      }))
+      : [];
+    return {
+      ok: result.status === 'candidate',
+      status: result.status,
+      minimum: result.minimum,
+      probes: result.probes,
+      visited: result.visited,
+      structuralBridgeCandidates,
+      automaticPush: false,
+      conclusion: 'unverified',
+      write: false,
+    };
+  }
+
+  function stepColdSweep({
+    sessionId,
+    origins = null,
+    stamp,
+    limit = 16,
+    reopen,
+    nowMs = Date.now(),
+  } = {}) {
+    const tsNow = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const session = touchSession(sessionId, tsNow);
+    if (origins != null || !session.coldSweepCursor || session.coldSweepCursor.stats().stamp !== stamp) {
+      if (session.coldSweepCursor) session.coldSweepCursor.invalidate();
+      session.coldSweepCursor = beginSweep(origins || [], stamp, { maxOrigins: 4096 });
+    }
+    const stepLimit = Number.isSafeInteger(limit) && limit > 0 ? Math.min(64, limit) : 16;
+    const res = session.coldSweepCursor.step(stepLimit, stamp, reopen);
+    return {
+      ok: res.state !== 'invalidated',
+      ...res,
+      stats: session.coldSweepCursor.stats(),
+      automaticPush: false,
+    };
+  }
+
   function resetSession(sessionId) {
     if (sessionId === '*') {
       let total = 0;
-      for (const s of sessions.values()) total += s.weights.size;
+      for (const s of sessions.values()) {
+        total += s.weights.size;
+        disposeSessionResources(s);
+      }
       const clearedSessions = sessions.size;
       sessions.clear();
       return { ok: true, sessionId: '*', existed: clearedSessions > 0, clearedSessions, reclaimedCount: total };
@@ -2624,6 +2748,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       return { ok: true, sessionId: id, existed: false, reclaimedCount: 0 };
     }
     const reclaimedCount = existing.weights.size;
+    disposeSessionResources(existing);
     sessions.delete(id);
     return { ok: true, sessionId: id, existed: true, reclaimedCount };
   }
@@ -2634,6 +2759,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
     const prunedSessionIds = [];
     for (const [id, s] of Array.from(sessions.entries())) {
       if (tsNow - s.lastActiveAt >= ttl) {
+        disposeSessionResources(s);
         sessions.delete(id);
         prunedSessionIds.push(id);
       }
@@ -2657,6 +2783,9 @@ export function createEchoGraphHmmTracker(opts = {}) {
     listSessions,
     acknowledgePush,
     evaluateImplicitAdoption,
+    recordStructuralDelta,
+    planStructuralBridge,
+    stepColdSweep,
     resetSession,
     pruneIdleSessions,
   };

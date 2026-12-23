@@ -1022,6 +1022,74 @@ fn send_swarm_v2(
     notify_repaint(repaint);
 }
 
+/// Soul VM 原生面板专用异步回传事件（彻底替代旧裸 `TcpStream` 与 `thread::spawn`）。
+#[derive(Debug, Clone)]
+pub enum VmEvent {
+    Refreshed {
+        env: Result<Value, String>,
+        list: Result<Value, String>,
+    },
+    Progress(Result<Value, String>),
+    Action {
+        label: String,
+        result: Result<Value, String>,
+    },
+    ScreenFrame {
+        vm_id: String,
+        result: Result<Vec<u8>, String>,
+    },
+    InputError(String),
+    PickedFile {
+        kind: &'static str,
+        path: String,
+    },
+}
+
+/// Harness Projects 账本与 Computer Use 审批异步回传事件。
+#[derive(Debug, Clone)]
+pub enum HarnessProjectsEvent {
+    List(Result<Value, String>),
+    Detail {
+        project_id: String,
+        result: Result<Value, String>,
+    },
+    #[allow(dead_code)]
+    Approvals(Result<Value, String>),
+}
+
+/// ECHO GeneVault 候选提案与本地人工签认审批回传事件。
+#[derive(Debug, Clone)]
+pub enum VaultProposalsEvent {
+    List(Result<Value, String>),
+    Approved {
+        version_id: String,
+        result: Result<Value, String>,
+    },
+}
+
+/// Federation 收件箱签收 / 快捷回复 / 跨宿主协调作业与暂停控制回传事件。
+#[derive(Debug, Clone)]
+pub enum FederationExtraEvent {
+    Acked {
+        message_id: String,
+        result: Result<Value, String>,
+    },
+    Replied {
+        message_id: String,
+        result: Result<Value, String>,
+    },
+    Jobs(Result<Value, String>),
+    PauseToggled {
+        paused: bool,
+        result: Result<Value, String>,
+    },
+}
+
+fn send_typed<T>(tx: &Sender<T>, repaint: &Arc<ApiRepaintSignal>, ev: T) {
+    let _ = tx.send(ev);
+    notify_repaint(repaint);
+}
+
 pub struct ApiHub {
     rt: Runtime,
     cfg: Arc<ApiClientConfig>,
@@ -1031,6 +1099,15 @@ pub struct ApiHub {
     rx_ext: Receiver<ApiExtEvent>,
     tx_swarm_v2: Sender<SwarmV2Event>,
     rx_swarm_v2: Mutex<Receiver<SwarmV2Event>>,
+    tx_vm: Sender<VmEvent>,
+    rx_vm: Mutex<Receiver<VmEvent>>,
+    vm_input_tx: tokio::sync::mpsc::Sender<(String, Value)>,
+    tx_harness_projects: Sender<HarnessProjectsEvent>,
+    rx_harness_projects: Mutex<Receiver<HarnessProjectsEvent>>,
+    tx_vault_proposals: Sender<VaultProposalsEvent>,
+    rx_vault_proposals: Mutex<Receiver<VaultProposalsEvent>>,
+    tx_fed_extra: Sender<FederationExtraEvent>,
+    rx_fed_extra: Mutex<Receiver<FederationExtraEvent>>,
     repaint_ctx: Arc<ApiRepaintSignal>,
 }
 
@@ -1054,16 +1131,62 @@ impl ApiHub {
         let (tx, rx) = mpsc::channel();
         let (tx_ext, rx_ext) = mpsc::channel();
         let (tx_swarm_v2, rx_swarm_v2) = mpsc::channel();
+        let (tx_vm, rx_vm) = mpsc::channel();
+        let (vm_input_tx, mut vm_input_rx) = tokio::sync::mpsc::channel::<(String, Value)>(64);
+        let (tx_harness_projects, rx_harness_projects) = mpsc::channel();
+        let (tx_vault_proposals, rx_vault_proposals) = mpsc::channel();
+        let (tx_fed_extra, rx_fed_extra) = mpsc::channel();
         let repaint_ctx = Arc::new(ApiRepaintSignal::default());
+        let cfg = Arc::new(ApiClientConfig::new(safe_url, token, app_root));
+
+        // 单队列节流派发 Soul VM 键鼠事件（零线程风暴 + 显式错误回传）
+        {
+            let cfg_in = Arc::clone(&cfg);
+            let tx_vm_in = tx_vm.clone();
+            let repaint_in = Arc::clone(&repaint_ctx);
+            rt.spawn(async move {
+                while let Some((path, body)) = vm_input_rx.recv().await {
+                    let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+                    match http_request(
+                        &cfg_in,
+                        Method::POST,
+                        &path,
+                        Some(bytes),
+                        Duration::from_secs(4),
+                    )
+                    .await
+                    {
+                        Ok((status, resp_body)) if !status.is_success() => {
+                            let err = extract_error_text(status, &resp_body);
+                            send_typed(&tx_vm_in, &repaint_in, VmEvent::InputError(err));
+                        }
+                        Err(err) => {
+                            send_typed(&tx_vm_in, &repaint_in, VmEvent::InputError(err));
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            });
+        }
+
         let hub = Self {
             rt,
-            cfg: Arc::new(ApiClientConfig::new(safe_url, token, app_root)),
+            cfg,
             tx: RepaintSender::new(tx, Arc::clone(&repaint_ctx)),
             rx,
             tx_ext,
             rx_ext,
             tx_swarm_v2,
             rx_swarm_v2: Mutex::new(rx_swarm_v2),
+            tx_vm,
+            rx_vm: Mutex::new(rx_vm),
+            vm_input_tx,
+            tx_harness_projects,
+            rx_harness_projects: Mutex::new(rx_harness_projects),
+            tx_vault_proposals,
+            rx_vault_proposals: Mutex::new(rx_vault_proposals),
+            tx_fed_extra,
+            rx_fed_extra: Mutex::new(rx_fed_extra),
             repaint_ctx,
         };
         hub.start_background_state_pollers();
@@ -1074,6 +1197,50 @@ impl ApiHub {
     pub fn drain_swarm_v2_events(&self) -> Vec<SwarmV2Event> {
         let mut out = Vec::new();
         if let Ok(rx) = self.rx_swarm_v2.lock() {
+            while let Ok(ev) = rx.try_recv() {
+                out.push(ev);
+            }
+        }
+        out
+    }
+
+    /// 非阻塞消费全部待处理的 Soul VM 异步回传事件（供 `vm_panel.rs` 拉取）。
+    pub fn drain_vm_events(&self) -> Vec<VmEvent> {
+        let mut out = Vec::new();
+        if let Ok(rx) = self.rx_vm.lock() {
+            while let Ok(ev) = rx.try_recv() {
+                out.push(ev);
+            }
+        }
+        out
+    }
+
+    /// 非阻塞消费全部待处理的 Harness Projects 异步回传事件（供 `right_inspector.rs` 拉取）。
+    pub fn drain_harness_projects_events(&self) -> Vec<HarnessProjectsEvent> {
+        let mut out = Vec::new();
+        if let Ok(rx) = self.rx_harness_projects.lock() {
+            while let Ok(ev) = rx.try_recv() {
+                out.push(ev);
+            }
+        }
+        out
+    }
+
+    /// 非阻塞消费全部待处理的 GeneVault 候选提案与审批回传事件（供 `echo_v3_observatory.rs` 拉取）。
+    pub fn drain_vault_proposals_events(&self) -> Vec<VaultProposalsEvent> {
+        let mut out = Vec::new();
+        if let Ok(rx) = self.rx_vault_proposals.lock() {
+            while let Ok(ev) = rx.try_recv() {
+                out.push(ev);
+            }
+        }
+        out
+    }
+
+    /// 非阻塞消费全部待处理的 Federation 签收/回复/作业控制回传事件（供 `federation_panel.rs` 拉取）。
+    pub fn drain_federation_extra_events(&self) -> Vec<FederationExtraEvent> {
+        let mut out = Vec::new();
+        if let Ok(rx) = self.rx_fed_extra.lock() {
             while let Ok(ev) = rx.try_recv() {
                 out.push(ev);
             }
@@ -1212,15 +1379,28 @@ impl ApiHub {
     /// 退出前优雅请求 `POST /api/shutdown`（仅由本端拉起的 Core 才调用）。
     pub fn request_graceful_shutdown_blocking(&self) {
         let cfg = Arc::clone(&self.cfg);
-        let _ = self.rt.block_on(async move {
-            let _ = http_request(
+        self.rt.block_on(async move {
+            match http_request(
                 &cfg,
                 Method::POST,
                 "/api/shutdown",
                 Some(b"{}".to_vec()),
                 Duration::from_millis(900),
             )
-            .await;
+            .await
+            {
+                Ok((status, body)) if !status.is_success() => {
+                    eprintln!(
+                        "[api] graceful shutdown 返回异常状态 HTTP {}: {}",
+                        status.as_u16(),
+                        extract_error_text(status, &body)
+                    );
+                }
+                Err(err) => {
+                    eprintln!("[api] graceful shutdown 请求失败: {err}");
+                }
+                Ok(_) => {}
+            }
         });
     }
 
@@ -2545,26 +2725,6 @@ impl ApiHub {
         });
     }
 
-    /// 保存指定供应商的快捷模型清单（`POST /api/llm/provider-models`）。
-    #[allow(dead_code)]
-    pub fn save_provider_models(&self, provider: String, models: Vec<String>) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let body = json!({ "provider": provider, "models": models });
-            let res = request_json_lenient::<Value>(
-                &cfg,
-                Method::POST,
-                "/api/llm/provider-models",
-                Some(serde_json::to_vec(&body).unwrap_or_default()),
-                Duration::from_secs(12),
-            )
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::ProviderModelsSaved(res));
-        });
-    }
-
     /// 保存指定供应商的逐模型结构化配置与能力覆写（`POST /api/llm/provider-models`，热生效）。
     pub fn save_provider_models_structured(
         &self,
@@ -3385,25 +3545,6 @@ impl ApiHub {
         });
     }
 
-    /// 获取各平台 GitHub CLI 一键安装命令与浏览器 OAuth 指引（`POST /api/github/install-hint`）。
-    #[allow(dead_code)]
-    pub fn fetch_github_install_hint(&self) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let res = request_json_lenient::<Value>(
-                &cfg,
-                Method::POST,
-                "/api/github/install-hint",
-                Some(b"{}".to_vec()),
-                Duration::from_secs(8),
-            )
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::GithubInstallHint(res));
-        });
-    }
-
     /// 受控唤起 `gh auth login --web` 浏览器 OAuth 登录（`POST /api/github/auth-login`）。
     pub fn trigger_github_auth_login(&self) {
         let cfg = Arc::clone(&self.cfg);
@@ -3471,39 +3612,6 @@ impl ApiHub {
                 &cfg,
                 Method::POST,
                 "/api/github/issue",
-                Some(body),
-                timeout,
-            )
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::GithubIssueCreated(res));
-        });
-    }
-
-    /// 专用社区贡献 PR 提交通道（`POST /api/github/pr`，支持安全白名单目录与脱敏补丁附件）。
-    #[allow(dead_code)]
-    pub fn create_github_pr(&self, mut payload: Value) {
-        if let Some(map) = payload.as_object_mut() {
-            map.entry("mode".to_string())
-                .or_insert_with(|| Value::String("pr".to_string()));
-        }
-        let is_dry_run = payload
-            .get("dryRun")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let timeout = if is_dry_run {
-            Duration::from_secs(90)
-        } else {
-            Duration::from_secs(300)
-        };
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-            let res = request_json_lenient::<Value>(
-                &cfg,
-                Method::POST,
-                "/api/github/pr",
                 Some(body),
                 timeout,
             )
@@ -4538,7 +4646,7 @@ impl ApiHub {
                 Method::POST,
                 "/api/harness/compact",
                 Some(body),
-                Duration::from_secs(15),
+                Duration::from_secs(35),
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::HarnessCompact(res));
@@ -5377,18 +5485,6 @@ impl ApiHub {
                 },
             );
         });
-    }
-
-    /// 对产物提交审批/评论决定（`POST /api/artifacts/:id/review`，如 `"proceed"` / `"comment"` / `"reject"`）。
-    #[allow(dead_code)]
-    pub fn review_artifact(&self, artifact_id: String, decision: String, comment: Option<String>) {
-        let comments = comment
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|txt| vec![json!({ "line": 0, "quote": "", "text": txt })])
-            .unwrap_or_default();
-        self.review_artifact_full(artifact_id, decision, comments, None);
     }
 
     /// 对产物提交带行内批注数组与会话回注的完整审阅决定（`POST /api/artifacts/:id/review`）。
@@ -8364,6 +8460,389 @@ impl ApiHub {
             .await;
             let _ = tx.send(ApiEvent::RerankerUninstall { tier, result: res });
             notify_repaint(&repaint);
+        });
+    }
+
+    // ── Wave C1: Soul VM / Harness Projects / GeneVault Proposals / Federation Extra ──
+
+    /// 刷新 Soul VM 宿主机环境与实例清单（`GET /api/vms/env` + `GET /api/vms`）。
+    pub fn vm_refresh(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_vm.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let env = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/vms/env",
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            let list = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/vms",
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            send_typed(&tx, &repaint, VmEvent::Refreshed { env, list });
+        });
+    }
+
+    /// 静默轮询 QEMU 引擎下载/安装进度（`GET /api/vms/engine/progress`）。
+    pub fn vm_poll_progress(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_vm.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/vms/engine/progress",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_typed(&tx, &repaint, VmEvent::Progress(res));
+        });
+    }
+
+    /// 执行 Soul VM 统一受控读写动作（覆盖全部 `/api/vms/*` 控制面，自动注入 `X-Soul-Token` 并校验 HTTP 状态码）。
+    pub fn vm_action(&self, method: Method, path: String, body: Option<Value>, label: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_vm.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let bytes = body.map(|b| serde_json::to_vec(&b).unwrap_or_else(|_| b"{}".to_vec()));
+            let result = request_json_lenient::<Value>(
+                &cfg,
+                method,
+                &path,
+                bytes,
+                Duration::from_secs(15),
+            )
+            .await;
+            send_typed(&tx, &repaint, VmEvent::Action { label, result });
+        });
+    }
+
+    /// 拉取 Soul VM 实时 PNG 帧（`GET /api/vms/:id/screen.png`，严格校验 2xx 状态码）。
+    pub fn vm_fetch_screen(&self, vm_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_vm.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/vms/{}/screen.png", encode_segment(&vm_id));
+            let result = match http_request(&cfg, Method::GET, &ep, None, Duration::from_secs(5))
+                .await
+            {
+                Ok((status, body)) if status.is_success() => Ok(body.to_vec()),
+                Ok((status, body)) => Err(extract_error_text(status, &body)),
+                Err(e) => Err(e),
+            };
+            send_typed(&tx, &repaint, VmEvent::ScreenFrame { vm_id, result });
+        });
+    }
+
+    /// 将 Soul VM 键鼠事件投递到单队列异步节流通道（零每击键 `thread::spawn`）。
+    pub fn vm_send_input(&self, path: String, body: Value) {
+        let _ = self.vm_input_tx.try_send((path, body));
+    }
+
+    /// 后台异步调用本机文件选择框，避免阻塞 egui 主渲染循环。
+    pub fn vm_pick_file_async(&self, kind: &'static str, title: String, filter: String) {
+        let tx = self.tx_vm.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        std::thread::spawn(move || {
+            #[cfg(target_os = "windows")]
+            let chosen = {
+                use std::os::windows::process::CommandExt;
+                let script = format!(
+                    "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '{}'; $d.Filter = '{}'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $d.FileName }}",
+                    title.replace('\'', "''"),
+                    filter.replace('\'', "''"),
+                );
+                let mut cmd = std::process::Command::new("powershell.exe");
+                cmd.args([
+                    "-NoProfile",
+                    "-STA",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    &script,
+                ]);
+                cmd.creation_flags(0x08000000);
+                cmd.output()
+                    .ok()
+                    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty())
+            };
+            #[cfg(not(target_os = "windows"))]
+            let chosen: Option<String> = {
+                let _ = (title, filter);
+                None
+            };
+            if let Some(path) = chosen {
+                send_typed(&tx, &repaint, VmEvent::PickedFile { kind, path });
+            }
+        });
+    }
+
+    /// 拉取 Harness Projects 项目执行账本（`GET /api/harness/projects[?inspect=1]`）。
+    pub fn fetch_harness_projects(&self, inspect: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_harness_projects.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = if inspect {
+                "/api/harness/projects?inspect=1"
+            } else {
+                "/api/harness/projects"
+            };
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                ep,
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            send_typed(&tx, &repaint, HarnessProjectsEvent::List(res));
+        });
+    }
+
+    /// 拉取指定 Harness 项目详情与最近事件时间线（`GET /api/harness/projects?projectId=...&events=1`）。
+    pub fn fetch_harness_project_detail(&self, project_id: String, include_events: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_harness_projects.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let qs = {
+                let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                ser.append_pair("projectId", project_id.trim());
+                if include_events {
+                    ser.append_pair("events", "1");
+                }
+                ser.finish()
+            };
+            let ep = format!("/api/harness/projects?{qs}");
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            send_typed(
+                &tx,
+                &repaint,
+                HarnessProjectsEvent::Detail {
+                    project_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 拉取 Computer Use 待审批请求清单（`GET /api/harness/computer-use/approvals`）。
+    #[allow(dead_code)]
+    pub fn fetch_harness_computer_use_approvals(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_harness_projects.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/harness/computer-use/approvals",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_typed(&tx, &repaint, HarnessProjectsEvent::Approvals(res));
+        });
+    }
+
+    /// 拉取 ECHO GeneVault 待审候选提案列表（`GET /api/echo/vault/proposals?limit=20`）。
+    pub fn fetch_echo_vault_proposals(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_vault_proposals.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/echo/vault/proposals?limit=20",
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            send_typed(&tx, &repaint, VaultProposalsEvent::List(res));
+        });
+    }
+
+    /// 执行 GeneVault 本地人工签认审批（`POST /api/echo/vault/approve`，携带 `verifiedHumanAction=true` 与 CAS `expectedActiveEpoch`）。
+    pub fn approve_echo_vault_proposal(
+        &self,
+        version_id: String,
+        expected_active_epoch: u64,
+        release_ticket: Option<Value>,
+        approval_record: Option<Value>,
+        reason: Option<String>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_vault_proposals.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut obj = serde_json::Map::new();
+            obj.insert("versionId".to_string(), json!(version_id));
+            obj.insert(
+                "expectedActiveEpoch".to_string(),
+                json!(expected_active_epoch.max(1)),
+            );
+            obj.insert("verifiedHumanAction".to_string(), json!(true));
+            obj.insert("actor".to_string(), json!("desktop-operator"));
+            obj.insert(
+                "reason".to_string(),
+                json!(reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("desktop_observatory_local_approve")),
+            );
+            if let Some(t) = release_ticket {
+                obj.insert("releaseTicket".to_string(), t);
+            }
+            if let Some(r) = approval_record {
+                obj.insert("approvalRecord".to_string(), r);
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/echo/vault/approve",
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            send_typed(
+                &tx,
+                &repaint,
+                VaultProposalsEvent::Approved {
+                    version_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 签收联邦收件箱消息为已读已处理（`POST /api/federation/ack`）。
+    pub fn ack_federation_message(&self, peer_id: String, message_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_fed_extra.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "peerId": peer_id,
+                "messageId": message_id,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/federation/ack",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_typed(
+                &tx,
+                &repaint,
+                FederationExtraEvent::Acked {
+                    message_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 快捷回复联邦收件箱消息并自动路由回源平台（`POST /api/federation/reply`）。
+    pub fn reply_federation_message(&self, message_id: String, from_peer: String, body_text: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_fed_extra.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "messageId": message_id,
+                "fromPeer": from_peer,
+                "body": body_text,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/federation/reply",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_typed(
+                &tx,
+                &repaint,
+                FederationExtraEvent::Replied {
+                    message_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 拉取跨宿主联邦协调作业列表（`GET /api/federation/jobs`）。
+    pub fn fetch_federation_jobs(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_fed_extra.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/federation/jobs",
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            send_typed(&tx, &repaint, FederationExtraEvent::Jobs(res));
+        });
+    }
+
+    /// 切换跨宿主联邦协调紧急暂停/恢复状态（`POST /api/federation/coordination/pause`）。
+    pub fn pause_federation_coordination(&self, paused: bool, reason: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_fed_extra.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "paused": paused,
+                "action": if paused { "pause" } else { "resume" },
+                "reason": reason.as_deref().unwrap_or(if paused { "desktop_manual_pause" } else { "desktop_manual_resume" }),
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/federation/coordination/pause",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_typed(
+                &tx,
+                &repaint,
+                FederationExtraEvent::PauseToggled { paused, result: res },
+            );
         });
     }
 }

@@ -24,6 +24,192 @@ pub const SPRING_MAX_FRAME_DT: f32 = 0.05;
 /// `MotionMode::Reduced` 下透明度/色彩通道的标准 90ms 过渡时长
 pub const REDUCED_FADE_SEC: f32 = 0.09;
 
+// ── ION Style v2.0 四拍语义动效常量（严格静息 0Hz / 580ms 并发硬帽 / 0ms 瞬收） ──
+
+/// 第 1 拍：按压微馈 (`feedbackMs = 120ms`)
+#[allow(dead_code)]
+pub const ION_FEEDBACK_SEC: f32 = 0.12;
+/// 第 2 拍：ECHO 回溯显影 / 证据连线 (`recallMs = 320ms`)
+#[allow(dead_code)]
+pub const ION_RECALL_SEC: f32 = 0.32;
+/// 第 3 拍：单次确认落位 (`commitMs = 420ms`)
+#[allow(dead_code)]
+pub const ION_COMMIT_SEC: f32 = 0.42;
+/// 第 4 拍：场景显影标称时长 (`sceneMs = 720ms`，并发受 `ION_CONCURRENT_CAP_SEC = 580ms` 约束)
+#[allow(dead_code)]
+pub const ION_SCENE_SEC: f32 = 0.72;
+/// 星金任务完成单次涟漪 (`ring = 640ms`，永不循环)
+#[allow(dead_code)]
+pub const ION_RING_SEC: f32 = 0.64;
+/// 并发动画硬帽 `G-050` (`580ms`)
+#[allow(dead_code)]
+pub const ION_CONCURRENT_CAP_SEC: f32 = 0.58;
+/// 错误/超时抢占旁路响应上限 (`< 60ms`)
+#[allow(dead_code)]
+pub const ION_ERROR_PREEMPT_SEC: f32 = 0.06;
+
+/// ION Style v2.0 标准缓动曲线 `cubic-bezier(0.2, 0.75, 0.2, 1.0)`。
+/// 保证端点精确 `0.0 -> 0.0`、`1.0 -> 1.0`，单调非减且无 NaN。
+#[allow(dead_code)]
+pub fn cubic_ion_ease(t: f32) -> f32 {
+    if !t.is_finite() || t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let x_target = t as f64;
+    // Cubic Bezier control points P1=(0.2, 0.75), P2=(0.2, 1.0)
+    const X1: f64 = 0.2;
+    const Y1: f64 = 0.75;
+    const X2: f64 = 0.2;
+    const Y2: f64 = 1.0;
+
+    let sample_x = |u: f64| -> f64 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * X1 + 3.0 * inv * u * u * X2 + u * u * u
+    };
+    let sample_dx = |u: f64| -> f64 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * X1 + 6.0 * inv * u * (X2 - X1) + 3.0 * u * u * (1.0 - X2)
+    };
+    let sample_y = |u: f64| -> f64 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * Y1 + 3.0 * inv * u * u * Y2 + u * u * u
+    };
+
+    let mut u = x_target;
+    for _ in 0..6 {
+        let err = sample_x(u) - x_target;
+        if err.abs() < 1e-6 {
+            break;
+        }
+        let dx = sample_dx(u);
+        if dx.abs() < 1e-6 {
+            break;
+        }
+        u = (u - err / dx).clamp(0.0, 1.0);
+    }
+    (sample_y(u) as f32).clamp(0.0, 1.0)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct OneshotAnimState {
+    last_seq: u64,
+    elapsed: f32,
+    done: bool,
+}
+
+/// 一次性单拍动效进度驱动（`0.0..=1.0`，采用 `cubic_ion_ease`）：
+/// - `trigger_seq == 0`：静息已收敛，直接返回 `1.0` 且 **0 重绘**；
+/// - `trigger_seq` 变化：重启单次 0→1 时间轴，受 `ION_CONCURRENT_CAP_SEC (580ms)` 硬帽限制；
+/// - `MotionMode::Off` 或 `duration_s <= 0.0`：`0ms` 瞬收直达 `1.0`，**0 重绘**；
+/// - `MotionMode::Reduced`：压缩至 `REDUCED_FADE_SEC (90ms)` 轻淡入；
+/// - 到达 `1.0` 后标记 `done = true` 并立即停止请求重绘（严格 **0Hz 静息**）。
+#[allow(dead_code)]
+pub fn oneshot_progress(
+    ctx: &egui::Context,
+    id: egui::Id,
+    trigger_seq: u64,
+    duration_s: f32,
+) -> f32 {
+    oneshot_progress_with_mode(
+        ctx,
+        id,
+        trigger_seq,
+        duration_s,
+        crate::theme::active_motion_mode(),
+    )
+}
+
+#[allow(dead_code)]
+pub fn oneshot_progress_with_mode(
+    ctx: &egui::Context,
+    id: egui::Id,
+    trigger_seq: u64,
+    duration_s: f32,
+    mode: MotionMode,
+) -> f32 {
+    if trigger_seq == 0 || !duration_s.is_finite() || duration_s <= 0.0 || mode == MotionMode::Off {
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                id,
+                OneshotAnimState {
+                    last_seq: trigger_seq,
+                    elapsed: duration_s.max(0.0),
+                    done: true,
+                },
+            );
+        });
+        return 1.0;
+    }
+
+    let eff_dur = match mode {
+        MotionMode::Full => duration_s.clamp(0.01, ION_CONCURRENT_CAP_SEC),
+        MotionMode::Reduced => duration_s.min(REDUCED_FADE_SEC).max(0.01),
+        MotionMode::Off => return 1.0,
+    };
+
+    let dt = ctx
+        .input(|i| {
+            if i.unstable_dt.is_finite() && i.unstable_dt > 0.0 {
+                i.unstable_dt
+            } else {
+                i.predicted_dt
+            }
+        })
+        .clamp(0.0, SPRING_MAX_FRAME_DT);
+
+    let mut state = ctx.data_mut(|d| d.get_temp::<OneshotAnimState>(id).unwrap_or_default());
+    if state.last_seq != trigger_seq {
+        state = OneshotAnimState {
+            last_seq: trigger_seq,
+            elapsed: 0.0,
+            done: false,
+        };
+    }
+
+    if state.done {
+        return 1.0;
+    }
+
+    state.elapsed += dt;
+    let progress = if state.elapsed >= eff_dur {
+        state.done = true;
+        state.elapsed = eff_dur;
+        1.0
+    } else {
+        let raw = (state.elapsed / eff_dur).clamp(0.0, 1.0);
+        match mode {
+            MotionMode::Full => cubic_ion_ease(raw),
+            MotionMode::Reduced => raw,
+            MotionMode::Off => 1.0,
+        }
+    };
+
+    let still_running = !state.done;
+    ctx.data_mut(|d| d.insert_temp(id, state));
+    if still_running {
+        ctx.request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
+    }
+    progress
+}
+
+/// 关闭/取消时的 `0ms` 瞬收辅助：立即标记指定单拍动效为完成态，零后续唤醒。
+#[allow(dead_code)]
+pub fn oneshot_reset_instant(ctx: &egui::Context, id: egui::Id, seq: u64) {
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            id,
+            OneshotAnimState {
+                last_seq: seq,
+                elapsed: ION_CONCURRENT_CAP_SEC,
+                done: true,
+            },
+        );
+    });
+}
+
 /// 动效通道语义标记：决定在 `MotionMode::Reduced` 下的降级策略。
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1195,5 +1381,98 @@ mod v422_hover_spring_tests {
         assert!(one_shot_sweep_progress(&pool, "hud_card_sweep_off") < 0.0);
 
         crate::theme::set_active_theme_overrides(prev);
+    }
+
+    #[test]
+    fn v451_cubic_ion_ease_and_oneshot_progress_cap_and_zero_hz_idle() {
+        // 1. cubic_ion_ease 端点与单调性
+        assert_eq!(cubic_ion_ease(-1.0), 0.0);
+        assert_eq!(cubic_ion_ease(0.0), 0.0);
+        assert_eq!(cubic_ion_ease(1.0), 1.0);
+        assert_eq!(cubic_ion_ease(2.0), 1.0);
+        assert_eq!(cubic_ion_ease(f32::NAN), 0.0);
+        let mut prev_y = 0.0_f32;
+        for step in 1..=20 {
+            let x = step as f32 / 20.0;
+            let y = cubic_ion_ease(x);
+            assert!(
+                y >= prev_y - 1e-5 && y <= 1.0,
+                "cubic_ion_ease must be monotonic: x={x}, prev={prev_y}, y={y}"
+            );
+            prev_y = y;
+        }
+        // cubic-bezier(0.2, 0.75, 0.2, 1.0) 前段快出（t=0.5 时明显 > 0.75）
+        assert!(cubic_ion_ease(0.5) > 0.75);
+
+        // 2. oneshot_progress：720ms 场景受 580ms 硬帽限制，完成后进入 0Hz 零重绘
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("v451_oneshot_test");
+        let make_raw = |time_s: f64| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(640.0, 480.0),
+            )),
+            time: Some(time_s),
+            ..Default::default()
+        };
+
+        // egui 0.31 新建 Context 前两帧默认会请求一次初始化重绘，先预热两空帧
+        let _ = ctx.run(make_raw(0.0), |_| {});
+        let _ = ctx.run(make_raw(0.01), |_| {});
+
+        // trigger_seq=0 静息直接 1.0 且零重绘
+        let mut v0 = 0.0_f32;
+        let out0 = ctx.run(make_raw(0.02), |ctx| {
+            v0 = oneshot_progress_with_mode(ctx, id, 0, ION_RECALL_SEC, MotionMode::Full);
+        });
+        assert_eq!(v0, 1.0);
+        assert_eq!(
+            out0.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(std::time::Duration::MAX),
+            std::time::Duration::MAX
+        );
+
+        // 触发 720ms（硬帽 580ms）：每帧推进 50ms，<= 15 帧必落稳至 1.0 并停止请求重绘
+        let mut mid_seen = false;
+        let mut settled = false;
+        for step in 1..=16 {
+            let mut val = 0.0_f32;
+            let out = ctx.run(make_raw(step as f64 * 0.05), |ctx| {
+                val = oneshot_progress_with_mode(ctx, id, 1, ION_SCENE_SEC, MotionMode::Full);
+            });
+            if val > 0.05 && val < 0.99 {
+                mid_seen = true;
+            }
+            if (val - 1.0).abs() < 1e-6
+                && out
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map(|v| v.repaint_delay)
+                    .unwrap_or(std::time::Duration::MAX)
+                    == std::time::Duration::MAX
+            {
+                settled = true;
+                break;
+            }
+        }
+        assert!(mid_seen, "oneshot_progress should ease through intermediate values");
+        assert!(settled, "oneshot_progress must settle within 580ms cap and stop repainting");
+
+        // Off 模式 0ms 瞬收零重绘
+        let mut off_val = 0.0_f32;
+        let out_off = ctx.run(make_raw(2.0), |ctx| {
+            off_val = oneshot_progress_with_mode(ctx, id, 2, ION_COMMIT_SEC, MotionMode::Off);
+        });
+        assert_eq!(off_val, 1.0);
+        assert_eq!(
+            out_off
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(std::time::Duration::MAX),
+            std::time::Duration::MAX
+        );
     }
 }

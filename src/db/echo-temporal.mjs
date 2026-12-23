@@ -41,8 +41,8 @@ function findAbsoluteDates(text, nowMs) {
 
 const CHINESE_DIGITS = Object.freeze({ 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 });
 const ORDINAL_EN_UNITS = new Set(['chapter', 'turn', 'session', 'round', 'step', 'commit', 'phase', 'episode', 'version']);
-const ORDINAL_ZH_UNITS = new Set(['章', '轮', '次', '回', '步', '阶段', '节', '期']);
-const ORDINAL_ZH_BARE_UNITS = new Set(['阶段', '章']);
+const ORDINAL_ZH_UNITS = new Set(['章', '轮', '次', '回', '步', '阶段', '节', '期', '日', '天', '版', '批']);
+const ORDINAL_ZH_BARE_UNITS = new Set(['阶段', '章', '回', '节']);
 
 function parseChineseOrdinal(value) {
   const text = String(value ?? '');
@@ -77,28 +77,31 @@ function parseOrdinalNumber(value) {
 }
 
 function extractOrdinalAnchor(text) {
-  const english = /\b(at|by|before|after)\s+(chapter|turn|sessions?|round|steps?|commits?|phases?|episodes?|versions?)\s+(\d{1,3})\b/iu.exec(text);
+  const english = /\b(at|by|before|after|until|through|up\s+to|as\s+of)\s+(chapter|turn|sessions?|round|steps?|commits?|phases?|episodes?|versions?)\s+(\d{1,3})\b/iu.exec(text);
   if (english) {
     const value = parseOrdinalNumber(english[3]);
     if (value !== null) {
       const unit = english[2].toLowerCase().replace(/s$/, '');
-      if (ORDINAL_EN_UNITS.has(unit)) return { value, operator: english[1].toLowerCase(), unit, raw: english[0] };
+      const rawOp = english[1].toLowerCase().replace(/\s+/g, ' ');
+      const operator = (rawOp === 'until' || rawOp === 'through' || rawOp === 'up to' || rawOp === 'as of') ? 'by' : rawOp;
+      if (ORDINAL_EN_UNITS.has(unit)) return { value, operator, unit, raw: english[0] };
     }
   }
 
-  const zhRe = /(?:(截至|截止至|截止到|截止)\s*)?第\s*(\d{1,3}|[零〇一二两三四五六七八九十百]+)\s*(阶段|章|轮|次|回|步|节|期)(?:\s*(之前|以前|之后|以后|为止|结束前|结束时))?/gu;
+  const zhRe = /(?:(截至|截止至|截止到|截止|直到|到|在|于|至|自)\s*)?第\s*(\d{1,3}|[零〇一二两三四五六七八九十百]+)\s*(阶段|章|轮|次|回|步|节|期|日|天|版|批)(?:\s*(提交|记录|变更|修改|更新|版本|会议|对话))?(?:\s*(之前|以前|前|之后|以后|后|为止|结束前|结束时|起|时))?/gu;
   for (const chinese of text.matchAll(zhRe)) {
     const prefix = chinese[1] || '';
     const unit = chinese[3];
-    const suffix = chinese[4] || '';
+    const eventNoun = chinese[4] || '';
+    const suffix = chinese[5] || '';
     if (!ORDINAL_ZH_UNITS.has(unit)) continue;
-    if (!prefix && !suffix && !ORDINAL_ZH_BARE_UNITS.has(unit)) continue;
+    if (!prefix && !suffix && !eventNoun && !ORDINAL_ZH_BARE_UNITS.has(unit)) continue;
     const value = parseOrdinalNumber(chinese[2]);
     if (value === null) continue;
     let operator = 'at';
-    if (/^(?:之前|以前|结束前)$/.test(suffix)) operator = 'before';
-    else if (/^(?:之后|以后)$/.test(suffix)) operator = 'after';
-    else if (prefix || /^(?:为止|结束时)$/.test(suffix)) operator = 'by';
+    if (/^(?:之前|以前|前|结束前)$/.test(suffix)) operator = 'before';
+    else if (/^(?:之后|以后|后|起)$/.test(suffix)) operator = 'after';
+    else if (/^(?:截至|截止至|截止到|截止|直到|到|至)$/.test(prefix) || /^(?:为止|结束时)$/.test(suffix)) operator = 'by';
     return { value, operator, unit, raw: chinese[0] };
   }
   return null;
@@ -140,11 +143,37 @@ export function extractTemporalQuerySpec(query, nowMs = Date.now()) {
       : { startMs: window.endMs + 1, endMs: now };
   }
   const direction = /\b(?:chronological(?:ly)?|order|first and last)\b|排序|先后/u.test(low) ? 'chronological'
-    : /\b(latest|most recent|newest|current|now)\b|最新|最近|目前|当前/u.test(low) ? 'latest'
-    : /\b(earliest|oldest|first|chronological|before)\b|最早|先后|之前/u.test(low) ? 'earliest'
+    : /\b(latest|most recent|newest|current|now)\b|最新|最近|目前|当前|现值/u.test(low) ? 'latest'
+    : /\b(earliest|oldest|first|chronological|before)\b|最早|先后|之前|最初|原先/u.test(low) ? 'earliest'
       : null;
-  const relative = Boolean(ago || zhAgo || ordinalAnchor || /\b(before|after|between|how long ago)\b|之前|之后|多久以前/u.test(low));
-  return { query: text, nowMs: now, window, anchors: dates.map(({ startMs, endMs, text: label }) => ({ startMs, endMs, label })), ordinalAnchor, direction, relative, hasTemporal: Boolean(window || dates.length || relative || direction), bitemporal: true };
+  const isEvolutionChain = /(?:变更|演变|演进|历次|历程|改过几次|每次变更|先后变化|变化过程|变更链|\b(?:change history|evolution|timeline|all changes|revision history)\b)/iu.test(text);
+  const temporalMode = ordinalAnchor
+    ? 'as_of'
+    : (isEvolutionChain ? 'chain' : (direction === 'latest' ? 'latest' : (direction === 'earliest' ? 'earliest' : null)));
+  const bitemporalCut = ordinalAnchor
+    ? {
+        ordinal: ordinalAnchor.value,
+        ordinalOperator: ordinalAnchor.operator,
+        unit: ordinalAnchor.unit,
+        validAt: window ? window.endMs : Infinity,
+        knownAt: Infinity,
+        governanceVersion: Infinity,
+      }
+    : (window ? { validAt: window.endMs, knownAt: Infinity, governanceVersion: Infinity } : null);
+  const relative = Boolean(ago || zhAgo || ordinalAnchor || isEvolutionChain || /\b(before|after|between|how long ago)\b|之前|之后|多久以前/u.test(low));
+  return {
+    query: text,
+    nowMs: now,
+    window,
+    anchors: dates.map(({ startMs, endMs, text: label }) => ({ startMs, endMs, label })),
+    ordinalAnchor,
+    direction,
+    temporalMode,
+    bitemporalCut,
+    relative,
+    hasTemporal: Boolean(window || dates.length || relative || direction),
+    bitemporal: true,
+  };
 }
 
 /** Apply a logical sequence cut and retain the highest ranked visible items. */
@@ -362,33 +391,119 @@ function extractFourTimeFields(row) {
   };
 }
 
+function extractRowOrdinalSeq(row) {
+  const direct = row?.seq ?? row?.ordinal ?? row?.sequence;
+  if (direct !== undefined && direct !== null && String(direct).trim() !== '' && Number.isFinite(Number(direct))) {
+    return Number(direct);
+  }
+  const match = /(?:#|\b)seq[=:](\d+)/i.exec(String(row?.ptr ?? row?.id ?? row?.key ?? ''));
+  return match ? Number(match[1]) : null;
+}
+
 function normalizeBitemporalCut(cut = {}) {
-  const validAt = parseBoundTimestamp(cut.validAt ?? cut.v ?? cut.validTime, Date.now());
+  const hasExplicitOrdinal = cut.ordinal !== undefined && cut.ordinal !== null && Number.isFinite(Number(cut.ordinal));
+  const hasExplicitValidAt = (cut.validAt ?? cut.v ?? cut.validTime) !== undefined;
+  const validAt = parseBoundTimestamp(
+    cut.validAt ?? cut.v ?? cut.validTime,
+    hasExplicitOrdinal && !hasExplicitValidAt ? Infinity : Date.now(),
+  );
   const knownAt = parseBoundTimestamp(cut.knownAt ?? cut.tau ?? cut.recordedAt ?? cut.asOf, Infinity);
   const governanceVersion = parseGovernanceVersion(cut.governanceVersion ?? cut.g ?? cut.govVersion, Infinity);
-  return { validAt, knownAt, governanceVersion };
+  return {
+    validAt,
+    knownAt,
+    governanceVersion,
+    ordinal: hasExplicitOrdinal ? Number(cut.ordinal) : null,
+    ordinalOperator: hasExplicitOrdinal ? String(cut.ordinalOperator || cut.operator || 'by') : null,
+  };
 }
 
 /**
  * Evaluate whether an evidence or edge row is visible at slice (v, tau, g):
  *   row.knownAt <= tau && row.governanceVersion <= g && row.validFrom <= v && v < row.validUntil
+ *   (and logical ordinal cut when cut.ordinal is specified).
  *
  * Strictly enforces half-open validity interval [validFrom, validUntil) and never uses `utteredAt`
  * as a substitute for `eventTime` or `knownAt`.
  *
  * @param {object} row
- * @param {{ validAt?: number|string, knownAt?: number|string, governanceVersion?: number }} [cut]
+ * @param {{ validAt?: number|string, knownAt?: number|string, governanceVersion?: number, ordinal?: number, ordinalOperator?: string }} [cut]
  * @returns {boolean}
  */
 export function visibleAt(row, cut = {}) {
   if (!row || typeof row !== 'object') return false;
-  const { validAt: v, knownAt: tau, governanceVersion: g } = normalizeBitemporalCut(cut);
+  const { validAt: v, knownAt: tau, governanceVersion: g, ordinal, ordinalOperator } = normalizeBitemporalCut(cut);
   const times = extractFourTimeFields(row);
   if (times.validUntil <= times.validFrom) return false;
-  return times.knownAt <= tau
-    && times.governanceVersion <= g
-    && times.validFrom <= v
-    && v < times.validUntil;
+  const withinValidUntil = v === Infinity ? times.validUntil === Infinity : v < times.validUntil;
+  if (!(times.knownAt <= tau && times.governanceVersion <= g && times.validFrom <= v && withinValidUntil)) {
+    return false;
+  }
+  if (ordinal !== null) {
+    const seq = extractRowOrdinalSeq(row);
+    if (seq !== null) {
+      if (ordinalOperator === 'before') return seq < ordinal;
+      if (ordinalOperator === 'after') return seq > ordinal;
+      return seq <= ordinal;
+    }
+  }
+  return true;
+}
+
+const SCOPED_RENAME_ZH_RE = /([\u4e00-\u9fffA-Za-z0-9_·-]{2,20}?)\s*(?:自第\s*\d+\s*[次回章期轮阶段步日][^\s，。；]{0,6}|此后|后来|现已|已经|正式|随后)?\s*(?:改名为|更名为|改称为?|重命名为)\s*[「“"]?([\u4e00-\u9fffA-Za-z0-9_·-]{2,20})[」”"]?/gu;
+const SCOPED_PAREN_OLDNAME_RE = /([\u4e00-\u9fffA-Za-z0-9_·-]{2,20})\s*[（(]\s*(?:原名|曾用名|旧称|原称)\s*[:：]?\s*([\u4e00-\u9fffA-Za-z0-9_·-]{2,20})\s*[）)]/gu;
+const SCOPED_RENAME_EN_RE = /\b([A-Za-z][A-Za-z0-9_-]{2,24})\s+(?:was\s+)?renamed\s+to\s+([A-Za-z][A-Za-z0-9_-]{2,24})\b/giu;
+const ALIAS_STOP_RE = /^(?:该|此|本|其|原|新|旧|项目|系统|服务|模块|名称|代号|记录|提交|状态|取值|这个|那个)$/;
+
+function cleanAliasToken(raw) {
+  const s = String(raw ?? '').trim().replace(/^[「“"（(【\s]+|[」”"）)】\s，。；：:]+$/gu, '').trim();
+  if (s.length < 2 || s.length > 24 || ALIAS_STOP_RE.test(s)) return null;
+  return s;
+}
+
+/**
+ * Extract strictly source-scoped rename / alias pairs from candidate texts.
+ * Aliases NEVER cross echoSourceId / scope boundaries.
+ *
+ * @param {Array<object>} candidates
+ * @returns {Map<string, Map<string, Set<string>>>}
+ */
+export function extractScopedAliases(candidates) {
+  const bySource = new Map();
+  const list = Array.isArray(candidates) ? candidates : [];
+  const addLink = (srcKey, aRaw, bRaw) => {
+    const a = cleanAliasToken(aRaw);
+    const b = cleanAliasToken(bRaw);
+    if (!a || !b || a.toLowerCase() === b.toLowerCase()) return;
+    if (!bySource.has(srcKey)) bySource.set(srcKey, new Map());
+    const map = bySource.get(srcKey);
+    const aLow = a.toLowerCase();
+    const bLow = b.toLowerCase();
+    if (!map.has(aLow)) map.set(aLow, new Set([a]));
+    if (!map.has(bLow)) map.set(bLow, new Set([b]));
+    map.get(aLow).add(b);
+    map.get(bLow).add(a);
+    // Transitive closure within the same source (bounded)
+    for (const peer of Array.from(map.get(aLow))) {
+      const pLow = peer.toLowerCase();
+      if (!map.has(pLow)) map.set(pLow, new Set([peer]));
+      map.get(pLow).add(b);
+      map.get(bLow).add(peer);
+    }
+  };
+  for (const row of list) {
+    if (!row || typeof row !== 'object') continue;
+    const srcKey = sourceId(row) ?? normalizeScope(row) ?? (row.session ? `session:${String(row.session)}` : '__default__');
+    const text = String(row.text ?? row.snippet ?? row.hitWindowText ?? '').slice(0, 8192);
+    if (!text) continue;
+    for (const sent of text.split(/[。；;\n!?！？]+/u)) {
+      if (!/(?:改名|更名|改称|重命名|原名|曾用名|旧称|原称|renamed\s+to)/iu.test(sent)) continue;
+      for (const m of sent.matchAll(SCOPED_RENAME_ZH_RE)) addLink(srcKey, m[1], m[2]);
+      for (const m of sent.matchAll(SCOPED_PAREN_OLDNAME_RE)) addLink(srcKey, m[2], m[1]);
+      for (const m of sent.matchAll(SCOPED_RENAME_EN_RE)) addLink(srcKey, m[1], m[2]);
+    }
+  }
+  return bySource;
 }
 
 function normalizeClaimValue(row) {

@@ -44,6 +44,7 @@ uniform float u_left_bar_w;
 uniform vec4 u_shadow_col;
 uniform float u_shadow_blur;
 uniform vec2 u_shadow_offset;
+uniform float u_shadow_pad;
 
 uniform vec3 u_rim_col;
 uniform vec3 u_accent_col;
@@ -56,6 +57,9 @@ uniform float u_hud_grid_alpha;
 uniform float u_sweep_progress;
 
 uniform float u_refract_gain;
+uniform float u_blur_mix;
+uniform float u_glass_gloss;
+uniform float u_top_border_boost;
 uniform float u_ion_frost;
 uniform float u_has_blur_tex;
 uniform sampler2D u_blur_tex;
@@ -140,45 +144,60 @@ void main() {
 
     float fill_aa = 1.0 - smoothstep(-0.7, 0.7, d);
 
-    // ── 1. 外扩物理双层柔和阴影（近场接触影 + 漫反射远影） ───────────────────
+    // ── 1. 外扩物理双层柔和阴影（近场接触影 + 漫反射远影 + 数学边缘归零窗） ────
     vec4 accum = vec4(0.0);
     if (u_pass_mode != 2 && u_shadow_col.a > 0.002 && u_shadow_blur > 0.5) {
         float ds = eval_sdf(p - u_shadow_offset, half_b);
-        float outside_mask = smoothstep(-1.0, 0.6, d);
-        float soft = exp(-max(ds, 0.0) / max(u_shadow_blur * 0.45, 1.0));
-        float contact = exp(-max(ds, 0.0) / max(u_shadow_blur * 0.16, 0.8));
-        float sh_a = u_shadow_col.a * clamp(soft * 0.58 + contact * 0.48, 0.0, 1.0) * outside_mask;
+        float outside_mask = smoothstep(-0.8, 0.6, d);
+        float soft = exp(-max(ds, 0.0) / max(u_shadow_blur * 0.42, 1.0));
+        float contact = exp(-max(ds, 0.0) / max(u_shadow_blur * 0.15, 0.8));
+        float safe_pad = max(u_shadow_pad, 2.0);
+        float pad_window = 1.0 - smoothstep(safe_pad * 0.52, safe_pad * 0.96, max(d, 0.0));
+        float sh_a = u_shadow_col.a * clamp(soft * 0.52 + contact * 0.44, 0.0, 1.0) * outside_mask * pad_window;
         accum = vec4(u_shadow_col.rgb * sh_a, sh_a);
     }
 
-    // ── 2. 基体垂直渐变 + L1/L2 模糊纹理液态光学折射采样 ─────────────────────
+    // ── 2. 基体垂直渐变 + Liquid Glass v2.0 奶油散景/有界折射/135° 镜面光泽 ──────
+    float ppp_safe = clamp(u_ppp, 0.5, 4.0);
     if (u_pass_mode != 2 && fill_aa > 0.001) {
         float vy = clamp(inner_px.y / max(u_inner_size.y, 1.0), 0.0, 1.0);
         vec4 fill_c = mix(u_fill_top, u_fill_bot, vy);
         vec3 body_rgb = fill_c.rgb;
 
-        if (u_has_blur_tex > 0.5 && u_refract_gain > 0.002) {
+        if (u_has_blur_tex > 0.5 && u_blur_mix > 0.002) {
             vec2 scr_uv = gl_FragCoord.xy / max(u_screen_px, vec2(1.0));
             vec2 edge_v = vec2(p.x, -p.y);
             vec2 edge_dir = edge_v / max(length(edge_v), 1e-4);
-            float lens = smoothstep(-22.0, 0.0, d);
-            vec2 refr_uv = clamp(scr_uv + edge_dir * lens * 0.0095, vec2(0.002), vec2(0.998));
-            vec3 blur_rgb = texture(u_blur_tex, refr_uv).rgb;
-            // Apple Vibrancy 折射提饱和（深色 1.16x，浅色 1.06x），避免毛玻璃灰暗发死
+            // ST-LG-1 有界曲面玻璃外缘折射（u_refract_gain <= 0.06，仅弯外 24pt，正文与人脸零波纹）
+            float lens = smoothstep(-24.0 * ppp_safe, 0.0, d);
+            float bend = clamp(u_refract_gain, 0.0, 0.06) * 0.25;
+            vec2 refr_uv = clamp(scr_uv + edge_dir * lens * bend, vec2(0.002), vec2(0.998));
+            float disp = lens * lens * ((u_is_light > 0.5) ? 0.0008 : 0.0016);
+            vec3 blur_rgb = vec3(
+                texture(u_blur_tex, clamp(refr_uv + edge_dir * disp, vec2(0.002), vec2(0.998))).r,
+                texture(u_blur_tex, refr_uv).g,
+                texture(u_blur_tex, clamp(refr_uv - edge_dir * disp, vec2(0.002), vec2(0.998))).b
+            );
+            // Apple/JOUSKA Vibrancy 色彩提纯（深色 1.42x，浅色 1.16x），杜绝暗色玻璃发灰发脏
             float blur_luma = dot(blur_rgb, vec3(0.2126, 0.7152, 0.0722));
-            float sat_boost = (u_is_light > 0.5) ? 1.06 : 1.16;
+            float sat_boost = (u_is_light > 0.5) ? 1.16 : 1.42;
             blur_rgb = clamp(mix(vec3(blur_luma), blur_rgb, sat_boost), 0.0, 1.0);
-            float frost = u_refract_gain;
+
+            float frost = u_blur_mix;
             if (u_ion_frost > 0.001) {
-                // Bright highlights stay near the rim, away from reading text.
-                float edge = smoothstep(-26.0, -1.5, d);
-                float scatter = mix(0.14, 0.29, edge);
-                frost += u_ion_frost * scatter / (1.0 + 2.8 * blur_luma);
-                float facing = max(0.0, dot(edge_dir, vec2(-0.52,0.85)));
-                float rim = edge * edge * facing * (1.0-vy);
-                body_rgb += u_rim_col * rim * 0.047 * u_ion_frost;
+                float edge = smoothstep(-24.0 * ppp_safe, -1.2 * ppp_safe, d);
+                float scatter = mix(0.06, 0.16, edge);
+                frost += u_ion_frost * scatter / (1.0 + 2.4 * blur_luma);
             }
-            body_rgb = mix(body_rgb, blur_rgb, clamp(frost, 0.0, 0.85));
+            body_rgb = mix(body_rgb, blur_rgb, clamp(frost, 0.0, 0.62));
+        }
+
+        // 135° 对角轻镜面光泽渐变（赋予玻璃通透立体层次，避免死板单色块）
+        if (u_glass_gloss > 0.002) {
+            vec2 np = clamp(inner_px / max(u_inner_size, vec2(1.0)), vec2(0.0), vec2(1.0));
+            float diag135 = (np.x + np.y) * 0.5;
+            float sheen = (0.085 * pow(1.0 - diag135, 2.2) + 0.018 * smoothstep(0.65, 1.0, diag135)) * u_glass_gloss;
+            body_rgb = clamp(body_rgb + u_rim_col * sheen * ((u_is_light > 0.5) ? 0.55 : 0.90), 0.0, 1.0);
         }
 
         // 3% 屏幕空间高频微颗粒噪声（消除渐变色带，赋予宣纸/磨砂玻璃光学质感）
@@ -305,17 +324,36 @@ void main() {
                     accum = sweep_pm + accum * (1.0 - sweep_pm.a);
                 }
             }
+            // 3c-3. Liquid Glass v2.0 inset 1px 顶内高光 + 底暗沿（一像素立出物理玻璃厚度，sdf_n.y > 0 为顶边）
+            if (u_top_border_boost > 0.01) {
+                float inset_mask = 1.0 - smoothstep(0.35 * ppp_safe, 1.45 * ppp_safe, abs(d + 1.15 * ppp_safe));
+                float top_w = smoothstep(0.25, 0.85, sdf_n.y);
+                float bot_w = smoothstep(0.25, 0.85, -sdf_n.y);
+                float hi_a = inset_mask * top_w * u_top_border_boost * ((u_is_light > 0.5) ? 0.26 : 0.14) * fill_aa;
+                if (hi_a > 0.002) {
+                    vec4 hi_pm = vec4(u_rim_col * hi_a, hi_a);
+                    accum = hi_pm + accum * (1.0 - hi_pm.a);
+                }
+                float lo_a = inset_mask * bot_w * u_top_border_boost * ((u_is_light > 0.5) ? 0.06 : 0.20) * fill_aa;
+                if (lo_a > 0.002) {
+                    vec4 lo_pm = vec4(vec3(0.0), lo_a);
+                    accum = lo_pm + accum * (1.0 - lo_pm.a);
+                }
+            }
         }
 
-        // 3d. 外轮廓抗锯齿描边（支持对角双光轨渐变与 03 NeoCeladonEditorial 0.5px 乌丝栏亚像素细线）
+        // 3d. 外轮廓抗锯齿描边（支持对角双光轨渐变、顶边差色受光与 03 NeoCeladonEditorial 0.5px 乌丝栏亚像素细线）
         if (u_border_w > 0.05 && eff_border_col.a > 0.002) {
             float half_bw = max(u_border_w, 0.5) * 0.5;
             float subpx_scale = clamp(u_border_w, 0.35, 1.0);
             float b_dist = abs(d + half_bw);
             float b_mask = (1.0 - smoothstep(half_bw - 0.45, half_bw + 0.65, b_dist)) * subpx_scale;
-            float b_a = clamp(eff_border_col.a * b_mask, 0.0, 1.0);
+            float top_edge_w = smoothstep(0.25, 0.85, sdf_n.y) * clamp(u_top_border_boost, 0.0, 1.0);
+            vec3 b_rgb = mix(eff_border_col.rgb, u_rim_col, top_edge_w * 0.45);
+            float b_alpha_src = clamp(eff_border_col.a + top_edge_w * ((u_is_light > 0.5) ? 0.14 : 0.16), 0.0, 1.0);
+            float b_a = clamp(b_alpha_src * b_mask, 0.0, 1.0);
             if (b_a > 0.001) {
-                vec4 b_pm = vec4(eff_border_col.rgb * b_a, b_a);
+                vec4 b_pm = vec4(b_rgb * b_a, b_a);
                 accum = b_pm + accum * (1.0 - b_pm.a);
             }
         }
@@ -654,6 +692,41 @@ void main() {
 }
 "#;
 
+/// 无壁纸/阅读态 L1 3 点低饱和氛围星云底图着色器（替代死单色 clear_to_color，再经 Dual-Kawase 柔化供玻璃折射）。
+pub const FRAG_NEBULA_FALLBACK: &str = r#"#version 330 core
+in vec2 v_uv;
+out vec4 frag_color;
+
+uniform vec3 u_bg_void;
+uniform vec3 u_accent_primary;
+uniform vec3 u_accent_secondary;
+uniform vec3 u_accent_warm;
+uniform float u_is_light;
+
+float neb_hash(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+void main() {
+    vec2 uv = v_uv;
+    float d1 = length((uv - vec2(0.18, 0.78)) * vec2(1.25, 1.0));
+    float d2 = length((uv - vec2(0.82, 0.66)) * vec2(1.15, 1.0));
+    float d3 = length((uv - vec2(0.54, 0.20)) * vec2(1.30, 1.0));
+    float g1 = exp(-d1 * d1 * 4.2);
+    float g2 = exp(-d2 * d2 * 3.8);
+    float g3 = exp(-d3 * d3 * 5.0);
+    float amp = (u_is_light > 0.5) ? 0.14 : 0.24;
+    vec3 col = u_bg_void;
+    col = mix(col, u_accent_primary, clamp(g1 * amp, 0.0, 0.34));
+    col = mix(col, u_accent_secondary, clamp(g2 * amp * 0.92, 0.0, 0.32));
+    col = mix(col, u_accent_warm, clamp(g3 * amp * 0.62, 0.0, 0.22));
+    float grain = (neb_hash(gl_FragCoord.xy) - 0.5) * 0.016;
+    frag_color = vec4(clamp(col + vec3(grain), 0.0, 1.0), 1.0);
+}
+"#;
+
 pub struct SdfUniforms {
     pub surface_center: Option<glow::UniformLocation>,
     pub inner_size: Option<glow::UniformLocation>,
@@ -678,6 +751,7 @@ pub struct SdfUniforms {
     pub shadow_col: Option<glow::UniformLocation>,
     pub shadow_blur: Option<glow::UniformLocation>,
     pub shadow_offset: Option<glow::UniformLocation>,
+    pub shadow_pad: Option<glow::UniformLocation>,
     pub rim_col: Option<glow::UniformLocation>,
     pub accent_col: Option<glow::UniformLocation>,
     pub shimmer_gain: Option<glow::UniformLocation>,
@@ -688,9 +762,20 @@ pub struct SdfUniforms {
     pub hud_grid_alpha: Option<glow::UniformLocation>,
     pub sweep_progress: Option<glow::UniformLocation>,
     pub refract_gain: Option<glow::UniformLocation>,
+    pub blur_mix: Option<glow::UniformLocation>,
+    pub glass_gloss: Option<glow::UniformLocation>,
+    pub top_border_boost: Option<glow::UniformLocation>,
     pub ion_frost: Option<glow::UniformLocation>,
     pub has_blur_tex: Option<glow::UniformLocation>,
     pub blur_tex: Option<glow::UniformLocation>,
+}
+
+pub struct NebulaFallbackUniforms {
+    pub bg_void: Option<glow::UniformLocation>,
+    pub accent_primary: Option<glow::UniformLocation>,
+    pub accent_secondary: Option<glow::UniformLocation>,
+    pub accent_warm: Option<glow::UniformLocation>,
+    pub is_light: Option<glow::UniformLocation>,
 }
 
 pub struct KawaseDownUniforms {
@@ -738,6 +823,8 @@ pub struct SoulGfxPrograms {
     pub rack_u: RackFocusUniforms,
     pub horizon_prog: glow::Program,
     pub horizon_u: EventHorizonUniforms,
+    pub nebula_prog: glow::Program,
+    pub nebula_u: NebulaFallbackUniforms,
 }
 
 impl SoulGfxPrograms {
@@ -781,6 +868,17 @@ impl SoulGfxPrograms {
                 return Err(e);
             }
         };
+        let nebula_prog = match compile_program(gl, VERT_NDC_QUAD, FRAG_NEBULA_FALLBACK) {
+            Ok(p) => p,
+            Err(e) => {
+                gl.delete_program(sdf_prog);
+                gl.delete_program(down_prog);
+                gl.delete_program(up_prog);
+                gl.delete_program(rack_prog);
+                gl.delete_program(horizon_prog);
+                return Err(e);
+            }
+        };
 
         let sdf_u = SdfUniforms {
             surface_center: gl.get_uniform_location(sdf_prog, "u_surface_center"),
@@ -806,6 +904,7 @@ impl SoulGfxPrograms {
             shadow_col: gl.get_uniform_location(sdf_prog, "u_shadow_col"),
             shadow_blur: gl.get_uniform_location(sdf_prog, "u_shadow_blur"),
             shadow_offset: gl.get_uniform_location(sdf_prog, "u_shadow_offset"),
+            shadow_pad: gl.get_uniform_location(sdf_prog, "u_shadow_pad"),
             rim_col: gl.get_uniform_location(sdf_prog, "u_rim_col"),
             accent_col: gl.get_uniform_location(sdf_prog, "u_accent_col"),
             shimmer_gain: gl.get_uniform_location(sdf_prog, "u_shimmer_gain"),
@@ -816,6 +915,9 @@ impl SoulGfxPrograms {
             hud_grid_alpha: gl.get_uniform_location(sdf_prog, "u_hud_grid_alpha"),
             sweep_progress: gl.get_uniform_location(sdf_prog, "u_sweep_progress"),
             refract_gain: gl.get_uniform_location(sdf_prog, "u_refract_gain"),
+            blur_mix: gl.get_uniform_location(sdf_prog, "u_blur_mix"),
+            glass_gloss: gl.get_uniform_location(sdf_prog, "u_glass_gloss"),
+            top_border_boost: gl.get_uniform_location(sdf_prog, "u_top_border_boost"),
             ion_frost: gl.get_uniform_location(sdf_prog, "u_ion_frost"),
             has_blur_tex: gl.get_uniform_location(sdf_prog, "u_has_blur_tex"),
             blur_tex: gl.get_uniform_location(sdf_prog, "u_blur_tex"),
@@ -855,6 +957,14 @@ impl SoulGfxPrograms {
             bg_void: gl.get_uniform_location(horizon_prog, "u_bg_void"),
         };
 
+        let nebula_u = NebulaFallbackUniforms {
+            bg_void: gl.get_uniform_location(nebula_prog, "u_bg_void"),
+            accent_primary: gl.get_uniform_location(nebula_prog, "u_accent_primary"),
+            accent_secondary: gl.get_uniform_location(nebula_prog, "u_accent_secondary"),
+            accent_warm: gl.get_uniform_location(nebula_prog, "u_accent_warm"),
+            is_light: gl.get_uniform_location(nebula_prog, "u_is_light"),
+        };
+
         Ok(Self {
             sdf_prog,
             sdf_u,
@@ -866,6 +976,8 @@ impl SoulGfxPrograms {
             rack_u,
             horizon_prog,
             horizon_u,
+            nebula_prog,
+            nebula_u,
         })
     }
 
@@ -875,6 +987,7 @@ impl SoulGfxPrograms {
         gl.delete_program(self.up_prog);
         gl.delete_program(self.rack_prog);
         gl.delete_program(self.horizon_prog);
+        gl.delete_program(self.nebula_prog);
     }
 }
 
@@ -931,6 +1044,7 @@ mod tests {
             ("FRAG_KAWASE_UP", FRAG_KAWASE_UP),
             ("FRAG_RACK_FOCUS", FRAG_RACK_FOCUS),
             ("FRAG_EVENT_HORIZON", FRAG_EVENT_HORIZON),
+            ("FRAG_NEBULA_FALLBACK", FRAG_NEBULA_FALLBACK),
         ] {
             assert!(
                 src.starts_with("#version 330 core"),
@@ -946,8 +1060,12 @@ mod tests {
         assert!(FRAG_SDF_SURFACE.contains("dFdy(d)"));
         assert!(FRAG_SDF_SURFACE.contains("u_border_col_alt"));
         assert!(FRAG_SDF_SURFACE.contains("u_dual_rail_glow"));
+        assert!(FRAG_SDF_SURFACE.contains("u_shadow_pad"));
+        assert!(FRAG_SDF_SURFACE.contains("u_blur_mix"));
+        assert!(FRAG_SDF_SURFACE.contains("u_glass_gloss"));
+        assert!(FRAG_SDF_SURFACE.contains("u_top_border_boost"));
+        assert!(FRAG_SDF_SURFACE.contains("1.42"));
         assert!(FRAG_SDF_SURFACE.contains("1.16"));
-        assert!(FRAG_SDF_SURFACE.contains("1.06"));
         assert!(FRAG_SDF_SURFACE.contains("uniform float u_ppp;"));
         assert!(FRAG_SDF_SURFACE.contains("exp(-(band_d * band_d))"));
         assert!(!FRAG_SDF_SURFACE.contains("pow((diag - band_center)"));

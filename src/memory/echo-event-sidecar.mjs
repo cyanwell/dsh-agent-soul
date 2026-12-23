@@ -3,6 +3,11 @@ import { effectEnvelope } from './echo-causal-bounds.mjs';
 import { projectionRequest } from './echo-excerpt-projection.mjs';
 import { compileDemand } from './echo-demand.mjs';
 import { proofKey } from './echo-proof.mjs';
+import {
+  extractAuthorizedDialogueTurns,
+  inspectDialogue,
+  mineFrames,
+} from './echo-dialogue-constraints.mjs';
 
 const MAX_SAFE_TS_SEC = 1e12;
 
@@ -197,6 +202,53 @@ function uniqueMentionId(row, usedIds, fallbackIndex) {
   return synthetic;
 }
 
+function computeDialogueConstraints(records, options, hasDenied) {
+  if (hasDenied) return null;
+  let turns = null;
+  if (Array.isArray(options?.dialogueTurns) && options.dialogueTurns.length >= 2) {
+    turns = options.dialogueTurns;
+  } else {
+    turns = extractAuthorizedDialogueTurns(records);
+  }
+  if (!Array.isArray(turns) || turns.length < 2) return null;
+  try {
+    const frames = mineFrames(turns);
+    const inspected = inspectDialogue(turns, options?.dialoguePair ? { pair: options.dialoguePair } : {});
+    const hasSignal = inspected.state === 'conditional'
+      || inspected.state === 'review'
+      || inspected.state === 'scope-or-revision-conflict'
+      || frames.length > 0;
+    if (!hasSignal) return null;
+    return {
+      state: inspected.state,
+      comparison: inspected.comparison
+        ? {
+          state: inspected.comparison.state,
+          minSame: inspected.comparison.minSame,
+          minApart: inspected.comparison.minApart,
+          minAny: inspected.comparison.minAny,
+        }
+        : null,
+      scenarios: inspected.scenarios ?? null,
+      requiredSpeechDayGap: inspected.requiredSpeechDayGap ?? null,
+      assumptions: inspected.assumptions ?? [],
+      suspended: inspected.parsed?.suspended ?? [],
+      frames: frames.map((f) => ({
+        left: f.left,
+        word: f.word,
+        right: f.right,
+        valueCount: Array.isArray(f.values) ? f.values.length : 0,
+        sources: f.sources,
+        status: f.status,
+      })),
+      realWorld: 'unverified',
+      write: false,
+    };
+  } catch {
+    return null;
+  }
+}
+
 // Diagnostic-only projection. It never receives or mutates delivery candidates.
 export function diagnoseEventSidecar(records, requests = [], options = {}) {
   const safe = [];
@@ -270,7 +322,8 @@ export function diagnoseEventSidecar(records, requests = [], options = {}) {
   const base = annotateSidecar({ ...worldOpts, mentions }, pairs, worldOpts);
   const demand = typeof options.question === 'string' ? compileDemand(options.question) : null;
   const causalBounds = computeCausalBounds(options, causalRows, hasDenied);
-  return { ...base, demand, causalBounds, readOnly: true, affectsRecall: false };
+  const dialogueConstraints = computeDialogueConstraints(rows, options, hasDenied);
+  return { ...base, demand, causalBounds, dialogueConstraints, readOnly: true, affectsRecall: false };
 }
 
 export function eventDiagnosticsForRecall(result, requests = [], options = {}) {

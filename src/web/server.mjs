@@ -3520,8 +3520,39 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         if (handled) return;
       }
 
-      // —— v1.5.0 / v2.0.0 / v3.0.0：真 ECHO 词/摘要/图检索、3D 星图拓扑、织网、候选《墨》、HMM 脉冲与统一神经总线 (/api/echo/*) ——
+      // —— v1.5.0 / v2.0.0 / v3.0.0 / v4.5.1：真 ECHO 词/摘要/图检索、3D 星图拓扑、织网、候选《墨》、HMM 脉冲、GeneVault 4 重硬门禁与统一神经总线 (/api/echo/*) ——
       if (isEchoQueryPath(p)) {
+        const resolveVaultTicketSecret = () => {
+          const envSec = typeof process.env.ECHO_RSI_TICKET_SECRET === 'string'
+            ? process.env.ECHO_RSI_TICKET_SECRET.trim()
+            : '';
+          if (envSec.length >= 16) return envSec;
+          const dDir = config && config.dataDir ? String(config.dataDir).trim() : '';
+          if (!dDir) return null;
+          const secFile = path.join(dDir, 'echo-vault-ticket.secret');
+          try {
+            if (fs.existsSync(secFile)) {
+              const disk = String(fs.readFileSync(secFile, 'utf8') || '').trim();
+              if (disk.length >= 32) return disk;
+            }
+          } catch { /* fail-closed below */ }
+          if (readonlyEnabled()) return null;
+          try {
+            fs.mkdirSync(dDir, { recursive: true });
+            const generated = crypto.randomBytes(32).toString('hex');
+            try {
+              fs.writeFileSync(secFile, generated, { mode: 0o600, flag: 'wx' });
+              return generated;
+            } catch (e) {
+              if (e && e.code === 'EEXIST') {
+                const raced = String(fs.readFileSync(secFile, 'utf8') || '').trim();
+                if (raced.length >= 32) return raced;
+              }
+            }
+          } catch { /* fail-closed */ }
+          return null;
+        };
+        const vaultTicketSecret = resolveVaultTicketSecret();
         const handled = await handleEchoQueryHttp(req, res, {
           config,
           hmmTracker,
@@ -3529,6 +3560,18 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           echoKernel: globalThis.__echoKernel || null,
           ledgerService: globalThis.__ledgerService || null,
           auth,
+          vaultTicketSecret,
+          verifyVaultApproval: ({ req: vaultReq, ticket, digest }) => {
+            // 4 重硬门禁：X-Soul-Token（外层+checkVaultAuth）+ 本机环回 + 同源持久化高熵 HMAC-SHA256 验签 + 人工确认/CAS
+            if (!isLoopbackReq(vaultReq)) return false;
+            if (!vaultTicketSecret || !ticket || typeof ticket.signature !== 'string' || !/^[0-9a-f]{64}$/i.test(ticket.signature)) {
+              return false;
+            }
+            if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/i.test(digest)) return false;
+            const expectedSig = crypto.createHmac('sha256', vaultTicketSecret).update(digest, 'utf8').digest();
+            const actualSig = Buffer.from(ticket.signature, 'hex');
+            return actualSig.length === expectedSig.length && crypto.timingSafeEqual(actualSig, expectedSig);
+          },
           readonly: readonlyEnabled(),
         });
         if (handled) return;
@@ -4239,6 +4282,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           harnessRuntime,
           llm,
           config,
+          loop,
           log: (m) => { if (!config.quiet) console.log('  ' + m); },
         });
         return;

@@ -24,7 +24,7 @@ use crate::api::{
 use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
 use crate::theme::{active_palette, palette, scaled_px, type_scale};
 use crate::ui_kit::{
-    action_pill_button, block_card, bold_text, interactive_chip, modal_pop_anim_values, mono_meta,
+    action_pill_button, block_card, bold_text, interactive_chip, modal_pop_anim_capped, mono_meta,
     paint_icon, semantic_badge, status_beacon, toggle_pill_switch, IconKind,
 };
 use crate::ui_motion;
@@ -1044,7 +1044,10 @@ pub fn render_github_feedback_modal(
         }
     }
 
-    let (modal_opacity, modal_scale, modal_dy) = modal_pop_anim_values(pop_t);
+    let ion_focus = crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode());
+    let has_err_notice = state.notice.as_ref().is_some_and(|(_, ok)| !*ok);
+    let (modal_opacity, modal_scale, modal_dy) =
+        modal_pop_anim_capped(pop_t, 0.0, ion_focus || has_err_notice);
     let tp = active_palette();
     let screen = ctx.screen_rect();
     let base_w = 680.0_f32.min((screen.width() - 36.0).max(360.0));
@@ -1554,16 +1557,30 @@ pub fn render_github_feedback_modal(
                     });
                 });
 
+            let lite_or_focus = crate::theme::is_low_power_lite_mode() || ion_focus;
             let mut style = SdfSurfaceStyle::from_theme(
                 &tp,
                 None,
-                Some(tp.bg_elevated),
+                Some(if lite_or_focus {
+                    tp.bg_elevated
+                } else {
+                    palette::with_alpha(tp.bg_elevated, if tp.is_light { 228 } else { 208 })
+                }),
                 Some(tp.accent_primary),
                 None,
-                true,
+                !lite_or_focus,
                 None,
             );
-            style.blur_layer = BlurSourceLayer::L2ModalRackFocus;
+            if lite_or_focus {
+                style.blur_layer = BlurSourceLayer::None;
+                style.refraction_strength = 0.0;
+            } else {
+                style.blur_layer = BlurSourceLayer::L2ModalRackFocus;
+                style.refraction_strength = tp
+                    .glass_refraction
+                    .max(if tp.is_light { 0.30 } else { 0.36 });
+                style.shimmer_strength = style.shimmer_strength.max(0.42);
+            }
             soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, inner.response.rect, &style);
         });
 

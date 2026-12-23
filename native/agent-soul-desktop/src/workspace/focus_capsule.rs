@@ -6,7 +6,7 @@
 //! - 当存在后端 `steps_update` 步骤清单时，点击胶囊可向上平滑展开实时打勾步骤清单（纯矢量勾选/脉冲圆点绘制，零豆腐块）。
 
 use crate::models::PlanStepItem;
-use crate::soul_gfx::{self, BlurSourceLayer, ClipShape, SdfSurfaceStyle};
+use crate::soul_gfx::{self, ClipShape, SdfSurfaceStyle};
 use crate::theme::{active_palette, active_theme, palette, type_scale, ThemeId};
 use crate::ui_kit::{bold_text, paint_chevron_rotated, semantic_badge};
 use egui::{
@@ -271,8 +271,8 @@ pub fn render_focus_capsule(
                 None,
             );
             dst.left_bar_width = 2.5;
-            if tp.glass_refraction > 0.02 {
-                dst.blur_layer = BlurSourceLayer::L1StageBackdrop;
+            if tp.glass_refraction > 0.005 {
+                dst = dst.with_inner_l1_glass(&tp, 0.80);
             }
             soul_gfx::paint_sdf_surface_into_slot(
                 ui.painter(),
@@ -325,8 +325,8 @@ pub fn render_focus_capsule(
         } else {
             st.border_color = palette::with_alpha(accent, 155);
         }
-        if tp.glass_refraction > 0.02 {
-            st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+        if tp.glass_refraction > 0.005 {
+            st = st.with_inner_l1_glass(&tp, 0.85);
         }
         soul_gfx::paint_sdf_surface(p, rect, &st);
 

@@ -283,11 +283,16 @@ export function needsAuth(pathname, method, req) {
   if ((p === '/api/dejavu' || p.indexOf('/api/dejavu/') === 0) && isWriteMethod(m)) return true;
   if ((p === '/api/federation' || p.indexOf('/api/federation/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   if ((p === '/api/harness' || p.indexOf('/api/harness/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
+  if ((p === '/api/harnesses' || p.indexOf('/api/harnesses/') === 0) && isWriteMethod(m)) return true;
   if ((p === '/api/dsh-turbo' || p.indexOf('/api/dsh-turbo/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   if ((p === '/api/ledger' || p.indexOf('/api/ledger/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
-  if ((p === '/api/echo/hmm' || p.indexOf('/api/echo/hmm/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
-  if (p === '/api/echo/graph/enrich' && m !== 'GET' && m !== 'HEAD') return true;
-  if (p === '/api/echo/event-diagnose' && isWriteMethod(m)) return true;
+  // ★ v4.5.0 全链路外层鉴权闭合：覆盖 /api/echo/* 全部写面（v31 / embedder / kernel / darwin / vault / reranker / hmm / graph / pulse-review / event-diagnose）与 /api/memory/pulse
+  if ((p === '/api/echo' || p.indexOf('/api/echo/') === 0) && isWriteMethod(m)) return true;
+  if (p === '/api/memory/pulse' && isWriteMethod(m)) return true;
+  if ((p === '/api/coding' || p.indexOf('/api/coding/') === 0) && isWriteMethod(m)) return true;
+  // ★ 灵犀（Presence）写面统一要求宿主鉴权；仅 /api/presence/webhook/* 例外（外部 Webhook 强制 HMAC-SHA256 + 时间窗 + 防重放验签）
+  if ((p === '/api/presence' || (p.indexOf('/api/presence/') === 0 && p.indexOf('/api/presence/webhook/') !== 0)) && isWriteMethod(m)) return true;
+  if ((p === '/api/live2d' || p.indexOf('/api/live2d/') === 0) && isWriteMethod(m)) return true;
   if ((p === '/api/vms' || p.indexOf('/api/vms/') === 0) && (isWriteMethod(m) || VM_SCREEN_CAPTURE_RE.test(p))) return true;
   if ((p === '/api/storage' || p.indexOf('/api/storage/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   // ★ 提示音与语音播报（docs/notify-api.md）：读与其它只读 /api/* 同级；写（改设置 / 合成 / 增删常用语音 / 测试）与 POST /api/config 同级

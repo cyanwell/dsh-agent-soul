@@ -259,7 +259,7 @@ fn render_vital_overview_subtab(
                         .unwrap_or_else(|| "RSS 无读数".to_string());
                     ui.label(
                         RichText::new(format!("{pid_txt} · {rss_txt}"))
-                            .size(11.0)
+                            .size(12.0)
                             .color(tp.text_secondary),
                     );
                     let kernel_opt = health.and_then(|h| h.kernel.as_ref());
@@ -330,7 +330,7 @@ fn render_vital_overview_subtab(
                             None => ("Rust Kernel 无读数".to_string(), tp.text_muted, None),
                         };
                     let kernel_resp =
-                        ui.label(RichText::new(kernel_txt).size(11.0).color(kernel_col));
+                        ui.label(RichText::new(kernel_txt).size(12.0).color(kernel_col));
                     if let Some(full_err) = kernel_err_full {
                         kernel_resp.on_hover_text(format!("Rust Kernel 最近异常原文:\n{full_err}"));
                     }
@@ -339,7 +339,7 @@ fn render_vital_overview_subtab(
                         .and_then(|a| a.state.as_deref())
                         .map(|s| format!("Aurabot: {s}"))
                         .unwrap_or_else(|| "Aurabot: 未挂载".to_string());
-                    ui.label(RichText::new(aura_txt).size(11.0).color(tp.accent_primary));
+                    ui.label(RichText::new(aura_txt).size(12.0).color(tp.accent_primary));
                 });
             });
         });
@@ -395,7 +395,7 @@ fn render_vital_overview_subtab(
                         .filter(|s| !s.is_empty())
                         .unwrap_or("未配置模型");
                     let llm_ok = health.and_then(|h| h.llm_usable).unwrap_or(false);
-                    ui.label(RichText::new(format!("LLM: {llm_model}")).size(11.0).color(
+                    ui.label(RichText::new(format!("LLM: {llm_model}")).size(12.0).color(
                         if llm_ok {
                             tp.accent_secondary
                         } else {
@@ -411,7 +411,7 @@ fn render_vital_overview_subtab(
                             health.and_then(|h| h.protocol.as_deref()).unwrap_or("—"),
                             key_src
                         ))
-                        .size(11.0)
+                        .size(12.0)
                         .color(tp.text_muted),
                     );
                 });
@@ -445,7 +445,7 @@ fn render_vital_overview_subtab(
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(format!("{} 采样", latency_history.len()))
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(tp.text_muted),
                             );
                         });
@@ -461,7 +461,7 @@ fn render_vital_overview_subtab(
                         .unwrap_or_else(|| "会话容器 无读数".to_string());
                     ui.label(
                         RichText::new(sessions_txt)
-                            .size(11.0)
+                            .size(12.0)
                             .color(tp.text_secondary),
                     );
                 });
@@ -788,7 +788,7 @@ fn render_vital_huanqi_subtab(
             RichText::new(
                 "换气面板监控活跃会话距红线距离（退化分与连续无产出），诊断台按绕圈/重复/空转/重影挑出候选段；建议先试跑 dry_run=true 再按需执行自愈。",
             )
-            .size(11.0)
+            .size(12.0)
             .color(tp.text_secondary),
         );
 
@@ -837,7 +837,7 @@ fn render_vital_huanqi_subtab(
                                 .or(auto_r.no_action.as_deref())
                                 .or(auto_r.error.as_deref())
                             {
-                                ui.label(RichText::new(msg).size(11.0).color(tp.text_primary));
+                                ui.label(RichText::new(msg).size(12.0).color(tp.text_primary));
                             }
                         });
                     });
@@ -868,7 +868,7 @@ fn render_vital_huanqi_subtab(
                                 tp.text_primary,
                             );
                             if let Some(msg) = iv.reason.as_deref().or(iv.error.as_deref()) {
-                                ui.label(RichText::new(msg).size(11.0).color(tp.text_secondary));
+                                ui.label(RichText::new(msg).size(12.0).color(tp.text_secondary));
                             }
                         });
                     });
@@ -1094,7 +1094,7 @@ fn render_vital_huanqi_subtab(
                     if hp.sessions.is_empty() {
                         ui.label(
                             RichText::new("当前时间窗内无退化告警会话，所有活跃上下文保持洁净。")
-                                .size(11.0)
+                                .size(12.0)
                                 .color(tp.text_secondary),
                         );
                     } else {
@@ -1146,7 +1146,7 @@ fn render_vital_huanqi_subtab(
                                             "退化中位分 {med} · 长回合 {}/{} · 最近活跃 {age}",
                                             s.long_turns, s.total_turns
                                         ))
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(tp.text_secondary),
                                     );
                                 });
@@ -1167,14 +1167,14 @@ fn render_vital_huanqi_subtab(
                             tp.text_muted,
                         ));
                         if let Some(why) = rr.why.as_deref().filter(|s| !s.is_empty()) {
-                            ui.label(RichText::new(why).size(11.0).color(tp.text_secondary));
+                            ui.label(RichText::new(why).size(12.0).color(tp.text_secondary));
                         }
                         for run in rr.runs.iter().take(5) {
                             let summary = format_value_brief(run, 110);
                             ui.label(
                                 RichText::new(format!("· {summary}"))
                                     .monospace()
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(tp.text_secondary),
                             );
                         }
@@ -1200,13 +1200,13 @@ fn render_vital_huanqi_subtab(
                         crate::theme::active_palette().accent_highlight,
                     ));
                     if let Some(note) = cl.note.as_deref().or(cl.why.as_deref()) {
-                        ui.label(RichText::new(note).size(11.0).color(tp.text_muted));
+                        ui.label(RichText::new(note).size(12.0).color(tp.text_muted));
                     }
                     for h in cl.history.iter().take(4) {
                         ui.label(
                             RichText::new(format!("· {}", format_value_brief(h, 110)))
                                 .monospace()
-                                .size(11.0)
+                                .size(12.0)
                                 .color(tp.text_secondary),
                         );
                     }
@@ -1226,7 +1226,7 @@ fn render_vital_huanqi_subtab(
             ui.add_space(8.0);
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("会话过滤:").size(11.0).color(tp.text_muted));
+                ui.label(RichText::new("会话过滤:").size(12.0).color(tp.text_muted));
                 let w = (ui.available_width() - 102.0).max(120.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut state.diagnose_session_filter)
@@ -1280,7 +1280,7 @@ fn render_vital_huanqi_subtab(
 
                 if let Some(note) = diag.note.as_deref().or(diag.error.as_deref()) {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(note).size(11.0).color(tp.text_muted));
+                    ui.label(RichText::new(note).size(12.0).color(tp.text_muted));
                 }
                 ui.add_space(8.0);
 
@@ -1324,13 +1324,13 @@ fn render_vital_huanqi_subtab(
                                 });
                                 if let Some(why) = it.why.as_deref().filter(|s| !s.is_empty()) {
                                     ui.add_space(3.0);
-                                    ui.label(RichText::new(why).size(11.0).color(tp.text_primary));
+                                    ui.label(RichText::new(why).size(12.0).color(tp.text_primary));
                                 }
                                 if !it.door.is_empty() {
                                     ui.label(
                                         RichText::new(format!("门牌: {}", it.door.join(" , ")))
                                             .monospace()
-                                            .size(11.0)
+                                            .size(12.0)
                                             .color(crate::theme::active_palette().semantic_ok),
                                     );
                                 }
@@ -1338,7 +1338,7 @@ fn render_vital_huanqi_subtab(
                                 {
                                     ui.label(
                                         RichText::new(truncate_chars(sample, 130))
-                                            .size(11.0)
+                                            .size(12.0)
                                             .color(tp.text_secondary),
                                     );
                                 }
@@ -1401,7 +1401,7 @@ fn render_vital_autonomy_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
         if let Some(err) = state.autonomy_error.as_deref() {
             ui.label(
                 RichText::new(format!("自主/器官接口异常: {err}"))
-                    .size(11.0)
+                    .size(12.0)
                     .color(crate::theme::active_palette().semantic_err),
             );
             ui.add_space(6.0);
@@ -1502,7 +1502,7 @@ fn render_vital_autonomy_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(format!("判定说明: {reason}"))
-                        .size(11.0)
+                        .size(12.0)
                         .color(tp.text_secondary),
                 );
             }
@@ -1511,7 +1511,7 @@ fn render_vital_autonomy_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
                 ui.label(
                     RichText::new(format!("Verdict 详情: {}", format_value_brief(v, 180)))
                         .monospace()
-                        .size(11.0)
+                        .size(12.0)
                         .color(tp.text_muted),
                 );
             }
@@ -1519,7 +1519,7 @@ fn render_vital_autonomy_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!("解析告警: {err}"))
-                        .size(11.0)
+                        .size(12.0)
                         .color(crate::theme::active_palette().semantic_warn),
                 );
             }
@@ -1592,7 +1592,7 @@ fn render_vital_autonomy_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
                                 card.note.as_deref().filter(|s| !s.trim().is_empty())
                             {
                                 ui.add_space(4.0);
-                                ui.label(RichText::new(note).size(11.0).color(tp.text_secondary));
+                                ui.label(RichText::new(note).size(12.0).color(tp.text_secondary));
                             }
                             if let Some(err) =
                                 card.error.as_deref().filter(|s| !s.trim().is_empty())
@@ -1600,7 +1600,7 @@ fn render_vital_autonomy_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
                                 ui.add_space(3.0);
                                 ui.label(
                                     RichText::new(format!("异常: {err}"))
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(crate::theme::active_palette().semantic_err),
                                 );
                             }
@@ -1642,7 +1642,7 @@ fn render_watermark_ruler_slot(
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(title).size(11.0).color(tp.text_muted));
+                ui.label(RichText::new(title).size(12.0).color(tp.text_muted));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(v) = pct {
                         ui.label(crate::ui_kit::bold_text(
@@ -1660,14 +1660,14 @@ fn render_watermark_ruler_slot(
             ui.add_space(4.0);
             ui.label(
                 RichText::new("刻度: 0% · 70% 警戒 · 85% 自愈红线")
-                    .size(11.0)
+                    .size(12.0)
                     .color(tp.text_muted),
             );
             if let Some(s) = sub.filter(|x| !x.trim().is_empty()) {
-                ui.label(RichText::new(s).size(11.0).color(tp.text_secondary));
+                ui.label(RichText::new(s).size(12.0).color(tp.text_secondary));
             }
             if let Some(w) = why.filter(|x| !x.trim().is_empty()) {
-                ui.label(RichText::new(w).size(11.0).color(tp.text_muted));
+                ui.label(RichText::new(w).size(12.0).color(tp.text_muted));
             }
         });
 }
@@ -1853,14 +1853,14 @@ fn paint_aurora_watermark_ruler(
             pos2(x70, alloc_r.top() + 5.0),
             Align2::CENTER_CENTER,
             "70%",
-            FontId::proportional(11.0),
+            FontId::proportional(12.0),
             palette::with_alpha(crate::theme::active_palette().semantic_warn, 205),
         );
         p.text(
             pos2(x85, alloc_r.top() + 5.0),
             Align2::CENTER_CENTER,
             "85%",
-            FontId::proportional(11.0),
+            FontId::proportional(12.0),
             palette::with_alpha(crate::theme::active_palette().semantic_err, 215),
         );
     }
@@ -2023,7 +2023,7 @@ fn render_watermark_slot(
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(title).size(11.0).color(tp.text_muted));
+            ui.label(RichText::new(title).size(12.0).color(tp.text_muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(v) = pct {
                     let col = fixed_color.unwrap_or_else(|| watermark_color(v));
@@ -2035,10 +2035,10 @@ fn render_watermark_slot(
         });
         paint_aurora_watermark_ruler(ui, pct, fixed_color, elapsed, true);
         if let Some(s) = sub.filter(|x| !x.trim().is_empty()) {
-            ui.label(RichText::new(s).size(11.0).color(tp.text_secondary));
+            ui.label(RichText::new(s).size(12.0).color(tp.text_secondary));
         }
         if let Some(w) = why.filter(|x| !x.trim().is_empty()) {
-            ui.label(RichText::new(w).size(11.0).color(tp.text_muted));
+            ui.label(RichText::new(w).size(12.0).color(tp.text_muted));
         }
     });
 }
@@ -2078,7 +2078,7 @@ fn render_host_matrix_card(ui: &mut Ui, host: &HarnessHostItem, loaded: bool, el
                     .as_deref()
                     .map(|v| format!("{} · {}", host.id, v))
                     .unwrap_or_else(|| host.id.clone());
-                ui.label(RichText::new(sub).size(11.0).color(tp.text_muted));
+                ui.label(RichText::new(sub).size(12.0).color(tp.text_muted));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 status_beacon(ui, state_text, accent, pulsing, elapsed);
@@ -2124,7 +2124,7 @@ fn render_host_matrix_card(ui: &mut Ui, host: &HarnessHostItem, loaded: bool, el
         };
         ui.label(
             RichText::new(truncate_chars(&path_txt, 58))
-                .size(11.0)
+                .size(12.0)
                 .color(tp.text_secondary),
         );
     });
@@ -2170,7 +2170,7 @@ fn render_soul_layer_card(
                         l.title.as_deref().unwrap_or("实时读数"),
                         ms
                     ))
-                    .size(11.0)
+                    .size(12.0)
                     .color(tp.text_muted),
                 );
             }
@@ -2180,7 +2180,7 @@ fn render_soul_layer_card(
             } else {
                 for it in l.items.iter().take(4) {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&it.label).size(11.0).color(tp.text_secondary));
+                        ui.label(RichText::new(&it.label).size(12.0).color(tp.text_secondary));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let val = it.display_value();
                             let lbl_resp = ui.add(
@@ -2206,7 +2206,7 @@ fn render_soul_layer_card(
             ui.add_space(10.0);
             ui.label(
                 RichText::new("无读数 · 等待 /api/status 遥测")
-                    .size(11.0)
+                    .size(12.0)
                     .color(tp.text_muted),
             );
         }

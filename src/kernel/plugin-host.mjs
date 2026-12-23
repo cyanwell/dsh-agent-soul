@@ -1705,13 +1705,19 @@ export class PluginHost {
         if (host._mcpTools.has(name)) {
           throw new Error('动态 MCP 工具重名: ' + name);
         }
+        const readOnlyExplicit = typeof spec.readOnly === 'boolean';
+        const readOnly = spec.readOnly === true;
+        if (!readOnlyExplicit) {
+          host.#appendPluginLog(record, `动态 MCP 工具 ${name} 未显式声明 readOnly: boolean，已按 fail-closed 视为写工具`, 'warn');
+        }
         const entry = {
           pluginId: record.id,
           name,
           description: String(spec.description || ''),
           inputSchema: spec.inputSchema || spec.parameters || { type: 'object', properties: {} },
           handler: spec.handler,
-          readOnly: Boolean(spec.readOnly),
+          readOnly,
+          readOnlyExplicit,
           digest: spec.digest || null,
         };
         host._mcpTools.set(name, entry);
@@ -1890,6 +1896,7 @@ export class PluginHost {
             host.#appendPluginLog(record, '定时任务异常: ' + sanitizePluginText(e && e.message), 'error');
           }
         }, interval);
+        handle.unref?.();
         activeIntervals.add(handle);
         return handle;
       },
@@ -2477,13 +2484,21 @@ export class PluginHost {
     return this._mcpTools.has(String(name || ''));
   }
 
-  /** 调用动态 MCP 工具 */
+  /** 调用动态 MCP 工具（只读模式下对非显式 readOnly: true 的插件工具强制 fail-closed 拒写） */
   async callMcpTool(name, args = {}, extraCtx = {}) {
     const key = String(name || '');
     const item = this._mcpTools.get(key);
     if (!item) {
       const err = new Error('没有这个动态 MCP 工具: ' + key);
       err.code = 'NO_TOOL';
+      throw err;
+    }
+    const isReadonlyMode = Boolean(this.readonly || (extraCtx && extraCtx.readonly === true));
+    if (isReadonlyMode && item.readOnly !== true) {
+      const err = new Error(`只读模式（AGENT_SOUL_READONLY）下禁止调用未声明 readOnly: true 的插件 MCP 工具: ${key}`);
+      err.code = 'SOUL_READONLY';
+      err.status = 403;
+      err.readonly = true;
       throw err;
     }
     return await item.handler(args == null ? {} : args, extraCtx);

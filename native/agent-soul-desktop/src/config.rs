@@ -31,9 +31,136 @@ pub fn encode_desktop_prefs(prefs: DesktopPrefs) -> String {
     serde_json::to_string(&prefs).unwrap_or_else(|_| "{\"ion_window_mode\":\"together\"}".into())
 }
 
+/// AgentSoul 4.5.1 扩展桌面高频界面偏好（与 `DesktopPrefs` 共享同一份 `desktop-prefs.json`，
+/// 全部字段均带 `#[serde(default)]`，100% 向后兼容旧版配置且不破坏 `lifecycle.rs` 旧字面量调用）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopUiPrefs {
+    pub ion_window_mode: IonWindowMode,
+    /// 右翼检查器展开态（默认收起）
+    pub right_inspector_open: bool,
+    /// 左侧会话栏折叠态（默认展开，即 `false`）
+    pub left_rail_collapsed: bool,
+    /// 记忆页 ECHO 默认检索模式（`"hybrid"` | `"timeline"` | `"evidence"` 等）
+    pub echo_search_mode: String,
+    /// 协作页默认视图（`"chat_room"` | `"swarm"` | `"committee"` 等）
+    pub team_default_view: String,
+}
+
+impl Default for DesktopUiPrefs {
+    fn default() -> Self {
+        Self {
+            ion_window_mode: IonWindowMode::Together,
+            right_inspector_open: false,
+            left_rail_collapsed: false,
+            echo_search_mode: "hybrid".to_string(),
+            team_default_view: "chat_room".to_string(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl DesktopUiPrefs {
+    #[inline]
+    pub fn to_ion_prefs(&self) -> DesktopPrefs {
+        DesktopPrefs {
+            ion_window_mode: self.ion_window_mode,
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn decode_desktop_ui_prefs(raw: &str) -> DesktopUiPrefs {
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
+#[allow(dead_code)]
+pub fn encode_desktop_ui_prefs(prefs: &DesktopUiPrefs) -> String {
+    serde_json::to_string(prefs).unwrap_or_else(|_| {
+        "{\"ion_window_mode\":\"together\",\"right_inspector_open\":false,\"left_rail_collapsed\":false,\"echo_search_mode\":\"hybrid\",\"team_default_view\":\"chat_room\"}".into()
+    })
+}
+
+/// 从 `data_dir/desktop-prefs.json` 读取扩展界面偏好；文件缺失或损坏时安全返回默认值。
+#[allow(dead_code)]
+pub fn load_desktop_ui_prefs(data_dir: &Path) -> DesktopUiPrefs {
+    let path = data_dir.join("desktop-prefs.json");
+    match fs::read_to_string(&path) {
+        Ok(raw) => decode_desktop_ui_prefs(&raw),
+        Err(_) => DesktopUiPrefs::default(),
+    }
+}
+
+/// 原子持久化 4 项扩展高频偏好 + `ion_window_mode` 到 `data_dir/desktop-prefs.json`：
+/// - 保留文件中全部既有键（主题、壁纸、shellMode、低功耗快照等）；
+/// - 若现有非空 JSON 已损坏则拒写（保护用户历史配置不被误清空）；
+/// - 经临时文件 + `sync_all` + 原子重命名落盘。
+#[allow(dead_code)]
+pub fn save_desktop_ui_prefs(data_dir: &Path, prefs: &DesktopUiPrefs) -> Result<(), String> {
+    use std::io::Write;
+    fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    let path = data_dir.join("desktop-prefs.json");
+    let mut root = if path.is_file() {
+        let raw = fs::read_to_string(&path).map_err(|e| format!("读取 desktop-prefs.json 失败: {e}"))?;
+        let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
+        if trimmed.is_empty() {
+            serde_json::Map::new()
+        } else {
+            let parsed: serde_json::Value = serde_json::from_str(trimmed)
+                .map_err(|e| format!("desktop-prefs.json 已损坏，拒绝覆盖: {e}"))?;
+            parsed
+                .as_object()
+                .cloned()
+                .ok_or_else(|| "desktop-prefs.json 根节点不是 JSON 对象，拒绝覆盖".to_string())?
+        }
+    } else {
+        serde_json::Map::new()
+    };
+
+    let patch_raw = encode_desktop_ui_prefs(prefs);
+    let patch_val: serde_json::Value = serde_json::from_str(&patch_raw)
+        .map_err(|e| format!("序列化扩展桌面偏好失败: {e}"))?;
+    if let Some(patch_obj) = patch_val.as_object() {
+        for key in [
+            "ion_window_mode",
+            "right_inspector_open",
+            "left_rail_collapsed",
+            "echo_search_mode",
+            "team_default_view",
+        ] {
+            if let Some(v) = patch_obj.get(key) {
+                root.insert(key.to_string(), v.clone());
+            }
+        }
+    }
+
+    let serialized = serde_json::to_string_pretty(&serde_json::Value::Object(root))
+        .map_err(|e| format!("格式化 desktop-prefs.json 失败: {e}"))?;
+    let tmp = data_dir.join(format!("desktop-prefs.{}.tmp", std::process::id()));
+    {
+        let mut f = fs::File::create(&tmp).map_err(|e| format!("创建临时偏好文件失败: {e}"))?;
+        f.write_all(serialized.as_bytes())
+            .map_err(|e| format!("写入临时偏好文件失败: {e}"))?;
+        let _ = f.sync_all();
+    }
+    if fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&path);
+        fs::rename(&tmp, &path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("替换 desktop-prefs.json 失败: {e}")
+        })?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod ion_prefs_tests {
-    use super::{decode_desktop_prefs, encode_desktop_prefs, DesktopPrefs};
+    use super::{
+        decode_desktop_prefs, decode_desktop_ui_prefs, encode_desktop_prefs,
+        encode_desktop_ui_prefs, load_desktop_ui_prefs, save_desktop_ui_prefs, DesktopPrefs,
+        DesktopUiPrefs,
+    };
     use crate::ion::IonWindowMode;
 
     #[test]
@@ -41,6 +168,45 @@ mod ion_prefs_tests {
         assert_eq!(decode_desktop_prefs("{}").ion_window_mode, IonWindowMode::Together);
         let raw = encode_desktop_prefs(DesktopPrefs { ion_window_mode: IonWindowMode::Focus });
         assert_eq!(decode_desktop_prefs(&raw).ion_window_mode, IonWindowMode::Focus);
+    }
+
+    #[test]
+    fn desktop_ui_prefs_backward_compatible_and_preserves_existing_keys_atomically() {
+        let legacy = decode_desktop_ui_prefs("{}");
+        assert_eq!(legacy, DesktopUiPrefs::default());
+
+        let custom = DesktopUiPrefs {
+            ion_window_mode: IonWindowMode::Home,
+            right_inspector_open: true,
+            left_rail_collapsed: true,
+            echo_search_mode: "evidence".to_string(),
+            team_default_view: "swarm".to_string(),
+        };
+        let encoded = encode_desktop_ui_prefs(&custom);
+        assert_eq!(decode_desktop_ui_prefs(&encoded), custom);
+
+        let dir = std::env::temp_dir().join(format!(
+            "as-desktop-ui-prefs-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefs_path = dir.join("desktop-prefs.json");
+        std::fs::write(&prefs_path, r#"{"theme":"agentsoul-ion","customKeep":42}"#).unwrap();
+
+        save_desktop_ui_prefs(&dir, &custom).unwrap();
+        let loaded = load_desktop_ui_prefs(&dir);
+        assert_eq!(loaded, custom);
+        let raw_after = std::fs::read_to_string(&prefs_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw_after).unwrap();
+        assert_eq!(parsed.get("theme").and_then(|v| v.as_str()), Some("agentsoul-ion"));
+        assert_eq!(parsed.get("customKeep").and_then(|v| v.as_i64()), Some(42));
+
+        // 损坏 JSON 时拒写保护
+        std::fs::write(&prefs_path, "{broken-json").unwrap();
+        assert!(save_desktop_ui_prefs(&dir, &custom).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -513,10 +679,24 @@ fn font_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// 可变字体文件名黑名单：`egui 0.31 / ab_glyph 0.2` 不支持 `gvar` 变轴实例化，
+/// 会将 `NotoSansSC-VF.ttf` (wght=100) / `NotoSerifSC-VF.ttf` (wght=200) 渲染为极细蛛丝字。
+#[inline]
+pub fn is_variable_font_filename(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.contains("-vf.")
+        || lower.contains("_vf.")
+        || lower.contains("variablefont")
+        || lower.ends_with("-vf")
+}
+
 fn discover_fonts_by_candidates(ordered: &[&str]) -> Vec<PathBuf> {
     let dirs = font_search_dirs();
     let mut found = Vec::new();
     for name in ordered {
+        if is_variable_font_filename(name) {
+            continue;
+        }
         for dir in &dirs {
             let p = dir.join(name);
             if p.is_file() && !found.contains(&p) {
@@ -528,33 +708,50 @@ fn discover_fonts_by_candidates(ordered: &[&str]) -> Vec<PathBuf> {
     found
 }
 
-/// 按规范探测 Windows 系统 CJK 常规体字体路径列表（优先 MiSans / HarmonyOS Sans / 微软雅黑）。
+/// 按规范探测系统 CJK 常规体字体路径列表（黑名单禁入 `*-VF.ttf`，
+/// 优先本机静态 CFF `Noto Sans SC (TrueType).otf` / `MiSans-Regular.{ttf,otf}` / 微软雅黑）。
 pub fn discover_cjk_font_paths() -> Vec<PathBuf> {
     discover_fonts_by_candidates(&[
+        "Noto Sans SC (TrueType).otf",
+        "NotoSansSC-Regular.otf",
+        "NotoSansSC-Regular.ttf",
         "MiSans-Regular.ttf",
+        "MiSans-Regular.otf",
         "MiSans-Normal.ttf",
+        "MiSans-Normal.otf",
         "HarmonyOS_Sans_SC_Regular.ttf",
+        "HarmonyOS_Sans_SC_Regular.otf",
         "msyh.ttc",
         "msyhbd.ttc",
         "simhei.ttf",
-        "simsun.ttc",
     ])
 }
 
-/// 探测真 Bold 字重 CJK 字体路径列表（优先 MiSans Bold / HarmonyOS Sans Bold / 微软雅黑粗体）。
+/// 探测真 Bold 字重 CJK 字体路径列表（黑名单禁入 `*-VF.ttf`，
+/// 优先 `Noto Sans SC Bold (TrueType).otf` / `MiSans-Bold.{ttf,otf}` / 微软雅黑粗体）。
 pub fn discover_bold_cjk_font_paths() -> Vec<PathBuf> {
     discover_fonts_by_candidates(&[
+        "Noto Sans SC Bold (TrueType).otf",
+        "NotoSansSC-Bold.otf",
+        "NotoSansSC-Bold.ttf",
         "MiSans-Bold.ttf",
+        "MiSans-Bold.otf",
         "MiSans-Semibold.ttf",
+        "MiSans-Semibold.otf",
         "HarmonyOS_Sans_SC_Bold.ttf",
+        "HarmonyOS_Sans_SC_Bold.otf",
         "msyhbd.ttc",
         "simhei.ttf",
     ])
 }
 
-/// 探测等宽代码 / 遥测字体路径列表（优先 Cascadia Mono / JetBrains Mono / Consolas）。
+/// 探测等宽代码 / 遥测字体路径列表（优先 `IBM Plex Mono` / `Cascadia Mono` / `JetBrains Mono` / `Consolas`）。
 pub fn discover_mono_font_paths() -> Vec<PathBuf> {
     discover_fonts_by_candidates(&[
+        "IBMPlexMono-Regular.ttf",
+        "IBMPlexMono-Regular.otf",
+        "IBM Plex Mono Regular.ttf",
+        "IBMPlexMono-Medium.ttf",
         "CascadiaMono.ttf",
         "CascadiaCode.ttf",
         "JetBrainsMono-Regular.ttf",
@@ -564,14 +761,19 @@ pub fn discover_mono_font_paths() -> Vec<PathBuf> {
     ])
 }
 
-/// 探测展示衬线字体路径列表（优先思源宋体 / 华文宋体 / 宋体，用于宋韵宣纸大标题与引文）。
+/// 探测展示衬线字体路径列表（仅接静态 Regular/Medium，黑名单禁入 `*-VF.ttf` 与点阵锯齿 `simsun.ttc`）。
 pub fn discover_serif_font_paths() -> Vec<PathBuf> {
     discover_fonts_by_candidates(&[
         "SourceHanSerifCN-Regular.otf",
         "SourceHanSerifSC-Regular.otf",
         "NotoSerifCJKsc-Regular.otf",
+        "NotoSerifSC-Regular.otf",
+        "NotoSerifSC-Regular.ttf",
+        "SourceHanSerifCN-Medium.otf",
+        "SourceHanSerifSC-Medium.otf",
+        "NotoSerifSC-Medium.otf",
+        "NotoSerifSC-Medium.ttf",
         "STSONG.TTF",
-        "simsun.ttc",
         "simfang.ttf",
     ])
 }
@@ -851,5 +1053,27 @@ mod tests {
         assert_eq!(compare_semver("v3.2.0-rc.1", "3.2.0"), Ordering::Equal);
         assert_eq!(compare_semver("3.0.1", "3.1.1"), Ordering::Less);
         assert_eq!(compare_semver("2.9.9", "3.0.0"), Ordering::Less);
+    }
+
+    #[test]
+    fn variable_font_blacklist_blocks_vf_filenames_in_all_discovery_lists() {
+        assert!(is_variable_font_filename("NotoSansSC-VF.ttf"));
+        assert!(is_variable_font_filename("NotoSerifSC-VF.ttf"));
+        assert!(is_variable_font_filename("Inter_VF.otf"));
+        assert!(!is_variable_font_filename("Noto Sans SC (TrueType).otf"));
+        assert!(!is_variable_font_filename("MiSans-Regular.otf"));
+
+        for path in discover_cjk_font_paths()
+            .into_iter()
+            .chain(discover_bold_cjk_font_paths())
+            .chain(discover_mono_font_paths())
+            .chain(discover_serif_font_paths())
+        {
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            assert!(
+                !is_variable_font_filename(name),
+                "font discovery must never return variable font: {name}"
+            );
+        }
     }
 }

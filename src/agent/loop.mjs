@@ -3343,7 +3343,9 @@ export class AgentLoop {
                 step: steps,
                 ...(obs.reasoning ? { reasoning: obs.reasoning } : {}),
               });
-            } catch { /* ignore */ }
+            } catch (appendErr) {
+              console.warn('[agent/loop] 中止时追加部分回复帧失败:', String((appendErr && appendErr.message) || appendErr).slice(0, 160));
+            }
           }
           return finishAborted('during-llm', obs.text || '');
         }
@@ -3747,7 +3749,9 @@ export class AgentLoop {
             emit({ kind: 'error', message: msg });
             return { text: lastText, steps, maxSteps, error: msg };
           }
-        } catch {}
+        } catch (organErr) {
+          console.warn('[agent/loop] 器官 afterCall 执行异常:', String((organErr && organErr.message) || organErr).slice(0, 160));
+        }
       }
 
       // 有工具调用 → 暂存本步内存态思考块 → 执行（只读全批支持并发，含写工具严格串行） → 落盘轻量帧 + Domain 5 → 死循环守卫 → 继续循环

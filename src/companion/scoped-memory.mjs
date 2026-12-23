@@ -376,7 +376,10 @@ export class ScopedMemoryStore {
         `INSERT OR IGNORE INTO companion_suppressed_values (user_id, persona_id, pref_key, old_value, created_at)
          VALUES (?, ?, ?, ?, ?)`
       ).run(userId, personaId, key, value, this._clock());
-    } catch { /* 屏蔽落盘失败不阻断内存即时屏蔽 */ }
+    } catch (err) {
+      // 屏蔽落盘失败不阻断内存即时屏蔽，但记录结构化告警以便追踪 SQLite 写入退化
+      console.warn('[companion/scoped-memory] 屏蔽值落盘失败（内存态已生效）:', String((err && err.message) || err).slice(0, 160));
+    }
   }
 
   _suppressValue(userId, personaId, bucket, key, value) {

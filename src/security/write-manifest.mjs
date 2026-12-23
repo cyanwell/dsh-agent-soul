@@ -489,9 +489,6 @@ export const HTTP_WRITE_ROUTES = {
   // ★ v3.3.0：T-Harness CCP 聚焦态（FocusState）持久化与置顶写面
   'POST /api/harness/focus': '更新指定会话 FocusState 并原子写入 <sessionDir>/focus.json（受 loopback + 只读门禁保护）',
   'POST /api/harness/focus/pin': '置顶指定会话 FocusState 项并原子写入 <sessionDir>/focus.json（受 loopback + 只读门禁保护）',
-  // ★ v4.0 Wave 4：ECHO GeneVault 受控批准与 CAS 回滚写面（与 echo-query-http.mjs 100% 对齐）
-  'POST /api/echo/vault/approve': '受发布票与主体签认保护的 GeneVault 事务化激活（支持 expectedActiveEpoch CAS）',
-  'POST /api/echo/vault/rollback': '携带目标兼容版本与预期活跃代的 GeneVault 只追加原子回滚',
   // ★ v4.0 Wave 6.5：Codex 风格 Coding 控制面与统一开发者账号代理写面（与 coding-http / dev-account-http 逐条对齐）
   'PUT /api/coding/config': '更新 Codex 风格编码与自动审查配置',
   'POST /api/coding/config': '更新 Codex 风格编码与自动审查配置',
@@ -569,7 +566,28 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/companion/bus/emit': '向 Live2D 桌宠发起 0-Token 直接气泡/动作推送，并向活跃陪伴会话写入 <=120 字 0-LLM 简记帧',
   'POST /api/companion/bus/ask': '向活跃陪伴会话串行发起受控伴聊模型请求（默认禁委派、限流与免打扰仲裁）',
   'POST /api/companion/bus/invoke': '主动触发已注册到桌宠开放总线的 @ 插件小指令（支持 0-Token 气泡直推与简记落盘）',
-  // ★ v4.5.0：ECHO 事件世界诊断 POST 入口与 Soul VM 控制面写路由
+  // ★ v4.5.0：ECHO 事件世界诊断 POST 入口与 Soul VM / Team / Swarm v2 / Harness / Companion 控制面写路由
+  'POST /api/answer': '回复运行中会话向用户提出的阻塞式交互问答并推进后续执行',
+  'POST /api/harness/session/side': '为当前原生 Harness 会话启动隔离侧线探索任务',
+  'POST /api/harness/session/resume': '恢复并接管指定原生 Harness 历史会话状态',
+  'POST /api/harness/permission': '提交原生 Harness 高危工具执行权限审批决策',
+  'POST /api/companion/watch/test': '触发桌宠陪伴观察器测试脉冲事件',
+  'POST /api/companion/desktop/report': '上报桌宠桌面端运行态与交互事件',
+  'POST /api/companion/desktop/test': '触发桌宠桌面端联动测试指令',
+  'POST /api/team/codex/spawn': '在原生专家团队中拉起外部 Codex/CLI 专家节点',
+  'POST /api/team/codex/council': '发起外部 CLI 专家多席位圆桌辩论任务',
+  'POST /api/team/codex/pipeline': '创建并启动外部 CLI 专家串行流水线任务',
+  'POST /api/team/codex/clear': '清理已结束的外部 CLI 专家会话记录',
+  'POST /api/team/codex/sessions/resume': '恢复历史外部 CLI 专家会话',
+  'POST /api/p/soul-swarm/chat-rooms': '创建 Swarm v2 多智能体协作聊天室',
+  'POST /api/p/soul-swarm/chat-rooms/hosts/antigravity/install-hook': '为 Antigravity 宿主安装 Swarm v2 聊天室协作 Hook',
+  // ★ v4.5.1：补齐 Waker 台账写面、主题按 query 删除与手机通道写面登记
+  'POST /api/waker/decide': '对唤醒台账记录提交人工拍板决策并持久化',
+  'POST /api/waker/decide/drill': '在唤醒台账中创建安全演练记录并持久化',
+  'POST /api/waker/decide/ingest': '向唤醒台账录入新的待拍板唤醒条目',
+  'DELETE /api/themes': '按查询参数 id 删除用户自定义主题包目录（内置主题不可删除）',
+  'POST /api/send': '手机通道向当前会话发送消息并唤醒 Agent 回合（由手机配对 X-Chat-Token 鉴权）',
+  'POST /api/memory/recall': '手机通道联邦记忆混合召回入口（由手机配对 X-Chat-Token 鉴权）',
   'POST /api/echo/event-diagnose': 'ECHO 4.5 只读事件世界与因果边界诊断（POST 传参，纯内存零落盘）',
   'POST /api/vms': 'Soul VM 新建虚拟机配置与磁盘镜像',
   'POST /api/vms/settings': 'Soul VM 修改默认存储根目录并落盘 soul-vm.config.json',
@@ -787,6 +805,67 @@ export const HTTP_WRITE_ROUTE_PATTERNS = Object.freeze([
     pattern: /^\/api\/vms\/[^/]+\/screen\.png$/,
     why: 'Soul VM 通过 QMP screendump 截屏落盘并回传实时桌面图像（存在写盘与屏幕敏感数据，只读模式拒绝）',
   },
+  // ★ v4.5.0：Swarm v2（留言板 / 计划 / 频道 / 换模 / 席位 / 敲门 / 卡死检查 / 群聊）带路径参数写面
+  {
+    method: 'POST',
+    route: 'POST /api/p/soul-swarm/swarms/:id/:action',
+    pattern: /^\/api\/p\/soul-swarm\/swarms\/[^/]+\/(?:board|plan|channels|knock|stall-check)$/,
+    why: 'Swarm v2 向共享留言板发帖、更新执行计划、创建频道或触发敲门/卡死巡检',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/p/soul-swarm/swarms/:id/members/:name/:action',
+    pattern: /^\/api\/p\/soul-swarm\/swarms\/[^/]+\/members\/[^/]+\/(?:model|seat)$/,
+    why: 'Swarm v2 在线切换指定成员模型或调整席位状态',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/team/instances/:kind/:id/:action',
+    pattern: /^\/api\/team\/instances\/[^/]+\/[^/]+\/(?:board|plan|channels|knock|stall-check)$/,
+    why: '统一团队控制面向 Swarm/Team 写入留言板、计划、频道或触发敲门/卡死巡检',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/team/instances/:kind/:id/members/:name/:action',
+    pattern: /^\/api\/team\/instances\/[^/]+\/[^/]+\/members\/[^/]+\/(?:model|seat)$/,
+    why: '统一团队控制面在线切换指定成员模型或调整席位状态',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/p/soul-swarm/chat-rooms/:id/:action',
+    pattern: /^\/api\/p\/soul-swarm\/chat-rooms\/[^/]+\/(?:messages|members|control|files|pin|settings)$/,
+    why: 'Swarm v2 协作聊天室发消息、增删成员、控制开关、上传文件、置顶或更新房间配置',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/p/soul-swarm/chat-rooms/:id/members/:memberId/rename',
+    pattern: /^\/api\/p\/soul-swarm\/chat-rooms\/[^/]+\/members\/[^/]+\/rename$/,
+    why: 'Swarm v2 协作聊天室重命名指定成员',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/p/soul-swarm/chat-rooms/hosts/:host/register',
+    pattern: /^\/api\/p\/soul-swarm\/chat-rooms\/hosts\/[^/]+\/register$/,
+    why: 'Swarm v2 协作聊天室注册外部宿主连接节点',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/p/always-on-intent/*',
+    pattern: /^\/api\/p\/always-on-intent\/.+$/,
+    why: 'Always-On Intent 意图感知插件策略、规则、触发器、画像、情绪与传感器写面',
+  },
+  {
+    method: 'PATCH',
+    route: 'PATCH /api/p/soul-swarm/chat-rooms/:id',
+    pattern: /^\/api\/p\/soul-swarm\/chat-rooms\/[^/]+$/,
+    why: 'Swarm v2 更新协作聊天室配置',
+  },
+  {
+    method: 'DELETE',
+    route: 'DELETE /api/p/soul-swarm/chat-rooms/:id',
+    pattern: /^\/api\/p\/soul-swarm\/chat-rooms\/[^/]+$/,
+    why: 'Swarm v2 删除协作聊天室',
+  },
 ]);
 
 /** 控制面例外 —— 不属于写面，但必须在 manifest 里有一格（否则「manifest 外无隐式放行」这句话有洞）。 */
@@ -960,6 +1039,7 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/vms',
   '/api/vms/env',
   '/api/vms/engine/progress',
+  '/api/vms/:id',
   '/api/harness/projects',
 ];
 

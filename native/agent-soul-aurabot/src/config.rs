@@ -387,6 +387,8 @@ pub struct ImageGenConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    /// 多模型池：非空时每次生图随机挑一个（空则回落到 model）。
+    pub models: Vec<String>,
     pub size: String,
     pub shape: String,
     pub style_prompt: String,
@@ -411,6 +413,7 @@ impl Default for ImageGenConfig {
             base_url: String::new(),
             api_key: String::new(),
             model: String::new(),
+            models: Vec::new(),
             size: "1024x1024".to_string(),
             shape: "her".to_string(),
             style_prompt: String::new(),
@@ -1245,6 +1248,16 @@ impl AurabotConfig {
         // ImageGen
         self.image_gen.group_cooldown_sec = self.image_gen.group_cooldown_sec.clamp(0, 86_400);
         self.image_gen.gallery_shown = self.image_gen.gallery_shown.clamp(1, 50);
+        // 多模型池：去零宽/去空/去重/保序，最多 16 个
+        let mut seen_models = BTreeSet::new();
+        self.image_gen.models = self
+            .image_gen
+            .models
+            .iter()
+            .map(|m| strip_zero_width_trim(m))
+            .filter(|m| !m.is_empty() && seen_models.insert(m.clone()))
+            .take(16)
+            .collect();
         if !is_valid_size(&self.image_gen.size) {
             self.image_gen.size = "1024x1024".to_string();
         }
@@ -1476,6 +1489,7 @@ impl AurabotConfig {
                 base_url: self.image_gen.base_url.clone(),
                 api_key_set: !self.image_gen.api_key.trim().is_empty(),
                 model: self.image_gen.model.clone(),
+                models: self.image_gen.models.clone(),
                 size: self.image_gen.size.clone(),
                 shape: self.image_gen.shape.clone(),
                 style_prompt: self.image_gen.style_prompt.clone(),
@@ -1860,6 +1874,7 @@ pub struct PublicImageGenConfig {
     pub base_url: String,
     pub api_key_set: bool,
     pub model: String,
+    pub models: Vec<String>,
     pub size: String,
     pub shape: String,
     pub style_prompt: String,

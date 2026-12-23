@@ -857,7 +857,7 @@ pub fn render_governance_panel(
     let tp = active_palette();
     let expired_cnt = state.expired_insufficient_count();
 
-    ScrollArea::vertical()
+    ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .id_salt("governance_panel_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -940,8 +940,44 @@ pub fn render_governance_panel(
             });
 
             ui.add_space(8.0);
-            paint_dashed_horizontal_rule(ui, palette::with_alpha(tp.hairline, 180));
-            ui.add_space(10.0);
+            // 通体四态口径状态轨（去盒化呈现四态分布计数）
+            let c_prod = state
+                .items
+                .iter()
+                .filter(|it| it.evidence_tier == EvidenceTier::ProdVerified)
+                .count();
+            let c_live = state
+                .items
+                .iter()
+                .filter(|it| it.evidence_tier == EvidenceTier::LiveAwaitingSample)
+                .count();
+            let c_iso = state
+                .items
+                .iter()
+                .filter(|it| it.evidence_tier == EvidenceTier::IsolatedVerified)
+                .count();
+            let c_plan = state
+                .items
+                .iter()
+                .filter(|it| it.evidence_tier == EvidenceTier::Planned)
+                .count();
+            let s_prod = format!("{c_prod:02}");
+            let s_live = format!("{c_live:02}");
+            let s_iso = format!("{c_iso:02}");
+            let s_plan = format!("{c_plan:02}");
+            crate::ui_kit::unified_status_rail(
+                ui,
+                &tp,
+                &[
+                    ("01 生产已验", s_prod.as_str(), "实测闭环", tp.semantic_ok),
+                    ("02 上线待测", s_live.as_str(), "待自然样本", tp.semantic_warn),
+                    ("03 隔离已验", s_iso.as_str(), "待切生产", tp.accent_secondary),
+                    ("04 规划中", s_plan.as_str(), "待拍板", tp.text_muted),
+                ],
+            );
+            ui.add_space(8.0);
+            crate::ui_kit::stitch_divider(ui, &tp);
+            ui.add_space(8.0);
 
             // ── 2. 顶部紧凑分类筛选（无框光刃） + 实时搜索框 ──────────────────
             ui.horizontal_wrapped(|ui| {

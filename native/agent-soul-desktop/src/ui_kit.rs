@@ -1,4 +1,4 @@
-use crate::soul_gfx::{self, SdfSurfaceStyle};
+use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle, SurfaceRole};
 use crate::theme::{
     active_motion_mode, active_palette, active_theme, bold_family_for, font_family_bold,
     font_family_serif, font_scale, palette, scaled_px, serif_family_for, type_scale, MotionMode,
@@ -382,42 +382,28 @@ fn build_themed_control_surface_shapes(
         };
 
         if active {
-            let max_w = (rect.width() - 10.0).max(12.0);
+            let corner_inset = rect.height().min(20.0);
+            let max_w = (rect.width() - corner_inset).max(12.0);
             let bar_w = if role == ControlRole::NavItem {
-                (rect.width() * 0.58).clamp(16.0, max_w)
+                (rect.width() * 0.46).clamp(14.0, max_w)
             } else {
-                (rect.width() * 0.50).clamp(14.0, max_w)
+                (rect.width() * 0.42).clamp(12.0, max_w)
             };
-            // 1) 柔和外溢光晕（内收在 rect 底部安全带内，绝不撑破外轨）
-            let halo_w = (bar_w + 10.0).min((rect.width() - 4.0).max(bar_w));
-            let halo_rect = Rect::from_center_size(
-                pos2(rect.center().x, rect.bottom() - 2.6),
-                vec2(halo_w, 5.0),
-            );
-            shapes.push(Shape::rect_filled(
-                halo_rect,
-                if tp.use_chamfer {
-                    CornerRadius::ZERO
-                } else {
-                    CornerRadius::same(3)
-                },
-                palette::with_alpha(cta_col, if tp.is_light { 36 } else { 54 }),
-            ));
-            // 2) 底部 2px 内嵌主光刃
+            // 1) 底部 1.5px 居中细光刃（严格内收于胶囊圆角内，彻底移除 5px 梯形外溢光晕）
             let blade_rect = Rect::from_center_size(
-                pos2(rect.center().x, rect.bottom() - 1.9),
-                vec2(bar_w, 2.0),
+                pos2(rect.center().x, rect.bottom() - 1.5),
+                vec2(bar_w, 1.5),
             );
             shapes.push(Shape::rect_filled(
                 blade_rect,
                 blade_cr,
-                palette::with_alpha(cta_col, 242),
+                palette::with_alpha(cta_col, 236),
             ));
-            // 3) 居中极细镜面高光芯
-            if bar_w >= 18.0 {
+            // 2) 居中极细镜面高光芯（完全落于 1.5px 光刃内部，零压脚）
+            if bar_w >= 16.0 {
                 let core_rect = Rect::from_center_size(
-                    pos2(rect.center().x, rect.bottom() - 2.1),
-                    vec2((bar_w * 0.48).max(8.0), 0.9),
+                    pos2(rect.center().x, rect.bottom() - 1.5),
+                    vec2((bar_w * 0.46).max(8.0), 0.75),
                 );
                 shapes.push(Shape::rect_filled(
                     core_rect,
@@ -426,7 +412,7 @@ fn build_themed_control_surface_shapes(
                         cta_col,
                         tp.specular_rim,
                         0.55,
-                        if tp.is_light { 160 } else { 210 },
+                        if tp.is_light { 155 } else { 205 },
                     ),
                 ));
             }
@@ -783,6 +769,13 @@ pub fn block_card(
         style.left_bar_width = 0.;
         style.shape = soul_gfx::ClipShape::RoundedRect { radius: 18. };
     }
+    // 暗色主题去线框牢笼：非悬停容器级描边收敛为低透明 hairline，把高对比留给左强调条与聚焦态
+    if !tp.is_light && !tp.use_chamfer && hover_pos.is_none_or(|m| !rect.contains(m)) {
+        style.border_color = palette::with_alpha(tp.hairline, 70);
+        style.border_width = style.border_width.min(0.85);
+    }
+    // LG-002 光学纠偏：嵌套业务卡关闭二次 L1 模糊与大投影，改用高对比磨砂浮雕面（对比度保底 >= 10:1）
+    style = apply_embedded_relief(style, tp);
     let mut reticle_expand = 0.0_f32;
     if eff_surface == crate::theme::SurfaceStyleOverride::TacticalHud
         && !crate::theme::is_low_power_lite_mode()
@@ -834,6 +827,9 @@ pub fn block_card(
         }
     }
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &style);
+    if style.blur_layer != BlurSourceLayer::None {
+        paint_fresnel_top_edge(ui.painter(), rect, tp.card_radius, tp);
+    }
     let elapsed = ui.ctx().input(|i| i.time as f32);
     soul_gfx::stage_widgets::paint_surface_style_craft_overlay_with_expand(
         ui.painter(),
@@ -884,7 +880,7 @@ pub fn section_header(
         if !code.is_empty() {
             ui.label(
                 RichText::new(code)
-                    .font(FontId::monospace(scaled_px(type_scale::MICRO)))
+                    .font(FontId::monospace(scaled_px(type_scale::CAPTION)))
                     .color(if is_arc { tokens.steel_decor } else { tp.text_muted }),
             );
         }
@@ -923,6 +919,381 @@ pub fn section_header(
     }
 }
 
+/// ION 120ms 按压微缩视觉矩形（`0.982x` 居中缩放，仅缩绘制矩形绝不改动布局，静息 0Hz；`Reduced/Off/Focus` 返回原矩形）。
+#[inline]
+fn visual_press_scale_factor(press_t: f32, mode: MotionMode, focus_solid: bool) -> f32 {
+    if mode == MotionMode::Full && !focus_solid {
+        1.0 - 0.018 * press_t.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+fn visual_press_rect(ctx: &egui::Context, id: egui::Id, rect: Rect, pressed: bool) -> Rect {
+    let mode = active_motion_mode();
+    let focus_solid = crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode());
+    let eff_mode = if focus_solid { MotionMode::Off } else { mode };
+    let (p_val, _) = ui_motion::spring_value(
+        ctx,
+        id.with("ion_press_scale"),
+        if pressed { 1.0 } else { 0.0 },
+        0.0,
+        ui_motion::SpringConfig::MICRO_HOVER,
+        eff_mode,
+    );
+    let scale = visual_press_scale_factor(p_val, mode, focus_solid);
+    if (scale - 1.0).abs() < 0.0005 {
+        return rect;
+    }
+    Rect::from_center_size(rect.center(), rect.size() * scale)
+}
+
+/// ION 按钮/芯片悬停光标追随微光（`Full` 且非 Focus 启用，`Reduced` 保持纯底色明度回应，`Off/Focus` 静默）。
+fn paint_cursor_gleam(
+    painter: &Painter,
+    rect: Rect,
+    accent: Color32,
+    hover_pos: Option<Pos2>,
+    hov_t: f32,
+    is_light: bool,
+) {
+    if active_motion_mode() != MotionMode::Full
+        || crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+        || hov_t <= 0.02
+    {
+        return;
+    }
+    let Some(cursor) = hover_pos.filter(|m| rect.contains(*m)) else {
+        return;
+    };
+    let clipped = painter.with_clip_rect(rect);
+    let gleam_r = rect.width().max(rect.height()).clamp(28.0, 96.0) * 0.65;
+    let alpha = ((if is_light { 16.0 } else { 24.0 }) * hov_t).round() as u8;
+    paint_radial_glow(&clipped, cursor, gleam_r, accent, alpha);
+    let edge_half = (rect.width() * 0.28).clamp(14.0, 44.0);
+    let x0 = (cursor.x - edge_half).max(rect.left() + 3.0);
+    let x1 = (cursor.x + edge_half).min(rect.right() - 3.0);
+    if x1 - x0 > 6.0 {
+        paint_fading_hairline(
+            &clipped,
+            x0,
+            x1,
+            rect.top() + 0.8,
+            1.0,
+            palette::with_alpha(accent, (92.0 * hov_t) as u8),
+        );
+    }
+}
+
+/// 玻璃主题统一激活外层 L1 舞台奶油模糊与柔和菲涅耳高光（严守 ST-LG-1 折射 `<= 0.06`、Focus 0 模糊纯实底、低功耗纯白 0 模糊与纸面主题无模糊）。
+pub(crate) fn apply_l1_glass_if_enabled(
+    mut style: SdfSurfaceStyle,
+    tp: &ThemePalette,
+    min_blur_mix: f32,
+) -> SdfSurfaceStyle {
+    if crate::theme::is_low_power_lite_mode()
+        || crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+    {
+        style.surface_role = SurfaceRole::Solid;
+        style.blur_layer = BlurSourceLayer::None;
+        style.blur_mix = 0.0;
+        style.refraction_strength = 0.0;
+        style.shadow_blur = 0.0;
+        return style;
+    }
+    let ov = crate::theme::active_theme_overrides();
+    let eff = crate::theme::effective_surface_style(tp, &ov);
+    let glass_surface = matches!(
+        eff,
+        crate::theme::SurfaceStyleOverride::Glass
+            | crate::theme::SurfaceStyleOverride::LiquidGlass
+            | crate::theme::SurfaceStyleOverride::DoubleRim
+            | crate::theme::SurfaceStyleOverride::Chamfer
+    );
+    if !glass_surface {
+        return style;
+    }
+    style = style.with_outer_l1_glass(tp);
+    style.surface_role = SurfaceRole::FloatingChrome;
+    style.blur_layer = BlurSourceLayer::L1StageBackdrop;
+    style.blur_mix = style.blur_mix.max(min_blur_mix.clamp(0.0, 0.56));
+    style.refraction_strength = style.refraction_strength.clamp(0.0, 0.06);
+    style.glass_gloss = style.glass_gloss.max(0.82);
+    style.top_border_boost = style.top_border_boost.max(0.90);
+    style.shimmer_strength = style.shimmer_strength.max(0.28);
+    style
+}
+
+/// Playbook v4 `LG-002` 光学纠偏：嵌套业务卡强制走 `SurfaceRole::EmbeddedRelief`（关闭二次 L1 模糊与大外影，
+/// 保持暗底 `alpha >= 204` / 亮底 `>= 236` 高对比磨砂浮雕面 + 接触影 `<= 3.5px`，消除双层模糊发糊与滚动切影）。
+pub(crate) fn apply_embedded_relief(
+    mut style: SdfSurfaceStyle,
+    tp: &ThemePalette,
+) -> SdfSurfaceStyle {
+    style.surface_role = SurfaceRole::EmbeddedRelief;
+    style.blur_layer = BlurSourceLayer::None;
+    style.blur_mix = 0.0;
+    style.refraction_strength = 0.0;
+    style.ion_frost = 0.0;
+    style.shadow_blur = style.shadow_blur.min(3.5);
+    style.shadow_offset = vec2(0.0, 1.0);
+    let has_glass = tp.glass_refraction > 0.005
+        && !crate::theme::is_low_power_lite_mode()
+        && !crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode());
+    style.glass_gloss = if has_glass { 0.35 } else { 0.0 };
+    style.top_border_boost = if has_glass { 0.65 } else { 0.0 };
+    let min_alpha = if tp.is_light { 236 } else { 204 };
+    for c in [&mut style.fill_top, &mut style.fill_bottom] {
+        if c.a() > 0 && c.a() < min_alpha {
+            *c = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), min_alpha);
+        }
+    }
+    style
+}
+
+/// 去盒化三件套 #1：渐隐标题轨（`01` 等宽编号 + 标题 + 副标 + 向右渐隐 1px 细线，对标 `xingshu/ui/qq.html:112-115`）。
+#[allow(dead_code)]
+pub fn fading_section_header(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    code: &str,
+    title: &str,
+    sub: &str,
+) {
+    let cap_px = scaled_px(type_scale::CAPTION);
+    let title_px = scaled_px(13.5);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if !code.is_empty() {
+            ui.label(
+                RichText::new(code)
+                    .font(FontId::monospace(cap_px))
+                    .color(tp.text_muted),
+            );
+        }
+        ui.label(
+            RichText::new(title)
+                .font(FontId::new(title_px, bold_family_for(ui.ctx())))
+                .color(tp.text_primary),
+        );
+        if !sub.is_empty() {
+            ui.label(
+                RichText::new(sub)
+                    .size(cap_px)
+                    .color(tp.text_secondary),
+            );
+        }
+        let rem_w = ui.available_width();
+        if rem_w >= 28.0 {
+            let (line_r, _) = ui.allocate_exact_size(vec2(rem_w, 16.0), Sense::hover());
+            let y = line_r.center().y;
+            let mut mesh = Mesh::default();
+            let c_left = palette::with_alpha(tp.hairline, if tp.is_light { 165 } else { 135 });
+            let c_right = Color32::TRANSPARENT;
+            mesh.vertices.push(Vertex { pos: pos2(line_r.left(), y - 0.5), uv: WHITE_UV, color: c_left });
+            mesh.vertices.push(Vertex { pos: pos2(line_r.right(), y - 0.5), uv: WHITE_UV, color: c_right });
+            mesh.vertices.push(Vertex { pos: pos2(line_r.right(), y + 0.5), uv: WHITE_UV, color: c_right });
+            mesh.vertices.push(Vertex { pos: pos2(line_r.left(), y + 0.5), uv: WHITE_UV, color: c_left });
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            ui.painter().add(Shape::mesh(mesh));
+        }
+    });
+}
+
+/// 去盒化三件套 #2：通体状态轨（单条通透底带 + `alpha 10%` 淡竖线切分 + 等宽数字，消灭 KPI 卡片套娃）。
+#[allow(dead_code)]
+pub fn unified_status_rail(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    items: &[(&str, &str, &str, Color32)],
+) {
+    if items.is_empty() {
+        return;
+    }
+    let avail_w = ui.available_width().max(240.0);
+    let cols = if avail_w >= 540.0 {
+        items.len().min(6)
+    } else {
+        items.len().min(2)
+    };
+    let rows = (items.len() + cols - 1) / cols;
+    let row_h = 54.0_f32;
+    let total_h = row_h * rows as f32;
+    let (rect, _) = ui.allocate_exact_size(vec2(avail_w, total_h), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter();
+    let cr = if tp.use_chamfer {
+        CornerRadius::same(2)
+    } else {
+        CornerRadius::same(tp.chip_radius().max(6))
+    };
+    p.rect_filled(
+        rect,
+        cr,
+        palette::with_alpha(tp.surface_1, if tp.is_light { 228 } else { 196 }),
+    );
+    p.rect_stroke(
+        rect,
+        cr,
+        Stroke::new(0.8_f32, palette::with_alpha(tp.hairline, if tp.is_light { 130 } else { 88 })),
+        StrokeKind::Inside,
+    );
+    let cell_w = rect.width() / cols as f32;
+    let cap_px = scaled_px(type_scale::CAPTION);
+    let val_px = scaled_px(15.5);
+    for (idx, (label, value, sub, accent)) in items.iter().enumerate() {
+        let col = idx % cols;
+        let row = idx / cols;
+        let cell = Rect::from_min_size(
+            pos2(rect.left() + col as f32 * cell_w, rect.top() + row as f32 * row_h),
+            vec2(cell_w, row_h),
+        );
+        if col > 0 {
+            p.line_segment(
+                [pos2(cell.left(), cell.top() + 10.0), pos2(cell.left(), cell.bottom() - 10.0)],
+                Stroke::new(0.75_f32, palette::with_alpha(tp.hairline, 44)),
+            );
+        }
+        if row > 0 {
+            p.line_segment(
+                [pos2(cell.left() + 8.0, cell.top()), pos2(cell.right() - 8.0, cell.top())],
+                Stroke::new(0.75_f32, palette::with_alpha(tp.hairline, 44)),
+            );
+        }
+        let dot_c = pos2(cell.left() + 13.0, cell.top() + 15.0);
+        p.circle_filled(dot_c, 3.0, *accent);
+        p.text(
+            pos2(cell.left() + 21.0, cell.top() + 15.0),
+            Align2::LEFT_CENTER,
+            *label,
+            FontId::proportional(cap_px),
+            tp.text_muted,
+        );
+        p.text(
+            pos2(cell.left() + 12.0, cell.top() + 36.0),
+            Align2::LEFT_CENTER,
+            *value,
+            FontId::monospace(val_px),
+            *accent,
+        );
+        if !sub.is_empty() && cell_w >= 148.0 {
+            p.text(
+                pos2(cell.right() - 10.0, cell.top() + 36.0),
+                Align2::RIGHT_CENTER,
+                *sub,
+                FontId::proportional(cap_px),
+                tp.text_secondary,
+            );
+        }
+    }
+}
+
+/// ION `640ms` 单次扩散星金完成涟漪（`#FFCC80`，半径 `1.0x → 1.85x`，alpha `0.65 → 0.0`；`t <= 0 || t >= 1` 静默 0Hz）。
+#[allow(dead_code)]
+pub fn paint_star_gold_ripple(painter: &Painter, center: Pos2, base_r: f32, t: f32) {
+    if t <= 0.001 || t >= 0.999 || base_r <= 1.0 {
+        return;
+    }
+    let eased = ui_motion::cubic_ion_ease(t);
+    let r = base_r * (1.0 + 0.85 * eased);
+    let alpha = ((1.0 - eased) * 0.65 * 255.0).round().clamp(0.0, 255.0) as u8;
+    if alpha == 0 {
+        return;
+    }
+    let gold = Color32::from_rgba_unmultiplied(0xFF, 0xCC, 0x80, alpha);
+    painter.circle_stroke(center, r, Stroke::new((1.8 * (1.0 - 0.5 * eased)).max(0.8), gold));
+}
+
+/// 1px 顶部柔和菲涅耳高光边（仅玻璃面激活时调用，提升暗底液璃通透立体感）。
+pub(crate) fn paint_fresnel_top_edge(painter: &Painter, rect: Rect, radius: f32, tp: &ThemePalette) {
+    let inset = radius.clamp(4.0, 14.0);
+    let x0 = rect.left() + inset;
+    let x1 = rect.right() - inset;
+    if x1 - x0 < 12.0 {
+        return;
+    }
+    let a = if tp.is_light { 74 } else { 48 };
+    paint_fading_hairline(
+        painter,
+        x0,
+        x1,
+        rect.top() + 0.8,
+        1.0,
+        palette::with_alpha(tp.specular_rim, a),
+    );
+}
+
+/// 左侧目录/记忆轨真 L1 玻璃底板样式（玻璃主题走 L1 奶油模糊+菲涅耳边；Focus/低功耗/纸面自动回退净底）。
+pub(crate) fn l1_glass_rail_style(tp: &ThemePalette, hover_pos: Option<Pos2>) -> SdfSurfaceStyle {
+    let ov = crate::theme::active_theme_overrides();
+    let fill = palette::with_alpha(tp.surface_0, if tp.is_light { 224 } else { 196 });
+    let mut style = SdfSurfaceStyle::from_theme_with_overrides(
+        tp,
+        &ov,
+        Some(6.0),
+        Some(fill),
+        None,
+        None,
+        false,
+        hover_pos,
+    );
+    style.border_color = palette::with_alpha(tp.hairline, if tp.is_light { 105 } else { 72 });
+    style.border_width = 0.8;
+    let mut s = apply_l1_glass_if_enabled(style, tp, 0.36);
+    if s.surface_role == SurfaceRole::FloatingChrome {
+        s.surface_role = SurfaceRole::OuterShell;
+        s.shadow_blur = 0.0;
+    }
+    s
+}
+
+/// 145ms `SNAPPY_TAB` 竖向滑动光刃形状生成（写入预留 `ShapeIdx` 占位槽，轻底雾与 3px 光刃在文字下方丝滑追随；`Focus / Off` 0ms 瞬切，静息 0Hz）。
+pub(crate) fn build_sliding_vertical_blade_shapes(
+    ui: &Ui,
+    id: egui::Id,
+    target_rect: Rect,
+    accent: Color32,
+) -> Vec<Shape> {
+    let mode = active_motion_mode();
+    let focus_solid = crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode());
+    let eff_mode = if focus_solid { MotionMode::Off } else { mode };
+    let (y_val, _) = ui_motion::spring_value(
+        ui.ctx(),
+        id.with("blade_y"),
+        target_rect.top(),
+        target_rect.top(),
+        ui_motion::SpringConfig::SNAPPY_TAB,
+        eff_mode,
+    );
+    let (h_val, _) = ui_motion::spring_value(
+        ui.ctx(),
+        id.with("blade_h"),
+        target_rect.height(),
+        target_rect.height(),
+        ui_motion::SpringConfig::SNAPPY_TAB,
+        eff_mode,
+    );
+    let draw_h = h_val.max(12.0);
+    let mist_rect = Rect::from_min_size(
+        pos2(target_rect.left(), y_val),
+        vec2(target_rect.width(), draw_h),
+    );
+    vec![
+        Shape::rect_filled(mist_rect, CornerRadius::same(4), palette::with_alpha(accent, 22)),
+        Shape::rect_filled(
+            Rect::from_min_size(
+                pos2(mist_rect.left(), mist_rect.top() + 3.0),
+                vec2(3.0, (draw_h - 6.0).max(8.0)),
+            ),
+            CornerRadius::same(1),
+            accent,
+        ),
+    ]
+}
+
 /// JOUSKA 切角主操作按钮（TideArc 壳采用右斜切实心强调色 + 矢量菱形微标，Classic 壳走统一主题 CTA）。
 #[allow(dead_code)]
 pub fn primary_button(
@@ -946,24 +1317,24 @@ pub fn primary_button(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
+    let hov = ui_motion::animate_bool(ui.ctx(), resp.id.with("pbtn_hov"), resp.hovered(), 0.12);
+    let draw_rect = visual_press_rect(ui.ctx(), resp.id, rect, resp.is_pointer_button_down_on());
     if ui.is_rect_visible(rect) {
-        let cut = (rect.height() * 0.24).clamp(4.0, 7.0);
+        let cut = (draw_rect.height() * 0.24).clamp(4.0, 7.0);
         let poly = vec![
-            rect.left_top(),
-            rect.right_top(),
-            pos2(rect.right() - cut, rect.bottom()),
-            rect.left_bottom(),
+            draw_rect.left_top(),
+            draw_rect.right_top(),
+            pos2(draw_rect.right() - cut, draw_rect.bottom()),
+            draw_rect.left_bottom(),
         ];
-        let bg = if resp.hovered() {
-            palette::mix_color(accent, fg, 0.12, 255)
-        } else {
-            accent
-        };
+        let bg = palette::mix_color(accent, fg, 0.12 * hov, 255);
         let p = ui.painter();
         p.add(Shape::convex_polygon(poly, bg, Stroke::NONE));
+        let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+        paint_cursor_gleam(p, draw_rect, fg, hover_pos, hov, _tp.is_light);
         let total_content_w = diamond_slot + galley.size().x;
-        let start_x = rect.center().x - total_content_w * 0.5 - 1.5;
-        let dc = pos2(start_x + 4.0, rect.center().y);
+        let start_x = draw_rect.center().x - total_content_w * 0.5 - 1.5;
+        let dc = pos2(start_x + 4.0, draw_rect.center().y);
         let dr = 3.6;
         p.add(Shape::convex_polygon(
             vec![
@@ -976,10 +1347,13 @@ pub fn primary_button(
             Stroke::NONE,
         ));
         p.galley(
-            pos2(start_x + diamond_slot, rect.center().y - galley.size().y * 0.5),
+            pos2(start_x + diamond_slot, draw_rect.center().y - galley.size().y * 0.5),
             galley,
             fg,
         );
+        if resp.has_focus() {
+            paint_focus_ring(p, rect, 2.0, _tp);
+        }
     }
     resp
 }
@@ -1031,14 +1405,14 @@ pub fn blueprint_kpi_strip(
             pos2(cell.left() + 12.0, cell.top() + 16.0),
             Align2::LEFT_CENTER,
             format!("{:02}  {label}", idx + 1),
-            FontId::monospace(11.0),
+            FontId::monospace(scaled_px(type_scale::CAPTION)),
             tokens.steel_decor,
         );
         p.text(
             pos2(cell.left() + 12.0, cell.top() + 38.0),
             Align2::LEFT_CENTER,
             *value,
-            FontId::new(18.0, bold_family_for(ui.ctx())),
+            FontId::monospace(scaled_px(18.0)),
             tokens.ink_primary,
         );
         if !sub.is_empty() {
@@ -1046,7 +1420,7 @@ pub fn blueprint_kpi_strip(
                 pos2(cell.left() + 12.0, cell.bottom() - 11.0),
                 Align2::LEFT_CENTER,
                 *sub,
-                FontId::proportional(11.0),
+                FontId::proportional(scaled_px(type_scale::CAPTION)),
                 tokens.ink_secondary,
             );
         }
@@ -1119,7 +1493,7 @@ pub fn interactive_chip(
     accent: Color32,
 ) -> Response {
     let s = font_scale();
-    let fsize = scaled_px(type_scale::MICRO);
+    let fsize = scaled_px(type_scale::CAPTION);
     let font = if active {
         FontId::new(fsize, bold_family_for(ui.ctx()))
     } else {
@@ -1134,8 +1508,9 @@ pub fn interactive_chip(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let hov = ui_motion::animate_bool(ui.ctx(), resp.id.with("ichip_hov"), resp.hovered(), 0.14);
+    let hov = ui_motion::animate_bool(ui.ctx(), resp.id.with("ichip_hov"), resp.hovered(), 0.12);
     let act = ui_motion::animate_bool(ui.ctx(), resp.id.with("ichip_act"), active, 0.16);
+    let draw_rect = visual_press_rect(ui.ctx(), resp.id, rect, resp.is_pointer_button_down_on());
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
@@ -1153,9 +1528,11 @@ pub fn interactive_chip(
             (0.75 * act + 0.45 * hov).clamp(0.0, 1.0),
             if active { 210 } else { 150 },
         );
-        p.rect_filled(rect, cr, fill);
+        p.rect_filled(draw_rect, cr, fill);
+        let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+        paint_cursor_gleam(p, draw_rect, accent, hover_pos, hov, tp.is_light);
         p.rect_stroke(
-            rect,
+            draw_rect,
             cr,
             Stroke::new(1.0_f32, stroke_col),
             StrokeKind::Inside,
@@ -1172,12 +1549,15 @@ pub fn interactive_chip(
         };
         p.galley(
             pos2(
-                rect.center().x - galley.size().x * 0.5,
-                rect.center().y - galley.size().y * 0.5,
+                draw_rect.center().x - galley.size().x * 0.5,
+                draw_rect.center().y - galley.size().y * 0.5,
             ),
             galley,
             text_col,
         );
+        if resp.has_focus() {
+            paint_focus_ring(p, rect, tp.chip_radius() as f32, &tp);
+        }
     }
     resp
 }
@@ -1408,11 +1788,39 @@ pub fn compact_toolbar_header(
     selected
 }
 
+/// 计算 Toast 末尾 140ms 滑出淡隐退场参数 `(exit_dx, exit_alpha)`（`Reduced` 纯 90ms 淡出零位移，`Off/Focus` 0ms 瞬切）。
+#[inline]
+fn toast_exit_anim(remaining_sec: f32, mode: MotionMode, focus_solid: bool) -> (f32, f32) {
+    if focus_solid || mode == MotionMode::Off {
+        return if remaining_sec <= 0.0 { (0.0, 0.0) } else { (0.0, 1.0) };
+    }
+    let window = if mode == MotionMode::Full { 0.14 } else { 0.09 };
+    if remaining_sec >= window {
+        return (0.0, 1.0);
+    }
+    let t = (1.0 - (remaining_sec.max(0.0) / window)).clamp(0.0, 1.0);
+    let ease = t * t;
+    let dx = if mode == MotionMode::Full { 22.0 * ease } else { 0.0 };
+    (dx, (1.0 - ease).clamp(0.0, 1.0))
+}
+
 /// Draw a non-blocking notification above the content without changing panel layout.
 pub fn render_floating_toast_layer(ctx: &egui::Context, message: &str, ok: bool) {
+    render_floating_toast_layer_timed(ctx, message, ok, 1.0);
+}
+
+/// 带剩余时长感知的真 L1 液态玻璃悬浮 Toast（含入场弹簧 + 末尾 140ms 滑出淡隐退场）。
+pub fn render_floating_toast_layer_timed(
+    ctx: &egui::Context,
+    message: &str,
+    ok: bool,
+    remaining_sec: f32,
+) {
     let tp = active_palette();
     let accent = if ok { tp.semantic_ok } else { tp.semantic_err };
     let motion = active_motion_mode();
+    let focus_solid = crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode());
+    let eff_motion = if focus_solid { MotionMode::Off } else { motion };
     let id = egui::Id::new("global_floating_toast_motion");
     let mut state = ctx.data(|d| d.get_temp::<(String, ui_motion::SpringState)>(id));
     let mut slide = match state.take() {
@@ -1425,39 +1833,37 @@ pub fn render_floating_toast_layer(ctx: &egui::Context, message: &str, ok: bool)
         }
     };
     slide.set_target(0.0);
-    let moving = if motion == MotionMode::Full {
+    let moving = if eff_motion == MotionMode::Full {
         let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
-        slide.step_with_mode(dt, motion)
+        slide.step_with_mode(dt, eff_motion)
     } else {
         slide.snap(0.0);
         false
     };
     ctx.data_mut(|d| d.insert_temp(id, (message.to_string(), slide)));
-    if moving {
-        ctx.request_repaint();
+    let (exit_dx, exit_alpha) = toast_exit_anim(remaining_sec, motion, focus_solid);
+    if moving || (exit_alpha < 0.999 && exit_alpha > 0.001) {
+        ctx.request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
     }
-    let dx = if motion == MotionMode::Full {
+    let dx = (if eff_motion == MotionMode::Full {
         slide.value
     } else {
         0.0
-    };
-    let alpha = (1.0 - dx / 28.0).clamp(0.0, 1.0);
+    }) + exit_dx;
+    let enter_alpha = (1.0 - slide.value / 28.0).clamp(0.0, 1.0);
+    let alpha = (enter_alpha * exit_alpha).clamp(0.0, 1.0);
+    if alpha <= 0.01 {
+        return;
+    }
     egui::Area::new(egui::Id::new("global_floating_toast"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-16.0 + dx, -42.0))
         .interactable(false)
         .show(ctx, |ui| {
             ui.set_opacity(alpha);
-            Frame::NONE
-                .fill(palette::mix_color(
-                    tp.surface_2,
-                    accent,
-                    0.14,
-                    if tp.is_light { 244 } else { 232 },
-                ))
-                .stroke(Stroke::new(1.0_f32, palette::with_alpha(accent, 170)))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(12, 7))
+            let bg_slot = ui.painter().add(Shape::Noop);
+            let inner = Frame::NONE
+                .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.set_max_width(420.0);
                     ui.horizontal(|ui| {
@@ -1473,6 +1879,30 @@ pub fn render_floating_toast_layer(ctx: &egui::Context, message: &str, ok: bool)
                         ui.label(bold_text(message, type_scale::CAPTION, tp.text_primary));
                     });
                 });
+            let rect = inner.response.rect;
+            let fill = palette::mix_color(
+                tp.surface_2,
+                accent,
+                0.12,
+                if tp.is_light { 232 } else { 208 },
+            );
+            let ov = crate::theme::active_theme_overrides();
+            let mut style = SdfSurfaceStyle::from_theme_with_overrides(
+                &tp,
+                &ov,
+                Some(10.0),
+                Some(fill),
+                Some(accent),
+                Some(palette::with_alpha(accent, 220)),
+                true,
+                None,
+            );
+            style.border_color = palette::with_alpha(accent, if tp.is_light { 165 } else { 150 });
+            style = apply_l1_glass_if_enabled(style, &tp, 0.40);
+            soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &style);
+            if style.blur_layer != BlurSourceLayer::None {
+                paint_fresnel_top_edge(ui.painter(), rect, 10.0, &tp);
+            }
         });
 }
 
@@ -2950,14 +3380,17 @@ pub fn paint_glass_panel(
         .input(|i| i.pointer.hover_pos())
         .filter(|&m| rect.expand(56.0).contains(m));
     let acc = if top_shimmer { Some(accent) } else { None };
-    let style = SdfSurfaceStyle::from_theme(
+    let style = apply_embedded_relief(
+        SdfSurfaceStyle::from_theme(
+            &tp,
+            radius_override,
+            Some(eff_fill),
+            acc,
+            None,
+            top_shimmer,
+            hover_pos,
+        ),
         &tp,
-        radius_override,
-        Some(eff_fill),
-        acc,
-        None,
-        top_shimmer,
-        hover_pos,
     );
     soul_gfx::paint_sdf_surface(painter, rect, &style);
 }
@@ -2976,7 +3409,9 @@ pub fn paint_glass_panel_into_slot(
     painter.set(slot, Shape::Vec(shapes));
 }
 
-/// 绘制深空内凹暗玻璃托盘底座（用于顶栏主导航胶囊与各工作台分段切换器，形成 Linear/Arc 级凹槽立体层次）。
+/// 绘制深空内凹暗玻璃托盘底座（仅测试/历史兼容保留，业务面板改用无框光刃或 `paint_pill_tray_into_slot`）。
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn paint_pill_tray(painter: &Painter, rect: Rect, radius: f32, accent: Color32) {
     for shape in build_pill_tray_shapes(rect, radius, accent) {
         painter.add(shape);
@@ -3080,6 +3515,9 @@ pub fn paint_ambient_panel_backdrop(painter: &Painter, rect: Rect, accent: Color
         ThemeId::EndfieldIndustrial => {
             palette::mix_color(tp.accent_primary, tp.border_glass, 0.45, 255)
         }
+        ThemeId::WeaveLinenDay | ThemeId::WeaveIndigoNight => {
+            palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.36, 255)
+        }
     };
     let tl_alpha = if is_light {
         (14.0 + 6.0 * breath_a).round() as u8
@@ -3130,6 +3568,9 @@ pub fn paint_ambient_panel_backdrop(painter: &Painter, rect: Rect, accent: Color
         }
         ThemeId::EndfieldIndustrial => {
             palette::mix_color(tp.accent_secondary, tp.border_glass, 0.42, 255)
+        }
+        ThemeId::WeaveLinenDay | ThemeId::WeaveIndigoNight => {
+            palette::mix_color(tp.accent_secondary, tp.accent_warm, 0.38, 255)
         }
     };
     let br_alpha = if is_light {
@@ -3182,6 +3623,9 @@ pub fn paint_ambient_panel_backdrop(painter: &Painter, rect: Rect, accent: Color
         ThemeId::EndfieldIndustrial => {
             palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.32, 255)
         }
+        ThemeId::WeaveLinenDay | ThemeId::WeaveIndigoNight => {
+            palette::mix_color(tp.accent_warm, tp.accent_primary, 0.35, 255)
+        }
     };
     let tr_alpha = if is_light {
         (9.0 + 4.0 * breath_c).round() as u8
@@ -3230,6 +3674,9 @@ pub fn paint_ambient_panel_backdrop(painter: &Painter, rect: Rect, accent: Color
         }
         ThemeId::EndfieldIndustrial => {
             palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.28, 255)
+        }
+        ThemeId::WeaveLinenDay | ThemeId::WeaveIndigoNight => {
+            palette::mix_color(tp.accent_primary, tp.accent_warm, 0.30, 255)
         }
     };
     let bl_alpha = if is_light {
@@ -3297,6 +3744,71 @@ pub fn paint_ambient_panel_backdrop(painter: &Painter, rect: Rect, accent: Color
     clipped.circle_filled(dot_a, 1.5, palette::with_alpha(tp.text_primary, p_a));
     clipped.circle_filled(dot_b, 3.4, palette::with_alpha(sec_col, p_b / 2));
     clipped.circle_filled(dot_b, 1.3, palette::with_alpha(tp.text_primary, p_b));
+
+    // 3. JOUSKA 8 时段自然光影微晕（MotionMode::Off / 低功耗纯白自动静默，透明度严控 <= 11% 保 AAA 可读性）
+    if active_motion_mode() != MotionMode::Off && !crate::theme::is_low_power_lite_mode() {
+        let hour = current_circadian_hour();
+        let (sky_tint, sky_alpha, lantern_tint, lantern_alpha) =
+            circadian_light_for_hour(hour, is_light);
+        if sky_alpha > 0 {
+            paint_radial_glow(
+                &clipped,
+                pos2(rect.center().x, rect.top() + rect.height() * 0.04),
+                (max_dim * 0.65).clamp(220.0, 680.0),
+                sky_tint,
+                sky_alpha,
+            );
+        }
+        if lantern_alpha > 0 {
+            paint_radial_glow(
+                &clipped,
+                pos2(rect.right() - rect.width() * 0.12, rect.bottom() - rect.height() * 0.12),
+                (min_dim * 0.44).clamp(150.0, 420.0),
+                lantern_tint,
+                lantern_alpha,
+            );
+        }
+    }
+}
+
+/// JOUSKA 8 时段自然光影色温与暖灯微晕查询（`0..24` 时）：
+/// 返回 `(sky_tint, sky_alpha <= 24, lantern_tint, lantern_alpha <= 28)`，总叠加严格 `<= 12%`。
+pub fn circadian_light_for_hour(hour: u32, is_light: bool) -> (Color32, u8, Color32, u8) {
+    let h = hour % 24;
+    let (sky_rgb, sky_a, lantern_a): ((u8, u8, u8), u8, u8) = match h {
+        // predawn (0..=4)
+        0..=4 => ((38, 66, 128), if is_light { 10 } else { 14 }, if is_light { 12 } else { 24 }),
+        // dawn (5..=6)
+        5..=6 => ((232, 168, 124), if is_light { 18 } else { 14 }, if is_light { 14 } else { 20 }),
+        // morning (7..=10)
+        7..=10 => ((245, 224, 178), if is_light { 16 } else { 10 }, if is_light { 6 } else { 8 }),
+        // noon (11..=13)
+        11..=13 => ((214, 232, 248), if is_light { 12 } else { 8 }, 4),
+        // afternoon (14..=16)
+        14..=16 => ((242, 210, 164), if is_light { 16 } else { 10 }, if is_light { 8 } else { 10 }),
+        // dusk (17..=18)
+        17..=18 => ((238, 152, 98), if is_light { 20 } else { 16 }, if is_light { 16 } else { 22 }),
+        // evening (19..=21)
+        19..=21 => ((74, 108, 172), if is_light { 12 } else { 16 }, if is_light { 16 } else { 26 }),
+        // midnight (22..=23)
+        _ => ((32, 54, 108), if is_light { 10 } else { 16 }, if is_light { 14 } else { 28 }),
+    };
+    (
+        Color32::from_rgb(sky_rgb.0, sky_rgb.1, sky_rgb.2),
+        sky_a.min(24),
+        Color32::from_rgb(0xF2, 0xBE, 0x6B),
+        lantern_a.min(28),
+    )
+}
+
+#[inline]
+fn current_circadian_hour() -> u32 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // 默认东八区近似本地小时，无第三方时区依赖且纯安全 Rust
+    (((secs / 3600) + 8) % 24) as u32
 }
 
 /// GPU 硬件平滑径向辉光（24 段三角扇，中心 `center_alpha` 平滑衰减至外缘 0）。
@@ -3352,6 +3864,55 @@ pub fn paint_fading_hairline(
         thickness,
         center_color,
     ));
+}
+
+/// JOUSKA 织我 1px 虚线缝合分隔线（`6px` 虚段 + `4px` 间隙，告别死板实线）。
+#[allow(dead_code)]
+pub fn paint_stitch_divider(
+    painter: &Painter,
+    x0: f32,
+    x1: f32,
+    y: f32,
+    tp: &ThemePalette,
+) {
+    if x1 - x0 < 6.0 {
+        return;
+    }
+    let col = if tp.is_light {
+        Color32::from_rgba_unmultiplied(126, 94, 64, 92)
+    } else {
+        Color32::from_rgba_unmultiplied(196, 176, 148, 76)
+    };
+    let mut x = x0;
+    while x < x1 {
+        let seg_end = (x + 6.0).min(x1);
+        painter.line_segment([pos2(x, y), pos2(seg_end, y)], Stroke::new(1.0_f32, col));
+        x += 10.0;
+    }
+}
+
+/// 在当前布局流中绘制一条 JOUSKA 虚线缝合分隔线。
+#[allow(dead_code)]
+pub fn stitch_divider(ui: &mut Ui, tp: &ThemePalette) {
+    let w = ui.available_width().max(48.0);
+    let (r, _) = ui.allocate_exact_size(vec2(w, 8.0), Sense::hover());
+    paint_stitch_divider(ui.painter(), r.left(), r.right(), r.center().y, tp);
+}
+
+/// Playbook v4 `G-034` / JOUSKA W3C Focus-Visible：2.5px 高对比度键盘焦点外环（对比度 `>= 3:1`）。
+pub fn paint_focus_ring(painter: &Painter, rect: Rect, radius: f32, tp: &ThemePalette) {
+    let focus_col = if tp.is_light {
+        Color32::from_rgb(0x9A, 0x67, 0x1F)
+    } else {
+        tp.accent_highlight
+    };
+    let ring_rect = rect.expand(2.5);
+    painter.rect_stroke(
+        ring_rect,
+        CornerRadius::same((radius + 2.0).clamp(2.0, 20.0) as u8),
+        Stroke::new(2.5_f32, focus_col),
+        StrokeKind::Outside,
+    );
 }
 
 /// 绘制上下两端渐隐至透明的竖向极光能量细丝（用于助手气泡与抽屉左沿高光）。
@@ -3662,14 +4223,17 @@ fn build_glass_panel_shapes(
         Some(radius)
     };
     let acc = if top_shimmer { Some(accent) } else { None };
-    let style = SdfSurfaceStyle::from_theme(
+    let style = apply_embedded_relief(
+        SdfSurfaceStyle::from_theme(
+            &tp,
+            radius_override,
+            Some(eff_fill),
+            acc,
+            None,
+            top_shimmer,
+            None,
+        ),
         &tp,
-        radius_override,
-        Some(eff_fill),
-        acc,
-        None,
-        top_shimmer,
-        None,
     );
     soul_gfx::build_sdf_surface_shapes(rect, &style)
 }
@@ -3694,7 +4258,7 @@ pub fn glass_card(ui: &mut Ui, accent: Option<Color32>, add_contents: impl FnOnc
         .ctx()
         .input(|i| i.pointer.hover_pos())
         .filter(|&m| rect.expand(56.0).contains(m));
-    let style = SdfSurfaceStyle::from_theme_with_overrides(
+    let mut style = SdfSurfaceStyle::from_theme_with_overrides(
         &tp,
         &ov,
         None,
@@ -3704,6 +4268,12 @@ pub fn glass_card(ui: &mut Ui, accent: Option<Color32>, add_contents: impl FnOnc
         false,
         hover_pos,
     );
+    if !tp.is_light && !tp.use_chamfer && hover_pos.is_none_or(|m| !rect.contains(m)) {
+        style.border_color = palette::with_alpha(tp.hairline, 68);
+        style.border_width = style.border_width.min(0.85);
+    }
+    // LG-002 光学纠偏：内嵌卡片采用磨砂浮雕面，零二次模糊折射与大外影
+    style = apply_embedded_relief(style, &tp);
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &style);
     let elapsed = ui.ctx().input(|i| i.time as f32);
     soul_gfx::stage_widgets::paint_surface_style_craft_overlay(
@@ -3785,12 +4355,13 @@ pub fn nav_pill_button(
             )
         };
 
-        let icon_center = pos2(rect.left() + pad_l + icon_sz * 0.5, rect.center().y);
+        let content_cy = rect.center().y - 1.0;
+        let icon_center = pos2(rect.left() + pad_l + icon_sz * 0.5, content_cy);
         paint_icon(p, icon_center, icon_sz, icon, icon_col, elapsed);
 
         let text_pos = pos2(
             rect.left() + pad_l + icon_sz + gap,
-            rect.center().y - galley.size().y * 0.5,
+            content_cy - galley.size().y * 0.5,
         );
         p.galley(text_pos, galley, text_col);
     }
@@ -3917,12 +4488,13 @@ pub fn nav_pill_button_in_tray(
             )
         };
 
-        let icon_center = pos2(rect.left() + pad_l + icon_sz * 0.5, rect.center().y);
+        let content_cy = rect.center().y - 1.0;
+        let icon_center = pos2(rect.left() + pad_l + icon_sz * 0.5, content_cy);
         paint_icon(p, icon_center, icon_sz, icon, icon_col, elapsed);
 
         let text_pos = pos2(
             rect.left() + pad_l + icon_sz + gap,
-            rect.center().y - galley.size().y * 0.5,
+            content_cy - galley.size().y * 0.5,
         );
         p.galley(text_pos, galley, text_col);
     }
@@ -4014,11 +4586,18 @@ pub fn action_pill_button_enabled(
         ui.ctx(),
         response.id.with("act_hov"),
         response.hovered(),
-        0.14,
+        0.12,
+    );
+    let draw_rect = visual_press_rect(
+        ui.ctx(),
+        response.id,
+        rect,
+        enabled && response.is_pointer_button_down_on(),
     );
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
+        let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
         if crate::theme::is_tide_arc_shell() {
             // TideArc 蓝图纸面按钮：主操作为切角实心高对比，次操作为干净无套娃扁平纸面（G-053）
             let tokens = crate::tide_r2::ArcBlueprintTokens::from_palette(
@@ -4027,32 +4606,29 @@ pub fn action_pill_button_enabled(
             );
             let paint_accent = if enabled { accent } else { tokens.hairline_muted };
             if primary && enabled {
-                let cut = (rect.height() * 0.22).clamp(4.0, 6.5);
+                let cut = (draw_rect.height() * 0.22).clamp(4.0, 6.5);
                 let fg = crate::theme::contrast_on(paint_accent);
-                let bg = if response.hovered() {
-                    palette::mix_color(paint_accent, fg, 0.12, 255)
-                } else {
-                    paint_accent
-                };
+                let bg = palette::mix_color(paint_accent, fg, 0.12 * hov, 255);
                 p.add(Shape::convex_polygon(
                     vec![
-                        rect.left_top(),
-                        rect.right_top(),
-                        pos2(rect.right() - cut, rect.bottom()),
-                        rect.left_bottom(),
+                        draw_rect.left_top(),
+                        draw_rect.right_top(),
+                        pos2(draw_rect.right() - cut, draw_rect.bottom()),
+                        draw_rect.left_bottom(),
                     ],
                     bg,
                     Stroke::NONE,
                 ));
-                let mut cursor_x = rect.left() + pad_x;
+                paint_cursor_gleam(p, draw_rect, fg, hover_pos, hov, tp.is_light);
+                let mut cursor_x = draw_rect.left() + pad_x;
                 if let Some(kind) = icon {
-                    let ic = pos2(cursor_x + icon_sz * 0.5, rect.center().y);
+                    let ic = pos2(cursor_x + icon_sz * 0.5, draw_rect.center().y);
                     paint_icon(p, ic, icon_sz, kind, fg, elapsed);
                     cursor_x += icon_sz + gap;
                 }
                 if !label.is_empty() {
                     p.galley(
-                        pos2(cursor_x, rect.center().y - galley.size().y * 0.5),
+                        pos2(cursor_x, draw_rect.center().y - galley.size().y * 0.5),
                         galley,
                         fg,
                     );
@@ -4072,8 +4648,11 @@ pub fn action_pill_button_enabled(
                 } else {
                     palette::with_alpha(tokens.hairline_muted, 165)
                 };
-                p.rect_filled(rect, CornerRadius::same(1), bg);
-                p.rect_stroke(rect, CornerRadius::same(1), Stroke::new(1.0_f32, border), StrokeKind::Inside);
+                p.rect_filled(draw_rect, CornerRadius::same(1), bg);
+                if enabled {
+                    paint_cursor_gleam(p, draw_rect, paint_accent, hover_pos, hov, tp.is_light);
+                }
+                p.rect_stroke(draw_rect, CornerRadius::same(1), Stroke::new(1.0_f32, border), StrokeKind::Inside);
                 let fg = if !enabled {
                     tokens.hairline_muted
                 } else if response.hovered() {
@@ -4159,7 +4738,7 @@ pub fn action_pill_button_enabled(
         let paint_accent = if enabled { accent } else { tp.text_muted };
         paint_themed_control_surface(
             p,
-            rect,
+            draw_rect,
             &tp,
             role,
             paint_accent,
@@ -4167,10 +4746,13 @@ pub fn action_pill_button_enabled(
             response.hovered(),
             None,
         );
+        if enabled {
+            paint_cursor_gleam(p, draw_rect, paint_accent, hover_pos, hov, tp.is_light);
+        }
 
-        let mut cursor_x = rect.left() + pad_x;
+        let mut cursor_x = draw_rect.left() + pad_x;
         if let Some(kind) = icon {
-            let ic = pos2(cursor_x + icon_sz * 0.5, rect.center().y);
+            let ic = pos2(cursor_x + icon_sz * 0.5, draw_rect.center().y);
             let icon_col = if !enabled {
                 tp.text_muted
             } else if primary {
@@ -4198,10 +4780,13 @@ pub fn action_pill_button_enabled(
                 palette::mix_color(tp.text_secondary, tp.text_primary, 0.55 + 0.45 * hov, 255)
             };
             p.galley(
-                pos2(cursor_x, rect.center().y - galley.size().y * 0.5),
+                pos2(cursor_x, draw_rect.center().y - galley.size().y * 0.5),
                 galley,
                 text_col,
             );
+        }
+        if response.has_focus() {
+            paint_focus_ring(p, rect, tp.chip_radius() as f32, &tp);
         }
     }
 
@@ -4218,7 +4803,7 @@ fn render_status_beacon_inner(
 ) -> Response {
     let tp = active_palette();
     let s = font_scale();
-    let font = FontId::proportional(scaled_px(11.0));
+    let font = FontId::proportional(scaled_px(type_scale::CAPTION));
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
@@ -4375,13 +4960,16 @@ pub fn paint_sparkline(painter: &Painter, rect: Rect, values: &[f32], color: Col
     );
 
     if values.len() < 2 {
-        painter.line_segment(
-            [
-                pos2(rect.left() + 2.0, rect.bottom() - 4.0),
-                pos2(rect.right() - 2.0, rect.bottom() - 4.0),
-            ],
-            Stroke::new(1.1_f32, palette::with_alpha(color, 72)),
-        );
+        // Playbook v4 G-063 / 盲审定稿 #2：待采样/离线状态严禁绘制伪曲线或实心满线，改绘 1px 虚线基线
+        let y = rect.bottom() - 5.0;
+        let dash_col = palette::with_alpha(tp.text_muted, 138);
+        let mut x = rect.left() + 2.0;
+        let end_x = rect.right() - 2.0;
+        while x < end_x {
+            let seg = (x + 5.0).min(end_x);
+            painter.line_segment([pos2(x, y), pos2(seg, y)], Stroke::new(1.0_f32, dash_col));
+            x += 9.0;
+        }
         return;
     }
 
@@ -4539,7 +5127,7 @@ pub fn layer_dock_pill(
 pub fn toggle_pill_switch(ui: &mut Ui, on: &mut bool, label: &str, accent: Color32) -> Response {
     let tp = active_palette();
     let s = font_scale();
-    let font = FontId::proportional(scaled_px(11.0));
+    let font = FontId::proportional(scaled_px(type_scale::CAPTION));
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, tp.text_secondary);
@@ -4722,7 +5310,7 @@ pub fn micro_pill_button(ui: &mut Ui, label: &str, accent: Color32, primary: boo
     } else {
         egui::FontFamily::Proportional
     };
-    let font = FontId::new(scaled_px(type_scale::MICRO), fam);
+    let font = FontId::new(scaled_px(type_scale::CAPTION), fam);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
@@ -4843,6 +5431,9 @@ pub fn micro_pill_button(ui: &mut Ui, label: &str, accent: Color32, primary: boo
             galley,
             text_col,
         );
+        if resp.has_focus() {
+            paint_focus_ring(p, rect, tp.chip_radius() as f32, &tp);
+        }
     }
     resp
 }
@@ -5269,9 +5860,16 @@ pub fn styled_dropdown_option(
 // ═════════════════════════════════════════════════════════════════════════════
 
 /// 根据归一化弹簧进度 `pop_t` (`0.0..=1.0`) 与当前 `MotionMode` 计算模态 `(opacity, scale, offset_y)`。
+/// 遵循 JOUSKA 0ms 瞬收规则（`t <= 0.01` 立即归零无拖影）与稳态落锁（`t >= 0.995` 零残余偏移）。
 #[inline]
 pub fn modal_pop_anim_values(pop_t: f32) -> (f32, f32, f32) {
     let t = pop_t.clamp(0.0, 1.0);
+    if t <= 0.01 {
+        return (0.0, 1.0, 0.0);
+    }
+    if t >= 0.995 {
+        return (1.0, 1.0, 0.0);
+    }
     match active_motion_mode() {
         MotionMode::Full => {
             // A lightly damped spring with a restrained 1.2% settle, avoiding
@@ -5283,8 +5881,23 @@ pub fn modal_pop_anim_values(pop_t: f32) -> (f32, f32, f32) {
             (opacity, 0.96 + 0.04 * spring, (1.0 - spring) * 8.0)
         }
         MotionMode::Reduced => (t, 1.0, 0.0),
-        MotionMode::Off => (if t > 0.01 { 1.0 } else { 0.0 }, 1.0, 0.0),
+        MotionMode::Off => (1.0, 1.0, 0.0),
     }
+}
+
+/// JOUSKA `dsh-splash.css` Rule 2 + Playbook v4 `G-050` 转场守恒封装：
+/// - `error_preempt = true`：错误/超时态 `<60ms` 旁路过渡立即完整呈现；
+/// - `elapsed_ms >= 580.0`：并发负载硬帽，强制完成揭幕落稳，绝不拖延阻塞交互。
+#[allow(dead_code)]
+#[inline]
+pub fn modal_pop_anim_capped(pop_t: f32, elapsed_ms: f32, error_preempt: bool) -> (f32, f32, f32) {
+    if pop_t <= 0.01 {
+        return (0.0, 1.0, 0.0);
+    }
+    if error_preempt || elapsed_ms >= 580.0 {
+        return (1.0, 1.0, 0.0);
+    }
+    modal_pop_anim_values(pop_t)
 }
 
 /// 统一 L2 模态壳：提供渐进景深暗幕、背景点击关闭、Esc 关闭以及 `ModalPop` 弹簧入场/退场动画。
@@ -5301,14 +5914,23 @@ pub fn show_themed_modal(
     allow_esc: bool,
     add_contents: impl FnOnce(&mut Ui),
 ) -> bool {
-    let (opacity, scale, offset_y) = modal_pop_anim_values(pop_t);
+    let now_s = ctx.input(|i| i.time);
+    let start_id = id.with("modal_open_started_at");
+    let elapsed_ms = if pop_t <= 0.01 {
+        ctx.data_mut(|d| d.remove::<f64>(start_id));
+        0.0_f32
+    } else {
+        let start_s = ctx.data_mut(|d| *d.get_temp_mut_or(start_id, now_s));
+        ((now_s - start_s).max(0.0) * 1000.0) as f32
+    };
+    let (opacity, scale, offset_y) = modal_pop_anim_capped(pop_t, elapsed_ms, false);
     if opacity <= 0.01 {
         return false;
     }
 
     let screen = ctx.screen_rect();
     let mut close_requested = false;
-    if allow_esc && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if allow_esc && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         close_requested = true;
     }
 
@@ -5818,5 +6440,43 @@ mod ion_phrase_tests {
             assert_eq!(ion_attack(0., i, MotionMode::Reduced), 1.);
             assert_eq!(ion_attack(0., i, MotionMode::Off), 1.);
         }
+    }
+
+    #[test]
+    fn jouska_circadian_light_and_modal_caps_stay_within_bounds() {
+        for hour in 0..24 {
+            for is_light in [false, true] {
+                let (_sky, sky_a, _lan, lan_a) = circadian_light_for_hour(hour, is_light);
+                assert!(sky_a <= 24, "hour={hour} sky_a={sky_a} exceeds 9.5% cap");
+                assert!(lan_a <= 28, "hour={hour} lantern_a={lan_a} exceeds 11% cap");
+            }
+        }
+        // 0ms 瞬收
+        assert_eq!(modal_pop_anim_capped(0.0, 0.0, false), (0.0, 1.0, 0.0));
+        // 错误抢占旁路立现
+        assert_eq!(modal_pop_anim_capped(0.15, 30.0, true), (1.0, 1.0, 0.0));
+        // G-050 580ms 并发硬帽强制落稳
+        assert_eq!(modal_pop_anim_capped(0.32, 580.0, false), (1.0, 1.0, 0.0));
+        // ION 120ms 按压微缩 0.982x 仅在 Full 非 Focus 生效
+        assert!((visual_press_scale_factor(1.0, MotionMode::Full, false) - 0.982).abs() < 1e-4);
+        assert_eq!(visual_press_scale_factor(1.0, MotionMode::Reduced, false), 1.0);
+        assert_eq!(visual_press_scale_factor(1.0, MotionMode::Full, true), 1.0);
+        // Toast 140ms 柔和滑出退场（Reduced 零位移纯淡出 / Off 瞬切）
+        let (dx_full, a_full) = toast_exit_anim(0.07, MotionMode::Full, false);
+        assert!(dx_full > 0.0 && a_full > 0.0 && a_full < 1.0);
+        let (dx_red, a_red) = toast_exit_anim(0.045, MotionMode::Reduced, false);
+        assert_eq!(dx_red, 0.0);
+        assert!(a_red > 0.0 && a_red < 1.0);
+        assert_eq!(toast_exit_anim(0.05, MotionMode::Off, false), (0.0, 1.0));
+        // LG-002 内嵌卡片严格走 EmbeddedRelief（零二次模糊、折射为 0、接触影 <= 3.5）
+        let tp = ThemeId::IonTide.palette();
+        let raw = SdfSurfaceStyle::from_theme(&tp, None, None, None, None, false, None)
+            .with_outer_l1_glass(&tp);
+        let relief = apply_embedded_relief(raw, &tp);
+        assert_eq!(relief.surface_role, SurfaceRole::EmbeddedRelief);
+        assert_eq!(relief.blur_layer, BlurSourceLayer::None);
+        assert_eq!(relief.blur_mix, 0.0);
+        assert_eq!(relief.refraction_strength, 0.0);
+        assert!(relief.shadow_blur <= 3.5);
     }
 }

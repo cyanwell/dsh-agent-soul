@@ -1,4 +1,7 @@
 import { isInjectedText } from '../db/echo-injection-guard.mjs';
+import { beginSweep, chances } from './echo-pulse-math.mjs';
+
+const MAX_COLD_SWEEP_ORIGINS = 4096;
 
 // Browse one authorized source/session in index order. This is not a second
 // vector ranking. Only explicit user clauses are proposed; nothing is adopted.
@@ -39,4 +42,101 @@ export function reviewColdOrigins(store,{ptr,sourceId,cursor=null,epoch=null,lim
     if(clause)items.push({ptr:ref,sourceId,clause});
   }
   return {ok:true,items,epoch:stamp,processed,next:processed<rows.length?last:null};
+}
+
+/**
+ * AgentSoul 4.5.1 · Codex Issue 03 non-repeating fair cold sweep cursor.
+ * Covers all authorized dialogue origins of a committed source under a frozen epoch stamp.
+ * Stores ONLY opaque { id, revision } pairs (zero raw user text cached), hard-capped at <= 4096 origins.
+ * Immediately invalidates if source generation/sha256 changes or any reopened origin becomes unreadable.
+ */
+export function createColdSweepCursor(store, { sourceId, epoch = null, batchSize = 16, maxOrigins = MAX_COLD_SWEEP_ORIGINS } = {}) {
+  if (!store?.db || typeof store.echoOpen !== 'function') {
+    throw dataError('COLD_SOURCE_UNAVAILABLE', '当前存储不可读');
+  }
+  if (typeof sourceId !== 'string' || !sourceId || sourceId.length > 180) {
+    throw dataError('COLD_ORIGIN_REQUIRED', '需要有效的授权来源标识');
+  }
+  const readSource = () => store.db.prepare(
+    'SELECT state,generation,namespace,source_sha256 FROM echo_index_sources WHERE echo_source_id=?',
+  ).get(sourceId);
+
+  const source = readSource();
+  if (source?.state !== 'committed' || !['v4log', 'log'].includes(source.namespace)) {
+    throw dataError('COLD_SOURCE_UNAVAILABLE', '该来源暂不可读');
+  }
+  const stamp = String(source.generation) + '/' + source.source_sha256;
+  if (epoch != null && epoch !== stamp) {
+    throw dataError('COLD_SOURCE_CHANGED', '原件版本已变化，请重新打开');
+  }
+  const cap = Number.isSafeInteger(maxOrigins) && maxOrigins > 0
+    ? Math.min(MAX_COLD_SWEEP_ORIGINS, maxOrigins)
+    : MAX_COLD_SWEEP_ORIGINS;
+  const defaultBatch = Number.isSafeInteger(batchSize) && batchSize > 0 ? Math.min(64, batchSize) : 16;
+
+  // High-watermark snapshot of eligible dialogue origins across the committed source.
+  const rows = store.db.prepare(`SELECT word_ord,session,seq FROM echo_words
+    WHERE echo_source_id=? AND role='user' AND truncated=0 AND content_class='dialogue'
+    ORDER BY word_ord LIMIT ?`).all(sourceId, cap + 1);
+
+  const origins = rows.map((row) => ({
+    id: `${source.namespace}:${row.session}#seq=${row.seq}`,
+    revision: stamp,
+    allowed: true,
+    current: true,
+  }));
+  const sweep = beginSweep(origins, stamp, { maxOrigins: cap });
+
+  const currentStamp = () => {
+    const s = readSource();
+    if (s?.state !== 'committed' || !['v4log', 'log'].includes(s.namespace)) return '';
+    return String(s.generation) + '/' + s.source_sha256;
+  };
+
+  const reopenOrigin = (ref) => {
+    const nowStamp = currentStamp();
+    if (!nowStamp || nowStamp !== stamp) return null;
+    let o;
+    try {
+      o = store.echoOpen(ref, { echoSourceId: sourceId });
+    } catch {
+      return null;
+    }
+    if (
+      o?.kind !== 'word' || o.source?.echoSourceId !== sourceId || o.ptr !== ref
+      || o.word?.role !== 'user' || o.word.truncated
+      || !['human', 'chat', 'user', 'message'].includes(o.word.kind)
+    ) {
+      return null;
+    }
+    const text = String(o.word.text || '');
+    if (!text || text.length > 8000 || isInjectedText(text)) return null;
+    return { id: ref, revision: nowStamp, allowed: true, current: true };
+  };
+
+  return {
+    epoch: stamp,
+    sourceId,
+    step(limit = defaultBatch) {
+      const n = Number.isSafeInteger(limit) && limit > 0 ? Math.min(64, limit) : defaultBatch;
+      const res = sweep.step(n, currentStamp(), reopenOrigin);
+      return { ok: res.state !== 'invalidated', epoch: stamp, ...res, automaticPush: false };
+    },
+    recheck(refs) {
+      const res = sweep.recheck(refs, currentStamp(), reopenOrigin);
+      return { ok: res.state === 'check-content', epoch: stamp, ...res, automaticPush: false };
+    },
+    invalidate() {
+      return sweep.invalidate();
+    },
+    stats() {
+      return { sourceId, ...sweep.stats() };
+    },
+    forecast(k = 3, rounds = 1) {
+      const st = sweep.stats();
+      if (st.total < 1 || k < 1 || k > st.total) return null;
+      const b = Math.min(defaultBatch, st.total);
+      return chances(st.total, b, k, Math.max(0, rounds));
+    },
+  };
 }

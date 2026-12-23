@@ -32,15 +32,18 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use std::sync::{Arc, OnceLock, RwLock};
 
-/// 严格收口的 6 档排印字号阶梯（全局小字下限 11.0px，舒适默认正文 14.0px，消灭 8.5–10.5px 蚂蚁字）。
+/// 严格收口的 8 档 ION v2.0 排印字号阶梯（全局小字下限抬升至 11.5px，舒适正文 14–15px，彻底消灭蚂蚁字）。
 #[allow(dead_code)]
 pub mod type_scale {
-    pub const MICRO: f32 = 11.0;
+    pub const MICRO: f32 = 11.5;
+    pub const EYEBROW_MONO: f32 = 12.0;
     pub const CAPTION: f32 = 12.5;
     pub const BODY: f32 = 14.0;
+    pub const READING_BODY: f32 = 15.0;
     pub const SUBTITLE: f32 = 16.0;
     pub const TITLE: f32 = 20.0;
     pub const HERO: f32 = 26.0;
+    pub const HERO_GREETING: f32 = 36.0;
 }
 
 /// 真 Bold 字重字体族名（供 Markdown `**加粗**`、标题与关键指标使用）。
@@ -65,23 +68,29 @@ static ACTIVE_MOTION_MODE: AtomicU8 = AtomicU8::new(0);
 /// 零锁纯白极简低功耗模式标志（开启时物理禁止加载 `.microrig` / 2K-4K 壁纸 / GLSL 着色器并强制 `MotionMode::Off`）。
 static ACTIVE_LOW_POWER_LITE_MODE: AtomicBool = AtomicBool::new(false);
 
-/// 7 档语义排印角色（全仓统一经 `scaled_px` 响应 0.85x–1.35x 缩放）。
+/// 8+ 档语义排印角色（全仓统一经 `scaled_px` 响应 0.85x–1.35x 缩放，保留旧变体向后兼容）。
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FontRole {
+    /// 36.0px * scale（首页诗意问候主标题，ION/纸墨家族走 Serif，战术类走 Bold）
+    HeroGreeting,
     /// 26.0px * scale（Hero / KPI 大数字）
     Display,
-    /// 20.0px * scale（页头主标题，浅色自动走 Serif，深色走 Bold）
+    /// 20.0px * scale（页头主标题，ION 无框与纸墨家族自动走 Serif，战术类走 Bold）
     Title,
     /// 16.0px * scale（分区 / 弹窗标题，Bold）
     Subtitle,
+    /// 15.0px * scale（长对话 / 记忆阅读专栏正文，Proportional，推荐行高 1.85）
+    ReadingBody,
     /// 14.0px * scale（舒适正文，Proportional）
     Body,
     /// 12.5px * scale（按钮 / 次级说明，Proportional）
     Caption,
+    /// 12.0px * scale（眉标 / 时间戳 / 遥测指标，Monospace tabular-nums）
+    EyebrowMono,
     /// 12.0px * scale（代码 / 遥测 / 延迟数字，Monospace）
     Mono,
-    /// 11.0px * scale（徽章 / 键帽 / 极小注脚，受下限 9.5px 保护）
+    /// 11.5px * scale（徽章 / 键帽 / 注脚，受下限 11.5px 保护）
     Micro,
 }
 
@@ -97,13 +106,22 @@ pub fn font_scale() -> f32 {
 
 #[inline]
 pub fn scaled_px(base_px: f32) -> f32 {
-    (base_px * font_scale()).clamp(9.5, 42.0)
+    (base_px * font_scale()).clamp(11.5, 52.0)
 }
 
 #[allow(dead_code)]
 pub fn font_id(ctx: &egui::Context, role: FontRole) -> FontId {
     let tp = active_palette();
+    let prefers_serif = tp.archetype().prefers_serif_headings() || tp.is_light;
     match role {
+        FontRole::HeroGreeting => FontId::new(
+            scaled_px(type_scale::HERO_GREETING),
+            if prefers_serif {
+                serif_family_for(ctx)
+            } else {
+                bold_family_for(ctx)
+            },
+        ),
         FontRole::Display => {
             let ready = ctx.data(|d| {
                 d.get_temp::<bool>(egui::Id::new(FONT_FAMILIES_READY_KEY))
@@ -112,10 +130,16 @@ pub fn font_id(ctx: &egui::Context, role: FontRole) -> FontId {
             let fam = if ready {
                 let disp = crate::theme_runtime_v11::display_font_family(ctx);
                 if matches!(disp, FontFamily::Proportional) {
-                    bold_family_for(ctx)
+                    if prefers_serif {
+                        serif_family_for(ctx)
+                    } else {
+                        bold_family_for(ctx)
+                    }
                 } else {
                     disp
                 }
+            } else if prefers_serif {
+                serif_family_for(ctx)
             } else {
                 bold_family_for(ctx)
             };
@@ -123,17 +147,169 @@ pub fn font_id(ctx: &egui::Context, role: FontRole) -> FontId {
         }
         FontRole::Title => FontId::new(
             scaled_px(type_scale::TITLE),
-            if tp.is_light {
+            if prefers_serif {
                 serif_family_for(ctx)
             } else {
                 bold_family_for(ctx)
             },
         ),
         FontRole::Subtitle => FontId::new(scaled_px(type_scale::SUBTITLE), bold_family_for(ctx)),
+        FontRole::ReadingBody => FontId::proportional(scaled_px(type_scale::READING_BODY)),
         FontRole::Body => FontId::proportional(scaled_px(type_scale::BODY)),
         FontRole::Caption => FontId::proportional(scaled_px(type_scale::CAPTION)),
+        FontRole::EyebrowMono => FontId::monospace(scaled_px(type_scale::EYEBROW_MONO)),
         FontRole::Mono => FontId::monospace(scaled_px(12.0)),
         FontRole::Micro => FontId::proportional(scaled_px(type_scale::MICRO)),
+    }
+}
+
+/// ION Style v2.0 三档玻璃密度（与空间层级 `SurfaceRole` 解耦，严守墨水明度成对标定）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GlassDensityTier {
+    /// 氛围外舱（顶栏灵动岛 / 左轨 / 首页输入舱 / 右下角标牌）：暗 `0.62/0.44`，亮 `0.72/0.54`
+    #[default]
+    Ambient,
+    /// 表列与观察页（记忆 / 协作 / 自动化 / 扩展 / 治理）：暗 `0.78/0.66`，亮 `0.84/0.74`
+    Table,
+    /// 密集表单与 L2 模态主体（设置 / 供应商 / 主题定制 / 权限抽屉）：暗 `0.88/0.80`，亮 `0.92/0.86`
+    DenseForm,
+}
+
+/// 每一档玻璃密度的精确光学参数包（供 `soul_gfx` 与面板构面消费）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassDensitySpec {
+    pub shell_alpha: u8,
+    pub sub_alpha: u8,
+    pub blur_mix: f32,
+    pub max_refraction: f32,
+    pub border_alpha: u8,
+    pub glass_gloss: f32,
+}
+
+#[allow(dead_code)]
+impl GlassDensityTier {
+    #[inline]
+    pub const fn spec(self, is_light: bool) -> GlassDensitySpec {
+        match (self, is_light) {
+            (Self::Ambient, false) => GlassDensitySpec {
+                shell_alpha: 158,
+                sub_alpha: 112,
+                blur_mix: 0.46,
+                max_refraction: 0.052,
+                border_alpha: 37,
+                glass_gloss: 0.85,
+            },
+            (Self::Ambient, true) => GlassDensitySpec {
+                shell_alpha: 184,
+                sub_alpha: 138,
+                blur_mix: 0.36,
+                max_refraction: 0.045,
+                border_alpha: 61,
+                glass_gloss: 0.72,
+            },
+            (Self::Table, false) => GlassDensitySpec {
+                shell_alpha: 199,
+                sub_alpha: 168,
+                blur_mix: 0.28,
+                max_refraction: 0.030,
+                border_alpha: 46,
+                glass_gloss: 0.55,
+            },
+            (Self::Table, true) => GlassDensitySpec {
+                shell_alpha: 214,
+                sub_alpha: 189,
+                blur_mix: 0.20,
+                max_refraction: 0.025,
+                border_alpha: 71,
+                glass_gloss: 0.48,
+            },
+            (Self::DenseForm, false) => GlassDensitySpec {
+                shell_alpha: 224,
+                sub_alpha: 204,
+                blur_mix: 0.14,
+                max_refraction: 0.0,
+                border_alpha: 56,
+                glass_gloss: 0.35,
+            },
+            (Self::DenseForm, true) => GlassDensitySpec {
+                shell_alpha: 235,
+                sub_alpha: 219,
+                blur_mix: 0.10,
+                max_refraction: 0.0,
+                border_alpha: 82,
+                glass_gloss: 0.28,
+            },
+        }
+    }
+
+    /// 返回当前主题在指定密度档下的 `(fill_rgba, border_rgba)` 成对颜色。
+    #[inline]
+    pub fn surface_colors(
+        self,
+        tp: &ThemePalette,
+        is_sub_surface: bool,
+    ) -> (Color32, Color32) {
+        let s = self.spec(tp.is_light);
+        let fill_base = if is_sub_surface {
+            tp.surface_2
+        } else {
+            tp.surface_1
+        };
+        let fill_alpha = if tp.archetype().is_editorial_paper() || is_low_power_lite_mode() {
+            255
+        } else if is_sub_surface {
+            s.sub_alpha
+        } else {
+            s.shell_alpha
+        };
+        let border_base = if tp.is_light {
+            tp.hairline
+        } else {
+            tp.border_glass
+        };
+        (
+            palette::with_alpha(fill_base, fill_alpha),
+            palette::with_alpha(border_base, s.border_alpha),
+        )
+    }
+}
+
+/// 16 套主题的 4 大家族骨相分类：共享零穿帮光学基线，同时绝不洗白各自鲜明个性。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemeArchetype {
+    /// A. 原生无框 ION v2.0（IonTide / SpatialAstralStudy / HorizonPorcelain / HorizonVoid）
+    IonFrameless,
+    /// B. 强角色战术骨架 × 零穿帮玻璃（P3rReload / EndfieldIndustrial / ObsidianPrism / GeminiStarcat）
+    CharacterTactical,
+    /// C. 氛围玻璃书斋（AbyssalBiolume / AstrolabeLattice / GoldenDuskStudy）
+    AtmosphericGlass,
+    /// D. 纸墨书卷 / AAA 护眼阅读（WeaveLinenDay / WeaveIndigoNight / NeoCeladonEditorial / SunlitConservatory / TideLetterR2）
+    EditorialPaper,
+}
+
+#[allow(dead_code)]
+impl ThemeArchetype {
+    /// 是否对主标题与首页问候优先启用展示衬线（`Noto Serif SC` / 静态宋体）。
+    #[inline]
+    pub const fn prefers_serif_headings(self) -> bool {
+        matches!(self, Self::IonFrameless | Self::EditorialPaper)
+    }
+
+    /// 原生是否采用液态玻璃外舱。
+    #[inline]
+    pub const fn uses_native_glass(self) -> bool {
+        matches!(self, Self::IonFrameless | Self::AtmosphericGlass)
+    }
+
+    /// 是否为纯净纸墨护眼家族（默认 `blur_mix = 0.0`）。
+    #[inline]
+    pub const fn is_editorial_paper(self) -> bool {
+        matches!(self, Self::EditorialPaper)
     }
 }
 
@@ -302,6 +478,26 @@ pub enum ThemeId {
     #[serde(rename = "agentsoul-ion", alias = "ion-star-tide", alias = "IonTide")]
     #[default]
     IonTide,
+
+    /// 18 · 暖亚麻昼织 · Weave Linen（JOUSKA 织我白昼纸墨 AAA：#F7F2E8/#FCF9F2 暖亚麻 + #231B15 14.8:1 墨色 + #234B7A 织蓝）
+    #[serde(
+        rename = "weave-linen-day",
+        alias = "weave_linen_day",
+        alias = "WeaveLinenDay",
+        alias = "weave-day",
+        alias = "warm-linen"
+    )]
+    WeaveLinenDay,
+
+    /// 19 · 深海靛夜织 · Weave Indigo（JOUSKA 织我深夜纸墨 AAA：#0D1522/#142033 深海靛 + #F1EADF 13.9:1 暖白 + #7AB4F5 靛青）
+    #[serde(
+        rename = "weave-indigo-night",
+        alias = "weave_indigo_night",
+        alias = "WeaveIndigoNight",
+        alias = "weave-night",
+        alias = "deep-indigo"
+    )]
+    WeaveIndigoNight,
 }
 
 /// 统一单一真相源 `ThemePalette`：涵盖 5 级表面阶梯、深浅自适应 WCAG 语义色、`decor_*` 非文本装饰色与 `soul-gfx` SDF 材质特征。
@@ -383,6 +579,15 @@ pub struct ThemePalette {
     pub ambient_screen: [f32; 3],
 }
 
+#[allow(dead_code)]
+impl ThemePalette {
+    /// 当前调色板归属的 4 大家族骨相分类。
+    #[inline]
+    pub const fn archetype(&self) -> ThemeArchetype {
+        self.id.archetype()
+    }
+}
+
 /// 面向渲染管线与皮肤画廊的完整 `ThemeSpec` 描述体。
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
@@ -448,7 +653,7 @@ impl ThemeId {
     #[allow(non_upper_case_globals, dead_code)]
     pub const CeladonLight: Self = Self::NeoCeladonEditorial;
 
-    pub const COUNT: usize = 14;
+    pub const COUNT: usize = 16;
 
     pub const ALL: [ThemeId; Self::COUNT] = [
         ThemeId::AbyssalBiolume,
@@ -465,6 +670,8 @@ impl ThemeId {
         ThemeId::TideLetterR2,
         ThemeId::EndfieldIndustrial,
         ThemeId::IonTide,
+        ThemeId::WeaveLinenDay,
+        ThemeId::WeaveIndigoNight,
     ];
 
     #[inline]
@@ -484,6 +691,8 @@ impl ThemeId {
             ThemeId::TideLetterR2 => 11,
             ThemeId::EndfieldIndustrial => 12,
             ThemeId::IonTide => 13,
+            ThemeId::WeaveLinenDay => 14,
+            ThemeId::WeaveIndigoNight => 15,
         }
     }
 
@@ -504,6 +713,8 @@ impl ThemeId {
             11 => ThemeId::TideLetterR2,
             12 => ThemeId::EndfieldIndustrial,
             13 => ThemeId::IonTide,
+            14 => ThemeId::WeaveLinenDay,
+            15 => ThemeId::WeaveIndigoNight,
             _ => ThemeId::default(),
         }
     }
@@ -525,6 +736,30 @@ impl ThemeId {
             ThemeId::TideLetterR2 => "15",
             ThemeId::EndfieldIndustrial => "16",
             ThemeId::IonTide => "17",
+            ThemeId::WeaveLinenDay => "18",
+            ThemeId::WeaveIndigoNight => "19",
+        }
+    }
+
+    #[inline]
+    pub const fn archetype(self) -> ThemeArchetype {
+        match self {
+            ThemeId::IonTide
+            | ThemeId::SpatialAstralStudy
+            | ThemeId::HorizonPorcelain
+            | ThemeId::HorizonVoid => ThemeArchetype::IonFrameless,
+            ThemeId::P3rReload
+            | ThemeId::EndfieldIndustrial
+            | ThemeId::ObsidianPrism
+            | ThemeId::GeminiStarcat => ThemeArchetype::CharacterTactical,
+            ThemeId::AbyssalBiolume
+            | ThemeId::AstrolabeLattice
+            | ThemeId::GoldenDuskStudy => ThemeArchetype::AtmosphericGlass,
+            ThemeId::WeaveLinenDay
+            | ThemeId::WeaveIndigoNight
+            | ThemeId::NeoCeladonEditorial
+            | ThemeId::SunlitConservatory
+            | ThemeId::TideLetterR2 => ThemeArchetype::EditorialPaper,
         }
     }
 
@@ -536,6 +771,7 @@ impl ThemeId {
                 | ThemeId::SunlitConservatory
                 | ThemeId::HorizonPorcelain
                 | ThemeId::TideLetterR2
+                | ThemeId::WeaveLinenDay
         )
     }
 
@@ -555,6 +791,8 @@ impl ThemeId {
             ThemeId::TideLetterR2 => "tide-letter-r2",
             ThemeId::EndfieldIndustrial => "endfield-industrial",
             ThemeId::IonTide => "agentsoul-ion",
+            ThemeId::WeaveLinenDay => "weave-linen-day",
+            ThemeId::WeaveIndigoNight => "weave-indigo-night",
         }
     }
 
@@ -574,6 +812,26 @@ impl ThemeId {
                 | "ion · 月蝶星潮"
         ) {
             ThemeId::IonTide
+        } else if s.contains("weave-linen")
+            || s.contains("weave_linen")
+            || s.contains("weave-day")
+            || s.contains("warm-linen")
+            || s.contains("暖亚麻")
+            || s.contains("昼织")
+            || s == "18"
+            || s == "18 昼织"
+        {
+            ThemeId::WeaveLinenDay
+        } else if s.contains("weave-indigo")
+            || s.contains("weave_indigo")
+            || s.contains("weave-night")
+            || s.contains("deep-indigo")
+            || s.contains("深海靛")
+            || s.contains("夜织")
+            || s == "19"
+            || s == "19 夜织"
+        {
+            ThemeId::WeaveIndigoNight
         } else if s.contains("endfield")
             || s.contains("终末纪元")
             || s.contains("终末地")
@@ -699,6 +957,8 @@ impl ThemeId {
             ThemeId::TideLetterR2 => "潮汐来信 · Tide R2",
             ThemeId::EndfieldIndustrial => "终末纪元 · Endfield",
             ThemeId::IonTide => "ION · 月蝶星潮",
+            ThemeId::WeaveLinenDay => "暖亚麻昼织 · Weave Linen",
+            ThemeId::WeaveIndigoNight => "深海靛夜织 · Weave Indigo",
         }
     }
 
@@ -718,6 +978,8 @@ impl ThemeId {
             ThemeId::TideLetterR2 => "潮汐来信",
             ThemeId::EndfieldIndustrial => "16 终末",
             ThemeId::IonTide => "17 星潮",
+            ThemeId::WeaveLinenDay => "18 昼织",
+            ThemeId::WeaveIndigoNight => "19 夜织",
         }
     }
 
@@ -737,6 +999,8 @@ impl ThemeId {
             ThemeId::TideLetterR2 => "海岸邮局 · 克莱因蓝与信纸纸面",
             ThemeId::EndfieldIndustrial => "深钛炭黑基底 · 安全明黄协议标尺 · 非对称切角战术美学",
             ThemeId::IonTide => "星潮 · 月蝶礼裙 · 冰青回声 · 六音星轨",
+            ThemeId::WeaveLinenDay => "织我白昼纸墨 · WCAG AAA 14.8:1 暖亚麻 · 虚线缝合长文书房",
+            ThemeId::WeaveIndigoNight => "织我深夜纸墨 · WCAG AAA 13.9:1 深海靛 · 护眼月光靛夜读",
         }
     }
 
@@ -756,6 +1020,8 @@ impl ThemeId {
             ThemeId::TideLetterR2 => "coastal_postmark",
             ThemeId::EndfieldIndustrial => "kinetic_monolith",
             ThemeId::IonTide => "echo_constellation",
+            ThemeId::WeaveLinenDay => "ru_celadon",
+            ThemeId::WeaveIndigoNight => "lantern_warmth",
         }
     }
 
@@ -764,9 +1030,13 @@ impl ThemeId {
             ThemeId::AbyssalBiolume => StageWidgetStyle::AbyssalSonarGauge,
             ThemeId::ObsidianPrism => StageWidgetStyle::PrismHexTopology,
             ThemeId::SpatialAstralStudy => StageWidgetStyle::SpatialAstralHalo,
-            ThemeId::NeoCeladonEditorial => StageWidgetStyle::CeladonCinnabarSeal,
+            ThemeId::NeoCeladonEditorial | ThemeId::WeaveLinenDay => {
+                StageWidgetStyle::CeladonCinnabarSeal
+            }
             ThemeId::SunlitConservatory => StageWidgetStyle::SunlitSwallowtailBookmark,
-            ThemeId::AstrolabeLattice => StageWidgetStyle::AstrolabeBrassArcs,
+            ThemeId::AstrolabeLattice | ThemeId::WeaveIndigoNight => {
+                StageWidgetStyle::AstrolabeBrassArcs
+            }
             ThemeId::GoldenDuskStudy => StageWidgetStyle::GoldenDuskSpectrum,
             ThemeId::GeminiStarcat => StageWidgetStyle::StarcatConstellation,
             ThemeId::P3rReload => StageWidgetStyle::P3rTacticalSlash,
@@ -792,7 +1062,9 @@ impl ThemeId {
             | ThemeId::HorizonVoid
             | ThemeId::TideLetterR2
             | ThemeId::IonTide
-            | ThemeId::EndfieldIndustrial => "yanqing-obsidian",
+            | ThemeId::EndfieldIndustrial
+            | ThemeId::WeaveLinenDay
+            | ThemeId::WeaveIndigoNight => "yanqing-obsidian",
         }
     }
 
@@ -810,7 +1082,7 @@ impl ThemeId {
             ThemeId::P3rReload => "themes/p3r-reload/backdrop-2k.webp",
             ThemeId::HorizonPorcelain => "themes/horizon-porcelain/backdrop-2k.webp",
             ThemeId::HorizonVoid => "themes/horizon-void/backdrop-2k.webp",
-            ThemeId::TideLetterR2 => "",
+            ThemeId::TideLetterR2 | ThemeId::WeaveLinenDay | ThemeId::WeaveIndigoNight => "",
             ThemeId::EndfieldIndustrial => "themes/endfield-industrial/backdrop-2k.webp",
             ThemeId::IonTide => "themes/agentsoul-ion/backdrop-2k.webp",
         }
@@ -830,7 +1102,7 @@ impl ThemeId {
             ThemeId::P3rReload => "themes/p3r-reload/stage-mascot.png",
             ThemeId::HorizonPorcelain => "themes/horizon-porcelain/stage-mascot.png",
             ThemeId::HorizonVoid => "themes/horizon-void/stage-mascot.png",
-            ThemeId::TideLetterR2 => "",
+            ThemeId::TideLetterR2 | ThemeId::WeaveLinenDay | ThemeId::WeaveIndigoNight => "",
             ThemeId::EndfieldIndustrial => "themes/endfield-industrial/stage-mascot.png",
             ThemeId::IonTide => "themes/agentsoul-ion/stage-mascot.webp",
         }
@@ -849,7 +1121,7 @@ impl ThemeId {
                 "bg-kinetic-monolith.webp",
                 "bg-kinetic-monolith-v22.png",
             ],
-            ThemeId::SpatialAstralStudy | ThemeId::HorizonVoid => &[
+            ThemeId::SpatialAstralStudy | ThemeId::HorizonVoid | ThemeId::WeaveIndigoNight => &[
                 "bg-astral-study-v22.webp",
                 "bg-astral-liquid-glass.webp",
                 "bg-astral-study-v22.png",
@@ -857,7 +1129,8 @@ impl ThemeId {
             ThemeId::NeoCeladonEditorial
             | ThemeId::SunlitConservatory
             | ThemeId::HorizonPorcelain
-            | ThemeId::TideLetterR2 => &[
+            | ThemeId::TideLetterR2
+            | ThemeId::WeaveLinenDay => &[
                 "bg-celadon-editorial-v22.webp",
                 "bg-neo-celadon-editorial.webp",
                 "bg-celadon-editorial-v22.png",
@@ -888,7 +1161,11 @@ impl ThemeId {
         match self {
             ThemeId::AbyssalBiolume | ThemeId::P3rReload => "bg-whale-abyss.jpg",
             ThemeId::GeminiStarcat | ThemeId::HorizonVoid => "bg-nebula-ink.jpg",
-            ThemeId::TideLetterR2 | ThemeId::EndfieldIndustrial | ThemeId::IonTide => "",
+            ThemeId::TideLetterR2
+            | ThemeId::EndfieldIndustrial
+            | ThemeId::IonTide
+            | ThemeId::WeaveLinenDay
+            | ThemeId::WeaveIndigoNight => "",
             ThemeId::ObsidianPrism
             | ThemeId::SpatialAstralStudy
             | ThemeId::NeoCeladonEditorial
@@ -1076,7 +1353,7 @@ impl ThemeId {
                 card_radius: 0.0,
                 border_width: 1.0,
                 double_border_inset: 0.0,
-                glass_refraction: 0.03,
+                glass_refraction: 0.048,
                 noise_amount: 0.03,
                 floating_island_chrome: false,
                 ambient_mult: [0.96, 0.99, 0.98],
@@ -1628,6 +1905,116 @@ impl ThemeId {
                 floating_island_chrome: false,
                 ambient_mult: [0.97, 0.98, 0.99],
                 ambient_screen: [0.03, 0.03, 0.01],
+            },
+
+            // ── 18 · 暖亚麻昼织 · Weave Linen（JOUSKA 织我 WCAG 2.1 AAA 昼读纸墨） ──
+            // 暖亚麻 #F7F2E8/#FCF9F2 + 松烟深墨 #231B15 (14.82:1) + 织蓝 #234B7A (8.61:1) + 虚线缝合分隔
+            ThemeId::WeaveLinenDay => ThemePalette {
+                id: self,
+                surface_0: Color32::from_rgb(0xF7, 0xF2, 0xE8),
+                surface_1: Color32::from_rgb(0xFC, 0xF9, 0xF2),
+                surface_2: Color32::from_rgb(0xF5, 0xEF, 0xE3),
+                surface_3: Color32::from_rgb(0xEF, 0xE8, 0xDB),
+                surface_4: Color32::from_rgb(0xEA, 0xE1, 0xD1),
+                bg_void: Color32::from_rgb(0xF7, 0xF2, 0xE8),
+                bg_deep: Color32::from_rgb(0xEF, 0xE8, 0xDB),
+                bg_card: Color32::from_rgb(0xFC, 0xF9, 0xF2),
+                bg_elevated: Color32::from_rgb(0xFF, 0xFD, 0xF8),
+                bg_input: Color32::from_rgb(0xFF, 0xFD, 0xF9),
+                bg_chrome: Color32::from_rgba_unmultiplied(247, 242, 232, 244),
+                bg_glass: Color32::from_rgba_unmultiplied(252, 249, 242, 234),
+                bg_glass_strong: Color32::from_rgba_unmultiplied(255, 253, 248, 246),
+                bg_tray: Color32::from_rgba_unmultiplied(239, 232, 219, 236),
+                hairline: Color32::from_rgb(0x9E, 0x89, 0x74), // 橡木细线 (>= 3.0:1 on #FCF9F2)
+                specular_rim: Color32::from_rgb(0xFF, 0xFD, 0xF8),
+                border_glass: Color32::from_rgb(0xB8, 0xA4, 0x8E),
+                border_glow: Color32::from_rgba_unmultiplied(35, 75, 122, 118),
+                accent_primary: Color32::from_rgb(0x23, 0x4B, 0x7A), // 织蓝 AAA (8.61:1 on #F7F2E8)
+                accent_secondary: Color32::from_rgb(0x8C, 0x4E, 0x12), // 暖橡木琥珀 (>= 5.2:1 on surface_4)
+                accent_highlight: Color32::from_rgb(0x1A, 0x3B, 0x63),
+                accent_warm: Color32::from_rgb(0x8C, 0x4E, 0x12),
+                semantic_ok: Color32::from_rgb(0x23, 0x5A, 0x38), // 深鼠尾草绿
+                semantic_warn: Color32::from_rgb(0x87, 0x4B, 0x0E), // 深暖琥珀
+                semantic_err: Color32::from_rgb(0x99, 0x2F, 0x28), // 锈红朱印
+                semantic_info: Color32::from_rgb(0x23, 0x4B, 0x7A),
+                semantic_accent_soft: Color32::from_rgba_unmultiplied(35, 75, 122, 26),
+                seal_red: Color32::from_rgb(0x99, 0x2F, 0x28),
+                decor_seal: Color32::from_rgb(0xA6, 0x3A, 0x32),
+                decor_bookmark_primary: Color32::from_rgb(0x23, 0x4B, 0x7A),
+                decor_bookmark_secondary: Color32::from_rgb(0x9C, 0x5D, 0x16),
+                decor_double_rim: Color32::TRANSPARENT,
+                code_bg: Color32::from_rgb(0xF2, 0xEC, 0xE0),
+                code_text: Color32::from_rgb(0x23, 0x1B, 0x15),
+                text_primary: Color32::from_rgb(0x23, 0x1B, 0x15), // 14.82:1 AAA
+                text_secondary: Color32::from_rgb(0x4E, 0x3F, 0x33), // >= 7.8:1 AAA
+                text_muted: Color32::from_rgb(0x63, 0x52, 0x44), // >= 5.3:1 AA+ on surface_4
+                is_light: true,
+                use_chamfer: false,
+                chamfer_px: 0.0,
+                chamfer_corners: [0.0; 4],
+                card_radius: 10.0,
+                border_width: 0.9,
+                double_border_inset: 0.0,
+                glass_refraction: 0.0,
+                noise_amount: 0.008,
+                floating_island_chrome: false,
+                ambient_mult: [1.02, 1.0, 0.96],
+                ambient_screen: [0.03, 0.02, 0.0],
+            },
+
+            // ── 19 · 深海靛夜织 · Weave Indigo（JOUSKA 织我 WCAG 2.1 AAA 夜读纸墨） ──
+            // 深海靛 #0D1522/#142033 + 暖羊皮白 #F1EADF (13.91:1) + 月光靛青 #7AB4F5 (7.45:1) + 暖灯琥珀 #F2BE6B
+            ThemeId::WeaveIndigoNight => ThemePalette {
+                id: self,
+                surface_0: Color32::from_rgb(0x0D, 0x15, 0x22),
+                surface_1: Color32::from_rgb(0x14, 0x20, 0x33),
+                surface_2: Color32::from_rgb(0x1A, 0x28, 0x40),
+                surface_3: Color32::from_rgb(0x1E, 0x2E, 0x47),
+                surface_4: Color32::from_rgb(0x23, 0x35, 0x52),
+                bg_void: Color32::from_rgb(0x0D, 0x15, 0x22),
+                bg_deep: Color32::from_rgb(0x09, 0x0F, 0x19),
+                bg_card: Color32::from_rgb(0x14, 0x20, 0x33),
+                bg_elevated: Color32::from_rgb(0x1E, 0x2E, 0x47),
+                bg_input: Color32::from_rgb(0x10, 0x1A, 0x2A),
+                bg_chrome: Color32::from_rgba_unmultiplied(13, 21, 34, 244),
+                bg_glass: Color32::from_rgba_unmultiplied(20, 32, 51, 224),
+                bg_glass_strong: Color32::from_rgba_unmultiplied(26, 40, 64, 238),
+                bg_tray: Color32::from_rgba_unmultiplied(13, 21, 34, 236),
+                hairline: Color32::from_rgb(0x43, 0x5B, 0x7D), // 深靛细线 (>= 2.2:1 on #142033)
+                specular_rim: Color32::from_rgb(0xD8, 0xE6, 0xF8),
+                border_glass: Color32::from_rgb(0x37, 0x4E, 0x6E),
+                border_glow: Color32::from_rgba_unmultiplied(122, 180, 245, 128),
+                accent_primary: Color32::from_rgb(0x7A, 0xB4, 0xF5), // 月光靛青 AAA
+                accent_secondary: Color32::from_rgb(0xF2, 0xBE, 0x6B), // 暖灯琥珀
+                accent_highlight: Color32::from_rgb(0x9B, 0xC9, 0xFF),
+                accent_warm: Color32::from_rgb(0xF2, 0xBE, 0x6B),
+                semantic_ok: Color32::from_rgb(0x7F, 0xD1, 0xA1), // 夜雾鼠尾草
+                semantic_warn: Color32::from_rgb(0xF2, 0xBE, 0x6B), // 暖灯琥珀
+                semantic_err: Color32::from_rgb(0xF4, 0x94, 0x8C), // 珊瑚朱印
+                semantic_info: Color32::from_rgb(0x8A, 0xBD, 0xF7),
+                semantic_accent_soft: Color32::from_rgba_unmultiplied(122, 180, 245, 32),
+                seal_red: Color32::from_rgb(0xF4, 0x94, 0x8C),
+                decor_seal: Color32::from_rgb(0xF2, 0xBE, 0x6B),
+                decor_bookmark_primary: Color32::from_rgb(0x7A, 0xB4, 0xF5),
+                decor_bookmark_secondary: Color32::from_rgb(0xF2, 0xBE, 0x6B),
+                decor_double_rim: Color32::TRANSPARENT,
+                code_bg: Color32::from_rgb(0x0A, 0x11, 0x1C),
+                code_text: Color32::from_rgb(0xF1, 0xEA, 0xDF),
+                text_primary: Color32::from_rgb(0xF1, 0xEA, 0xDF), // 13.91:1 AAA
+                text_secondary: Color32::from_rgb(0xC5, 0xD1, 0xE3), // >= 8.5:1 AAA
+                text_muted: Color32::from_rgb(0x9A, 0xB0, 0xCE), // >= 6.0:1 AA+ on surface_4
+                is_light: false,
+                use_chamfer: false,
+                chamfer_px: 0.0,
+                chamfer_corners: [0.0; 4],
+                card_radius: 10.0,
+                border_width: 0.9,
+                double_border_inset: 0.0,
+                glass_refraction: 0.0,
+                noise_amount: 0.008,
+                floating_island_chrome: false,
+                ambient_mult: [0.92, 0.96, 1.05],
+                ambient_screen: [0.02, 0.04, 0.09],
             },
         }
     }
@@ -2913,7 +3300,10 @@ pub fn effective_surface_style(
         ThemeId::SpatialAstralStudy | ThemeId::HorizonPorcelain | ThemeId::HorizonVoid => {
             SurfaceStyleOverride::LiquidGlass
         }
-        ThemeId::NeoCeladonEditorial | ThemeId::TideLetterR2 => SurfaceStyleOverride::Paper,
+        ThemeId::NeoCeladonEditorial
+        | ThemeId::TideLetterR2
+        | ThemeId::WeaveLinenDay
+        | ThemeId::WeaveIndigoNight => SurfaceStyleOverride::Paper,
         ThemeId::SunlitConservatory => SurfaceStyleOverride::Bookmark,
         ThemeId::AstrolabeLattice | ThemeId::GeminiStarcat => SurfaceStyleOverride::DoubleRim,
         ThemeId::AbyssalBiolume | ThemeId::GoldenDuskStudy => SurfaceStyleOverride::Glass,
@@ -3816,15 +4206,50 @@ pub fn apply_theme(ctx: &egui::Context) {
     apply_theme_for(ctx, active_theme());
 }
 
+/// 校验字体文件字节是否可被 `egui / ab_glyph` 安全清晰渲染：
+/// 1. 文件名黑名单拒绝 `*-VF.*` / `*_VF.*` 可变字体；
+/// 2. 通过 `ttf_parser::Face` 与 `ab_glyph::FontRef`（含 `.ttc` index 0）校验有效 SFNT 结构；
+/// 3. 拦截 `fvar` `wght` 默认轴 `< 300` 或 OS/2 极细字重 `< 300`（防止 `ab_glyph` 渲染成 `wght=100/200` 蛛丝字）。
+pub(crate) fn validate_static_font_bytes(name: &str, bytes: &[u8]) -> Result<(), &'static str> {
+    if bytes.len() <= 16 * 1024 {
+        return Err("font file too small");
+    }
+    if crate::config::is_variable_font_filename(name) {
+        return Err("variable font filename blacklisted");
+    }
+    let face = ttf_parser::Face::parse(bytes, 0).map_err(|_| "invalid SFNT/TTC face")?;
+    if ab_glyph::FontRef::try_from_slice_and_index(bytes, 0).is_err() {
+        return Err("ab_glyph cannot parse font");
+    }
+    if face.is_variable() {
+        let wght_tag = ttf_parser::Tag::from_bytes(b"wght");
+        for axis in face.variation_axes() {
+            if axis.tag == wght_tag && axis.def_value < 300.0 {
+                return Err("variable font default wght < 300 (too thin for ab_glyph)");
+            }
+        }
+        // 即便未找到 wght 轴，只要是可变字体且 OS/2 字重 < 300 也一并拦截
+        if face.weight().to_number() < 300 {
+            return Err("variable font OS/2 weight < 300");
+        }
+    } else if face.weight().to_number() < 250 {
+        return Err("static ultra-thin font weight < 250");
+    }
+    Ok(())
+}
+
 fn load_first_valid_font(candidates: &[PathBuf]) -> Option<(String, Vec<u8>)> {
     for path in candidates {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("system-font")
+            .to_string();
+        if crate::config::is_variable_font_filename(&name) {
+            continue;
+        }
         if let Ok(bytes) = fs::read(path) {
-            if bytes.len() > 16 * 1024 {
-                let name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("system-font")
-                    .to_string();
+            if validate_static_font_bytes(&name, &bytes).is_ok() {
                 return Some((name, bytes));
             }
         }
@@ -3846,7 +4271,13 @@ pub fn build_cjk_font_definitions_for(theme: ThemeId) -> (FontDefinitions, FontL
     let regular_candidates = discover_cjk_font_paths();
     let bold_candidates = discover_bold_cjk_font_paths();
     let mono_candidates = discover_mono_font_paths();
-    let serif_candidates = discover_serif_font_paths();
+    let mut serif_candidates = discover_serif_font_paths();
+    if let Some(custom_serif) = std::env::var_os("AGENT_SOUL_SERIF_FONT")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+    {
+        serif_candidates.insert(0, custom_serif);
+    }
 
     let mut report = FontLoadReport {
         loaded: false,
@@ -4243,8 +4674,8 @@ mod tests {
             assert_eq!(ThemeId::from_slot_index(i as u8), id);
             assert_eq!(ThemeId::from_str_id(id.as_str()), id);
         }
-        assert_eq!(ThemeId::COUNT, 14);
-        assert_eq!(ThemeId::ALL.len(), 14);
+        assert_eq!(ThemeId::COUNT, 16);
+        assert_eq!(ThemeId::ALL.len(), 16);
         assert_eq!(
             ThemeId::from_str_id("unknown-random-theme"),
             ThemeId::IonTide
@@ -4611,7 +5042,7 @@ mod tests {
     #[test]
     fn p3r_all_nine_cast_palettes_pass_wcag_and_auto_switch_light_dark() {
         assert_eq!(P3R_CAST_THEMES.len(), 9);
-        assert_eq!(ThemeId::COUNT, 14);
+        assert_eq!(ThemeId::COUNT, 16);
 
         let mut violations = Vec::new();
         for spec in &P3R_CAST_THEMES {
@@ -4862,5 +5293,100 @@ mod tests {
             eff.glass_refraction, 0.0,
             "default EndfieldIndustrial (surface_style: None) must suppress glass_blur_px leakage"
         );
+    }
+
+    #[test]
+    fn v45_weave_linen_day_and_indigo_night_pass_wcag_aaa_and_serde() {
+        let day = ThemeId::WeaveLinenDay;
+        let night = ThemeId::WeaveIndigoNight;
+        assert_eq!(day.code_num(), "18");
+        assert_eq!(night.code_num(), "19");
+        assert!(day.is_light());
+        assert!(!night.is_light());
+        assert_eq!(ThemeId::from_str_id("weave-day"), day);
+        assert_eq!(ThemeId::from_str_id("暖亚麻昼织"), day);
+        assert_eq!(ThemeId::from_str_id("weave-night"), night);
+        assert_eq!(ThemeId::from_str_id("深海靛夜织"), night);
+        assert_eq!(
+            serde_json::from_str::<ThemeId>(&serde_json::to_string(&day).unwrap()).unwrap(),
+            day
+        );
+        assert_eq!(
+            serde_json::from_str::<ThemeId>(&serde_json::to_string(&night).unwrap()).unwrap(),
+            night
+        );
+
+        let dp = day.palette();
+        let np = night.palette();
+        verify_palette_wcag_compliance("WeaveLinenDay", &dp).expect("WeaveLinenDay WCAG pass");
+        verify_palette_wcag_compliance("WeaveIndigoNight", &np)
+            .expect("WeaveIndigoNight WCAG pass");
+        assert!(
+            wcag_contrast_ratio(dp.text_primary, dp.surface_0) >= 14.0,
+            "WeaveLinenDay primary contrast must exceed 14:1"
+        );
+        assert!(
+            wcag_contrast_ratio(np.text_primary, np.surface_0) >= 13.5,
+            "WeaveIndigoNight primary contrast must exceed 13.5:1"
+        );
+    }
+
+    #[test]
+    fn v451_ion_v2_density_tiers_archetypes_typography_and_vf_guard() {
+        // 1. 三档玻璃密度精确对齐规格（Ambient .62/.44, Table .78/.66, DenseForm .88/.80）
+        let amb_dark = GlassDensityTier::Ambient.spec(false);
+        assert_eq!(amb_dark.shell_alpha, 158);
+        assert_eq!(amb_dark.sub_alpha, 112);
+        assert!(amb_dark.max_refraction <= 0.06);
+
+        let tbl_dark = GlassDensityTier::Table.spec(false);
+        assert_eq!(tbl_dark.shell_alpha, 199);
+        assert_eq!(tbl_dark.sub_alpha, 168);
+
+        let dense_dark = GlassDensityTier::DenseForm.spec(false);
+        assert_eq!(dense_dark.shell_alpha, 224);
+        assert_eq!(dense_dark.sub_alpha, 204);
+        assert_eq!(dense_dark.max_refraction, 0.0);
+
+        // 2. 16 套主题 4 大家族精确覆盖（4 + 4 + 3 + 5 = 16）
+        let mut counts = [0usize; 4];
+        for t in ThemeId::ALL {
+            match t.archetype() {
+                ThemeArchetype::IonFrameless => counts[0] += 1,
+                ThemeArchetype::CharacterTactical => counts[1] += 1,
+                ThemeArchetype::AtmosphericGlass => counts[2] += 1,
+                ThemeArchetype::EditorialPaper => counts[3] += 1,
+            }
+        }
+        assert_eq!(counts, [4, 4, 3, 5]);
+        assert!(ThemeId::IonTide.archetype().prefers_serif_headings());
+        assert!(!ThemeId::P3rReload.archetype().prefers_serif_headings());
+        assert!(ThemeId::WeaveLinenDay.archetype().is_editorial_paper());
+
+        // 3. 8 档字阶与 11.5px 下限
+        let _guard = TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_theme = active_theme();
+        let prev_ov = active_theme_overrides();
+        set_active_theme(ThemeId::IonTide);
+        let mut ov = prev_ov.clone();
+        ov.font_scale = 0.85;
+        set_active_theme_overrides(ov.clone());
+        assert!(scaled_px(type_scale::MICRO) >= 11.5);
+        assert!(scaled_px(type_scale::EYEBROW_MONO) >= 11.5);
+        ov.font_scale = 1.0;
+        set_active_theme_overrides(ov);
+        let ctx = egui::Context::default();
+        assert!(font_id(&ctx, FontRole::HeroGreeting).size > font_id(&ctx, FontRole::Display).size);
+        assert!(font_id(&ctx, FontRole::ReadingBody).size > font_id(&ctx, FontRole::Body).size);
+        assert_eq!(font_id(&ctx, FontRole::EyebrowMono).family, FontFamily::Monospace);
+
+        // 4. VF 黑名单拦截
+        assert!(validate_static_font_bytes("NotoSansSC-VF.ttf", &[0u8; 32_768]).is_err());
+        assert!(validate_static_font_bytes("NotoSerifSC-VF.ttf", &[0u8; 32_768]).is_err());
+
+        set_active_theme(prev_theme);
+        set_active_theme_overrides(prev_ov);
     }
 }

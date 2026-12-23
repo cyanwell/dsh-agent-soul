@@ -458,7 +458,9 @@ pub fn render_rules_text(
     let ig = &cfg.image_gen;
     let draw_ready = !disabled_modules.contains("imagegen")
         && ((ig.enabled
-            && ((!ig.base_url.trim().is_empty() && !ig.model.trim().is_empty())
+            && ((!ig.base_url.trim().is_empty()
+                && (!ig.model.trim().is_empty()
+                    || ig.models.iter().any(|m| !m.trim().is_empty())))
                 || (ig.provider == "custom" && !ig.custom.url.trim().is_empty())
                 || ig.provider == "codex"))
             || cfg.local.image);

@@ -94,7 +94,7 @@ pub(super) fn render_echo_doctor_subtab(
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(format!("体检/哨兵请求异常: {err}"))
-                            .size(11.0)
+                            .size(12.0)
                             .color(crate::theme::active_palette().semantic_err),
                     );
                 }
@@ -195,16 +195,16 @@ pub(super) fn render_echo_doctor_subtab(
                                 } else {
                                     format!("实时直跑 · 时间 {}", d.at.as_deref().unwrap_or("—"))
                                 };
-                                ui.label(RichText::new(cache_txt).size(11.0).color(tp.text_muted));
+                                ui.label(RichText::new(cache_txt).size(12.0).color(tp.text_muted));
                                 if let Some(why) = d.why.as_deref().or(d.error.as_deref()) {
                                     ui.label(
-                                        RichText::new(why).size(11.0).color(crate::theme::active_palette().semantic_warn),
+                                        RichText::new(why).size(12.0).color(crate::theme::active_palette().semantic_warn),
                                     );
                                 }
                             } else {
                                 ui.label(
                                     RichText::new("点击「强制重跑体检」执行全部 15 项 ECHO 诊断。")
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(tp.text_muted),
                                 );
                             }
@@ -286,13 +286,13 @@ pub(super) fn render_echo_doctor_subtab(
                                     .or(s.at.as_deref())
                                     .unwrap_or("—")
                             ))
-                            .size(11.0)
+                            .size(12.0)
                             .color(tp.text_secondary),
                         );
                         if let Some(why) = s.why.as_deref().filter(|w| !w.trim().is_empty()) {
                             ui.label(
                                 RichText::new(format!("哨兵说明: {why}"))
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(crate::theme::active_palette().semantic_warn),
                             );
                         }
@@ -300,14 +300,14 @@ pub(super) fn render_echo_doctor_subtab(
                             ui.label(
                                 RichText::new(format!("探针摘要: {}", format_value_brief(rec, 120)))
                                     .monospace()
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(tp.text_muted),
                             );
                         }
                     } else {
                         ui.label(
                             RichText::new("等待同步回声哨兵状态，可点击右上角「刷新哨兵」即时探活。")
-                                .size(11.0)
+                                .size(12.0)
                                 .color(tp.text_muted),
                         );
                     }
@@ -401,7 +401,7 @@ pub(super) fn render_echo_doctor_subtab(
                                         ui.label(
                                             RichText::new(id)
                                                 .monospace()
-                                                .size(11.0)
+                                                .size(12.0)
                                                 .color(tp.text_muted),
                                         );
                                     }
@@ -423,7 +423,7 @@ pub(super) fn render_echo_doctor_subtab(
                                 {
                                     ui.add_space(3.0);
                                     ui.label(
-                                        RichText::new(msg).size(11.0).color(tp.text_primary),
+                                        RichText::new(msg).size(12.0).color(tp.text_primary),
                                     );
                                 }
                                 if let Some(det) = &chk.detail {
@@ -435,7 +435,7 @@ pub(super) fn render_echo_doctor_subtab(
                                     if !hint.is_empty() && hint != "null" {
                                         ui.label(
                                             RichText::new(format!("详情/建议: {hint}"))
-                                                .size(11.0)
+                                                .size(12.0)
                                                 .color(tp.text_secondary),
                                         );
                                     }
@@ -555,7 +555,7 @@ fn render_tiered_storage_health_card(
             ui.add_space(6.0);
             ui.label(
                 RichText::new(format!("存储健康/维护异常: {err}"))
-                    .size(11.0)
+                    .size(12.0)
                     .color(crate::theme::active_palette().semantic_err),
             );
         }
@@ -619,7 +619,7 @@ fn render_tiered_storage_health_card(
                             .or(m.reason.as_deref())
                             .filter(|s| !s.trim().is_empty())
                         {
-                            ui.label(RichText::new(msg).size(11.0).color(m_col));
+                            ui.label(RichText::new(msg).size(12.0).color(m_col));
                         }
                     });
                 });
@@ -838,7 +838,7 @@ fn render_tiered_storage_health_card(
                             }
                             ui.label(
                                 RichText::new(&rec.message)
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(tp.text_primary),
                             );
                         });
@@ -921,12 +921,12 @@ fn render_storage_domain_tile(
             ui.horizontal(|ui| {
                 let (dot_r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                 ui.painter().circle_filled(dot_r.center(), 3.6, accent);
-                ui.label(RichText::new(title).size(11.0).color(tp.text_secondary));
+                ui.label(RichText::new(title).size(12.0).color(tp.text_secondary));
             });
             ui.add_space(3.0);
             ui.label(crate::ui_kit::bold_text(size_str, 16.0, accent));
-            ui.label(RichText::new(sub1).size(11.0).color(tp.text_primary));
-            ui.label(RichText::new(sub2).size(11.0).color(tp.text_muted));
+            ui.label(RichText::new(sub1).size(12.0).color(tp.text_primary));
+            ui.label(RichText::new(sub2).size(12.0).color(tp.text_muted));
         });
 }
 
@@ -1116,7 +1116,7 @@ pub(super) fn render_echo_diary_subtab(
             ui.add_space(6.0);
             ui.label(
                 RichText::new(format!("日记读取异常: {err}"))
-                    .size(11.0)
+                    .size(12.0)
                     .color(crate::theme::active_palette().semantic_err),
             );
         }
@@ -1179,7 +1179,7 @@ pub(super) fn render_echo_diary_subtab(
                         let Some(list) = &state.diary_list else {
                             ui.label(
                                 RichText::new("点击「刷新日记」加载日记时间轴。")
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(tp.text_muted),
                             );
                             return;
@@ -1187,7 +1187,7 @@ pub(super) fn render_echo_diary_subtab(
                         if list.entries.is_empty() {
                             ui.label(
                                 RichText::new("日记目录已连通，当前暂无 .md 日记归档。")
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(tp.text_muted),
                             );
                             return;
@@ -1269,7 +1269,7 @@ pub(super) fn render_echo_diary_subtab(
                                                     entry.name,
                                                     format_bytes_human(entry.size)
                                                 ))
-                                                .size(11.0)
+                                                .size(12.0)
                                                 .color(tp.text_muted),
                                             );
                                         });
@@ -1288,7 +1288,7 @@ pub(super) fn render_echo_diary_subtab(
                         if matched == 0 {
                             ui.label(
                                 RichText::new("没有匹配过滤关键词的日记条目。")
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(tp.text_muted),
                             );
                         }

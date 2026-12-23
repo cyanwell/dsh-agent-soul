@@ -84,12 +84,32 @@ pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
     if wide {
         let avail_h = ui.available_height().max(260.0);
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                vec2(180.0, avail_h),
-                Layout::top_down(Align::Min),
-                |rail| {
-                    render_echo_rail(rail, api, state);
-                },
+            // 真 L1 液态玻璃底板（低透明 hairline + 顶部柔和菲涅耳边；Focus/低功耗/纸面自动回退净底）
+            let bg_slot = ui.painter().add(egui::Shape::Noop);
+            let rail_resp = Frame::NONE
+                .inner_margin(Margin::symmetric(8, 10))
+                .show(ui, |rail_ui| {
+                    rail_ui.allocate_ui_with_layout(
+                        vec2(180.0, (avail_h - 20.0).max(240.0)),
+                        Layout::top_down(Align::Min),
+                        |rail| {
+                            render_echo_rail(rail, api, state);
+                        },
+                    );
+                });
+            let rr = rail_resp.response.rect;
+            let hover_pos = ui
+                .ctx()
+                .input(|i| i.pointer.hover_pos())
+                .filter(|&m| rr.expand(48.0).contains(m));
+            let rail_style = crate::ui_kit::l1_glass_rail_style(&tp, hover_pos);
+            crate::soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rr, &rail_style);
+            if rail_style.blur_layer != crate::soul_gfx::BlurSourceLayer::None {
+                crate::ui_kit::paint_fresnel_top_edge(ui.painter(), rr, 6.0, &tp);
+            }
+            ui.painter().line_segment(
+                [pos2(rr.right(), rr.top() + 6.0), pos2(rr.right(), rr.bottom() - 6.0)],
+                Stroke::new(0.8_f32, palette::with_alpha(tp.hairline, 110)),
             );
             ui.add_space(12.0);
             let body_width = ui.available_width().max(1.0);
@@ -324,6 +344,9 @@ fn render_echo_active_view(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, e
 
 fn render_echo_rail(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState) {
     let tp = active_palette();
+    let blade_slot = ui.painter().add(egui::Shape::Noop);
+    let mut active_blade: Option<(Rect, Color32)> = None;
+
     ui.label(crate::ui_kit::bold_text(
         "织我 · 记忆主轴",
         crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
@@ -332,7 +355,11 @@ fn render_echo_rail(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState) {
     ui.add_space(4.0);
     for axis in JouskaMemoryAxis::ALL {
         let active = state.echo_jouska_active == Some(axis);
-        if render_echo_rail_button(ui, axis.label_zh(), active, axis.accent()).clicked() {
+        let resp = render_echo_rail_button(ui, axis.label_zh(), active, axis.accent());
+        if active {
+            active_blade = Some((resp.rect, axis.accent()));
+        }
+        if resp.clicked() {
             state.echo_jouska_active = Some(axis);
             refresh_jouska_axis(api, state, axis);
         }
@@ -352,7 +379,11 @@ fn render_echo_rail(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState) {
         EchoSubTab::Hmm,
     ] {
         let active = state.echo_jouska_active.is_none() && state.echo_sub_tab == tab;
-        if render_echo_rail_button(ui, tab.label_zh(), active, tab.accent()).clicked() {
+        let resp = render_echo_rail_button(ui, tab.label_zh(), active, tab.accent());
+        if active {
+            active_blade = Some((resp.rect, tab.accent()));
+        }
+        if resp.clicked() {
             activate_echo_subtab(api, state, tab);
         }
     }
@@ -371,28 +402,38 @@ fn render_echo_rail(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState) {
         EchoSubTab::Diary,
     ] {
         let active = state.echo_jouska_active.is_none() && state.echo_sub_tab == tab;
-        if render_echo_rail_button(ui, tab.label_zh(), active, tab.accent()).clicked() {
+        let resp = render_echo_rail_button(ui, tab.label_zh(), active, tab.accent());
+        if active {
+            active_blade = Some((resp.rect, tab.accent()));
+        }
+        if resp.clicked() {
             activate_echo_subtab(api, state, tab);
         }
+    }
+
+    if let Some((target_rect, accent)) = active_blade {
+        let shapes = crate::ui_kit::build_sliding_vertical_blade_shapes(
+            ui,
+            egui::Id::new("echo_left_rail_sliding_blade"),
+            target_rect,
+            accent,
+        );
+        ui.painter().set(blade_slot, egui::Shape::Vec(shapes));
     }
 }
 
 fn render_echo_rail_button(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> Response {
     let tp = active_palette();
     let (rect, response) = ui.allocate_exact_size(vec2(176.0, 30.0), Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     if ui.is_rect_visible(rect) {
-        if response.hovered() || active {
+        if response.hovered() && !active {
             ui.painter().rect_filled(
                 rect,
-                CornerRadius::same(3),
-                palette::with_alpha(accent, if active { 22 } else { 10 }),
-            );
-        }
-        if active {
-            ui.painter().rect_filled(
-                Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
-                CornerRadius::ZERO,
-                accent,
+                CornerRadius::same(4),
+                palette::with_alpha(accent, 11),
             );
         }
         ui.painter().text(
@@ -406,6 +447,9 @@ fn render_echo_rail_button(ui: &mut Ui, label: &str, active: bool, accent: Color
                 tp.text_secondary
             },
         );
+        if response.has_focus() {
+            crate::ui_kit::paint_focus_ring(ui.painter(), rect, 4.0, &tp);
+        }
     }
     response
 }
@@ -971,7 +1015,7 @@ fn render_jouska_round_recall_view(
     let receipt = extract_jouska_round_receipt(state);
     let mut jump_ptr: Option<(String, Option<String>)> = None;
 
-    ScrollArea::vertical()
+    ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .id_salt("jouska_round_recall_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -1011,16 +1055,62 @@ fn render_jouska_round_recall_view(
                     .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                     .color(tp.text_secondary),
             );
-            ui.add_space(12.0);
+            ui.add_space(8.0);
+            // 去盒化通体状态轨：三段回执一屏即览，零卡片套娃
+            let search_val = if receipt.search_verified {
+                format!("{:02} 命中", receipt.search_hits.len())
+            } else {
+                "未取证".to_string()
+            };
+            let ctx_val = if receipt.context_verified {
+                receipt.context_badge.clone()
+            } else {
+                "未取证".to_string()
+            };
+            let cit_val = if receipt.citation_verified {
+                format!("{:02} 引用", receipt.citations.len())
+            } else {
+                "未取证".to_string()
+            };
+            crate::ui_kit::unified_status_rail(
+                ui,
+                &tp,
+                &[
+                    (
+                        "01 检索命中",
+                        search_val.as_str(),
+                        if receipt.search_verified { "已取证" } else { "待回合" },
+                        if receipt.search_verified { tp.semantic_ok } else { tp.text_muted },
+                    ),
+                    (
+                        "02 进入上下文",
+                        ctx_val.as_str(),
+                        if receipt.context_verified { "随模送出" } else { "暂无预算" },
+                        if receipt.context_verified { tp.accent_primary } else { tp.text_muted },
+                    ),
+                    (
+                        "03 回复引用",
+                        cit_val.as_str(),
+                        if receipt.citation_verified { "可回溯" } else { "待核验" },
+                        if receipt.citation_verified { tp.accent_warm } else { tp.text_muted },
+                    ),
+                ],
+            );
+            ui.add_space(10.0);
 
-            let sheet_bg = palette::with_alpha(tp.surface_1, if tp.is_light { 244 } else { 220 });
+            let sheet_bg = palette::with_alpha(tp.surface_1, if tp.is_light { 240 } else { 208 });
             let thread_col = tp.seal_red;
             let mut node_ys: Vec<f32> = Vec::with_capacity(3);
+            let card_cr = if tp.use_chamfer {
+                CornerRadius::same(2)
+            } else {
+                CornerRadius::same(tp.chip_radius().max(6))
+            };
 
             let frame_resp = Frame::NONE
                 .fill(sheet_bg)
-                .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 180)))
-                .corner_radius(CornerRadius::same(4))
+                .stroke(Stroke::new(0.85_f32, palette::with_alpha(tp.hairline, 128)))
+                .corner_radius(card_cr)
                 .inner_margin(Margin {
                     left: 34,
                     right: 20,
@@ -1092,7 +1182,7 @@ fn render_jouska_round_recall_view(
                     }
 
                     ui.add_space(10.0);
-                    paint_subtle_divider(ui, tp.hairline);
+                    crate::ui_kit::stitch_divider(ui, &tp);
                     ui.add_space(10.0);
 
                     // ── 段 2：进入上下文 ──
@@ -1134,7 +1224,7 @@ fn render_jouska_round_recall_view(
                     );
 
                     ui.add_space(10.0);
-                    paint_subtle_divider(ui, tp.hairline);
+                    crate::ui_kit::stitch_divider(ui, &tp);
                     ui.add_space(10.0);
 
                     // ── 段 3：回复引用 ──
@@ -1196,9 +1286,44 @@ fn render_jouska_round_recall_view(
                     }
                 });
 
-            // 绘制 JOUSKA 垂直虚线织线 + 空心圆环节点
+            // 绘制 JOUSKA 垂直虚线织线 + 空心圆环节点 + ION 320ms 单次回溯显影（静息 0Hz）
             let weave_x = frame_resp.response.rect.left() + 16.0;
+            let mut sig: u64 = 1;
+            for b in receipt.summary_line.bytes().take(64) {
+                sig = sig.wrapping_mul(131).wrapping_add(b as u64);
+            }
+            sig = sig
+                .wrapping_mul(31)
+                .wrapping_add(receipt.search_hits.len() as u64)
+                .wrapping_mul(31)
+                .wrapping_add(receipt.citations.len() as u64)
+                .wrapping_add(if receipt.search_verified { 7 } else { 0 })
+                .wrapping_add(if receipt.citation_verified { 19 } else { 0 });
+            let recall_t = crate::ui_motion::oneshot_progress(
+                ui.ctx(),
+                egui::Id::new("echo_jouska_recall_320ms"),
+                sig.max(1),
+                0.32,
+            );
             paint_jouska_vertical_weave(ui.painter(), weave_x, &node_ys, thread_col, sheet_bg);
+            if recall_t > 0.01 && recall_t < 0.995 && node_ys.len() >= 2 {
+                let top_y = node_ys[0];
+                let bot_y = *node_ys.last().unwrap_or(&top_y);
+                let sweep_y = top_y + (bot_y - top_y) * crate::ui_motion::cubic_ion_ease(recall_t);
+                let glow_a = ((1.0 - recall_t) * 180.0).round().clamp(0.0, 255.0) as u8;
+                ui.painter().line_segment(
+                    [pos2(weave_x, top_y), pos2(weave_x, sweep_y)],
+                    Stroke::new(2.0_f32, palette::with_alpha(tp.accent_secondary, glow_a)),
+                );
+                if receipt.search_verified {
+                    crate::ui_kit::paint_star_gold_ripple(
+                        ui.painter(),
+                        pos2(weave_x, top_y),
+                        6.0,
+                        recall_t,
+                    );
+                }
+            }
         });
 
     if let Some((ptr, source_id)) = jump_ptr {
@@ -1346,7 +1471,7 @@ fn render_jouska_topics_view(
     let mut jump_ptr: Option<(String, Option<String>)> = None;
     let topic_card = extract_topic_card_views(state.echo_topic_card.as_ref());
 
-    ScrollArea::vertical()
+    ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .id_salt("jouska_topics_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -1844,7 +1969,7 @@ fn render_jouska_handoff_view(
 
     let next_val = "同步最新《墨》台账与索引健康状态，确认无断链后继续推进当前主线。".to_string();
 
-    ScrollArea::vertical()
+    ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .id_salt("jouska_handoff_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -2073,7 +2198,7 @@ fn render_jouska_health_view(
         None => ("暂无生产测量 / 未取证".to_string(), tp.text_muted),
     };
 
-    ScrollArea::vertical()
+    ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .id_salt("jouska_health_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -2456,7 +2581,7 @@ fn render_search_results_list(
     open_source:&mut Option<Option<String>>,
 ) {
     let tp = active_palette();
-    ScrollArea::vertical()
+    ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .id_salt("echo_search_results_scroll")
         .auto_shrink([false; 2])
         .show(ui, |ui| match state.search_mode {
@@ -3002,7 +3127,7 @@ pub(super) fn render_echo_open_drawer(
             return;
         }
 
-        ScrollArea::vertical()
+        ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .id_salt("echo_open_drawer_scroll")
             .auto_shrink([false; 2])
             .show(ui, |ui| {
@@ -6473,7 +6598,7 @@ fn render_ledger_items_list(
     trace_row_click: &mut Option<i64>,
 ) {
     let tp = active_palette();
-    ScrollArea::vertical()
+    ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .id_salt("ledger_items_scroll")
         .auto_shrink([false; 2])
         .show(ui, |ui| {
@@ -6625,7 +6750,7 @@ fn render_ledger_trace_drawer(
                 return;
             };
 
-            ScrollArea::vertical()
+            ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .id_salt("ledger_trace_scroll")
                 .auto_shrink([false; 2])
                 .show(ui, |ui| {

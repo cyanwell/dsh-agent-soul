@@ -3,7 +3,7 @@
 // 独立模块化组件，严格遵循 active_palette()、>= 11px 字号与零豆腐块规范，100% 适配全部 20 主题。
 
 use super::{render_chip_badge, render_section_title, themed_glass_card, PanelsState};
-use crate::api::ApiHub;
+use crate::api::{ApiHub, VaultProposalsEvent};
 use crate::models::{EchoEmbedderStatusResponse, EchoV31OverviewResponse, EchoV4GovernanceBundle};
 use crate::theme::{active_palette, palette, type_scale};
 use crate::ui_kit::{
@@ -2202,11 +2202,44 @@ fn render_echo_v4_isotropy_and_vault_cards(
                 }
             } else {
                 ui.label(
-                    RichText::new("暂未获取到 GeneVault 离线进化事务仓数据，点击右上角「刷新」加载版本链。")
+                    RichText::new("正在自动同步 GeneVault 离线进化事务仓版本链...")
                         .size(type_scale::CAPTION)
                         .color(tp.text_muted),
                 );
             }
+
+            // ── Wave C1: GeneVault 待审候选提案列表 + 二次人工签认审批 ──
+            let cur_epoch = gov.as_ref().map(|g| g.active_epoch()).unwrap_or(1);
+            let cur_readonly = gov
+                .as_ref()
+                .and_then(|g| g.vault_status.as_ref())
+                .map(|v| v.permissions.readonly)
+                .unwrap_or(false);
+            let mut vp_store = ui.ctx().data_mut(|d| {
+                d.get_temp::<VaultProposalsStore>(egui::Id::new("c1_vault_proposals_store"))
+                    .unwrap_or_default()
+            });
+            if !vp_store.loaded_once {
+                vp_store.loaded_once = true;
+                vp_store.loading = true;
+                api.fetch_echo_vault_proposals();
+                if gov.is_none() && !gov_loading {
+                    trigger_refresh = true;
+                }
+            }
+            if trigger_refresh {
+                vp_store.loading = true;
+                api.fetch_echo_vault_proposals();
+            }
+            let approve_succeeded = vp_store.drain(api);
+            if approve_succeeded {
+                trigger_refresh = true;
+            }
+            ui.add_space(8.0);
+            render_vault_proposals_section(ui, api, &mut vp_store, cur_epoch, cur_readonly);
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new("c1_vault_proposals_store"), vp_store);
+            });
         });
     });
 
@@ -2219,6 +2252,289 @@ fn render_echo_v4_isotropy_and_vault_cards(
         state.echo_v3.v4_vault_busy = true;
         state.echo_v3.v4_gov_error = None;
         api.rollback_echo_vault(ver_id, epoch);
+    }
+}
+
+#[derive(Clone, Default)]
+struct VaultProposalsStore {
+    loaded_once: bool,
+    loading: bool,
+    approving: bool,
+    proposals: Vec<Value>,
+    error: Option<String>,
+    notice: Option<(bool, String)>,
+    pending_confirm: Option<Value>,
+    confirm_reason: String,
+}
+
+impl VaultProposalsStore {
+    fn drain(&mut self, api: &ApiHub) -> bool {
+        let mut approved_ok = false;
+        for ev in api.drain_vault_proposals_events() {
+            match ev {
+                VaultProposalsEvent::List(res) => {
+                    self.loading = false;
+                    match res {
+                        Ok(v) if v.get("ok").and_then(Value::as_bool).unwrap_or(false) => {
+                            self.proposals = v
+                                .get("proposals")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            self.error = None;
+                        }
+                        Ok(v) => {
+                            self.error = Some(
+                                v.get("error")
+                                    .or_else(|| v.get("message"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("拉取候选提案失败")
+                                    .to_string(),
+                            );
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                VaultProposalsEvent::Approved { version_id, result } => {
+                    self.approving = false;
+                    self.pending_confirm = None;
+                    match result {
+                        Ok(v) if v.get("ok").and_then(Value::as_bool).unwrap_or(false) => {
+                            self.notice =
+                                Some((true, format!("已签认并激活 GeneVault 提案 {version_id}")));
+                            self.loading = true;
+                            api.fetch_echo_vault_proposals();
+                            approved_ok = true;
+                        }
+                        Ok(v) => {
+                            let reason = v
+                                .get("error")
+                                .or_else(|| v.get("message"))
+                                .or_else(|| v.get("reason"))
+                                .or_else(|| v.get("code"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("审批被门禁拒绝");
+                            self.notice = Some((false, format!("签认 {version_id} 未通过: {reason}")));
+                        }
+                        Err(e) => {
+                            self.notice = Some((false, format!("签认 {version_id} 请求异常: {e}")));
+                        }
+                    }
+                }
+            }
+        }
+        approved_ok
+    }
+}
+
+fn render_vault_proposals_section(
+    ui: &mut Ui,
+    api: &ApiHub,
+    store: &mut VaultProposalsStore,
+    active_epoch: u64,
+    readonly: bool,
+) {
+    let tp = active_palette();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(bold_text(
+            format!("待审候选提案 ({})", store.proposals.len()),
+            12.5,
+            tp.text_primary,
+        ));
+        render_chip_badge(ui, "只读透视 · 签认需人工二次确认", tp.accent_secondary);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if micro_pill_button(
+                ui,
+                if store.loading { "同步中..." } else { "刷新提案" },
+                tp.accent_secondary,
+                false,
+            )
+            .clicked()
+                && !store.loading
+            {
+                store.loading = true;
+                api.fetch_echo_vault_proposals();
+            }
+        });
+    });
+
+    if let Some((ok, msg)) = store.notice.clone() {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(msg)
+                .size(type_scale::CAPTION)
+                .color(if ok { tp.semantic_ok } else { tp.semantic_warn }),
+        );
+    }
+    if let Some(err) = store.error.as_deref() {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!("候选提案拉取提示：{err}"))
+                .size(type_scale::CAPTION)
+                .color(tp.semantic_warn),
+        );
+    }
+
+    ui.add_space(4.0);
+    if store.proposals.is_empty() {
+        ui.label(
+            RichText::new("当前暂无待审候选进化提案（离线进化产出候选包后将在此呈现指标差异）。")
+                .size(type_scale::CAPTION)
+                .color(tp.text_muted),
+        );
+    } else {
+        let items = store.proposals.clone();
+        for prop in items.iter().take(6) {
+            let vid = prop
+                .get("versionId")
+                .or_else(|| prop.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let status = prop
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("proposed");
+            let delta_summary = prop
+                .get("summary")
+                .or_else(|| prop.get("reason"))
+                .or_else(|| prop.pointer("/metrics/summary"))
+                .and_then(Value::as_str)
+                .unwrap_or("离线评估候选包");
+            let score_delta = prop
+                .pointer("/metrics/delta")
+                .or_else(|| prop.get("scoreDelta"))
+                .and_then(Value::as_f64);
+
+            Frame::NONE
+                .fill(palette::with_alpha(tp.surface_1, 200))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    palette::with_alpha(tp.accent_secondary, 110),
+                ))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(9, 6))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(vid)
+                                .monospace()
+                                .size(crate::theme::scaled_px(type_scale::CAPTION))
+                                .color(tp.text_primary),
+                        );
+                        render_chip_badge(ui, status, tp.accent_secondary);
+                        if let Some(d) = score_delta {
+                            render_chip_badge(
+                                ui,
+                                &format!("指标 Δ {:+.3}", d),
+                                if d >= 0.0 {
+                                    tp.semantic_ok
+                                } else {
+                                    tp.semantic_warn
+                                },
+                            );
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if !readonly
+                                && micro_pill_button(
+                                    ui,
+                                    if store.approving { "签认中..." } else { "本地签认审批" },
+                                    tp.accent_primary,
+                                    true,
+                                )
+                                .clicked()
+                                && !store.approving
+                            {
+                                store.pending_confirm = Some(prop.clone());
+                                store.confirm_reason.clear();
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new(delta_summary)
+                            .size(type_scale::CAPTION)
+                            .color(tp.text_secondary),
+                    );
+                });
+            ui.add_space(4.0);
+        }
+    }
+
+    // 二次人工确认弹窗（严格携带 verifiedHumanAction=true 与 CAS expectedActiveEpoch）
+    if let Some(prop) = store.pending_confirm.clone() {
+        if ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            store.pending_confirm = None;
+            return;
+        }
+        let vid = prop
+            .get("versionId")
+            .or_else(|| prop.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let mut keep_open = true;
+        let mut confirm_now = false;
+        let mut cancel_now = false;
+        egui::Window::new("GeneVault 本地人工签认确认")
+            .id(egui::Id::new("c1_vault_approve_confirm_modal"))
+            .open(&mut keep_open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ui.ctx(), |ui| {
+                ui.label(bold_text(
+                    format!("即将签认并切换至候选版本：{vid}"),
+                    13.0,
+                    tp.text_primary,
+                ));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "本操作将携带 verifiedHumanAction=true 与 CAS Epoch #{} 提交至本机 4 重验票门禁，确认后立即切换活跃演化版本。",
+                        active_epoch.max(1)
+                    ))
+                    .size(type_scale::CAPTION)
+                    .color(tp.text_secondary),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut store.confirm_reason)
+                        .desired_width(320.0)
+                        .hint_text("可选填写本次人工签认说明..."),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if micro_pill_button(ui, "确认签认激活", tp.semantic_ok, true).clicked()
+                        && !store.approving
+                    {
+                        confirm_now = true;
+                    }
+                    if micro_pill_button(ui, "取消", tp.text_secondary, false).clicked() {
+                        cancel_now = true;
+                    }
+                });
+            });
+
+        if confirm_now {
+            store.approving = true;
+            let release_ticket = prop.get("releaseTicket").cloned();
+            let approval_record = prop.get("approvalRecord").cloned();
+            let reason = if store.confirm_reason.trim().is_empty() {
+                None
+            } else {
+                Some(store.confirm_reason.trim().to_string())
+            };
+            api.approve_echo_vault_proposal(
+                vid,
+                active_epoch.max(1),
+                release_ticket,
+                approval_record,
+                reason,
+            );
+        } else if !keep_open || cancel_now {
+            store.pending_confirm = None;
+        }
     }
 }
 

@@ -11,8 +11,9 @@ import fs from 'node:fs';
 import { reviewDelivery, explainDeliveryGap, describeAnswerCaution } from './echo-answer-chain.mjs';
 import { createPulseReview } from './echo-pulse-review.mjs';
 import { createTurnRecheck } from './echo-recheck.mjs';
-import { proofKey } from './echo-proof.mjs';
+import { proofKey, evaluateAsideSurfaceValue } from './echo-proof.mjs';
 import { eventDiagnosticsForRecall } from './echo-event-sidecar.mjs';
+import { buildReadOnlyEvolutionTimeline } from './echo-event-worlds.mjs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { openMetaStore } from '../db/index.mjs';
@@ -513,7 +514,23 @@ export function formatReflexTailSection(recallResult, opts = {}) {
     }
   }
 
-  const topItems = eligibleResults.slice(0, verdict === 'ambiguous' ? 2 : 3);
+  const rawTopItems = eligibleResults.slice(0, verdict === 'ambiguous' ? 2 : 3);
+  const evolutionTimeline = (verdict !== 'ambiguous' && stage !== 'L0' && rawTopItems.length >= 2)
+    ? buildReadOnlyEvolutionTimeline(rawTopItems)
+    : null;
+  const hasStrictEventOrder = Boolean(
+    Array.isArray(recallResult.eventDiagnostics?.annotations)
+    && recallResult.eventDiagnostics.annotations.some((a) => a && (a.order === 'before' || a.order === 'after')),
+  );
+  const useChronologicalRender = Boolean(
+    evolutionTimeline
+    && (evolutionTimeline.hasTransition || hasStrictEventOrder)
+    && Array.isArray(evolutionTimeline.orderedIndices)
+    && evolutionTimeline.orderedIndices.length === rawTopItems.length,
+  );
+  const topItems = useChronologicalRender
+    ? evolutionTimeline.orderedIndices.map((idx) => rawTopItems[idx])
+    : rawTopItems;
   const lines = [];
   if (stage === 'L0') {
     lines.push(`[ECHO L0 脊髓反射 · ${recallResult.ms}ms] 以下高确定性约束/记忆已自动短路唤起：`);
@@ -552,6 +569,62 @@ export function formatReflexTailSection(recallResult, opts = {}) {
     });
   }
 
+  const MAX_STRUCTURED_ASIDE_LINES = 2;
+  const MAX_ASIDE_LINE_CHARS = 180;
+  const clampAsideLine = (line) => (line.length > MAX_ASIDE_LINE_CHARS ? line.slice(0, MAX_ASIDE_LINE_CHARS - 1) + '…' : line);
+  let structuredAsideLines = 0;
+
+  if (useChronologicalRender && evolutionTimeline && evolutionTimeline.entries.length >= 2 && structuredAsideLines < MAX_STRUCTURED_ASIDE_LINES) {
+    const statusLabel = {
+      active: '有效',
+      historical: '历史',
+      withdrawn: '已撤销/废止',
+      unresolved: '冲突/未决',
+    };
+    const transitionLabel = {
+      establish: '确立',
+      revise: '变更',
+      withdraw: '撤销',
+      conflict: '冲突',
+      none: '',
+    };
+    const chainSummary = evolutionTimeline.entries.map((e) => {
+      const tLbl = transitionLabel[e.transition] || '';
+      const sLbl = statusLabel[e.status] || e.status;
+      const badge = tLbl ? `${tLbl}/${sLbl}` : sLbl;
+      return `${e.ptr}[${badge}]`;
+    }).join(' -> ');
+    const termLbl = statusLabel[evolutionTimeline.terminalStatus] || evolutionTimeline.terminalStatus;
+    lines.push(clampAsideLine(`  [时序演进旁注 · 只读] ${chainSummary}（当前终态线索：${termLbl}；以原件为准）`));
+    structuredAsideLines += 1;
+  }
+
+  // Codex Issue 02 只读对话约束旁注（增量互斥：已有演进旁注时仅在 conflict 追加，总结构旁注 <= 2 行、单行 <= 180 字）。
+  if (!opts?.contrastAsideMode && verdict !== 'ambiguous' && stage !== 'L0' && structuredAsideLines < MAX_STRUCTURED_ASIDE_LINES) {
+    const dc = recallResult.eventDiagnostics?.dialogueConstraints;
+    const compState = dc?.comparison?.state ?? null;
+    const hasSuspended = Array.isArray(dc?.suspended) && dc.suspended.length > 0;
+    const allowState = structuredAsideLines > 0
+      ? compState === 'conflict'
+      : (compState === 'same' || compState === 'apart' || compState === 'conflict');
+    if (dc && dc.state === 'conditional' && allowState && !hasSuspended) {
+      const mSame = dc.comparison.minSame;
+      const mApart = dc.comparison.minApart;
+      let dcText = '';
+      if (compState === 'same') {
+        dcText = `两处提及在字面读法下仅容同一次动作（m_==${mSame}, m_≠=${mApart}；前提未独立核实）`;
+      } else if (compState === 'apart') {
+        dcText = `相对日界/约束排除同一次动作（m_≠=${mApart}；以原件为准）`;
+      } else if (compState === 'conflict') {
+        dcText = `计数上限与提及存在冲突（需核对是否改口或跨范围；以原件为准）`;
+      }
+      if (dcText) {
+        lines.push(clampAsideLine(`  [对话约束旁注 · 只读] ${dcText}`));
+        structuredAsideLines += 1;
+      }
+    }
+  }
+
   if (opts.allowRecheck && recallResult.traceId && opts.evidenceOut?.some(x=>x.sourceId)) {
     lines.push('若所引角色、版本或摘录有疑问，可使用 soul_echo_pulse 的 recheck 核对一次原件。traceId='+recallResult.traceId);
   }
@@ -570,8 +643,13 @@ export function formatReflexTailSection(recallResult, opts = {}) {
   };
 }
 
+export { evaluateAsideSurfaceValue };
+
 /**
- * P0-B 自然联想/旁注门控：过滤自回声与同源副本，置信度不足或 Top-2 分差过近时返回 null。
+ * P0-B + Codex Issue 07 §9 自然联想/旁注门控：
+ * 1) 硬前置过滤无权/过期/已撤回/自回声/同源副本；
+ * 2) 争议态禁用单侧推送，优先按保守净收益 L_m 决定输出独占 [双侧对照旁注 · 只读] 或静默返回 null；
+ * 3) 置信度不足、分差过近或 L_m <= 0 时严格返回 null。
  */
 export function selectNaturalAside(recallResult, opts = {}) {
   if (!recallResult || recallResult.abstained) return null;
@@ -581,6 +659,8 @@ export function selectNaturalAside(recallResult, opts = {}) {
   const clean = [];
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
+    // Codex Issue 07 §9 硬前置过滤：无权/过期/已撤回条目绝不因高分获得旁注资格。
+    if (item.allowed === false || item.expired === true || item.withdrawn === true || item.status === 'withdrawn') continue;
     if (isSelfEchoMemory(item, queryText)) continue;
     const src = String(item.echoSourceId || item.sourceId || '').trim();
     const body = String(item.snippet || item.text || '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -593,6 +673,69 @@ export function selectNaturalAside(recallResult, opts = {}) {
     clean.push(item);
   }
   if (clean.length === 0) return null;
+
+  const evoCheck = clean.length >= 2 ? buildReadOnlyEvolutionTimeline(clean.slice(0, 3)) : null;
+  const isDisputed = Boolean(
+    opts?.disputed === true
+    || recallResult.topicCard?.state === 'conflict'
+    || (Array.isArray(recallResult.supersededWarnings) && recallResult.supersededWarnings.length > 0)
+    || evoCheck?.terminalStatus === 'unresolved',
+  );
+  const useSurfaceModel = isDisputed
+    || opts?.relevance != null
+    || opts?.disturbance != null
+    || opts?.asideInterval != null
+    || opts?.asideUtility != null;
+
+  if (useSurfaceModel) {
+    const conf = Number.isFinite(Number(recallResult.confidence))
+      ? Math.max(0, Math.min(1, Number(recallResult.confidence)))
+      : 0;
+    const relevance = opts?.relevance != null ? Number(opts.relevance) : conf;
+    const interval = Array.isArray(opts?.asideInterval) ? opts.asideInterval : [conf, 1];
+    const disturbance = opts?.disturbance != null ? Number(opts.disturbance) : 0;
+    const available = [];
+    if (clean.length >= 2) available.push('contrast');
+    if (!isDisputed && clean.length >= 1) available.push('single');
+    let surfaceDecision;
+    try {
+      surfaceDecision = evaluateAsideSurfaceValue({
+        relevance,
+        interval,
+        disturbance,
+        available,
+        disputed: isDisputed,
+        utility: opts?.asideUtility ?? null,
+      });
+    } catch {
+      return null;
+    }
+    if (surfaceDecision.choice === 'quiet') return null;
+    if (surfaceDecision.choice === 'contrast') {
+      const pair = clean.slice(0, 2);
+      const pairLines = [
+        `[双侧对照旁注 · 只读] 检测到多份有效原件存在分歧或修订，以下双侧原件并列供核对（不预设结论）：`,
+      ];
+      for (let i = 0; i < pair.length; i++) {
+        const it = pair[i];
+        const cleanedSnip = stripPromptWrappers(it.snippet || it.text || '');
+        const snip = String(cleanedSnip || it.snippet || it.text || '').replace(/\s+/g, ' ').slice(0, 140);
+        pairLines.push(`  ${i + 1}. ${it.ptr || it.key}: ${snip}`);
+      }
+      pairLines.push(ECHO_ASIDE_MARKER);
+      return {
+        id: 'echo-reflex-kernel',
+        title: 'ECHO v4 双侧对照旁注',
+        echoAside: true,
+        autoInjected: true,
+        contrastAside: true,
+        surfaceDecision,
+        marker: ECHO_ASIDE_MARKER,
+        text: pairLines.join('\n'),
+      };
+    }
+  }
+
   return formatReflexTailSection(
     { ...recallResult, results: clean },
     { minConfidence: 0.62, minMarginRatio: 0.05, ...opts, naturalAside: true },
@@ -644,11 +787,31 @@ function sanitizeEventDiagnosticsSnapshot(diag) {
   if (!diag || typeof diag !== 'object' || Array.isArray(diag)) return null;
   try {
     const cloned = structuredClone(diag);
+    const dc = cloned.dialogueConstraints && typeof cloned.dialogueConstraints === 'object'
+      ? {
+        state: typeof cloned.dialogueConstraints.state === 'string' ? cloned.dialogueConstraints.state : null,
+        comparisonState: typeof cloned.dialogueConstraints.comparison?.state === 'string'
+          ? cloned.dialogueConstraints.comparison.state
+          : null,
+        minSame: Number.isFinite(cloned.dialogueConstraints.comparison?.minSame)
+          ? cloned.dialogueConstraints.comparison.minSame
+          : null,
+        minApart: Number.isFinite(cloned.dialogueConstraints.comparison?.minApart)
+          ? cloned.dialogueConstraints.comparison.minApart
+          : null,
+        requiredSpeechDayGap: Number.isFinite(cloned.dialogueConstraints.requiredSpeechDayGap)
+          ? cloned.dialogueConstraints.requiredSpeechDayGap
+          : null,
+        frameCount: Array.isArray(cloned.dialogueConstraints.frames) ? cloned.dialogueConstraints.frames.length : 0,
+        suspendedCount: Array.isArray(cloned.dialogueConstraints.suspended) ? cloned.dialogueConstraints.suspended.length : 0,
+      }
+      : null;
     return {
       scope: typeof cloned.scope === 'string' ? cloned.scope : 'unresolved',
       annotations: Array.isArray(cloned.annotations) ? cloned.annotations.slice(0, 64) : [],
       demand: cloned.demand && typeof cloned.demand === 'object' ? cloned.demand : null,
       causalBounds: cloned.causalBounds && typeof cloned.causalBounds === 'object' ? cloned.causalBounds : null,
+      dialogueConstraints: dc,
       readOnly: true,
       affectsRecall: false,
     };
@@ -3549,6 +3712,7 @@ export default {
   createEchoMemoryKernel,
   formatReflexTailSection,
   selectNaturalAside,
+  evaluateAsideSurfaceValue,
   recordLastTurnEchoReceipt,
   getLastTurnEchoReceipt,
   clearLastTurnEchoReceipt,

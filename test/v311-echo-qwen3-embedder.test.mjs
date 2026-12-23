@@ -691,6 +691,7 @@ describe('ECHO v3.1.1 Multi-Embedder & Qwen3 Core Architecture', () => {
       modelsRoot,
       metaDbPath: dbPath,
       embedderManager: mgr,
+      auth: { ok: () => true },
       readonly: false,
     };
 

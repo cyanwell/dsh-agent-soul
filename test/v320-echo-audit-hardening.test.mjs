@@ -528,6 +528,7 @@ test('4. BUG-07/08/09/11: HTTP 惰性 embedder + 真实 namespace + 显式 model
       const handled = await handleEchoQueryHttp(req, res, {
         metaStore: seeded.store,
         echoKernel: mockKernel,
+        auth: { ok: () => true },
       });
       if (!handled) { res.writeHead(404); res.end(); }
     });

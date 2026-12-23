@@ -753,8 +753,8 @@ pub fn render_tool_group_card(
             ui.ctx().input(|i| i.pointer.hover_pos()),
         );
         st.left_bar_width = 3.0;
-        if !is_editorial && tp.glass_refraction > 0.02 {
-            st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+        if !is_editorial && tp.glass_refraction > 0.005 {
+            st = st.with_inner_l1_glass(&tp, 0.70);
         }
         soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, card_rect, &st);
     }

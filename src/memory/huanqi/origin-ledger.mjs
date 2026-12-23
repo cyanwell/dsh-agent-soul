@@ -25,7 +25,8 @@ function readList(text) {
   }
   return {revision:version,entries};
 }
-const trim = s=>String(s||'').replace(/\s+/g,' ').trim();
+export const normalizeLedgerVisibleText = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+const trim = normalizeLedgerVisibleText;
 export function originSeqs(checkpoint) {
   const refs=checkpoint?.compactionFidelity?.origins?.refs;
   return new Set(Array.isArray(refs)?refs.slice(0,MAX_ORIGINS).map(x=>x?.seq).filter(Number.isSafeInteger):[]);
@@ -129,7 +130,13 @@ export function prepareOriginLedger({frames,available,entries,sid,clean,permit})
   const origins=refs.length?{version:1,sid,refs,generation:(previous?.generation||0)+1,retired:[...removed]}:null;
   const originals=records.filter(e=>!removed.has(e.seq));
   const remainder=entries.filter(e=>!(all.has(e.seq) && (e.type==='user'||e.type==='conserved')));
-  const obligations=[], forbidden=[];
+  const obligations=[], seenObligations=new Set(), forbidden=[];
+  const pushObligation=(seq,raw)=>{
+    const norm=trim(raw);
+    if(!norm||seenObligations.has(norm))return;
+    seenObligations.add(norm);
+    obligations.push({seq,raw:norm});
+  };
   for (const e of records) {
     const reply=choice.exec(e.text.trim());
     if(!reply)continue;
@@ -143,23 +150,42 @@ export function prepareOriginLedger({frames,available,entries,sid,clean,permit})
       ordinal:Number(reply[3]),replyTo:'v4log:'+sid+'#seq='+source.seq,authorized:true,active:true,text:e.text
     },[{...list,ptr:'v4log:'+sid+'#seq='+source.seq,sourceId:sid,scope:sid,available:true}]);
     if(!proof.complete)return fail('list_binding_missing');
-    obligations.push({seq:e.seq,raw:proof.parts[0]},{seq:source.seq,raw:proof.parts[1]});
+    pushObligation(e.seq,proof.parts[0]);
+    pushObligation(source.seq,proof.parts[1]);
   }
   for(const e of originals){
     for(const clause of e.text.split(/[。；;!?！？\n]/u)) {
       const raw=trim(clause);
       if(raw.length>0 && raw.length<=180 && /(?:必须|禁止|仅允许|不得|未经.*不|不再|严禁|不要|仅限|记住|务必|试点.*元|\b(?:never|must not|do not|only after|without permission)\b)/iu.test(raw)){
-        obligations.push({seq:e.seq,raw});
+        pushObligation(e.seq,raw);
       }
     }
   }
-  return {ok:true,origins,obligations,entries:[...originals,...remainder],check(text) {
+  const inspect=(text)=>{
     const visible=trim(text);
-    if(forbidden.some(clause=>visible.includes(clause)))return 'retired_decision';
-    if(obligations.some(o=>!visible.includes(o.raw)))return 'condition_missing';
-    for (const [slot,value] of typedBindings(text)) if(rejected.has(slot+'|'+value)||
-      current.has(slot)&&current.get(slot)!==value) return 'reverse_binding_conflict';
-    for(const x of changes) if(x.withdrawn && !trim(text).includes(trim(all.get(Number(x.id)).text))) return 'withdrawal_missing';
-    return null;
+    const missing=obligations.filter(o=>!visible.includes(o.raw));
+    const missingObligationSeqs=[...new Set(missing.map(o=>o.seq).filter(Number.isSafeInteger))];
+    let failure=null;
+    if(forbidden.some(clause=>visible.includes(clause))) failure='retired_decision';
+    else if(missing.length>0) failure='condition_missing';
+    else {
+      for (const [slot,value] of typedBindings(text)) if(rejected.has(slot+'|'+value)||
+        current.has(slot)&&current.get(slot)!==value) { failure='reverse_binding_conflict'; break; }
+      if(!failure) {
+        for(const x of changes) if(x.withdrawn && !visible.includes(trim(all.get(Number(x.id)).text))) {
+          failure='withdrawal_missing';
+          break;
+        }
+      }
+    }
+    return {
+      failure,
+      obligationCount:obligations.length,
+      missingObligationCount:missing.length,
+      missingObligationSeqs,
+    };
+  };
+  return {ok:true,origins,obligations,entries:[...originals,...remainder],inspect,check(text) {
+    return inspect(text).failure;
   }};
 }

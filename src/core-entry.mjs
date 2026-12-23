@@ -77,7 +77,8 @@ import { LlmClient, isKeylessProfile } from './llm/client.mjs';
 import { AgentLoop } from './agent/loop.mjs';
 import { createServer, RESTART_EXIT_CODE, resolveRustAurabotProxyTimeoutMs } from './web/server.mjs';
 // ★ 2026-11-22：外层鉴权闸要用 createAuth + needsAuth（见 :1106 那一段的长注释）
-import { createAuth, needsAuth } from './web/auth.mjs';
+import { createAuth, needsAuth, isHeaderOnlyAuthPath } from './web/auth.mjs';
+import { disposeAllVmManagers } from './vm/http.mjs';
 import { hostAllowed, rejectHost } from './web/host-guard.mjs';
 import { resourceView } from './web/resources.mjs';
 import { capabilityView } from './web/capabilities.mjs';
@@ -1897,17 +1898,31 @@ function outerAuthGate (req, res, p) {
   if (OPEN_PATHS.has(p)) return false;
   // 页面/静态资源/GET 只读视图照旧放行 —— 加鉴权不能把面板弄死
   if (!needsAuth(p, req.method, req)) return false;
+  const headerOnly = isHeaderOnlyAuthPath(p);
   try {
-    const u = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
-    if (outerAuth.ok(req, u)) return false;
+    if (headerOnly) {
+      if (outerAuth.okHeaderOnly(req)) return false;
+    } else {
+      const u = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
+      if (outerAuth.ok(req, u)) return false;
+    }
   } catch { /* URL 解析失败按未通过处理 */ }
   try {
     res.writeHead(401, { 'content-type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({
-      ok: false, error: 'missing-or-bad-token',
-      hint: '页面会内联注入；脚本请读 <dataDir>/token.txt 放到 X-Soul-Token 头里',
-      layer: 'outer',
-    }));
+    res.end(JSON.stringify(headerOnly
+      ? {
+          ok: false,
+          code: 'HEADER_TOKEN_REQUIRED',
+          error: 'header-token-required',
+          hint: '此接口严禁在 URL query 中传递 token，请通过 X-Soul-Token 或 Authorization: Bearer 请求头鉴权',
+          layer: 'outer',
+        }
+      : {
+          ok: false,
+          error: 'missing-or-bad-token',
+          hint: '页面会内联注入；脚本请读 <dataDir>/token.txt 放到 X-Soul-Token 头里',
+          layer: 'outer',
+        }));
   } catch {}
   return true;
 }
@@ -2682,6 +2697,7 @@ async function shutdown(reason, opts = {}) {
   try { if (dshTurbo) dshTurbo.dispose(); } catch {}
   try { if (echoKernel && typeof echoKernel.close === 'function') echoKernel.close(); } catch {}
   try { jobManager.killAll('shutdown'); } catch {}
+  try { disposeAllVmManagers(); } catch {}
   try { await kernel.stop(); } catch {}
   mark('stopTimers');
 

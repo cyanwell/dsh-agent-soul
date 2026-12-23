@@ -10,6 +10,7 @@
 import { FRAME } from '../session/frame.mjs';
 import { compactNativeSession, compactNativeSessionAsync } from '../agent/context-manager.mjs';
 import { readonlyEnabled, rejection } from '../security/write-manifest.mjs';
+import { formatHuanqiCompactMessage, invalidateSessionBudgetCache } from '../web/routes/huanqi-routes.mjs';
 
 const MAX_BODY_BYTES = 256 * 1024;
 
@@ -217,6 +218,7 @@ export async function handleHarnessCompactApi(req, res, pathname, {
   harnessRuntime = null,
   llm = null,
   config = null,
+  loop = null,
   log = () => {},
 } = {}) {
   if (String(pathname || '') !== '/api/harness/compact') return false;
@@ -298,13 +300,42 @@ export async function handleHarnessCompactApi(req, res, pathname, {
     return true;
   }
 
-  if (cRes.compacted) {
-    log(`[harness/compact] 手动换气压缩 ${sessionId.slice(0, 20)}：压缩 ${cRes.compactedFrames} 帧，节省约 ${cRes.savedTokens} tokens`);
+  const compacted = Boolean(cRes && cRes.compacted === true);
+  const wouldCommit = Boolean(cRes && (cRes.wouldCommit !== undefined ? cRes.wouldCommit : compacted));
+  const skipped = Boolean(cRes && cRes.ok && !compacted && !dryRun);
+  const skippedReason = (cRes && cRes.skippedReason)
+    || (skipped && cRes && cRes.reason && cRes.reason !== reason ? String(cRes.reason) : null);
+  const fidelityBlockDetails = (cRes && cRes.fidelityBlockDetails) || null;
+  const reportedSavedTokens = (compacted || (dryRun && wouldCommit))
+    ? Math.max(0, Number((cRes && cRes.savedTokens) || 0))
+    : 0;
+  const message = formatHuanqiCompactMessage({
+    ...cRes,
+    compacted,
+    wouldCommit,
+    dryRun,
+    skippedReason,
+    fidelityBlockDetails,
+    savedTokens: reportedSavedTokens,
+  });
+
+  if (compacted) {
+    invalidateSessionBudgetCache(loop, sessionId);
+    log(`[harness/compact] 手动换气压缩 ${sessionId.slice(0, 20)}：压缩 ${cRes.compactedFrames} 帧，节省约 ${reportedSavedTokens} tokens`);
   }
 
   sendJson(res, 200, {
     ...cRes,
+    ok: Boolean(cRes && cRes.ok),
     mode: detected.kind,
+    sessionId,
+    compacted,
+    wouldCommit,
+    skipped,
+    skippedReason,
+    fidelityBlockDetails,
+    savedTokens: reportedSavedTokens,
+    message,
   });
   return true;
 }

@@ -10,8 +10,8 @@
 
 use super::models::{
     audio_path_for_id, parse_phrase_list, parse_recent, resolve_audio_path, valid_audio_id,
-    NotifyConfig, NotifyEvent, NotifyKind, NotifyPhrase, NotifyTtsResult, NotifyVoices,
-    DEFAULT_VOLUME,
+    IonAudioCue, IonAudioGate, IonAudioSkipReason, IonUiAudioConfig, NotifyConfig, NotifyEvent,
+    NotifyKind, NotifyPhrase, NotifyTtsResult, NotifyVoices, DEFAULT_VOLUME,
 };
 use super::player::{AudioCache, PlaybackBackend};
 use super::sse::{is_notify_event_type, SseItem, SseParser};
@@ -182,6 +182,16 @@ pub enum NotifyCommand {
     SendTest {
         kind: NotifyKind,
     },
+    /// 播放内嵌 ION v2.0 界面轻音（经单通道冷却 + TTS `play_hold` 避让守卫）。
+    PlayIonCue {
+        cue: IonAudioCue,
+        focus_mode: bool,
+    },
+    /// 设置页主动试听内嵌 ION 轻音（仅在无 TTS 播报占用时试听，或允许显式音量）。
+    PreviewIonCue {
+        cue: IonAudioCue,
+        volume: u32,
+    },
     ReconnectNow,
 }
 
@@ -298,6 +308,8 @@ struct Shared {
     snap: NotifyStatusSnapshot,
     toasts: VecDeque<NotifyToast>,
     next_toast_id: u64,
+    ion_audio_cfg: IonUiAudioConfig,
+    ion_audio_gate: IonAudioGate,
 }
 
 struct Inner {
@@ -315,6 +327,79 @@ impl Inner {
     fn update<R>(&self, f: impl FnOnce(&mut Shared) -> R) -> R {
         let mut guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
         f(&mut guard)
+    }
+
+    fn set_tts_hold_until(&self, until: Option<Instant>) {
+        self.update(|s| s.ion_audio_gate.set_tts_hold_until(until));
+    }
+
+    fn try_play_ion_cue_at(
+        &self,
+        cue: IonAudioCue,
+        count: usize,
+        focus_mode: bool,
+        now: Instant,
+    ) -> Result<(), IonAudioSkipReason> {
+        let volume = self.update(|s| {
+            let cfg = s.ion_audio_cfg;
+            s.ion_audio_gate
+                .try_acquire_batch(cue, count, now, cfg, focus_mode)
+                .map(|()| cfg.volume)
+        })?;
+        let gain = volume_to_gain(volume);
+        if gain <= 0.0 {
+            return Err(IonAudioSkipReason::Disabled);
+        }
+        let prepared = match prepare_wav_for_playback(cue.embedded_wav_bytes(), gain) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[notify] ION cue {:?} prepare failed: {}", cue, e.message_zh());
+                return Err(IonAudioSkipReason::Disabled);
+            }
+        };
+        if let Err(e) = self.backend.play(prepared.bytes) {
+            eprintln!("[notify] ION cue {:?} playback failed: {e}", cue);
+        }
+        Ok(())
+    }
+
+    fn preview_ion_cue_now(&self, cue: IonAudioCue, volume: u32) -> Result<PlayReport, String> {
+        let now = Instant::now();
+        let tts_busy = self.update(|s| s.ion_audio_gate.is_tts_holding(now));
+        if tts_busy {
+            return Ok(PlayReport {
+                bytes: 0,
+                from_cache: true,
+                scaled: false,
+                muted: true,
+                note: Some("当前正在语音播报，已避让轻音试听".to_string()),
+                duration_ms: 0,
+            });
+        }
+        let gain = volume_to_gain(volume);
+        if gain <= 0.0 {
+            return Ok(PlayReport {
+                bytes: 0,
+                from_cache: true,
+                scaled: false,
+                muted: true,
+                note: Some("音量为 0，已静音".to_string()),
+                duration_ms: 0,
+            });
+        }
+        let prepared = prepare_wav_for_playback(cue.embedded_wav_bytes(), gain)
+            .map_err(|e| format!("内嵌轻音无法播放：{}", e.message_zh()))?;
+        let bytes = prepared.bytes.len();
+        let duration_ms = prepared.duration.as_millis().min(u64::MAX as u128) as u64;
+        self.backend.play(prepared.bytes)?;
+        Ok(PlayReport {
+            bytes,
+            from_cache: true,
+            scaled: prepared.scaled,
+            muted: false,
+            note: None,
+            duration_ms,
+        })
     }
 
     fn repaint(&self) {
@@ -398,6 +483,47 @@ impl NotifyService {
 
     pub fn status_snapshot(&self) -> NotifyStatusSnapshot {
         self.inner.update(|s| s.snap.clone())
+    }
+
+    /// 读取当前 ION 界面轻音反馈配置（默认关闭）。
+    #[allow(dead_code)]
+    pub fn ion_ui_audio_config(&self) -> IonUiAudioConfig {
+        self.inner.update(|s| s.ion_audio_cfg)
+    }
+
+    /// 更新 ION 界面轻音反馈配置（开关 / 音量 / 免打扰）。
+    #[allow(dead_code)]
+    pub fn set_ion_ui_audio_config(&self, cfg: IonUiAudioConfig) {
+        self.inner.update(|s| s.ion_audio_cfg = cfg);
+    }
+
+    /// 触发一枚编译期内嵌 ION 事件音（经默认静音 / Focus / 免打扰 / TTS `play_hold` 避让 / 非重叠 / 独立冷却守卫）。
+    #[allow(dead_code)]
+    pub fn trigger_ion_cue(
+        &self,
+        cue: IonAudioCue,
+        focus_mode: bool,
+    ) -> Result<(), IonAudioSkipReason> {
+        self.inner
+            .try_play_ion_cue_at(cue, 1, focus_mode, Instant::now())
+    }
+
+    /// 批量触发 ION 事件音（如批量写入多条记忆时整批仅响一次）。
+    #[allow(dead_code)]
+    pub fn trigger_ion_cue_batch(
+        &self,
+        cue: IonAudioCue,
+        count: usize,
+        focus_mode: bool,
+    ) -> Result<(), IonAudioSkipReason> {
+        self.inner
+            .try_play_ion_cue_at(cue, count, focus_mode, Instant::now())
+    }
+
+    /// 设置页试听内嵌 ION 轻音（若正在 TTS 播报则自动避让不掐断人声）。
+    #[allow(dead_code)]
+    pub fn preview_ion_cue(&self, cue: IonAudioCue, volume: u32) -> Result<PlayReport, String> {
+        self.inner.preview_ion_cue_now(cue, volume)
     }
 
     /// 返回当前应显示的提示，并清理已过期的；首次返回的提示从此刻开始计时。
@@ -526,6 +652,16 @@ async fn command_loop(
         }
         match cmd {
             NotifyCommand::ReconnectNow => inner.wake.notify_one(),
+            NotifyCommand::PlayIonCue { cue, focus_mode } => {
+                let _ = inner.try_play_ion_cue_at(cue, 1, focus_mode, Instant::now());
+            }
+            NotifyCommand::PreviewIonCue { cue, volume } => {
+                let res = inner.preview_ion_cue_now(cue, volume);
+                inner.emit_ui(NotifyUiEvent::Played {
+                    label: format!("ION 轻音 · {}", cue.label_zh()),
+                    result: res,
+                });
+            }
             NotifyCommand::PreviewChime { kind, volume } => {
                 let _ = play_tx.send(PlayJob::preview(
                     kind.chime_path().to_string(),
@@ -730,6 +866,8 @@ async fn run_api_command(
         }
         NotifyCommand::PreviewChime { .. }
         | NotifyCommand::PlayPhrase { .. }
+        | NotifyCommand::PlayIonCue { .. }
+        | NotifyCommand::PreviewIonCue { .. }
         | NotifyCommand::ReconnectNow => {}
     }
 }
@@ -1587,6 +1725,7 @@ async fn player_loop(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<PlayJob>
                     }
                 }
                 busy_until = None;
+                inner.set_tts_hold_until(None);
                 match queue.events.pop_front() {
                     Some(job) => job,
                     None => continue,
@@ -1599,12 +1738,19 @@ async fn player_loop(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<PlayJob>
             inner.update(|s| s.snap.plays_skipped = queue.skipped);
             continue;
         }
+        // 在实际拉取并送入 PlaySoundW 之前先举起短窗口 TTS 护盾，避免并发 UI 轻音插队
+        inner.set_tts_hold_until(Some(Instant::now() + Duration::from_secs(2)));
         let result = play_job(&inner, &mut cache, &job).await;
         if let Ok(r) = &result {
             if !r.muted {
                 let hold = Duration::from_millis(r.duration_ms).min(inner.opts.play_hold_max);
                 busy_until = Some(Instant::now() + hold + inner.opts.play_gap);
+                inner.set_tts_hold_until(busy_until);
+            } else {
+                inner.set_tts_hold_until(busy_until);
             }
+        } else {
+            inner.set_tts_hold_until(busy_until);
         }
         let (entries, bytes, skipped) = (cache.len(), cache.total_bytes(), queue.skipped);
         inner.update(|s| {
@@ -1730,4 +1876,74 @@ async fn fetch_audio(inner: &Inner, path: &str) -> Result<Vec<u8>, String> {
                 inner.opts.audio_timeout.as_secs().max(1)
             )
         })?
+}
+
+#[cfg(test)]
+mod ion_cue_service_tests {
+    use super::*;
+
+    fn test_inner() -> (Inner, std_mpsc::Receiver<Vec<u8>>) {
+        let (play_tx, play_rx) = std_mpsc::channel();
+        let (ui_tx, _ui_rx) = std_mpsc::channel();
+        let inner = Inner {
+            api: ApiClientConfig::new("http://127.0.0.1:7310".to_string(), None, None),
+            opts: NotifyOptions::default(),
+            backend: PlaybackBackend::Capture(play_tx),
+            shared: Mutex::new(Shared::default()),
+            ui_tx,
+            repaint: None,
+            shutdown: AtomicBool::new(false),
+            wake: Notify::new(),
+        };
+        (inner, play_rx)
+    }
+
+    #[test]
+    fn ion_cue_service_respects_default_mute_tts_hold_and_embedded_playback() {
+        let (inner, play_rx) = test_inner();
+        let t0 = Instant::now();
+
+        // 默认静音：不调用后端播放
+        assert_eq!(
+            inner.try_play_ion_cue_at(IonAudioCue::EchoHit, 1, false, t0),
+            Err(IonAudioSkipReason::Disabled)
+        );
+        assert!(play_rx.try_recv().is_err());
+
+        // 开启轻音反馈，但 TTS 正在 play_hold 期间：严禁掐断人声
+        inner.update(|s| {
+            s.ion_audio_cfg = IonUiAudioConfig {
+                enabled: true,
+                volume: 70,
+                do_not_disturb: false,
+            };
+        });
+        inner.set_tts_hold_until(Some(t0 + Duration::from_secs(6)));
+        assert_eq!(
+            inner.try_play_ion_cue_at(
+                IonAudioCue::EchoHit,
+                1,
+                false,
+                t0 + Duration::from_secs(1)
+            ),
+            Err(IonAudioSkipReason::TtsSpeaking)
+        );
+        assert!(play_rx.try_recv().is_err());
+
+        // TTS 结束后正常播放编译期内嵌 WAV
+        inner.set_tts_hold_until(None);
+        assert_eq!(
+            inner.try_play_ion_cue_at(
+                IonAudioCue::TaskDelivered,
+                1,
+                false,
+                t0 + Duration::from_secs(7)
+            ),
+            Ok(())
+        );
+        let captured = play_rx
+            .try_recv()
+            .expect("enabled ION cue must emit prepared WAV bytes");
+        assert!(parse_wav(&captured).is_ok());
+    }
 }

@@ -1147,6 +1147,8 @@ fn theme_icon(theme: ThemeId) -> IconKind {
         ThemeId::TideLetterR2 => IconKind::CeladonLeaf,
         ThemeId::EndfieldIndustrial => IconKind::Layers,
         ThemeId::IonTide => IconKind::MoonGlass,
+        ThemeId::WeaveLinenDay => IconKind::CeladonLeaf,
+        ThemeId::WeaveIndigoNight => IconKind::MoonGlass,
     }
 }
 

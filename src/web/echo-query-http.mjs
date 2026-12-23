@@ -344,9 +344,31 @@ function isReadonlyMode(deps) {
   return readonlyEnabled();
 }
 
-function checkAuth(req, res, url, deps) {
-  if (!deps || !deps.auth || typeof deps.auth.ok !== 'function') return true;
-  if (deps.auth.ok(req, url)) return true;
+function checkAuth(req, res, url, deps, { requireAuth = false } = {}) {
+  const authObj = deps && deps.auth;
+  const verifier = authObj
+    ? (typeof authObj.ok === 'function'
+        ? (r, u) => authObj.ok(r, u)
+        : (typeof authObj.check === 'function' ? (r, u) => authObj.check(r, u) : null))
+    : null;
+  if (!verifier) {
+    if (!requireAuth && deps && deps.allowLocalUnauthenticatedReadOnly === true) {
+      return true;
+    }
+    sendJson(res, 401, {
+      ok: false,
+      code: 'AUTH_VERIFIER_REQUIRED',
+      error: 'ECHO 接口未配置有效鉴权校验器，已按 fail-closed 原则拒绝访问',
+    });
+    return false;
+  }
+  let ok = false;
+  try {
+    ok = Boolean(verifier(req, url));
+  } catch {
+    ok = false;
+  }
+  if (ok) return true;
   sendJson(res, 401, {
     ok: false,
     code: 'AUTH_REQUIRED',
@@ -390,7 +412,7 @@ async function guardPost(req, res, url, deps, {
   parseBody = true,
 } = {}) {
   if (method !== 'POST') { rejectMethod(res, 'POST'); return null; }
-  if (!checkAuth(req, res, url, deps)) return null;
+  if (!checkAuth(req, res, url, deps, { requireAuth: true })) return null;
   if (readonlyMsg && isReadonlyMode(deps)) {
     rejectReadonly(res, readonlyMsg, readonlyExtra || {});
     return null;

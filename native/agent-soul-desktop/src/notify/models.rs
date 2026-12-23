@@ -4,8 +4,9 @@
 //!   缺字段取约定默认值、未知字段忽略、类型不符回退默认，单个字段写坏不会让整条配置或事件作废。
 //!   出站（保存设置）只发「与内核当前值不同」的字段，见 [`NotifyConfig::patch_against`]。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_VOLUME: u32 = 70;
 pub const DEFAULT_COOLDOWN_SEC: u32 = 3;
@@ -1371,4 +1372,352 @@ pub fn resolve_audio_path(url: &str, base_url: &str) -> Result<String, String> {
         return Err("音频地址包含路径穿越片段，已拒绝".to_string());
     }
     Ok(path)
+}
+
+// ── ION v2.0 5 枚编译期内嵌事件音与单通道非重叠冷却守卫 ─────────────────────
+
+/// ION Style v2.0 5 枚默认静默事件音（编译期 `include_bytes!` 内嵌，脱离源码树独立单包仍可离线播放）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IonAudioCue {
+    /// 回声命中（`D4 → A4`, 490ms, 冷却 3s）
+    EchoHit,
+    /// 记忆写入（`F4 → D4`, 510ms, 冷却 4.5s）
+    MemoryWrite,
+    /// 阶段完成（`D4 → F4 → A4 → D5`, 840ms, 冷却 5s）
+    StageComplete,
+    /// 任务交付（六音签名 `D4-F4-A4-C5-E5-D5`, 1560ms, 冷却 12s）
+    TaskDelivered,
+    /// 柔和提醒（`E4 → D4`, 1130ms, 冷却 30s）
+    SoftReminder,
+}
+
+#[allow(dead_code)]
+impl IonAudioCue {
+    pub const COUNT: usize = 5;
+
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::EchoHit,
+        Self::MemoryWrite,
+        Self::StageComplete,
+        Self::TaskDelivered,
+        Self::SoftReminder,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::EchoHit => 0,
+            Self::MemoryWrite => 1,
+            Self::StageComplete => 2,
+            Self::TaskDelivered => 3,
+            Self::SoftReminder => 4,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EchoHit => "echo_hit",
+            Self::MemoryWrite => "memory_write",
+            Self::StageComplete => "stage_complete",
+            Self::TaskDelivered => "task_delivered",
+            Self::SoftReminder => "soft_reminder",
+        }
+    }
+
+    #[inline]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::EchoHit => "回声命中",
+            Self::MemoryWrite => "记忆写入",
+            Self::StageComplete => "阶段完成",
+            Self::TaskDelivered => "任务交付",
+            Self::SoftReminder => "柔和提醒",
+        }
+    }
+
+    #[inline]
+    pub const fn duration_ms(self) -> u64 {
+        match self {
+            Self::EchoHit => 490,
+            Self::MemoryWrite => 510,
+            Self::StageComplete => 840,
+            Self::TaskDelivered => 1_560,
+            Self::SoftReminder => 1_130,
+        }
+    }
+
+    #[inline]
+    pub const fn cooldown_ms(self) -> u64 {
+        match self {
+            Self::EchoHit => 3_000,
+            Self::MemoryWrite => 4_500,
+            Self::StageComplete => 5_000,
+            Self::TaskDelivered => 12_000,
+            Self::SoftReminder => 30_000,
+        }
+    }
+
+    /// 编译期内嵌 WAV 原始字节（合计 799,312 B / ~781 KB，绝不含 `audition.wav`）。
+    #[inline]
+    pub const fn embedded_wav_bytes(self) -> &'static [u8] {
+        match self {
+            Self::EchoHit => include_bytes!("../../assets/ion/sounds/echo_hit.wav"),
+            Self::MemoryWrite => include_bytes!("../../assets/ion/sounds/memory_write.wav"),
+            Self::StageComplete => include_bytes!("../../assets/ion/sounds/stage_complete.wav"),
+            Self::TaskDelivered => include_bytes!("../../assets/ion/sounds/task_delivered.wav"),
+            Self::SoftReminder => include_bytes!("../../assets/ion/sounds/soft_reminder.wav"),
+        }
+    }
+}
+
+/// ION 界面轻音反馈配置（严守 `enabled_by_default = false` 默认静音铁律）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct IonUiAudioConfig {
+    /// 默认关闭，仅用户在「设置 → 提示音与播报」显式开启后生效。
+    pub enabled: bool,
+    /// 轻音音量 `0..=100`（默认 `70`）。
+    pub volume: u32,
+    /// 系统免打扰 / 静默开关。
+    pub do_not_disturb: bool,
+}
+
+impl Default for IonUiAudioConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            volume: DEFAULT_VOLUME,
+            do_not_disturb: false,
+        }
+    }
+}
+
+/// ION 事件音被守卫静默丢弃的原因（便于单测与观测）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IonAudioSkipReason {
+    Disabled,
+    FocusMuted,
+    DoNotDisturb,
+    TtsSpeaking,
+    ChannelBusy,
+    Cooldown,
+    EmptyBatch,
+}
+
+/// 全局单通道非重叠、带独立冷却与 TTS `play_hold` 避让的 ION 事件音守卫。
+///
+/// 铁律：
+/// 1. `enabled_by_default = false`；
+/// 2. `Focus` 模式与免打扰自动静音；
+/// 3. 语音播报（TTS / 内核提示音 `play_hold`）期间直接静默丢弃，绝不调用 `PlaySoundW` 掐断人声；
+/// 4. 全局单通道非重叠（`overlap = false`）：上一枚轻音未播完时不叠音；
+/// 5. 每枚事件音独立冷却（`3s / 4.5s / 5s / 12s / 30s`），批量动作只响一次。
+#[allow(dead_code)]
+#[derive(Debug, Default)]
+pub struct IonAudioGate {
+    channel_busy_until: Option<Instant>,
+    last_played: [Option<Instant>; IonAudioCue::COUNT],
+    tts_hold_until: Option<Instant>,
+}
+
+#[allow(dead_code)]
+impl IonAudioGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 同步 `NotifyService` 播放队列的 TTS / 语音播报保护窗口。
+    pub fn set_tts_hold_until(&mut self, until: Option<Instant>) {
+        self.tts_hold_until = until;
+    }
+
+    /// 当前是否处于 TTS / 语音播报占用期（此期间严禁播放 UI 轻音）。
+    #[inline]
+    pub fn is_tts_holding(&self, now: Instant) -> bool {
+        self.tts_hold_until.is_some_and(|until| now < until)
+    }
+
+    /// 尝试获取一次单通道轻音播放许可；若通过则立即记账冷却与声道占用窗口。
+    pub fn try_acquire(
+        &mut self,
+        cue: IonAudioCue,
+        now: Instant,
+        cfg: IonUiAudioConfig,
+        focus_mode: bool,
+    ) -> Result<(), IonAudioSkipReason> {
+        if !cfg.enabled || cfg.volume == 0 {
+            return Err(IonAudioSkipReason::Disabled);
+        }
+        if focus_mode {
+            return Err(IonAudioSkipReason::FocusMuted);
+        }
+        if cfg.do_not_disturb {
+            return Err(IonAudioSkipReason::DoNotDisturb);
+        }
+        if self.is_tts_holding(now) {
+            return Err(IonAudioSkipReason::TtsSpeaking);
+        }
+        if self.channel_busy_until.is_some_and(|until| now < until) {
+            return Err(IonAudioSkipReason::ChannelBusy);
+        }
+        let idx = cue.index();
+        if let Some(prev) = self.last_played[idx] {
+            if now.saturating_duration_since(prev) < Duration::from_millis(cue.cooldown_ms()) {
+                return Err(IonAudioSkipReason::Cooldown);
+            }
+        }
+        self.last_played[idx] = Some(now);
+        self.channel_busy_until = Some(now + Duration::from_millis(cue.duration_ms()));
+        Ok(())
+    }
+
+    /// 批量动作入口（如批量写入多条记忆）：整批至多响一次，`count == 0` 直接静默。
+    pub fn try_acquire_batch(
+        &mut self,
+        cue: IonAudioCue,
+        count: usize,
+        now: Instant,
+        cfg: IonUiAudioConfig,
+        focus_mode: bool,
+    ) -> Result<(), IonAudioSkipReason> {
+        if count == 0 {
+            return Err(IonAudioSkipReason::EmptyBatch);
+        }
+        self.try_acquire(cue, now, cfg, focus_mode)
+    }
+
+    /// 重置全部冷却与占用态（仅测试或设置重置用）。
+    pub fn reset(&mut self) {
+        self.channel_busy_until = None;
+        self.last_played = [None; IonAudioCue::COUNT];
+    }
+}
+
+#[cfg(test)]
+mod ion_audio_cue_tests {
+    use super::{IonAudioCue, IonAudioGate, IonAudioSkipReason, IonUiAudioConfig};
+    use crate::notify::wav::parse_wav;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn embedded_ion_wavs_parse_cleanly_and_total_under_800kb() {
+        let mut total_bytes = 0usize;
+        for cue in IonAudioCue::ALL {
+            let bytes = cue.embedded_wav_bytes();
+            total_bytes += bytes.len();
+            let layout = parse_wav(bytes)
+                .unwrap_or_else(|e| panic!("embedded {:?} WAV failed parse: {:?}", cue, e));
+            assert_eq!(layout.format.channels, 2, "{:?} channels", cue);
+            assert_eq!(layout.format.sample_rate, 44_100, "{:?} sample_rate", cue);
+            assert_eq!(layout.format.bits_per_sample, 16, "{:?} bit_depth", cue);
+            let dur = layout.format.duration_of(layout.data_range.len());
+            assert!(dur.as_millis() >= 400, "{:?} duration", cue);
+        }
+        assert!(
+            total_bytes < 820_000,
+            "5 embedded ION WAVs must exclude audition.wav (<820KB), got {total_bytes} B"
+        );
+    }
+
+    #[test]
+    fn ion_audio_gate_enforces_default_mute_focus_cooldown_non_overlap_and_tts_yield() {
+        let mut gate = IonAudioGate::new();
+        let t0 = Instant::now();
+        let default_cfg = IonUiAudioConfig::default();
+        assert!(!default_cfg.enabled, "ION UI audio must default to silent");
+        assert_eq!(
+            gate.try_acquire(IonAudioCue::EchoHit, t0, default_cfg, false),
+            Err(IonAudioSkipReason::Disabled)
+        );
+
+        let enabled_cfg = IonUiAudioConfig {
+            enabled: true,
+            volume: 70,
+            do_not_disturb: false,
+        };
+        // Focus & DND mute
+        assert_eq!(
+            gate.try_acquire(IonAudioCue::EchoHit, t0, enabled_cfg, true),
+            Err(IonAudioSkipReason::FocusMuted)
+        );
+        assert_eq!(
+            gate.try_acquire(
+                IonAudioCue::EchoHit,
+                t0,
+                IonUiAudioConfig {
+                    do_not_disturb: true,
+                    ..enabled_cfg
+                },
+                false,
+            ),
+            Err(IonAudioSkipReason::DoNotDisturb)
+        );
+
+        // TTS play_hold avoidance
+        gate.set_tts_hold_until(Some(t0 + Duration::from_secs(5)));
+        assert_eq!(
+            gate.try_acquire(IonAudioCue::EchoHit, t0 + Duration::from_secs(1), enabled_cfg, false),
+            Err(IonAudioSkipReason::TtsSpeaking)
+        );
+        gate.set_tts_hold_until(None);
+
+        // First EchoHit passes
+        let t1 = t0 + Duration::from_secs(6);
+        assert_eq!(gate.try_acquire(IonAudioCue::EchoHit, t1, enabled_cfg, false), Ok(()));
+        // Non-overlapping channel busy for another cue within 490ms
+        assert_eq!(
+            gate.try_acquire(
+                IonAudioCue::MemoryWrite,
+                t1 + Duration::from_millis(200),
+                enabled_cfg,
+                false,
+            ),
+            Err(IonAudioSkipReason::ChannelBusy)
+        );
+        // After channel clears (>490ms), MemoryWrite passes while EchoHit is still in 3s cooldown
+        assert_eq!(
+            gate.try_acquire(
+                IonAudioCue::EchoHit,
+                t1 + Duration::from_millis(1_000),
+                enabled_cfg,
+                false,
+            ),
+            Err(IonAudioSkipReason::Cooldown)
+        );
+        assert_eq!(
+            gate.try_acquire_batch(
+                IonAudioCue::MemoryWrite,
+                5,
+                t1 + Duration::from_millis(600),
+                enabled_cfg,
+                false,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            gate.try_acquire_batch(
+                IonAudioCue::MemoryWrite,
+                0,
+                t1 + Duration::from_secs(10),
+                enabled_cfg,
+                false,
+            ),
+            Err(IonAudioSkipReason::EmptyBatch)
+        );
+        // EchoHit passes again after 3s cooldown
+        assert_eq!(
+            gate.try_acquire(
+                IonAudioCue::EchoHit,
+                t1 + Duration::from_millis(3_100),
+                enabled_cfg,
+                false,
+            ),
+            Ok(())
+        );
+    }
 }

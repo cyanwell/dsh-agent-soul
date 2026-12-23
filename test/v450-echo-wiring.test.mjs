@@ -13,7 +13,21 @@ import {
   fuseHybridCandidates,
   dedupeSameOriginCandidates,
   classifyQueryIntent,
+  evaluateCragGate,
+  isResidualSecondHopEnabled,
 } from '../src/db/echo-hybrid-search.mjs';
+import {
+  extractTemporalQuerySpec,
+  visibleAt,
+  extractScopedAliases,
+} from '../src/db/echo-temporal.mjs';
+import {
+  inspectUtterance,
+  proposedEdge,
+  classifyChineseStateTransition,
+  buildReadOnlyEvolutionTimeline,
+} from '../src/memory/echo-event-worlds.mjs';
+import { planVectorUse, compileEvidenceQuery } from '../src/memory/echo-evidence-policy.mjs';
 import { queryFtsInWorker, disposeFtsWorkerPool } from '../src/db/echo-query-worker.mjs';
 import {
   ECHO_ASIDE_MARKER,
@@ -1194,4 +1208,358 @@ test('10. FIRST_CLASS_REPO_PLUGIN_IDS includes soul-vm-bridge with safe disabled
   assert.equal(vmBridge.enabled, false, 'soul-vm-bridge must stay disabled by default for safety');
   assert.ok(vmBridge.capabilities.includes('tool'));
   assert.ok(fs.existsSync(vmBridge.entryPath));
+});
+
+test('11. Temporal ordinal cuts, visibleAt, and same-source scoped aliases stay precise and isolated', () => {
+  const positiveCases = [
+    { q: '截至第4次提交，端口方案是什么？', value: 4, op: 'by', mode: 'as_of' },
+    { q: '在第3期的时候我们定下什么规则？', value: 3, op: 'at', mode: 'as_of' },
+    { q: '第2轮结束时网关状态如何？', value: 2, op: 'by', mode: 'as_of' },
+    { q: '第5回之前谁负责值班？', value: 5, op: 'before', mode: 'as_of' },
+    { q: '第2步之后发生了什么变更？', value: 2, op: 'after', mode: 'as_of' },
+    { q: 'until round 4 what was the port?', value: 4, op: 'by', mode: 'as_of' },
+    { q: '截至第一期预算如何？', value: 1, op: 'by', mode: 'as_of' },
+    { q: '第3次之前记录是什么？', value: 3, op: 'before', mode: 'as_of' },
+  ];
+  for (const tc of positiveCases) {
+    const spec = extractTemporalQuerySpec(tc.q);
+    assert.ok(spec.ordinalAnchor, `expected ordinalAnchor for "${tc.q}"`);
+    assert.equal(spec.ordinalAnchor.value, tc.value, `value mismatch for "${tc.q}"`);
+    assert.equal(spec.ordinalAnchor.operator, tc.op, `operator mismatch for "${tc.q}"`);
+    assert.equal(spec.temporalMode, tc.mode, `temporalMode mismatch for "${tc.q}"`);
+    assert.ok(spec.bitemporalCut && spec.bitemporalCut.ordinal === tc.value, `bitemporalCut missing for "${tc.q}"`);
+  }
+
+  // Casual ordinal mentions must stay null (no false temporal cuts)
+  for (const casual of ['我们第一次去日本是什么时候？', '第一期预算多少？', '第三步怎么配置？']) {
+    const spec = extractTemporalQuerySpec(casual);
+    assert.equal(spec.ordinalAnchor, null, `casual query must not trigger ordinalAnchor: "${casual}"`);
+  }
+
+  // visibleAt ordinal cut enforcement
+  const by3Cut = extractTemporalQuerySpec('截至第3次提交状态是什么？').bitemporalCut;
+  assert.equal(visibleAt({ seq: 2 }, by3Cut), true);
+  assert.equal(visibleAt({ seq: 3 }, by3Cut), true);
+  assert.equal(visibleAt({ seq: 4 }, by3Cut), false);
+
+  const before3Cut = extractTemporalQuerySpec('第3次之前状态是什么？').bitemporalCut;
+  assert.equal(visibleAt({ seq: 2 }, before3Cut), true);
+  assert.equal(visibleAt({ seq: 3 }, before3Cut), false);
+
+  // Scoped alias extraction must never leak across echoSourceId
+  const aliases = extractScopedAliases([
+    { echoSourceId: 'src-alpha', text: '第2轮记录：猎户网关正式改名为海豚网关。' },
+    { echoSourceId: 'src-alpha', text: '星桥内核（原名旧桥引擎）完成迁移。' },
+    { echoSourceId: 'src-beta', text: 'Atlas was renamed to Borealis in release 2.' },
+  ]);
+  assert.ok(aliases.get('src-alpha')?.get('海豚网关')?.has('猎户网关'));
+  assert.ok(aliases.get('src-alpha')?.get('猎户网关')?.has('海豚网关'));
+  assert.ok(aliases.get('src-alpha')?.get('星桥内核')?.has('旧桥引擎'));
+  assert.equal(aliases.get('src-beta')?.has('海豚网关'), false, 'aliases must stay strictly isolated per echoSourceId');
+  assert.ok(aliases.get('src-beta')?.get('borealis')?.has('Atlas'));
+});
+
+test('12. Scoped rename alias FTS closure, causal residual 2-hop auto-gating, and evolution vector policy', async () => {
+  const dir = makeTempDir('as-v450-alias-');
+  const dbPath = path.join(dir, 'meta.sqlite');
+  const store = openMetaStore({ path: dbPath, mode: 'readwrite', migrateOnOpen: true });
+  try {
+    seedEchoSource(store.db, {
+      echoSourceId: 'src-own',
+      namespace: 'log',
+      generation: 1,
+      words: [
+        { seq: 1, t: '2026-12-01T10:00:00Z', text: '第1次记录：猎户座引擎底层采用 Rust 编写。' },
+        { seq: 2, t: '2026-12-02T10:00:00Z', text: '第2次记录：猎户座引擎正式改名为海豚协议，同时保留完整审计日志。' },
+      ],
+    });
+    seedEchoSource(store.db, {
+      echoSourceId: 'src-other',
+      namespace: 'log',
+      generation: 2,
+      words: [
+        { seq: 1, t: '2026-12-01T11:00:00Z', text: '第1次记录：猎户座引擎在外部演示环境的备用代码采用 Go 编写。' },
+      ],
+    });
+
+    const res = await echoHybridSearch(store.db, '海豚协议最早是什么语言？', {
+      enableVector: false,
+      limit: 6,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.abstained, false);
+    assert.ok(res.channels.fts.scopedAliasAdded >= 1, 'same-source alias expansion must add pre-rename doc');
+    const returnedSrcsAndSeqs = res.results.map((r) => `${r.echoSourceId}#${r.seq}`);
+    assert.ok(returnedSrcsAndSeqs.includes('src-own#2'), 'direct hit on new name must be returned');
+    assert.ok(returnedSrcsAndSeqs.includes('src-own#1'), 'pre-rename record in same source must be recalled via alias');
+    assert.equal(returnedSrcsAndSeqs.includes('src-other#1'), false, 'cross-source doc must never be pulled via src-own alias');
+    assert.ok(res.meta.evolution && res.meta.evolution.readOnly === true && res.meta.evolution.affectsRecall === false);
+
+    // Residual 2-hop auto-gating preserves {} === false invariant while activating on causal/evolution queries
+    assert.equal(isResidualSecondHopEnabled({}), false);
+    assert.equal(isResidualSecondHopEnabled({}, null, '为什么端口策略经过多次变更最终回退？'), true);
+    assert.equal(isResidualSecondHopEnabled({ enableResidualSecondHop: false }, null, '为什么端口策略经过多次变更最终回退？'), false);
+    assert.equal(isResidualSecondHopEnabled({ enableVector: false }, null, '为什么端口策略经过多次变更最终回退？'), false);
+
+    // planVectorUse preserves hybrid role for causal/evolution multi-hop queries
+    const qEvo = '为什么网关策略经过调整后最终废止？';
+    const compiled = compileEvidenceQuery(qEvo, classifyQueryIntent(qEvo), {});
+    const plan = planVectorUse(
+      compiled,
+      [{ key: 'w:1', ptr: 'log:s#seq=1', score: 0.9, text: '网关策略第1次调整为模式A', overlap: { lexicalCoverage: 0.7 } }],
+      [],
+      {},
+    );
+    assert.equal(plan.role, 'hybrid', 'causal/evolution queries must keep vector channel active');
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('13. CRAG calibration eliminates conversational false abstentions while keeping strict OOV & Hopfield locks', () => {
+  // 13a. Chinese evolution query with framing words + multi-hop Top-3 union coverage must not false-abstain
+  const zhQ = '请问根据最新记录，为什么端口策略经过调整最终改为 8443？';
+  const zhIntent = classifyQueryIntent(zhQ);
+  const zhCrag = evaluateCragGate({
+    query: zhQ,
+    intent: zhIntent,
+    candidates: [
+      {
+        key: 'w:s1:1',
+        ptr: 'log:s1#seq=1',
+        echoSourceId: 's1',
+        score: 0.032,
+        channels: ['fts', 'vector'],
+        vectorScore: 0.66,
+        text: '第1次记录：端口策略最初设为 8080。',
+        overlap: { lexicalCoverage: 0.45, weightedLexicalCoverage: 0.45, exactSymbolCoverage: 0, onlyGenericHits: false },
+      },
+      {
+        key: 'w:s1:2',
+        ptr: 'log:s1#seq=2',
+        echoSourceId: 's1',
+        score: 0.029,
+        channels: ['fts', 'vector'],
+        vectorScore: 0.64,
+        text: '第2次记录：因安全审计要求，端口策略调整并最终改为 8443。',
+        overlap: { lexicalCoverage: 0.55, weightedLexicalCoverage: 0.55, exactSymbolCoverage: 1.0, onlyGenericHits: false },
+      },
+    ],
+  });
+  assert.equal(zhCrag.locks.oovLock, false, 'grounded Chinese evolution evidence must not trigger false oovLock');
+  assert.equal(zhCrag.abstained, false);
+
+  // 13b. English conversational query with framing words ("Wait, what did we actually decide...") must not false-abstain
+  const enQ = 'Wait, what did we actually decide about the gateway timeout?';
+  const enIntent = classifyQueryIntent(enQ);
+  const enCrag = evaluateCragGate({
+    query: enQ,
+    intent: enIntent,
+    candidates: [
+      {
+        key: 'w:s2:1',
+        ptr: 'log:s2#seq=1',
+        echoSourceId: 's2',
+        score: 0.031,
+        channels: ['fts', 'vector'],
+        vectorScore: 0.68,
+        text: 'We set the gateway timeout to 15 seconds for all upstream calls.',
+        overlap: { lexicalCoverage: 0.6, weightedLexicalCoverage: 0.6, exactSymbolCoverage: 0, onlyGenericHits: false },
+      },
+    ],
+  });
+  assert.equal(enCrag.locks.oovLock, false, 'conversational English framing words must not cause false oovLock');
+  assert.equal(enCrag.abstained, false);
+
+  // 13c. Pure OOV negative queries MUST stay strictly locked & abstain
+  const oovEnQ = 'Magnetosphere Cryostat 8731';
+  const oovEn = evaluateCragGate({
+    query: oovEnQ,
+    intent: classifyQueryIntent(oovEnQ),
+    candidates: [
+      {
+        key: 'w:s3:1',
+        ptr: 'log:s3#seq=1',
+        echoSourceId: 's3',
+        score: 0.015,
+        channels: ['vector'],
+        vectorScore: 0.61,
+        text: 'Weekly lunch order and office supply checklist.',
+        overlap: { lexicalCoverage: 0, weightedLexicalCoverage: 0, exactSymbolCoverage: 0, onlyGenericHits: false },
+      },
+    ],
+  });
+  assert.equal(oovEn.locks.oovLock, true, 'pure OOV English query must keep oovLock=true');
+  assert.equal(oovEn.abstained, true);
+  assert.equal(oovEn.verdict, 'abstain');
+
+  // 13d. Hopfield-only candidate (even with high rerankProb) must NEVER unlock oovLock
+  const hopOnly = evaluateCragGate({
+    query: 'Magnetosphere Cryostat 8731',
+    intent: classifyQueryIntent('Magnetosphere Cryostat 8731'),
+    rerankerApplied: true,
+    candidates: [
+      {
+        key: 'w:s4:1',
+        ptr: 'log:s4#seq=1',
+        echoSourceId: 's4',
+        score: 0.02,
+        channels: ['hopfield'],
+        hopfieldScore: 0.95,
+        vectorScore: null,
+        reranked: true,
+        rerankProb: 0.96,
+        text: 'Ordinary routine record without any matching domain terms.',
+        overlap: { lexicalCoverage: 0, weightedLexicalCoverage: 0, exactSymbolCoverage: 0, onlyGenericHits: false },
+      },
+    ],
+  });
+  assert.equal(hopOnly.locks.oovLock, true, 'hopfield-only candidate must never unlock oovLock');
+  assert.equal(hopOnly.abstained, true);
+});
+
+test('14. Event-worlds Chinese transition timeline & chronological reflex aside preserve evidenceOut and read-only invariant', () => {
+  // 14a. Chinese transition lexicon & attribution inspection keep causalEffect='unidentified' and hardConstraints=[]
+  const u1 = inspectUtterance({ ref: 'r1', text: '第1轮确立主库端口为 5432。' });
+  assert.equal(u1.causalEffect, 'unidentified');
+  assert.deepEqual(u1.hardConstraints, []);
+  assert.equal(classifyChineseStateTransition('第1轮确立为 5432 端口。').transition, 'establish');
+
+  const edge1 = proposedEdge({ ref: 'r2', text: '重启致使报警。' });
+  assert.equal(edge1.causalEffect, 'unidentified');
+  assert.deepEqual(edge1.reported, { from: '重启', to: '报警', type: 'speaker-cause' });
+
+  const edgeRev = proposedEdge({ ref: 'r3', text: '报警起因是重启。' });
+  assert.equal(edgeRev.causalEffect, 'unidentified');
+  assert.deepEqual(edgeRev.reported, { from: '重启', to: '报警', type: 'speaker-cause' });
+
+  assert.equal(classifyChineseStateTransition('第2轮调整为 6432 端口。').transition, 'revise');
+  assert.equal(classifyChineseStateTransition('第3轮回退为 5432 方案。').transition, 'revise');
+  assert.equal(classifyChineseStateTransition('该旧策略已废止并下线。').transition, 'withdraw');
+  assert.equal(classifyChineseStateTransition('两种方案存在冲突，目前搁置。').transition, 'conflict');
+
+  // 14b. Read-only evolution timeline orders chronologically, tracks non-resurrection withdrawal, never merges sources
+  const timeline = buildReadOnlyEvolutionTimeline([
+    { ptr: 'log:s1#seq=3', echoSourceId: 'src-1', seq: 3, t: '2026-12-03T10:00:00Z', snippet: '第3次更新：方案A已废止并下线。' },
+    { ptr: 'log:s1#seq=1', echoSourceId: 'src-1', seq: 1, t: '2026-12-01T10:00:00Z', snippet: '第1次确立为方案A。' },
+    { ptr: 'log:s1#seq=2', echoSourceId: 'src-1', seq: 2, t: '2026-12-02T10:00:00Z', snippet: '第2次变更为方案B。' },
+  ]);
+  assert.equal(timeline.readOnly, true);
+  assert.equal(timeline.affectsRecall, false);
+  assert.equal(timeline.causalEffect, 'unidentified');
+  assert.equal(timeline.hasTransition, true);
+  assert.equal(timeline.terminalStatus, 'withdrawn');
+  assert.deepEqual(timeline.entries.map((e) => e.orderValue), [1, 2, 3]);
+  assert.equal(timeline.entries[0].status, 'historical');
+  assert.equal(timeline.entries[2].status, 'withdrawn');
+
+  // Cross-source records must NOT be merged into a single timeline
+  const crossSourceTimeline = buildReadOnlyEvolutionTimeline([
+    { ptr: 'log:s1#seq=1', echoSourceId: 'src-1', seq: 1, snippet: '第1次确立为方案A。' },
+    { ptr: 'log:s2#seq=2', echoSourceId: 'src-2', seq: 2, snippet: '第2次变更为方案B。' },
+  ]);
+  assert.equal(crossSourceTimeline, null, 'timeline must never merge records across different sources');
+
+  // 14c. formatReflexTailSection renders chronological order + read-only aside without mutating evidenceOut
+  const evidenceOut = [];
+  const tail = formatReflexTailSection({
+    stage: 'L1',
+    verdict: 'high',
+    confidence: 0.9,
+    ms: 4,
+    results: [
+      { ptr: 'log:s1#seq=3', echoSourceId: 'src-1', seq: 3, t: '2026-12-03T10:00:00Z', score: 0.92, snippet: '第3次变更为方案C并正式启用。' },
+      { ptr: 'log:s1#seq=1', echoSourceId: 'src-1', seq: 1, t: '2026-12-01T10:00:00Z', score: 0.85, snippet: '第1次确立为方案A。' },
+    ],
+  }, { evidenceOut });
+  assert.ok(tail && tail.text.includes('[时序演进旁注 · 只读]'));
+  assert.ok(tail.text.includes(ECHO_ASIDE_MARKER));
+  assert.equal(evidenceOut.length, 2, 'evidenceOut must preserve all recalled items');
+  assert.ok(
+    tail.text.indexOf('log:s1#seq=1') < tail.text.indexOf('log:s1#seq=3'),
+    'chronological evolution rendering must present earlier event before later update',
+  );
+});
+
+test('15. CRAG framing rescue is strictly monotone and rescues dense Chinese ordinal pools without weakening OOV lock', () => {
+  // 15a. Strict monotonicity: short English query matching framing words under lexical-only adaptive route must NEVER downgrade to abstain
+  const monoQ = 'Which place was mentioned?';
+  const monoCrag = evaluateCragGate({
+    query: monoQ,
+    intent: classifyQueryIntent(monoQ),
+    evidenceRoute: 'adaptive',
+    candidates: [
+      {
+        key: 'w:mono:1',
+        ptr: 'log:mono#seq=1',
+        echoSourceId: 'src-mono',
+        score: 0.016,
+        channels: ['fts'],
+        text: 'The meeting place mentioned in the notes was Harbor Hall.',
+        overlap: { lexicalCoverage: 0.67, weightedLexicalCoverage: 0.67, exactSymbolCoverage: 0, onlyGenericHits: false },
+      },
+    ],
+  });
+  assert.equal(monoCrag.abstained, false, 'monotone framing calibration must never downgrade baseline non-abstain to abstain');
+
+  // 15b. Dense 20-candidate clustered Chinese pool with ordinal anchor & framing words must NOT falsely abstain
+  const denseQ = '截至第30章，星港分部的状态归属目前是否仍然有效？';
+  const denseTemporal = extractTemporalQuerySpec(denseQ);
+  const denseCandidates = [
+    {
+      key: 'w:dense:28',
+      ptr: 'log:dense#seq=28',
+      echoSourceId: 'src-dense',
+      seq: 28,
+      score: 0.031,
+      channels: ['fts', 'vector'],
+      vectorScore: 0.72,
+      rawScore: 0.72,
+      text: '第28章：星港分部正式移交林岚负责。',
+      overlap: { lexicalCoverage: 0.14, weightedLexicalCoverage: 0.14, exactSymbolCoverage: 0, onlyGenericHits: false },
+    },
+    ...Array.from({ length: 19 }, (_, idx) => ({
+      key: `w:dense:${idx + 1}`,
+      ptr: `log:dense#seq=${idx + 1}`,
+      echoSourceId: 'src-dense',
+      seq: idx + 1,
+      score: 0.025 - idx * 0.0004,
+      channels: ['vector'],
+      vectorScore: Number((0.70 - idx * 0.004).toFixed(4)),
+      rawScore: Number((0.70 - idx * 0.004).toFixed(4)),
+      text: `第${idx + 1}章：日常巡检例会与值守记录。`,
+      overlap: { lexicalCoverage: 0, weightedLexicalCoverage: 0, exactSymbolCoverage: 0, onlyGenericHits: false },
+    })),
+  ];
+  const denseCrag = evaluateCragGate({
+    query: denseQ,
+    intent: classifyQueryIntent(denseQ),
+    temporalSpec: denseTemporal,
+    candidates: denseCandidates,
+  });
+  assert.equal(denseCrag.locks.oovLock, false, 'dense Chinese ordinal pool with matched entity must not trigger false oovLock');
+  assert.equal(denseCrag.abstained, false, 'dense Chinese ordinal pool with FTS+Vector entity hit must not falsely abstain');
+
+  // 15c. Pure OOV entities wrapped in English conversational framing MUST stay strictly locked even if framing word matches
+  const framedOovQ = 'Wait, what did we actually decide about Magnetosphere Cryostat?';
+  const framedOov = evaluateCragGate({
+    query: framedOovQ,
+    intent: classifyQueryIntent(framedOovQ),
+    candidates: [
+      {
+        key: 'w:oov:1',
+        ptr: 'log:oov#seq=1',
+        echoSourceId: 'src-oov',
+        score: 0.02,
+        channels: ['fts', 'vector'],
+        vectorScore: 0.62,
+        rawScore: 0.62,
+        text: 'We actually ordered lunch for Friday.',
+        overlap: { lexicalCoverage: 0.20, weightedLexicalCoverage: 0.20, exactSymbolCoverage: 0, onlyGenericHits: false },
+      },
+    ],
+  });
+  assert.equal(framedOov.locks.oovLock, true, 'OOV entities wrapped in framing words must keep oovLock=true');
+  assert.equal(framedOov.abstained, true);
 });

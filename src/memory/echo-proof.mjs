@@ -146,3 +146,231 @@ export function separation(masses,{closed=false}={}) {
   if(!denom || !Number.isFinite(denom)) return null;
   return 1-[...joint.values()].reduce((a,b)=>a+cross(b),0)/denom;
 }
+
+// ── AgentSoul 4.5.1 · Codex Issue 07 (Revision: Reverse Proof Invalidation, Bounded Replay, Conservative Aside) ──
+
+/**
+ * Flat transitive root-to-claim reverse invalidation index (Codex Issue 07 branch.py::Supports).
+ * Implements S_q = OR_{P in P_q} AND_{r in P} valid(r).
+ * Rejects empty proofs and cyclic claim self-support.
+ * Positive support alone never overrides permissions, counter-evidence, or validity clocks.
+ */
+export function createProofSupportIndex(alternatives = {}) {
+  const entries = alternatives instanceof Map
+    ? [...alternatives.entries()]
+    : (alternatives && typeof alternatives === 'object' ? Object.entries(alternatives) : []);
+  const deps = new Map();
+  const reverse = new Map();
+  const withdrawn = new Set();
+
+  for (const [claimId, rawParts] of entries) {
+    if (!STR(claimId)) throw new TypeError('claim id must be a non-empty string');
+    const partsArr = Array.isArray(rawParts) ? rawParts : [];
+    if (!partsArr.length) throw new Error('empty proof');
+    const normalizedParts = [];
+    for (const part of partsArr) {
+      const roots = [...new Set(Array.isArray(part) ? part : (part instanceof Set ? [...part] : []))];
+      if (!roots.length || !roots.every(STR)) throw new Error('empty proof');
+      const rootSet = new Set(roots);
+      normalizedParts.push(rootSet);
+      for (const r of rootSet) {
+        if (!reverse.has(r)) reverse.set(r, new Set());
+        reverse.get(r).add(claimId);
+      }
+    }
+    deps.set(claimId, normalizedParts);
+  }
+
+  // Reject direct or transitive cyclic support among registered claim IDs.
+  const color = new Map();
+  function checkCycle(node) {
+    color.set(node, 1);
+    for (const part of deps.get(node) || []) {
+      for (const root of part) {
+        if (!deps.has(root)) continue;
+        const c = color.get(root) || 0;
+        if (c === 1) throw new Error('cyclic proof support');
+        if (c === 0) checkCycle(root);
+      }
+    }
+    color.set(node, 2);
+  }
+  for (const claimId of deps.keys()) {
+    if (!color.has(claimId)) checkCycle(claimId);
+  }
+
+  function surviving(claimId) {
+    const parts = deps.get(claimId);
+    if (!parts) return [];
+    const out = [];
+    for (const part of parts) {
+      let ok = true;
+      for (const r of part) {
+        if (withdrawn.has(r)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) out.push([...part]);
+    }
+    return out;
+  }
+
+  function isSupported(claimId) {
+    return surviving(claimId).length > 0;
+  }
+
+  function invalidate(origin) {
+    if (!STR(origin)) throw new TypeError('origin root key required');
+    if (withdrawn.has(origin)) return {};
+    withdrawn.add(origin);
+    const affected = [...(reverse.get(origin) || [])].sort();
+    const transitions = {};
+    for (const claimId of affected) {
+      transitions[claimId] = surviving(claimId).length > 0 ? 'other-proof' : 'review';
+    }
+    return transitions;
+  }
+
+  function affectedBy(origin) {
+    return [...(reverse.get(origin) || [])].sort();
+  }
+
+  function snapshot() {
+    let supportedClaims = 0;
+    let reviewClaims = 0;
+    for (const claimId of deps.keys()) {
+      if (surviving(claimId).length > 0) supportedClaims += 1;
+      else reviewClaims += 1;
+    }
+    return {
+      claims: deps.size,
+      withdrawnCount: withdrawn.size,
+      supportedClaims,
+      reviewClaims,
+    };
+  }
+
+  return {
+    surviving,
+    isSupported,
+    invalidate,
+    affectedBy,
+    withdrawnRoots: () => [...withdrawn],
+    snapshot,
+  };
+}
+
+/**
+ * Bounded sequential paired replay with worst-single-group replacement lower bound
+ * (Codex Issue 07 evidence.py::scores & barrier).
+ * Computes E_n = prod(1 + lambda * g_t), lower = E_n * (1 - lambda) / max_t(1 + lambda * g_t),
+ * and Ville barrier B_j = j*(j+1) / alphaBudget.
+ */
+export function scoreBoundedReplay(
+  gains,
+  { stake = 0.5, candidateIndex = 1, alphaBudget = 0.05 } = {},
+) {
+  if (!Number.isFinite(stake) || stake <= 0 || stake >= 1) {
+    throw new RangeError('stake outside (0,1)');
+  }
+  if (!Number.isSafeInteger(candidateIndex) || candidateIndex <= 0) {
+    throw new RangeError('preassigned candidate index required');
+  }
+  if (!Number.isFinite(alphaBudget) || alphaBudget <= 0 || alphaBudget >= 1) {
+    throw new RangeError('alphaBudget outside (0,1)');
+  }
+  if (!Array.isArray(gains)) {
+    throw new TypeError('gains array required');
+  }
+  let raw = 1;
+  let largest = null;
+  for (const g of gains) {
+    if (typeof g !== 'number' || !Number.isFinite(g) || g < -1 || g > 1) {
+      throw new RangeError('bounded paired gain in [-1,1] required');
+    }
+    const term = 1 + stake * g;
+    raw *= term;
+    largest = largest === null ? term : Math.max(largest, term);
+  }
+  const lower = largest === null ? 1 : (raw * (1 - stake)) / largest;
+  const threshold = (candidateIndex * (candidateIndex + 1)) / alphaBudget;
+  const allowed = gains.length > 0 && lower >= threshold;
+  return {
+    state: allowed ? 'eligible-for-sandbox' : 'hold',
+    count: gains.length,
+    raw,
+    lower,
+    threshold,
+    allowed,
+    automaticFactWrite: false,
+  };
+}
+
+/**
+ * Conservative worst-case expected net gain L_m for ONE optional proactive aside slot
+ * (Codex Issue 07 §9 & branch.py::surface).
+ * Hard pre-filter: unauthorized/expired/withdrawn items must be excluded from `available`;
+ * when `disputed === true`, single-sided choices are strictly removed so a dispute can never
+ * be packaged as settled truth. Tie-breaking strictly prefers quiet > contrast > single.
+ */
+export function evaluateAsideSurfaceValue({
+  relevance = 0,
+  interval = [0, 1],
+  disturbance = 0,
+  available = ['single', 'contrast'],
+  disputed = false,
+  utility = null,
+} = {}) {
+  const r = Number(relevance);
+  const d = Number(disturbance);
+  const lo = Array.isArray(interval) ? Number(interval[0]) : NaN;
+  const hi = Array.isArray(interval) ? Number(interval[1]) : NaN;
+  if (!Number.isFinite(r) || r < 0 || r > 1 || !Number.isFinite(d) || d < 0 || !Number.isFinite(lo) || !Number.isFinite(hi) || lo < 0 || hi > 1 || lo > hi) {
+    throw new RangeError('invalid interval, relevance, or disturbance cost');
+  }
+  const avail = new Set(Array.isArray(available) ? available : []);
+  const uOk = Number.isFinite(Number(utility?.correct)) ? Number(utility.correct) : 4;
+  const uErr = Number.isFinite(Number(utility?.wrong)) ? Number(utility.wrong) : 6;
+  const uPair = Number.isFinite(Number(utility?.contrast)) ? Number(utility.contrast) : 2;
+  const cCtx = Number.isFinite(Number(utility?.contextCost)) ? Number(utility.contextCost) : 1;
+
+  const bounds = { quiet: 0 };
+  if (avail.has('contrast')) {
+    bounds.contrast = uPair * r - cCtx - d;
+  }
+  if (!disputed) {
+    if (avail.has('single')) {
+      // Worst-case probability p in [lo, hi] for a single-sided claim: uOk*p - uErr*(1-p) is increasing in p.
+      bounds.single = r * (uOk * lo - uErr * (1 - lo)) - cCtx - d;
+    }
+    if (avail.has('foreground')) {
+      // Two-arm formulation matching revision.md §9 where interval=[lo, hi] is Pr(cache | need):
+      bounds.foreground = r * (uOk - (uOk + uErr) * hi) - cCtx - d;
+    }
+    if (avail.has('cache')) {
+      bounds.cache = r * ((uOk + uErr) * lo - uErr) - cCtx - d;
+    }
+  }
+
+  // Deterministic tie-breaking: quiet > contrast > single > foreground > cache.
+  const priority = ['quiet', 'contrast', 'single', 'foreground', 'cache'];
+  let choice = 'quiet';
+  let bestVal = bounds.quiet;
+  for (const key of priority) {
+    if (!Object.hasOwn(bounds, key)) continue;
+    if (bounds[key] > bestVal + 1e-12) {
+      bestVal = bounds[key];
+      choice = key;
+    }
+  }
+  return {
+    choice,
+    netValue: bestVal,
+    bounds,
+    disputed: Boolean(disputed),
+    writeFacts: false,
+    notify: false,
+    alterBaseline: false,
+  };
+}

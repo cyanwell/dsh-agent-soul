@@ -1517,7 +1517,9 @@ fn is_image_gen_ready(cfg: &AurabotConfig) -> bool {
     }
     let ig = &cfg.image_gen;
     (ig.enabled
-        && ((!ig.base_url.trim().is_empty() && !ig.model.trim().is_empty())
+        && ((!ig.base_url.trim().is_empty()
+            && (!ig.model.trim().is_empty()
+                || ig.models.iter().any(|m| !m.trim().is_empty())))
             || !ig.custom.url.trim().is_empty()
             || ig.provider.eq_ignore_ascii_case("codex")))
         || cfg.local.image

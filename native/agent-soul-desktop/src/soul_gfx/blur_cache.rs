@@ -506,6 +506,7 @@ impl BlurPyramid {
         Some(l0.tex)
     }
 
+    #[allow(dead_code)]
     pub unsafe fn clear_to_color(
         &self,
         gl: &glow::Context,
@@ -518,6 +519,60 @@ impl BlurPyramid {
         gl.clear_color(rgba[0], rgba[1], rgba[2], rgba[3]);
         gl.clear(glow::COLOR_BUFFER_BIT);
         Some(l0.tex)
+    }
+
+    /// 无静态壁纸时以 3 点低饱和氛围星云着色器渲染 `l0` 并执行 Dual-Kawase 柔化（缓存命中后静息 0Hz）。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn render_nebula_fallback_and_blur(
+        &self,
+        gl: &glow::Context,
+        progs: &SoulGfxPrograms,
+        quad: &SharedQuadGeometry,
+        bg_void: [f32; 3],
+        accent_primary: [f32; 3],
+        accent_secondary: [f32; 3],
+        accent_warm: [f32; 3],
+        is_light: bool,
+        blur_offset: f32,
+    ) -> Option<glow::Texture> {
+        let l0 = self.levels[0].as_ref()?;
+        gl.disable(glow::SCISSOR_TEST);
+        gl.disable(glow::BLEND);
+        gl.disable(glow::DEPTH_TEST);
+        gl.disable(glow::CULL_FACE);
+        gl.disable(glow::STENCIL_TEST);
+
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(l0.fbo));
+        gl.viewport(0, 0, l0.w as i32, l0.h as i32);
+        gl.use_program(Some(progs.nebula_prog));
+        if let Some(loc) = &progs.nebula_u.bg_void {
+            gl.uniform_3_f32(Some(loc), bg_void[0], bg_void[1], bg_void[2]);
+        }
+        if let Some(loc) = &progs.nebula_u.accent_primary {
+            gl.uniform_3_f32(
+                Some(loc),
+                accent_primary[0],
+                accent_primary[1],
+                accent_primary[2],
+            );
+        }
+        if let Some(loc) = &progs.nebula_u.accent_secondary {
+            gl.uniform_3_f32(
+                Some(loc),
+                accent_secondary[0],
+                accent_secondary[1],
+                accent_secondary[2],
+            );
+        }
+        if let Some(loc) = &progs.nebula_u.accent_warm {
+            gl.uniform_3_f32(Some(loc), accent_warm[0], accent_warm[1], accent_warm[2]);
+        }
+        if let Some(loc) = &progs.nebula_u.is_light {
+            gl.uniform_1_f32(Some(loc), if is_light { 1.0 } else { 0.0 });
+        }
+        quad.draw(gl);
+
+        self.run_kawase_from_l0(gl, progs, quad, blur_offset)
     }
 
     pub unsafe fn destroy(&mut self, gl: &glow::Context) {
@@ -582,13 +637,16 @@ pub fn ensure_l1_stage_backdrop_blur(
         veil_rgba[2] as f32 / 255.0,
         veil_rgba[3] as f32 / 255.0,
     ];
-    let fallback_bg = theme.palette().surface_0.to_srgba_unmultiplied();
-    let fallback_f = [
-        fallback_bg[0] as f32 / 255.0,
-        fallback_bg[1] as f32 / 255.0,
-        fallback_bg[2] as f32 / 255.0,
-        1.0,
-    ];
+    let tp_neb = theme.palette();
+    let to_rgb_f = |c: Color32| -> [f32; 3] {
+        let [r, g, b, _] = c.to_srgba_unmultiplied();
+        [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]
+    };
+    let neb_bg = to_rgb_f(tp_neb.bg_void);
+    let neb_p = to_rgb_f(tp_neb.accent_primary);
+    let neb_s = to_rgb_f(tp_neb.accent_secondary);
+    let neb_w = to_rgb_f(tp_neb.accent_warm);
+    let neb_light = tp_neb.is_light;
 
     let cb = egui::PaintCallback {
         rect: screen_rect,
@@ -622,7 +680,17 @@ pub fn ensure_l1_stage_backdrop_blur(
                                     blur_offset,
                                 );
                             } else {
-                                let _ = eng.l1_pyramid.clear_to_color(gl, fallback_f);
+                                let _ = eng.l1_pyramid.render_nebula_fallback_and_blur(
+                                    gl,
+                                    &eng.programs,
+                                    &eng.quad,
+                                    neb_bg,
+                                    neb_p,
+                                    neb_s,
+                                    neb_w,
+                                    neb_light,
+                                    blur_offset,
+                                );
                             }
                             eng.l1_cached_key = Some(key);
                         }
@@ -735,7 +803,7 @@ pub fn paint_rack_focus_backdrop_alpha(
                                     sh,
                                     &eng.programs,
                                     &eng.quad,
-                                    1.65,
+                                    2.45,
                                 )
                                 .is_some()
                             {

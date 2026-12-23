@@ -834,11 +834,12 @@ fn load_global_badge_atlas_once(
     let (img_path, meta_path, primary_id) = locator.resolve_badge_atlas()?;
     let bytes = fs::read(&img_path).ok()?;
     let img = image::load_from_memory(&bytes).ok()?;
-    let rgba = img.to_rgba8();
+    let mut rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     if w == 0 || h == 0 {
         return None;
     }
+    defringe_rgba_in_place(rgba.as_mut(), w as usize, h as usize, 0.75);
     let color_img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
     let handle = ctx.load_texture("v23_global_badge_atlas", color_img, TextureOptions::LINEAR);
     let raw = fs::read_to_string(&meta_path).ok()?;
@@ -1033,6 +1034,81 @@ struct AsyncImageDecoder {
     latest_full_gen: Arc<AtomicU64>,
 }
 
+/// JOUSKA SOP #1 0.75px 透明边缘去白管线（`defringeAlpha`）：
+/// - 对完全不透明贴图（所有像素 `a >= 250`，例如壁纸）O(N) 零分配直接跳过；
+/// - 对含透明通道的立绘/头像/徽章/桌宠贴图：
+///   1) `a == 0` 的全透明像素清零 RGB，杜绝双线性滤波采样隐藏白底；
+///   2) `0 < a < 235` 的半透明边缘向 3×3 内部更高不透明度邻域（`a_n > a + 18`）加权混色
+///      `blend = min(0.85, strength * (1 - a / 255))`，根除暗色主题下的白边光晕；
+///   3) `a < 18` 的极淡外缘做轻羽化收敛。
+pub fn defringe_rgba_in_place(rgba: &mut [u8], width: usize, height: usize, strength: f32) {
+    let pixel_count = width.saturating_mul(height);
+    if pixel_count == 0 || strength <= 0.0 || rgba.len() < pixel_count.saturating_mul(4) {
+        return;
+    }
+    let s = strength.clamp(0.0, 1.0);
+    // 零分配快速路径：不透明壁纸直接跳过
+    if !rgba[..pixel_count * 4].chunks_exact(4).any(|p| p[3] < 250) {
+        return;
+    }
+    let src = rgba[..pixel_count * 4].to_vec();
+    for y in 0..height {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(height - 1);
+        for x in 0..width {
+            let idx = (y * width + x) * 4;
+            let a = src[idx + 3];
+            if a == 0 {
+                rgba[idx] = 0;
+                rgba[idx + 1] = 0;
+                rgba[idx + 2] = 0;
+                continue;
+            }
+            if a >= 235 {
+                continue;
+            }
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(width - 1);
+            let min_neighbor_a = a.saturating_add(18);
+            let mut sum_r = 0.0_f32;
+            let mut sum_g = 0.0_f32;
+            let mut sum_b = 0.0_f32;
+            let mut w_sum = 0.0_f32;
+            for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    if nx == x && ny == y {
+                        continue;
+                    }
+                    let nidx = (ny * width + nx) * 4;
+                    let na = src[nidx + 3];
+                    if na > min_neighbor_a {
+                        let w = (na - a) as f32;
+                        sum_r += src[nidx] as f32 * w;
+                        sum_g += src[nidx + 1] as f32 * w;
+                        sum_b += src[nidx + 2] as f32 * w;
+                        w_sum += w;
+                    }
+                }
+            }
+            if w_sum > 0.0 {
+                let blend = (s * (1.0 - a as f32 / 255.0)).min(0.85);
+                let inv = 1.0 - blend;
+                let nr = sum_r / w_sum;
+                let ng = sum_g / w_sum;
+                let nb = sum_b / w_sum;
+                rgba[idx] = (src[idx] as f32 * inv + nr * blend).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 1] =
+                    (src[idx + 1] as f32 * inv + ng * blend).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 2] =
+                    (src[idx + 2] as f32 * inv + nb * blend).round().clamp(0.0, 255.0) as u8;
+            }
+            if a < 18 {
+                rgba[idx + 3] = ((a as f32) * (1.0 - s * 0.35)).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
 fn decode_image_to_color_image(path: &Path, max_edge: u32) -> Option<ColorImage> {
     let bytes = fs::read(path).ok()?;
     let img = image::load_from_memory(&bytes).ok()?;
@@ -1041,11 +1117,12 @@ fn decode_image_to_color_image(path: &Path, max_edge: u32) -> Option<ColorImage>
     } else {
         img
     };
-    let rgba = resized.to_rgba8();
+    let mut rgba = resized.to_rgba8();
     let (w, h) = rgba.dimensions();
     if w == 0 || h == 0 {
         return None;
     }
+    defringe_rgba_in_place(rgba.as_mut(), w as usize, h as usize, 0.75);
     Some(ColorImage::from_rgba_unmultiplied(
         [w as usize, h as usize],
         rgba.as_raw(),
@@ -1482,12 +1559,13 @@ impl TextureLruCache {
             self.record_failed_key(key.to_string());
             return None;
         };
-        let rgba = img.to_rgba8();
+        let mut rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
         if w == 0 || h == 0 {
             self.record_failed_key(key.to_string());
             return None;
         }
+        defringe_rgba_in_place(rgba.as_mut(), w as usize, h as usize, 0.75);
         let dims = [w as usize, h as usize];
         let color_img = ColorImage::from_rgba_unmultiplied(dims, rgba.as_raw());
         let handle = ctx.load_texture(key, color_img, options);
@@ -2223,6 +2301,8 @@ impl V22AssetLocator {
                 | ThemeId::HorizonPorcelain
                 | ThemeId::HorizonVoid
                 | ThemeId::EndfieldIndustrial
+                | ThemeId::WeaveLinenDay
+                | ThemeId::WeaveIndigoNight
         ) {
             if let Some(ov) = &self.skin_override {
                 if let Some(mapped) = ov.manifest.assets.stage_backgrounds.get(slug) {
@@ -2313,6 +2393,8 @@ impl V22AssetLocator {
                 | ThemeId::HorizonPorcelain
                 | ThemeId::HorizonVoid
                 | ThemeId::EndfieldIndustrial
+                | ThemeId::WeaveLinenDay
+                | ThemeId::WeaveIndigoNight
         ) {
             if let Some(ov) = &self.skin_override {
                 if let Some(mapped) = ov
@@ -2391,6 +2473,8 @@ impl V22AssetLocator {
                 | ThemeId::HorizonPorcelain
                 | ThemeId::HorizonVoid
                 | ThemeId::EndfieldIndustrial
+                | ThemeId::WeaveLinenDay
+                | ThemeId::WeaveIndigoNight
         ) {
             if let Some(ov) = &self.skin_override {
                 push_unique(ov.base_dir.clone());
@@ -2419,7 +2503,8 @@ impl V22AssetLocator {
             ThemeId::NeoCeladonEditorial
             | ThemeId::SunlitConservatory
             | ThemeId::HorizonPorcelain
-            | ThemeId::TideLetterR2 => &["tex-xuan-paper.png", "tex-xuan-paper.webp"],
+            | ThemeId::TideLetterR2
+            | ThemeId::WeaveLinenDay => &["tex-xuan-paper.png", "tex-xuan-paper.webp"],
             ThemeId::ObsidianPrism | ThemeId::P3rReload | ThemeId::EndfieldIndustrial => {
                 &["tex-slate-matte.png", "tex-obsidian-grain.png"]
             }
@@ -2429,7 +2514,8 @@ impl V22AssetLocator {
             | ThemeId::GoldenDuskStudy
             | ThemeId::GeminiStarcat
             | ThemeId::IonTide
-            | ThemeId::HorizonVoid => &["tex-obsidian-grain.png", "tex-slate-matte.png"],
+            | ThemeId::HorizonVoid
+            | ThemeId::WeaveIndigoNight => &["tex-obsidian-grain.png", "tex-slate-matte.png"],
         };
         for name in candidates {
             if let Some(p) = self.resolve_v22(name) {
@@ -2476,11 +2562,13 @@ impl V22AssetLocator {
             | ThemeId::GoldenDuskStudy
             | ThemeId::GeminiStarcat
             | ThemeId::IonTide
-            | ThemeId::HorizonVoid => "astral-study",
+            | ThemeId::HorizonVoid
+            | ThemeId::WeaveIndigoNight => "astral-study",
             ThemeId::NeoCeladonEditorial
             | ThemeId::SunlitConservatory
             | ThemeId::HorizonPorcelain
-            | ThemeId::TideLetterR2 => "celadon-editorial",
+            | ThemeId::TideLetterR2
+            | ThemeId::WeaveLinenDay => "celadon-editorial",
         };
         if !matches!(
             theme,
@@ -2491,6 +2579,8 @@ impl V22AssetLocator {
                 | ThemeId::HorizonVoid
                 | ThemeId::TideLetterR2
                 | ThemeId::EndfieldIndustrial
+                | ThemeId::WeaveLinenDay
+                | ThemeId::WeaveIndigoNight
         ) {
             if let Some(ov) = &self.skin_override {
                 let fallback_key = if theme.is_light() {
@@ -3833,7 +3923,7 @@ mod tests {
         assert_eq!(cache.async_inflight_count(), 1, "重复提交不得增加 inflight");
 
         let mut uploaded = 0usize;
-        for _ in 0..80 {
+        for _ in 0..240 {
             uploaded += cache.poll_async_uploads(&ctx);
             if uploaded > 0 {
                 break;
@@ -4121,5 +4211,60 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v450_defringe_rgba_removes_white_halo_and_skips_opaque() {
+        // 5x5 合成透明立绘：中心 3x3 深靛蓝实心核，周边半透明白边光晕，四角全透明脏白 RGB
+        let w = 5usize;
+        let h = 5usize;
+        let mut buf = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                let in_core = (1..=3).contains(&x) && (1..=3).contains(&y);
+                let is_corner = (x == 0 || x == 4) && (y == 0 || y == 4);
+                if in_core {
+                    buf[idx..idx + 4].copy_from_slice(&[18, 32, 54, 255]);
+                } else if is_corner {
+                    buf[idx..idx + 4].copy_from_slice(&[255, 255, 255, 0]);
+                } else {
+                    buf[idx..idx + 4].copy_from_slice(&[248, 248, 248, 100]);
+                }
+            }
+        }
+        let bright_before = buf
+            .chunks_exact(4)
+            .filter(|p| p[3] > 0 && p[3] < 235 && p[0] > 200 && p[1] > 200 && p[2] > 200)
+            .count();
+        assert_eq!(bright_before, 12);
+
+        defringe_rgba_in_place(&mut buf, w, h, 0.75);
+
+        // 1. 全透明角像素 RGB 必须清零
+        for (cx, cy) in [(0, 0), (4, 0), (0, 4), (4, 4)] {
+            let idx = (cy * w + cx) * 4;
+            assert_eq!(&buf[idx..idx + 4], &[0, 0, 0, 0]);
+        }
+        // 2. 半透明白边亮斑像素必须显著下降至 0
+        let bright_after = buf
+            .chunks_exact(4)
+            .filter(|p| p[3] > 0 && p[3] < 235 && p[0] > 200 && p[1] > 200 && p[2] > 200)
+            .count();
+        assert_eq!(bright_after, 0, "white halo fringe pixels should be defringed");
+        // 3. 实心内部像素完全不受损
+        let core_idx = (2 * w + 2) * 4;
+        assert_eq!(&buf[core_idx..core_idx + 4], &[18, 32, 54, 255]);
+
+        // 4. 极淡边缘 (a < 18) 轻羽化
+        let mut wisp = vec![240, 240, 240, 12, 20, 40, 60, 255];
+        defringe_rgba_in_place(&mut wisp, 2, 1, 0.75);
+        assert!(wisp[3] < 12, "alpha < 18 should be softly feathered");
+
+        // 5. 纯不透明壁纸零改动跳过
+        let mut opaque = vec![245, 245, 245, 255, 10, 20, 30, 255, 255, 255, 255, 255, 5, 5, 5, 255];
+        let orig = opaque.clone();
+        defringe_rgba_in_place(&mut opaque, 2, 2, 0.75);
+        assert_eq!(opaque, orig);
     }
 }

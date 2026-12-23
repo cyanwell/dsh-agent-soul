@@ -2022,33 +2022,84 @@ async function executeInternalAurabotTurnCore(body = {}, {
 
   const directImages = visionRejectedByUpstream ? [] : effectiveImages;
   const fallbackNoticeForTurn = buildVisionFallbackNotice(img2imgEnabled, turnRefImages);
-  const directExtraNotice = (visionRejectedByUpstream || (rawImages.length > 0 && effectiveImages.length === 0 && img2imgEnabled && turnRefImages.length > 0))
+
+  // 降级直调也要走工具通道：否则模型会按 persona 提示把调用写成 <qq_draw_image> 正文文本
+  let directToolSpecs = [];
+  try {
+    directToolSpecs = (socialTools && typeof socialTools.specs === 'function') ? socialTools.specs() : [];
+  } catch { directToolSpecs = []; }
+  const directCanTools = directToolSpecs.length > 0 && typeof socialTools.execute === 'function';
+  const directToolNotice = directCanTools
+    ? '【本轮工具通道】调用工具请走正式的 function call（tool_calls）通道，不要在任何文字里输出 <qq_draw_image> 之类的标签文本。'
+    : '【本轮工具通道不可用】不要输出 <qq_draw_image>、<function=...> 或任何 XML/JSON 形式的工具调用文本，也不要假装调用工具；需要画图就用文字说明。';
+  const directVisionNotice = (visionRejectedByUpstream || (rawImages.length > 0 && effectiveImages.length === 0 && img2imgEnabled && turnRefImages.length > 0))
     ? fallbackNoticeForTurn
     : '';
+  const directExtraNotice = [directVisionNotice, directToolNotice].filter(Boolean).join('\n\n');
+  const directChatOpts = Object.keys(callOpts).length ? callOpts : undefined;
 
   try {
-    let directRes;
-    try {
-      directRes = await withRequestContext({ source: 'chat' }, () => effectiveLlm.chat(
-        buildDirectMessages(directImages, directExtraNotice),
-        undefined,
-        undefined,
-        Object.keys(callOpts).length ? callOpts : undefined,
-      ));
-    } catch (directErr) {
-      const errMsg = String((directErr && directErr.message) || directErr);
-      if (directImages.length > 0 && VISION_REJECT_RE.test(errMsg)) {
-        log('[aurabot-internal-turn] [warn] 直调模型拒绝图片输入，自动去图重试一次：' + formatSafeLlmError(errMsg, 180));
-        directRes = await withRequestContext({ source: 'chat' }, () => effectiveLlm.chat(
-          buildDirectMessages([], fallbackNoticeForTurn),
+    let directMsgs = buildDirectMessages(directImages, directExtraNotice);
+    const callDirectOnce = async (msgs, allowVisionRetry) => {
+      try {
+        return await withRequestContext({ source: 'chat' }, () => effectiveLlm.chat(
+          msgs,
+          directCanTools ? directToolSpecs : undefined,
           undefined,
-          undefined,
-          Object.keys(callOpts).length ? callOpts : undefined,
+          directChatOpts,
         ));
-      } else {
+      } catch (directErr) {
+        const errMsg = String((directErr && directErr.message) || directErr);
+        if (allowVisionRetry && directImages.length > 0 && VISION_REJECT_RE.test(errMsg)) {
+          log('[aurabot-internal-turn] [warn] 直调模型拒绝图片输入，自动去图重试一次：' + formatSafeLlmError(errMsg, 180));
+          directMsgs = buildDirectMessages([], [fallbackNoticeForTurn, directToolNotice].filter(Boolean).join('\n\n'));
+          return await withRequestContext({ source: 'chat' }, () => effectiveLlm.chat(
+            directMsgs,
+            directCanTools ? directToolSpecs : undefined,
+            undefined,
+            directChatOpts,
+          ));
+        }
         throw directErr;
       }
+    };
+
+    let directRes = await callDirectOnce(directMsgs, true);
+    // 降级直调小工具循环（最多 3 轮）：把 toolCalls 真正执行并回填，避免模型把调用写成正文
+    if (directCanTools) {
+      for (let toolStep = 0; toolStep < 3; toolStep++) {
+        const pending = (Array.isArray(directRes && directRes.toolCalls) ? directRes.toolCalls : []).map((c) => ({
+          id: c.id || ('call_' + Math.random().toString(36).slice(2, 10)),
+          name: String((c && c.name) || ''),
+          args: (c && c.args && typeof c.args === 'object') ? c.args : {},
+        }));
+        if (pending.length === 0) break;
+        if (remainingBudgetMs() < 8000) break;
+        directMsgs.push({
+          role: 'assistant',
+          content: String((directRes && directRes.text) || ''),
+          tool_calls: pending.map((c) => ({
+            id: c.id,
+            type: 'function',
+            function: { name: c.name, arguments: JSON.stringify(c.args || {}) },
+          })),
+        });
+        for (const c of pending) {
+          let out;
+          try {
+            out = await socialTools.execute(c.name, c.args, { sessionId: sid, chatKey, callId: c.id });
+          } catch (toolErr) {
+            out = { ok: false, error: String((toolErr && toolErr.message) || toolErr) };
+          }
+          const content = (out && typeof out === 'object' && typeof out.content === 'string' && out.content)
+            ? out.content
+            : (typeof out === 'string' ? out : JSON.stringify(out ?? null));
+          directMsgs.push({ role: 'tool', tool_call_id: c.id, content: String(content).slice(0, 4000) });
+        }
+        directRes = await callDirectOnce(directMsgs, false);
+      }
     }
+
     const reply = String((directRes && directRes.text) || '').trim();
     return {
       ok: true,

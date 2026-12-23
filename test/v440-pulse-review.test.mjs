@@ -106,7 +106,7 @@ test('R09 R10 R15 R17 R21 R22 subjective signal, revision, isolated host, explic
 test('R06 real Web + mobile route, same shared revision, lost-response replay and withdrawn sharing',async t=>{
   const {board}=fixture(t);
   const echoKernel={pulseReview:board};
-  const web=createServer((req,res)=>handleEchoQueryHttp(req,res,{echoKernel}));
+  const web=createServer((req,res)=>handleEchoQueryHttp(req,res,{echoKernel,auth:{ok:()=>true}}));
   const phone=createMobileServer({store:{},loop:{__echoKernel:echoKernel},config:{dataDir:fixture(t).dir,chat:{host:'127.0.0.1',port:0,auth:'off'}}});
   async function start(server) {
     server.listen(0,'127.0.0.1');await once(server,'listening');

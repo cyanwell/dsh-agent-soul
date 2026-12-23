@@ -5674,6 +5674,40 @@ pub struct QqConnectResponse {
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FidelityBlockDetails {
+    #[serde(default)]
+    pub blocked: bool,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    #[serde(default)]
+    pub retention: Option<f64>,
+    #[serde(default)]
+    pub pre_retention: Option<f64>,
+    #[serde(default)]
+    pub critical_retention: Option<f64>,
+    #[serde(default)]
+    pub conflict_count: usize,
+    #[serde(default)]
+    pub missing_critical_count: usize,
+    #[serde(default)]
+    pub restored_anchors: usize,
+    #[serde(default)]
+    pub restore_budget: usize,
+    #[serde(default)]
+    pub restore_budget_remaining: usize,
+    #[serde(default)]
+    pub obligation_count: usize,
+    #[serde(default)]
+    pub missing_obligation_count: usize,
+    #[serde(default)]
+    pub missing_obligation_seqs: Vec<i64>,
+    #[serde(default)]
+    pub proposed_compact_frames: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HarnessCompactResponse {
     #[serde(default)]
     pub ok: bool,
@@ -5683,6 +5717,14 @@ pub struct HarnessCompactResponse {
     pub session_id: Option<String>,
     #[serde(default)]
     pub compacted: bool,
+    #[serde(default)]
+    pub would_commit: Option<bool>,
+    #[serde(default)]
+    pub skipped: bool,
+    #[serde(default)]
+    pub skipped_reason: Option<String>,
+    #[serde(default)]
+    pub fidelity_block_details: Option<FidelityBlockDetails>,
     #[serde(default)]
     pub dry_run: bool,
     #[serde(default)]
@@ -5709,6 +5751,8 @@ pub struct HarnessCompactResponse {
     pub ptr: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
     #[serde(default)]
     pub code: Option<String>,
     #[serde(default)]
@@ -9471,6 +9515,78 @@ pub struct SwarmBoardPostResponse {
     pub error: Option<String>,
 }
 
+/// 宽容反序列化 Swarm 敲门/唤醒成员名单：
+/// 兼容 `null` -> 空列表；数组元素支持纯字符串 (`"alice"`) 或后端真实对象 (`{ name, trigger, ok, delivered, ... }`)。
+fn de_swarm_woke_names<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    fn extract_name(v: &Value) -> Option<String> {
+        match v {
+            Value::Null => None,
+            Value::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }
+            Value::Object(map) => map
+                .get("name")
+                .or_else(|| map.get("member"))
+                .or_else(|| map.get("memberName"))
+                .or_else(|| map.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            other => {
+                let s = other.to_string();
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }
+        }
+    }
+
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => Ok(arr.iter().filter_map(extract_name).collect()),
+        Some(other) => Ok(extract_name(&other).into_iter().collect()),
+    }
+}
+
+fn swarm_member_str_field<'a>(member: &'a Option<Value>, key: &str) -> Option<&'a str> {
+    member
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|map| map.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn swarm_member_name_of(member: &Option<Value>) -> Option<&str> {
+    match member.as_ref()? {
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t) }
+        }
+        Value::Object(map) => map
+            .get("name")
+            .or_else(|| map.get("memberName"))
+            .or_else(|| map.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -9479,20 +9595,49 @@ pub struct SwarmMemberModelSwitchResponse {
     pub ok: bool,
     #[serde(default)]
     pub swarm_id: Option<String>,
+    /// 后端 `switchModel` 返回完整 member 对象（兼容旧版纯字符串）。
     #[serde(default, alias = "name")]
-    pub member: Option<String>,
+    pub member: Option<Value>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
-    pub provider: Option<String>,
+    pub current_model: Option<String>,
     #[serde(default)]
+    pub previous_model: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default, alias = "pool")]
     pub model_pool: Option<String>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub preserved_context: bool,
     #[serde(default)]
+    pub context_preserved: Option<bool>,
+    #[serde(default)]
     pub message: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+impl SwarmMemberModelSwitchResponse {
+    pub fn effective_member_name(&self) -> Option<&str> {
+        swarm_member_name_of(&self.member)
+    }
+
+    pub fn effective_model(&self) -> Option<&str> {
+        self.current_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| swarm_member_str_field(&self.member, "model"))
+            .or_else(|| self.model_pool.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| swarm_member_str_field(&self.member, "modelPool"))
+    }
+
+    pub fn effective_preserved_context(&self) -> bool {
+        self.preserved_context || self.context_preserved.unwrap_or(false)
+    }
 }
 
 #[allow(dead_code)]
@@ -9503,8 +9648,11 @@ pub struct SwarmMemberSeatResponse {
     pub ok: bool,
     #[serde(default)]
     pub swarm_id: Option<String>,
+    #[serde(default)]
+    pub action: Option<String>,
+    /// 后端 `setMemberAway`/`returnMember`/`markMember*` 返回完整 member 对象（兼容旧版纯字符串）。
     #[serde(default, alias = "name")]
-    pub member: Option<String>,
+    pub member: Option<Value>,
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default, deserialize_with = "de_null_default")]
@@ -9516,6 +9664,32 @@ pub struct SwarmMemberSeatResponse {
 }
 
 #[allow(dead_code)]
+impl SwarmMemberSeatResponse {
+    pub fn effective_member_name(&self) -> Option<&str> {
+        swarm_member_name_of(&self.member)
+    }
+
+    pub fn effective_status(&self) -> Option<&str> {
+        self.status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| swarm_member_str_field(&self.member, "status"))
+    }
+
+    pub fn effective_away(&self) -> bool {
+        self.away
+            || self
+                .member
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(|m| m.get("away"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+    }
+}
+
+#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SwarmKnockResponse {
@@ -9523,9 +9697,10 @@ pub struct SwarmKnockResponse {
     pub ok: bool,
     #[serde(default)]
     pub swarm_id: Option<String>,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_swarm_woke_names")]
     pub targets: Vec<String>,
-    #[serde(default, deserialize_with = "de_null_default")]
+    /// 后端 `knockMembers` 返回 `[{ name, trigger, ok, delivered }]` 对象数组（兼容旧版 `Vec<String>`）。
+    #[serde(default, deserialize_with = "de_swarm_woke_names")]
     pub woke: Vec<String>,
     #[serde(default)]
     pub message: Option<String>,
@@ -9545,12 +9720,47 @@ pub struct SwarmStallCheckResponse {
     pub stalled: bool,
     #[serde(default)]
     pub idle_ms: Option<u64>,
+    #[serde(default)]
+    pub board_silent_ms: Option<u64>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub alerted: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub deduped: bool,
+    /// 后端 `checkStall` 返回 `onStall` 发帖结果对象或 `null`（兼容 bool）。
+    #[serde(default)]
+    pub emitted: Option<Value>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+impl SwarmStallCheckResponse {
+    pub fn effective_idle_ms(&self) -> u64 {
+        self.idle_ms.or(self.board_silent_ms).unwrap_or(0)
+    }
+
+    pub fn effective_message(&self) -> Option<&str> {
+        self.message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| self.text.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+    }
+
+    pub fn is_alerted(&self) -> bool {
+        self.alerted
+            || self
+                .emitted
+                .as_ref()
+                .is_some_and(|v| !v.is_null() && *v != Value::Bool(false))
+    }
 }
 
 #[allow(dead_code)]
@@ -12225,18 +12435,38 @@ pub struct ContextHuanqiResponse {
     #[serde(default)]
     pub compacted: bool,
     #[serde(default)]
+    pub would_commit: Option<bool>,
+    #[serde(default)]
+    pub skipped: bool,
+    #[serde(default)]
+    pub skipped_reason: Option<String>,
+    #[serde(default)]
+    pub fidelity_block_details: Option<FidelityBlockDetails>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
     pub dropped_frames: usize,
     #[serde(default)]
     pub kept_frames: usize,
+    #[serde(default)]
+    pub compacted_frames: usize,
+    #[serde(default)]
+    pub kept_tail_frames: usize,
     #[serde(default)]
     pub before_tokens: u64,
     #[serde(default)]
     pub after_tokens: u64,
     #[serde(default)]
+    pub saved_tokens: u64,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
     pub summary: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
-    #[serde(default, alias = "message")]
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
     pub error: Option<String>,
 }
 

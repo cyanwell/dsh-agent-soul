@@ -262,7 +262,10 @@ export class SessionStore {
       if (Object.keys(patch).length > 0) {
         this.updateSessionMeta(id, patch);
       }
-    } catch { /* 元信息写失败不影响新建会话 */ }
+    } catch (err) {
+      // 元信息写失败不影响新建会话，但记录轻量告警避免静默吞错
+      console.warn('[session/store] 新建会话元信息 overlay 落盘失败:', String((err && err.message) || err).slice(0, 160));
+    }
 
     return header;
   }
@@ -500,7 +503,10 @@ export class SessionStore {
       const head = JSON.stringify({ v: 1, stamp, n: metas.length, at: new Date().toISOString() });
       const body = metas.map((m) => JSON.stringify(m)).join('\n');
       fs.writeFileSync(f, head + '\n' + body, 'utf8');
-    } catch { /* 写不了就下次再扫 —— 不 throw */ }
+    } catch (err) {
+      // 写不了就下次再扫 —— 不 throw，记录轻量告警便于排查磁盘权限异常
+      console.warn('[session/store] 会话元信息缓存落盘失败:', String((err && err.message) || err).slice(0, 160));
+    }
   }
 
   /** 会话目录 → 一条 meta。不是会话目录 / 坏目录 → null。list 与 buildIndex* 共用一份判定。 */
@@ -1129,7 +1135,9 @@ export class SessionStore {
   }
 
   #writeStamp(stamp) {
-    try { fs.writeFileSync(this.cacheFile + '.stamp', stamp, 'utf8'); } catch { /* 写不了就下次白写一次 */ }
+    try { fs.writeFileSync(this.cacheFile + '.stamp', stamp, 'utf8'); } catch (err) {
+      console.warn('[session/store] 索引指纹 stamp 落盘失败:', String((err && err.message) || err).slice(0, 160));
+    }
   }
 
   /** 存索引（外部在退出前调） */
@@ -1145,7 +1153,10 @@ export class SessionStore {
       const n = this.#saveIndex();
       this.#writeStamp(stamp);
       return n;
-    } catch { return 0; }
+    } catch (err) {
+      console.warn('[session/store] 索引缓存保存失败:', String((err && err.message) || err).slice(0, 160));
+      return 0;
+    }
   }
 
   /** 追加一帧到内存索引（写路径顺手调） */

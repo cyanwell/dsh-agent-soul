@@ -972,7 +972,26 @@ pub fn resolve_image_size(base_size: &str, shape: Option<&str>) -> String {
     }
 }
 
-/// OpenAI 兼容生图客户端（零硬编码密钥，支持 `gpt-image-2.6-sunburst` / `output_format: "gif"`）。
+/// 从 `imageGen.models` 池里随机挑一个模型；池为空时回落到 `imageGen.model`，再回落到默认模型。
+fn pick_image_model(ig: &crate::config::ImageGenConfig) -> String {
+    let candidates: Vec<&str> = ig
+        .models
+        .iter()
+        .map(|m| m.trim())
+        .filter(|m| !m.is_empty())
+        .collect();
+    if !candidates.is_empty() {
+        let bytes = uuid::Uuid::new_v4().into_bytes();
+        let idx = (u16::from_le_bytes([bytes[0], bytes[1]]) as usize) % candidates.len();
+        return candidates[idx].to_string();
+    }
+    if !ig.model.trim().is_empty() {
+        return ig.model.trim().to_string();
+    }
+    "gpt-image-2.6-sunburst-4k".to_string()
+}
+
+/// OpenAI 兼容生图客户端（零硬编码密钥，支持多模型池 / `output_format: "gif"`）。
 #[derive(Debug, Clone)]
 pub struct ImageGenClient {
     http: reqwest::Client,
@@ -1112,11 +1131,7 @@ impl ImageGenClient {
             format!("{base}/v1/images/generations")
         };
 
-        let model = if ig.model.trim().is_empty() {
-            "gpt-image-2.6-sunburst".to_string()
-        } else {
-            ig.model.trim().to_string()
-        };
+        let model = pick_image_model(ig);
         let full_prompt = if ig.style_prompt.trim().is_empty() {
             req.prompt.trim().to_string()
         } else {

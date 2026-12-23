@@ -20,8 +20,10 @@ use crate::models::{
     LlmProvidersResponse, MicroRigValidateResponse, OrgansResponse, OutboxResponse,
     PairingStatusResponse, PluginSnapshotsResponse, PluginsViewResponse, ProbeModelsResponse,
     ProviderModelProfile, QuestionsResponse, SessionFramesResponse, SessionsListResponse,
-    SetupStatusResponse, SoulTeamSpawnResponse, StatusResponse, SwarmOverviewResponse,
-    TeamInstanceDetailResponse, TeamInstancesResponse, TeamOverviewResponse, ThemeDeleteResponse, ThemeImportResponse, ThemePackageResponse,
+    SetupStatusResponse, SoulTeamSpawnResponse, StatusResponse, SwarmKnockResponse,
+    SwarmMemberModelSwitchResponse, SwarmMemberSeatResponse, SwarmOverviewResponse,
+    SwarmStallCheckResponse, TeamInstanceDetailResponse, TeamInstancesResponse,
+    TeamOverviewResponse, ThemeDeleteResponse, ThemeImportResponse, ThemePackageResponse,
     ThemePreparePrResponse, ThemesCatalogResponse, UpdateApplyResponse, UpdateCheckResponse,
     UpdateDownloadStatus, VitalsResponse, WakerResponse,
 };
@@ -91,6 +93,10 @@ fn deserialize_by_model_name(rust_type: &str, raw_json: &str) -> Result<(), Stri
         "CodexActionResponse" => check_type!(CodexActionResponse),
         "SoulTeamSpawnResponse" => check_type!(SoulTeamSpawnResponse),
         "DualBatchSpawnResponse" => check_type!(DualBatchSpawnResponse),
+        "SwarmKnockResponse" => check_type!(SwarmKnockResponse),
+        "SwarmMemberModelSwitchResponse" => check_type!(SwarmMemberModelSwitchResponse),
+        "SwarmMemberSeatResponse" => check_type!(SwarmMemberSeatResponse),
+        "SwarmStallCheckResponse" => check_type!(SwarmStallCheckResponse),
         "ThemesCatalogResponse" => check_type!(ThemesCatalogResponse),
         "ProviderModelProfile" => check_type!(ProviderModelProfile),
         "ProbeModelsResponse" => check_type!(ProbeModelsResponse),
@@ -1444,4 +1450,147 @@ fn api_contract_gate_v428_codex_messages_and_soul_team_spawn() {
             "src/api.rs must contain {required}"
         );
     }
+}
+
+#[test]
+fn v450_swarm_v2_real_backend_contracts_parse_cleanly() {
+    // P0-1: POST /api/team/instances/swarm/:id/knock —— 真实后端 woke 为对象数组 [{ name, trigger, ok, delivered }]
+    let knock_real: SwarmKnockResponse = serde_json::from_str(
+        r#"{
+            "ok": true,
+            "swarmId": "sw_v450_01",
+            "mode": "multi",
+            "targets": ["alice", "bob"],
+            "woke": [
+                { "name": "alice", "trigger": "mention", "ok": true, "delivered": true },
+                { "name": "bob", "trigger": "mention", "ok": true, "delivered": false }
+            ],
+            "entry": { "seq": 12, "channel": "main", "agent": "coordinator", "text": "@alice @bob 请同步进度" }
+        }"#,
+    )
+    .expect("SwarmKnockResponse real backend object-array woke");
+    assert!(knock_real.ok);
+    assert_eq!(knock_real.woke, vec!["alice", "bob"]);
+    assert_eq!(knock_real.targets, vec!["alice", "bob"]);
+
+    // 兼容旧版字符串数组 & null 抗性
+    let knock_legacy: SwarmKnockResponse = serde_json::from_str(
+        r#"{ "ok": true, "targets": null, "woke": ["alice", { "memberName": "carol" }, ""] }"#,
+    )
+    .expect("SwarmKnockResponse legacy string + mixed woke");
+    assert!(knock_legacy.targets.is_empty());
+    assert_eq!(knock_legacy.woke, vec!["alice", "carol"]);
+
+    // P0-2: POST /api/team/instances/swarm/:id/members/:name/model —— 真实后端 member 为完整对象 + contextPreserved + currentModel
+    let switch_real: SwarmMemberModelSwitchResponse = serde_json::from_str(
+        r#"{
+            "ok": true,
+            "swarmId": "sw_v450_01",
+            "contextPreserved": true,
+            "sessionId": "swarm-sw_v450_01-alice",
+            "previousModel": "deepseek/deepseek-chat",
+            "currentModel": "ssll/deepseek-v4.1-flash",
+            "member": {
+                "name": "alice",
+                "role": "author",
+                "host": "soul",
+                "provider": "ssll",
+                "model": "deepseek-v4.1-flash",
+                "modelPool": "ssll",
+                "status": "working"
+            }
+        }"#,
+    )
+    .expect("SwarmMemberModelSwitchResponse real backend object member");
+    assert!(switch_real.ok);
+    assert_eq!(switch_real.effective_member_name(), Some("alice"));
+    assert_eq!(switch_real.effective_model(), Some("ssll/deepseek-v4.1-flash"));
+    assert!(switch_real.effective_preserved_context());
+
+    // 双键共存无 duplicate field 冲突 + 字符串兼容
+    let switch_dual: SwarmMemberModelSwitchResponse = serde_json::from_str(
+        r#"{
+            "ok": true,
+            "member": "bob",
+            "model": "deepseek-chat",
+            "currentModel": "deepseek/deepseek-v4.1",
+            "preservedContext": false,
+            "contextPreserved": true
+        }"#,
+    )
+    .expect("SwarmMemberModelSwitchResponse dual-key coexistence");
+    assert_eq!(switch_dual.effective_member_name(), Some("bob"));
+    assert_eq!(switch_dual.effective_model(), Some("deepseek/deepseek-v4.1"));
+    assert!(switch_dual.effective_preserved_context());
+
+    // P0-3: POST /api/team/instances/swarm/:id/members/:name/seat —— 真实后端 member 为对象且无顶层 status/away
+    let seat_away: SwarmMemberSeatResponse = serde_json::from_str(
+        r#"{
+            "ok": true,
+            "swarmId": "sw_v450_01",
+            "action": "away",
+            "member": {
+                "name": "verifier",
+                "status": "stopped",
+                "away": true,
+                "readOnly": true
+            }
+        }"#,
+    )
+    .expect("SwarmMemberSeatResponse real backend away payload");
+    assert!(seat_away.ok);
+    assert_eq!(seat_away.effective_member_name(), Some("verifier"));
+    assert_eq!(seat_away.effective_status(), Some("stopped"));
+    assert!(seat_away.effective_away());
+
+    let seat_return: SwarmMemberSeatResponse = serde_json::from_str(
+        r#"{
+            "ok": true,
+            "swarmId": "sw_v450_01",
+            "action": "wake",
+            "member": {
+                "name": "verifier",
+                "status": "waiting",
+                "away": false
+            },
+            "knockResult": { "ok": true, "woke": [{ "name": "verifier", "ok": true }] }
+        }"#,
+    )
+    .expect("SwarmMemberSeatResponse real backend wake payload");
+    assert_eq!(seat_return.effective_status(), Some("waiting"));
+    assert!(!seat_return.effective_away());
+
+    // P1-1: POST /api/team/instances/swarm/:id/stall-check —— 真实后端 boardSilentMs + reason + text + emitted 对象
+    let stall_real: SwarmStallCheckResponse = serde_json::from_str(
+        r#"{
+            "ok": true,
+            "swarmId": "sw_v450_01",
+            "stalled": true,
+            "deduped": false,
+            "coordinator": "coordinator",
+            "reason": "成员 @alice 处于 working 静默超时 (185s >= 120s)",
+            "text": "@coordinator [stall] 蜂群静默超时破僵告警：成员 @alice 处于 working 静默超时",
+            "boardSilentMs": 185000,
+            "emitted": { "ok": true, "entry": { "seq": 19 } }
+        }"#,
+    )
+    .expect("SwarmStallCheckResponse real backend stalled payload");
+    assert!(stall_real.ok);
+    assert!(stall_real.stalled);
+    assert_eq!(stall_real.effective_idle_ms(), 185000);
+    assert!(stall_real.is_alerted());
+    assert!(!stall_real.deduped);
+    assert!(stall_real
+        .effective_message()
+        .is_some_and(|m| m.contains("185s")));
+
+    // 去重窗口返回 + 正常活跃无停滞返回
+    let stall_ok: SwarmStallCheckResponse = serde_json::from_str(
+        r#"{ "ok": true, "swarmId": "sw_v450_01", "stalled": false, "boardSilentMs": 4200, "reason": "no_active_members" }"#,
+    )
+    .expect("SwarmStallCheckResponse non-stalled payload");
+    assert!(!stall_ok.stalled);
+    assert_eq!(stall_ok.effective_idle_ms(), 4200);
+    assert!(!stall_ok.is_alerted());
+    assert_eq!(stall_ok.effective_message(), Some("no_active_members"));
 }

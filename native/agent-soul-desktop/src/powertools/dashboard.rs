@@ -1072,7 +1072,10 @@ impl Dashboard {
         } else if !self.open {
             self.was_open_last_frame = false;
         }
-        let (modal_opacity, modal_scale, modal_dy) = crate::ui_kit::modal_pop_anim_values(pop_t);
+        let ion_focus = crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode());
+        let has_err = self.page_notice.as_ref().is_some_and(|(_, ok, _)| !*ok);
+        let (modal_opacity, modal_scale, modal_dy) =
+            crate::ui_kit::modal_pop_anim_capped(pop_t, 0.0, ion_focus || has_err);
         let tp = active_palette();
         let cur_theme = active_theme();
         let t = onyx();
@@ -1179,10 +1182,13 @@ impl Dashboard {
                     });
 
                 // 主窗走 `soul_gfx` SDF 表面（`L2ModalRackFocus` 景深毛玻璃 + 七曜浅色/切角适配）
-                let win_fill = if tp.is_light {
-                    palette::with_alpha(tp.surface_0, 246)
+                let lite_or_focus = crate::theme::is_low_power_lite_mode() || ion_focus;
+                let win_fill = if lite_or_focus {
+                    if tp.is_light { tp.surface_0 } else { tp.bg_glass_strong }
+                } else if tp.is_light {
+                    palette::with_alpha(tp.surface_0, 226)
                 } else {
-                    palette::with_alpha(tp.bg_glass_strong, 224)
+                    palette::with_alpha(tp.bg_glass_strong, 206)
                 };
                 let mut win_st = SdfSurfaceStyle::from_theme(
                     &tp,
@@ -1190,16 +1196,21 @@ impl Dashboard {
                     Some(win_fill),
                     Some(tp.accent_primary),
                     None,
-                    true,
+                    !lite_or_focus,
                     ui.ctx().input(|i| i.pointer.hover_pos()),
                 );
-                win_st.blur_layer = BlurSourceLayer::L2ModalRackFocus;
-                win_st.shadow_blur = if tp.is_light { 16.0 } else { 24.0 };
-                win_st.refraction_strength = if tp.is_light {
-                    0.12
+                if lite_or_focus {
+                    win_st.blur_layer = BlurSourceLayer::None;
+                    win_st.refraction_strength = 0.0;
+                    win_st.shadow_blur = 0.0;
                 } else {
-                    tp.glass_refraction.max(0.32)
-                };
+                    win_st.blur_layer = BlurSourceLayer::L2ModalRackFocus;
+                    win_st.shadow_blur = if tp.is_light { 16.0 } else { 24.0 };
+                    win_st.refraction_strength = tp
+                        .glass_refraction
+                        .max(if tp.is_light { 0.30 } else { 0.36 });
+                    win_st.shimmer_strength = win_st.shimmer_strength.max(0.42);
+                }
                 soul_gfx::paint_sdf_surface_into_slot(ui.painter(), win_slot, win_rect, &win_st);
                 if cur_theme == ThemeId::ObsidianPrism {
                     paint_obsidian_micro_brackets(

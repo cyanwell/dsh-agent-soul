@@ -9,16 +9,16 @@
 
 use crate::chat_panel::{PendingImage, StepBudget, MAX_PENDING_IMAGES, MAX_SINGLE_IMAGE_BYTES};
 use crate::models::ContextVitalsResponse;
-use crate::soul_gfx::{self, BlurSourceLayer, ClipShape, SdfSurfaceStyle};
-use crate::theme::{active_palette, active_theme, palette, type_scale, ThemeId};
+use crate::soul_gfx::{self, BlurSourceLayer, ClipShape, SdfSurfaceStyle, SurfaceRole};
+use crate::theme::{active_palette, active_theme, palette, type_scale, ThemeId, ThemePalette};
 use crate::ui_assets::paint_rounded_image;
 use crate::ui_kit::{
-    action_pill_button, bold_text, interactive_chip, kbd_chip, mono_meta,
-    paint_themed_control_surface, semantic_badge, ControlRole, IconKind,
+    bold_text, interactive_chip, mono_meta, semantic_badge,
 };
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout,
-    Margin, Modifiers, Rect, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui,
+    Margin, Modifiers, Order, Rect, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind,
+    TextEdit, Ui,
 };
 use std::path::Path;
 
@@ -137,6 +137,54 @@ impl SteeringState {
     }
 }
 
+/// 4.5.1 输入舱按 16 主题家族分流的壳体骨相。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerShellStyle {
+    /// ION 主角系：右上/左下 14px 45° 对角斜切 + 1px 冰青→薰衣草渐变边 + TR/BL 双角条
+    IonChamfer14,
+    /// 编辑出版 / 宣纸织我系：8px 轻圆角 + 0.75px 乌丝细边 + 零模糊零霓虹
+    EditorialFlat,
+    /// P3R / 棱镜 / 终末战术系：10px 对角斜切 + 主题主色锐边
+    P3rCut,
+    /// 星穹 / 视界 / 氛围液璃系：16px 柔和圆角 + 1px 静谧描边
+    SoftRounded,
+}
+
+impl ComposerShellStyle {
+    pub fn from_theme(tp: &ThemePalette) -> Self {
+        if tp.id == ThemeId::IonTide
+            && !tp.use_chamfer
+            && !crate::theme::is_low_power_lite_mode()
+        {
+            Self::IonChamfer14
+        } else if tp.archetype().is_editorial_paper() {
+            Self::EditorialFlat
+        } else if tp.use_chamfer
+            || matches!(
+                tp.id,
+                ThemeId::P3rReload
+                    | ThemeId::ObsidianPrism
+                    | ThemeId::EndfieldIndustrial
+                    | ThemeId::AstrolabeLattice
+            )
+        {
+            Self::P3rCut
+        } else {
+            Self::SoftRounded
+        }
+    }
+}
+
+/// 传入输入舱底行无损收纳的工作区选择槽位状态（替代原输入舱上方独立下拉行）。
+pub struct ComposerWorkspaceSlot<'a> {
+    pub show_picker: bool,
+    pub selected_label: &'a str,
+    pub current_workspace_id: Option<&'a str>,
+    pub temp_chosen: bool,
+    pub need_choice: bool,
+    pub options: &'a [(String, String)],
+}
+
 /// 超级输入舱动作回传。
 #[derive(Debug, Clone)]
 pub enum ComposerAction {
@@ -155,9 +203,12 @@ pub enum ComposerAction {
     RemovePendingImage(usize),
     OpenPendingImage(usize),
     ToggleModelPicker,
+    TogglePresetPicker,
     CycleStepBudget,
     TriggerCompact,
     OpenPromptPreview,
+    PickWorkspace(Option<String>),
+    TriggerAddWorkspace,
     EditQueued(usize),
     RemoveQueued(usize),
     ClearQueue,
@@ -176,6 +227,10 @@ pub struct ComposerUiState {
     pub ime_suppress_enter_until: Option<std::time::Instant>,
     pub ctrl_v_was_down: bool,
     pub last_text_paste_at: Option<std::time::Instant>,
+    pub attach_menu_open: bool,
+    pub workspace_menu_open: bool,
+    pub more_menu_open: bool,
+    pub send_sweep_seq: u64,
 }
 
 fn should_consume_ime_backspace(composer_focused: bool, ime_composing: bool) -> bool {
@@ -222,7 +277,11 @@ const SLASH_ITEMS: &[(&str, &str, &str)] = &[
         "团队",
     ),
     ("/cognitive", "切至原生认知哨兵 (DejaVu x HMM)", "认知"),
-    ("/compact", "对当前会话执行换气上下文整理", "换气"),
+    (
+        "/compact",
+        "尝试安全压缩旧历史（若保真检查未通过会保留原文不强压）",
+        "换气整理",
+    ),
     ("/rig", "展开右翼 SoulRig 灵境宽舞台", "灵境"),
     ("/clear", "新建空白对话会话", "新建"),
 ];
@@ -253,6 +312,10 @@ pub fn render_composer(
     read_only_archived: bool,
     model_label: &str,
     model_supports_vision: Option<bool>,
+    preset_label: &str,
+    preset_readonly: bool,
+    workspace_slot: Option<&ComposerWorkspaceSlot<'_>>,
+    is_home_empty: bool,
     context_vitals: Option<&ContextVitalsResponse>,
     huanqi_busy: bool,
     step_budget: StepBudget,
@@ -262,10 +325,9 @@ pub fn render_composer(
 ) -> Vec<ComposerAction> {
     let tp = active_palette();
     let cur_theme = active_theme();
-    let is_editorial = matches!(
-        cur_theme,
-        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
-    );
+    let shell_style = ComposerShellStyle::from_theme(&tp);
+    let is_editorial = matches!(shell_style, ComposerShellStyle::EditorialFlat);
+    let _ = (cur_theme, elapsed);
     let mut actions = Vec::new();
 
     if model_supports_vision == Some(true) {
@@ -430,7 +492,7 @@ pub fn render_composer(
                 ui.horizontal(|ui| {
                     ui.label(bold_text(
                         format!("本轮后发送队列 ({} 条 · 结束后自动发往 {target_label})", queued.len()),
-                        type_scale::MICRO,
+                        type_scale::CAPTION,
                         tp.accent_highlight,
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -457,7 +519,7 @@ pub fn render_composer(
                                     format!(" · {} 张图", qm.images.len())
                                 }
                             ),
-                            type_scale::MICRO,
+                            type_scale::CAPTION,
                             tp.text_secondary,
                         ));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -521,7 +583,7 @@ pub fn render_composer(
             let sl_inner = Frame::NONE.inner_margin(Margin::same(9)).show(ui, |ui| {
                 ui.label(mono_meta(
                     "Slash 快捷命令 (点击或回车执行)",
-                    type_scale::MICRO,
+                    type_scale::CAPTION,
                     tp.accent_primary,
                 ));
                 ui.add_space(4.0);
@@ -535,7 +597,7 @@ pub fn render_composer(
                                     .color(tp.text_primary),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(mono_meta(tag, type_scale::MICRO, tp.text_muted));
+                                ui.label(mono_meta(tag, type_scale::CAPTION, tp.text_muted));
                             });
                         })
                         .response
@@ -591,7 +653,7 @@ pub fn render_composer(
                 let at_inner = Frame::NONE.inner_margin(Margin::same(9)).show(ui, |ui| {
                     ui.label(mono_meta(
                         "@ 上下文提及 (点击注入彩色微胶囊)",
-                        type_scale::MICRO,
+                        type_scale::CAPTION,
                         tp.accent_secondary,
                     ));
                     ui.add_space(4.0);
@@ -643,13 +705,12 @@ pub fn render_composer(
         }
     }
 
-    // 3b. 提案 C：输入框紧上方 3.5px 呼吸「肺活量」微条 + 右侧紧凑百分比与一键换气
-    if !read_only_archived {
-        if let Some(v) = context_vitals.filter(|v| v.ok && v.window_tokens > 0) {
-            render_context_vitals_strip(ui, &tp, v, huanqi_busy, elapsed, &mut actions);
-            ui.add_space(4.0);
-        }
-    }
+    // 3b. 4.5.1 肺活量已无损收编为输入舱顶内沿 2px 呼吸微线 + 底行紧凑「42% · 换气」，不再在舱外多占一行。
+    let active_vitals = if !read_only_archived {
+        context_vitals.filter(|v| v.ok && v.window_tokens > 0)
+    } else {
+        None
+    };
 
     // 3c. Track 3：视觉传图温和门禁提示条（模型未开 supportsVision 时给出直达模型设置入口）
     if let Some(warn_msg) = composer_state.vision_gate_warning.clone() {
@@ -673,7 +734,7 @@ pub fn render_composer(
                     semantic_badge(ui, &tp, "视觉门禁", tp.semantic_warn);
                     ui.label(
                         RichText::new(warn_msg)
-                            .size(crate::theme::scaled_px(type_scale::MICRO))
+                            .size(crate::theme::scaled_px(type_scale::CAPTION))
                             .color(tp.text_primary),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -714,8 +775,26 @@ pub fn render_composer(
         None
     };
     let comp_slot = ui.painter().add(Shape::Noop);
+    let inner_margin = if is_home_empty {
+        Margin {
+            left: 16,
+            right: 16,
+            top: 15,
+            bottom: 11,
+        }
+    } else {
+        Margin {
+            left: 16,
+            right: 16,
+            top: 10,
+            bottom: 9,
+        }
+    };
+    let mut attach_btn_rect: Option<Rect> = None;
+    let mut ws_btn_rect: Option<Rect> = None;
+    let mut more_btn_rect: Option<Rect> = None;
     let comp_inner = Frame::NONE
-        .inner_margin(Margin::symmetric(12, 9))
+        .inner_margin(inner_margin)
         .show(ui, |ui| {
             // 4a. 拖拽提示条
             if composer_state.drag_hover_active {
@@ -744,10 +823,10 @@ pub fn render_composer(
                                     ui.spacing_mut().item_spacing.x = 5.0;
                                     ui.label(bold_text(
                                         format!("@{} · {}", chip.kind, chip.label),
-                                        type_scale::MICRO,
+                                        type_scale::CAPTION,
                                         c,
                                     ));
-                                    ui.label(mono_meta("x", type_scale::MICRO, tp.text_muted));
+                                    ui.label(mono_meta("x", type_scale::CAPTION, tp.text_muted));
                                 });
                             })
                             .response
@@ -831,9 +910,10 @@ pub fn render_composer(
                 ui.add_space(6.0);
             }
 
-            // 4d. 多行自适应文本输入区（56..220px）
+            // 4d. 多行自适应文本输入区（Home 64px / 阅读态 48px ~ 180px，15px 舒适阅读字号）
             let line_count = input_text.lines().count().max(1);
-            let target_h = (line_count as f32 * 21.0 + 18.0).clamp(56.0, 220.0);
+            let min_h = if is_home_empty { 64.0_f32 } else { 48.0_f32 };
+            let target_h = (line_count as f32 * 22.0 + 18.0).clamp(min_h, 180.0);
             let mut enter_submit = false;
 
             if read_only_archived {
@@ -977,7 +1057,9 @@ pub fn render_composer(
                             TextEdit::multiline(input_text)
                                 .id(te_id)
                                 .hint_text(hint)
-                                .font(FontId::proportional(type_scale::BODY))
+                                .font(FontId::proportional(crate::theme::scaled_px(
+                                    type_scale::READING_BODY,
+                                )))
                                 .frame(false),
                         );
                     });
@@ -985,72 +1067,186 @@ pub fn render_composer(
 
             ui.add_space(6.0);
 
-            // 4e. 底部工具条（收敛在 30px 同一基线：左 工具/附件/换气/步数；右 停止/现在告诉它/本轮后发送）
+            // 4e. 4.5.1 底部 36px 静默工具基线（去外框化 + 全屏唯一实心圆形发送键）
+            let bar_avail_w = ui.available_width().max(220.0);
             ui.allocate_ui_with_layout(
-                vec2(ui.available_width().max(220.0), 30.0),
+                vec2(bar_avail_w, 36.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                    ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
 
-                    if interactive_chip(ui, &tp, model_label, false, tp.accent_secondary)
-                        .on_hover_text("切换会话模型与 5 档思考强度")
+                    // 1) (+) 圆形附件钮（31x31px，底行唯一带 1px 极细圆环的图标钮）
+                    if !read_only_archived {
+                        let (ar, aresp) =
+                            ui.allocate_exact_size(vec2(31.0, 31.0), Sense::click());
+                        attach_btn_rect = Some(ar);
+                        if aresp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if ui.is_rect_visible(ar) {
+                            let c = ar.center();
+                            let r = 14.5_f32;
+                            if aresp.hovered() || composer_state.attach_menu_open {
+                                let hov_bg = if tp.is_light {
+                                    palette::with_alpha(tp.text_primary, 16)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(119, 177, 245, 28)
+                                };
+                                ui.painter().circle_filled(c, r, hov_bg);
+                            }
+                            let ring_col = if composer_state.attach_menu_open || aresp.hovered() {
+                                palette::with_alpha(tp.accent_primary, 175)
+                            } else if tp.is_light {
+                                palette::with_alpha(tp.hairline, 180)
+                            } else {
+                                Color32::from_rgba_unmultiplied(156, 197, 255, 58)
+                            };
+                            ui.painter()
+                                .circle_stroke(c, r, Stroke::new(1.0_f32, ring_col));
+                            let plus_col = if aresp.hovered() || composer_state.attach_menu_open {
+                                tp.text_primary
+                            } else {
+                                tp.text_secondary
+                            };
+                            ui.painter().line_segment(
+                                [pos2(c.x - 4.8, c.y), pos2(c.x + 4.8, c.y)],
+                                Stroke::new(1.5_f32, plus_col),
+                            );
+                            ui.painter().line_segment(
+                                [pos2(c.x, c.y - 4.8), pos2(c.x, c.y + 4.8)],
+                                Stroke::new(1.5_f32, plus_col),
+                            );
+                        }
+                        if aresp
+                            .on_hover_text("粘贴图片 (Ctrl+V) · 插入 @上下文引用 · 支持直接拖放文件")
+                            .clicked()
+                        {
+                            composer_state.attach_menu_open = !composer_state.attach_menu_open;
+                            composer_state.workspace_menu_open = false;
+                            composer_state.more_menu_open = false;
+                        }
+                    }
+
+                    // 2) 工作区路径选择器（无损迁入底行，彻底移除舱外独立下拉行）
+                    let compact_bar = bar_avail_w < 580.0;
+                    if let Some(ws) = workspace_slot.filter(|w| w.show_picker) {
+                        let ws_lbl = truncate_composer_label(
+                            ws.selected_label,
+                            if compact_bar { 8 } else { 14 },
+                        );
+                        let ws_resp = composer_ghost_btn(
+                            ui,
+                            &tp,
+                            &ws_lbl,
+                            if ws.need_choice {
+                                Some(tp.semantic_warn)
+                            } else {
+                                None
+                            },
+                            composer_state.workspace_menu_open || ws.need_choice,
+                            ws.need_choice,
+                        );
+                        ws_btn_rect = Some(ws_resp.rect);
+                        if ws_resp
+                            .on_hover_text(if ws.need_choice {
+                                "请先选择工作区文件夹或临时会话后再发送"
+                            } else {
+                                "切换当前会话绑定的工作区文件夹或临时会话"
+                            })
+                            .clicked()
+                        {
+                            composer_state.workspace_menu_open = !composer_state.workspace_menu_open;
+                            composer_state.attach_menu_open = false;
+                            composer_state.more_menu_open = false;
+                        }
+                        paint_toolbar_split(ui, &tp);
+                    }
+
+                    // 3) 模型 · 预设 · 步数（无框纯字触发组；窄舱自动折叠进右锚「···」防挤撞）
+                    let short_model =
+                        truncate_composer_label(model_label, if compact_bar { 12 } else { 18 });
+                    if composer_ghost_btn(ui, &tp, &short_model, None, false, false)
+                        .on_hover_text(format!("当前模型：{model_label}\n点击切换会话模型与思考强度"))
                         .clicked()
                     {
                         actions.push(ComposerAction::ToggleModelPicker);
                     }
 
-                    if interactive_chip(ui, &tp, step_budget.label_zh(), false, tp.accent_primary)
-                        .on_hover_text("点击循环切换单轮步数预算 (120 步 / 300 步 / 无限续航)")
-                        .clicked()
-                    {
-                        actions.push(ComposerAction::CycleStepBudget);
-                    }
-
-                    if !read_only_archived {
-                        if interactive_chip(ui, &tp, "附件/贴图", false, tp.accent_highlight)
-                            .on_hover_text(if model_supports_vision == Some(false) {
-                                "当前模型尚未开启图片识别，点击可前往模型设置开启"
-                            } else {
-                                "从剪贴板粘贴图片 (Ctrl+V)，或直接拖拽图片/文件进入输入框"
-                            })
-                            .clicked()
-                        {
-                            if model_supports_vision == Some(false) {
-                                composer_state.vision_gate_warning = Some(format!(
-                                    "当前模型「{model_label}」尚未开启多模态图片识别，请先在模型设置中打开图片识别开关。"
-                                ));
-                            } else {
-                                actions.push(ComposerAction::TriggerPasteImage);
-                            }
-                        }
-                        if interactive_chip(
+                    if bar_avail_w >= 620.0 && !preset_label.trim().is_empty() {
+                        let p_lbl = truncate_composer_label(preset_label, 10);
+                        if composer_ghost_btn(
                             ui,
                             &tp,
-                            if compact_busy { "整理中..." } else { "换气" },
-                            false,
-                            tp.semantic_ok,
+                            &p_lbl,
+                            if preset_readonly {
+                                Some(tp.semantic_warn)
+                            } else {
+                                None
+                            },
+                            preset_readonly,
+                            preset_readonly,
                         )
-                        .on_hover_text("压缩历史上下文以释放窗口")
+                        .on_hover_text(format!(
+                            "当前运行预设：{preset_label}{}\n点击切换会话运行预设 (Preset)",
+                            if preset_readonly { "（只读安全模式）" } else { "" }
+                        ))
                         .clicked()
-                            && !compact_busy
                         {
-                            actions.push(ComposerAction::TriggerCompact);
+                            actions.push(ComposerAction::TogglePresetPicker);
                         }
                     }
 
-                    if ui.available_width() > 300.0 {
-                        if interactive_chip(ui, &tp, "Prompt", false, tp.text_secondary)
-                            .on_hover_text("查看系统提示词与六槽位结构")
-                            .clicked()
+                    if bar_avail_w >= 560.0 {
+                        if composer_ghost_btn(
+                            ui,
+                            &tp,
+                            step_budget.label_zh(),
+                            None,
+                            false,
+                            false,
+                        )
+                        .on_hover_text("点击循环切换单轮步数预算 (120 步 / 300 步 / 无限续航)")
+                        .clicked()
                         {
-                            actions.push(ComposerAction::OpenPromptPreview);
+                            actions.push(ComposerAction::CycleStepBudget);
                         }
                     }
 
+                    // 4) 肺活量直达「42% 换气」（「···」更多钮固定右锚于发送键左侧，任何宽度 100% 不可压死）
+                    if !read_only_archived {
+                        if let Some(v) = active_vitals {
+                            paint_toolbar_split(ui, &tp);
+                            let (pct, vitals_col, tooltip) = compute_vitals_summary(&tp, v);
+                            let h_lbl = if huanqi_busy {
+                                "换气中...".to_string()
+                            } else {
+                                format!("{pct}% 换气")
+                            };
+                            let h_resp = composer_ghost_btn(
+                                ui,
+                                &tp,
+                                &h_lbl,
+                                Some(vitals_col),
+                                huanqi_busy || pct >= 75,
+                                pct >= 75,
+                            );
+                            if h_resp
+                                .on_hover_text(format!(
+                                    "{tooltip}\n\n点击立即执行「换气」：将过旧轮次整理为外部记忆指针并重开清爽窗口；触发保真护栏时会保留原文不强压"
+                                ))
+                                .clicked()
+                                && !huanqi_busy
+                            {
+                                actions.push(ComposerAction::TriggerHuanqi);
+                            }
+                        }
+                    }
+
+                    // 5) 右翼提交簇：永久右锚 [···] [↑]（空闲态全屏唯一实心圆形发送键；流式态人话双轨）
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if read_only_archived {
-                            kbd_chip(ui, &tp, "只读");
+                            ui.label(mono_meta("只读", type_scale::CAPTION, tp.text_muted));
                             return;
                         }
 
@@ -1059,11 +1255,9 @@ pub fn render_composer(
                             || !composer_state.mentions.is_empty();
 
                         if streaming {
-                            if render_themed_cta_button(
+                            if paint_solid_pill_cta(
                                 ui,
                                 &tp,
-                                cur_theme,
-                                ControlRole::PrimaryCta,
                                 "本轮后发送",
                                 tp.accent_primary,
                                 can_send,
@@ -1081,13 +1275,18 @@ pub fn render_composer(
                                 }
                             }
 
-                            if action_pill_button(
+                            let steer_lbl = if steer_busy {
+                                "发送中..."
+                            } else {
+                                "现在告诉它"
+                            };
+                            if composer_ghost_btn(
                                 ui,
-                                Some(IconKind::Sparkles),
-                                if steer_busy { "发送中..." } else { "现在告诉它" },
-                                tp.semantic_warn,
+                                &tp,
+                                steer_lbl,
+                                Some(tp.semantic_warn),
                                 can_send && !steer_busy,
-                                elapsed,
+                                false,
                             )
                             .on_hover_text(format!(
                                 "立即向正在运行的 {target_label} 补充这条要求，等待收到回执"
@@ -1103,33 +1302,64 @@ pub fn render_composer(
                                 }
                             }
 
-                            if render_themed_cta_button(
+                            let stop_lbl = if abort_busy { "停止中..." } else { "停止" };
+                            if composer_ghost_btn(
                                 ui,
                                 &tp,
-                                cur_theme,
-                                ControlRole::DangerCta,
-                                if abort_busy { "停止中..." } else { "停止" },
-                                tp.semantic_err,
+                                stop_lbl,
+                                Some(tp.semantic_err),
                                 !abort_busy,
+                                false,
                             )
+                            .on_hover_text("立即中断当前回合生成")
                             .clicked()
                                 && !abort_busy
                             {
                                 actions.push(ComposerAction::AbortTurn);
                             }
-                        } else if render_themed_cta_button(
-                            ui,
-                            &tp,
-                            cur_theme,
-                            ControlRole::PrimaryCta,
-                            "发送",
-                            tp.accent_primary,
-                            can_send,
-                        )
-                        .clicked()
+                        } else if paint_circular_send_button(ui, &tp, shell_style, can_send)
+                            .on_hover_text(format!("发往 {target_label} (Enter)"))
+                            .clicked()
                             && can_send
                         {
                             enter_submit = true;
+                        }
+
+                        // 永久右锚「···」无框三点矢量按钮（紧邻发送键左侧，绝不被覆盖）
+                        let (mr, mresp) =
+                            ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                        more_btn_rect = Some(mr);
+                        if mresp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if ui.is_rect_visible(mr) {
+                            if mresp.hovered() || composer_state.more_menu_open {
+                                let hov_bg = if tp.is_light {
+                                    palette::with_alpha(tp.text_primary, 15)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(119, 177, 245, 24)
+                                };
+                                ui.painter()
+                                    .rect_filled(mr, CornerRadius::same(7), hov_bg);
+                            }
+                            let dot_c = if mresp.hovered() || composer_state.more_menu_open {
+                                tp.text_primary
+                            } else {
+                                tp.text_muted
+                            };
+                            let cy = mr.center().y;
+                            let cx = mr.center().x;
+                            for dx in [-4.5_f32, 0.0, 4.5] {
+                                ui.painter().circle_filled(pos2(cx + dx, cy), 1.35, dot_c);
+                            }
+                        }
+                        if mresp
+                            .on_hover_text("更多：换气整理 · Prompt 预览 · 运行预设 · 步数预算")
+                            .clicked()
+                        {
+                            composer_state.more_menu_open = !composer_state.more_menu_open;
+                            composer_state.attach_menu_open = false;
+                            composer_state.workspace_menu_open = false;
                         }
                     });
                 },
@@ -1146,6 +1376,8 @@ pub fn render_composer(
                     let has_payload = !composed.is_empty() || !pending_images.is_empty();
                     if has_payload {
                         input_text.clear();
+                        composer_state.send_sweep_seq =
+                            composer_state.send_sweep_seq.wrapping_add(1).max(1);
                         if streaming {
                             actions.push(ComposerAction::QueueMessage(composed));
                         } else {
@@ -1156,49 +1388,222 @@ pub fn render_composer(
             }
         });
 
+    // 4f. 渲染输入舱底部 3 个轻量锚定浮层（附件 / 工作区 / 更多）
+    if composer_state.attach_menu_open {
+        if let Some(anchor) = attach_btn_rect {
+            render_composer_attach_popover(
+                ui.ctx(),
+                anchor,
+                &tp,
+                model_label,
+                model_supports_vision,
+                input_text,
+                composer_state,
+                &mut actions,
+            );
+        } else {
+            composer_state.attach_menu_open = false;
+        }
+    }
+    if composer_state.workspace_menu_open {
+        if let (Some(anchor), Some(ws)) = (ws_btn_rect, workspace_slot) {
+            render_composer_workspace_popover(
+                ui.ctx(),
+                anchor,
+                &tp,
+                ws,
+                composer_state,
+                &mut actions,
+            );
+        } else {
+            composer_state.workspace_menu_open = false;
+        }
+    }
+    if composer_state.more_menu_open {
+        if let Some(anchor) = more_btn_rect {
+            render_composer_more_popover(
+                ui.ctx(),
+                anchor,
+                &tp,
+                preset_label,
+                step_budget,
+                compact_busy,
+                composer_state,
+                &mut actions,
+            );
+        } else {
+            composer_state.more_menu_open = false;
+        }
+    }
+
+    // 4g. 按主题家族绘制输入舱外壳（ION 14px 对角渐变切角 + 双角条 / 纸墨 / P3R / 柔圆角）
     let mut comp_st = SdfSurfaceStyle::from_theme(
         &tp,
-        Some(if tp.use_chamfer {
-            0.0
-        } else if is_editorial {
-            4.0
-        } else {
-            15.0
+        Some(match shell_style {
+            ComposerShellStyle::IonChamfer14 | ComposerShellStyle::P3rCut => 0.0,
+            ComposerShellStyle::EditorialFlat => 8.0,
+            ComposerShellStyle::SoftRounded => 16.0,
         }),
-        Some(if is_editorial {
-            palette::with_alpha(tp.surface_1, 246)
-        } else {
-            tp.bg_glass_strong
+        Some(match shell_style {
+            ComposerShellStyle::EditorialFlat => palette::with_alpha(tp.surface_1, 248),
+            _ => tp.bg_glass_strong,
         }),
         comp_accent,
         None,
-        composer_state.drag_hover_active || streaming,
+        false,
         ui.ctx().input(|i| i.pointer.hover_pos()),
     );
-    if crate::ion::active(&tp) {
-        let focus = crate::ui_motion::animate_bool(
-            ui.ctx(),
-            te_id.with("ion_focus"),
-            composer_focused || streaming,
-            0.18,
-        );
-        comp_st.shape = ClipShape::RoundedRect { radius: 20. };
-        comp_st.border_color = palette::with_alpha(tp.accent_secondary, (85. + 90. * focus) as u8);
-        comp_st.border_color_alt =
-            palette::with_alpha(tp.accent_primary, (102. + 106. * focus) as u8);
-        comp_st.dual_rail_glow = 0.12 * focus;
-        comp_st.shimmer_strength = if composer_focused || streaming || composer_state.drag_hover_active { 0.38 * focus.max(0.35) } else { 0.0 };
-        comp_st.fill_bottom = palette::with_alpha(tp.bg_input, 236);
+    let motion_mode = crate::theme::active_motion_mode();
+    let ion_focus_solid = crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode());
+    let focus_anim = crate::ui_motion::animate_bool(
+        ui.ctx(),
+        te_id.with("ws_comp_focus_v451"),
+        composer_focused || streaming || composer_state.drag_hover_active,
+        0.16,
+    );
+
+    // 静息严格 0Hz：shimmer_strength 恒 0.0，禁用旧版持续扫光循环
+    comp_st.shimmer_strength = 0.0;
+    comp_st.dual_rail_glow = 0.0;
+
+    match shell_style {
+        ComposerShellStyle::IonChamfer14 => {
+            comp_st.shape = ClipShape::Chamfer45 {
+                corners: [0.0, 14.0, 0.0, 14.0],
+            };
+            comp_st.surface_role = if ion_focus_solid {
+                SurfaceRole::Solid
+            } else {
+                SurfaceRole::FloatingChrome
+            };
+            comp_st.fill_top =
+                Color32::from_rgba_unmultiplied(11, 29, 51, if ion_focus_solid { 255 } else { 246 });
+            comp_st.fill_bottom =
+                Color32::from_rgba_unmultiplied(19, 25, 53, if ion_focus_solid { 255 } else { 250 });
+            comp_st.border_width = 1.0 + 0.25 * focus_anim;
+            comp_st.border_color = palette::mix_color(
+                Color32::from_rgba_unmultiplied(112, 234, 255, 158),
+                Color32::from_rgba_unmultiplied(92, 237, 255, 245),
+                focus_anim,
+                (158.0 + 87.0 * focus_anim) as u8,
+            );
+            comp_st.border_color_alt = palette::mix_color(
+                Color32::from_rgba_unmultiplied(173, 150, 255, 158),
+                Color32::from_rgba_unmultiplied(167, 151, 255, 245),
+                focus_anim,
+                (158.0 + 87.0 * focus_anim) as u8,
+            );
+            comp_st.blur_layer = if ion_focus_solid {
+                BlurSourceLayer::None
+            } else {
+                BlurSourceLayer::L1StageBackdrop
+            };
+            comp_st.blur_mix = if ion_focus_solid { 0.0 } else { 0.22 };
+            comp_st.refraction_strength = 0.0;
+            comp_st.glass_gloss = if ion_focus_solid { 0.0 } else { 0.45 };
+            comp_st.top_border_boost = 0.6;
+            comp_st.shadow_blur = if ion_focus_solid { 0.0 } else { 3.5 };
+            comp_st.shadow_offset = vec2(0.0, 1.5);
+            comp_st.shadow_color = Color32::from_rgba_unmultiplied(2, 8, 22, 72);
+        }
+        ComposerShellStyle::EditorialFlat => {
+            comp_st.surface_role = SurfaceRole::Solid;
+            comp_st.blur_layer = BlurSourceLayer::None;
+            comp_st.blur_mix = 0.0;
+            comp_st.refraction_strength = 0.0;
+            comp_st.glass_gloss = 0.0;
+            comp_st.border_width = 0.85 + 0.35 * focus_anim;
+            comp_st.border_color = palette::mix_color(
+                tp.hairline,
+                tp.accent_primary,
+                0.55 * focus_anim,
+                (170.0 + 60.0 * focus_anim) as u8,
+            );
+            comp_st.shadow_blur = 2.0;
+            comp_st.shadow_offset = vec2(0.0, 1.0);
+        }
+        ComposerShellStyle::P3rCut => {
+            comp_st.shape = ClipShape::Chamfer45 {
+                corners: [0.0, 10.0, 0.0, 10.0],
+            };
+            comp_st.surface_role = if ion_focus_solid {
+                SurfaceRole::Solid
+            } else {
+                SurfaceRole::FloatingChrome
+            };
+            comp_st.border_width = 1.1 + 0.35 * focus_anim;
+            comp_st.border_color = palette::mix_color(
+                tp.border_glass,
+                tp.accent_primary,
+                0.38 + 0.50 * focus_anim,
+                (165.0 + 75.0 * focus_anim) as u8,
+            );
+            comp_st.border_color_alt = palette::with_alpha(tp.accent_secondary, 160);
+            comp_st.blur_mix = if ion_focus_solid || tp.id == ThemeId::EndfieldIndustrial {
+                0.0
+            } else {
+                0.20
+            };
+            comp_st.refraction_strength = 0.0;
+            comp_st.shadow_blur = if ion_focus_solid { 0.0 } else { 3.0 };
+            comp_st.shadow_offset = vec2(0.0, 1.2);
+        }
+        ComposerShellStyle::SoftRounded => {
+            comp_st.shape = ClipShape::RoundedRect { radius: 16.0 };
+            comp_st.surface_role = if ion_focus_solid {
+                SurfaceRole::Solid
+            } else {
+                SurfaceRole::FloatingChrome
+            };
+            comp_st.border_width = 1.0 + 0.3 * focus_anim;
+            comp_st.border_color = palette::mix_color(
+                tp.border_glass,
+                tp.accent_primary,
+                0.28 + 0.52 * focus_anim,
+                (150.0 + 80.0 * focus_anim) as u8,
+            );
+            comp_st.blur_mix = if ion_focus_solid { 0.0 } else { 0.24 };
+            comp_st.refraction_strength = 0.0;
+            comp_st.shadow_blur = if ion_focus_solid { 0.0 } else { 3.5 };
+            comp_st.shadow_offset = vec2(0.0, 1.5);
+        }
     }
+
     if composer_state.drag_hover_active {
         comp_st.border_width = 1.6;
         comp_st.border_color = tp.accent_highlight;
-    } else if is_editorial {
-        comp_st.border_width = 0.75;
-        comp_st.shadow_blur = 4.0;
+    } else if ion_focus_solid && composer_focused {
+        comp_st.border_width = 1.8;
+        comp_st.border_color = tp.accent_primary;
     }
-    if !is_editorial && tp.glass_refraction > 0.02 {
-        comp_st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+
+    // 发送瞬间单次 420ms 45° 扫光确认（对齐 ION v2.0 commitMs，收束后自动 0Hz 休眠）
+    if actions.iter().any(|a| {
+        matches!(
+            a,
+            ComposerAction::SendNow(_)
+                | ComposerAction::QueueMessage(_)
+                | ComposerAction::SteerNow(_)
+        )
+    }) {
+        composer_state.send_sweep_seq = composer_state.send_sweep_seq.wrapping_add(1).max(1);
+    }
+    let mut send_sweep_p = -1.0_f32;
+    if composer_state.send_sweep_seq > 0
+        && motion_mode == crate::theme::MotionMode::Full
+        && !is_editorial
+        && !ion_focus_solid
+    {
+        let p = crate::ui_motion::oneshot_progress(
+            ui.ctx(),
+            Id::new("ws_comp_send_sweep_451"),
+            composer_state.send_sweep_seq,
+            0.42,
+        );
+        if p > 0.0 && p < 0.999 {
+            send_sweep_p = p;
+            comp_st = comp_st.with_sweep_progress(send_sweep_p);
+        }
     }
     soul_gfx::paint_sdf_surface_into_slot(
         ui.painter(),
@@ -1207,44 +1612,62 @@ pub fn render_composer(
         &comp_st,
     );
 
-    // 4f. JOUSKA v3.2 输入框角色同步边缘流光束（与当前 01-09 P3R 角色主色 / 主题主色同步，
-    // 焦点或流式/拖拽活跃态柔和呼吸；纯白极简低功耗模式与宣纸编辑风物理跳过，0 GPU 浪费）
-    if !crate::theme::is_low_power_lite_mode() && !is_editorial {
-        let motion_mode = crate::theme::active_motion_mode();
-        let active_beam = composer_focused || streaming || composer_state.drag_hover_active;
-        let focus_t = crate::ui_motion::animate_bool(
-            ui.ctx(),
-            Id::new("workspace_composer_role_beam_focus"),
-            active_beam,
-            0.18,
+    // ION 14px 切角专属双对角装饰角条：右上薰衣草 22x2px + 左下冰青 35x2px
+    let rect = comp_inner.response.rect;
+    if shell_style == ComposerShellStyle::IonChamfer14 && !ion_focus_solid {
+        // 右上 45° 薰衣草角条（紧贴 14px 斜边）
+        let tr_a = pos2(rect.right() - 15.5, rect.top() + 0.5);
+        let tr_b = pos2(rect.right() - 0.5, rect.top() + 15.5);
+        ui.painter().line_segment(
+            [tr_a, tr_b],
+            Stroke::new(2.0_f32, Color32::from_rgb(0xB4, 0xAB, 0xF1)),
         );
-        let eff_strength = if !active_beam {
-            0.0
+        // 左下 45° 冰青角条 + 底边轻延（总视觉约 35px）
+        let bl_a = pos2(rect.left() + 0.5, rect.bottom() - 15.5);
+        let bl_b = pos2(rect.left() + 15.5, rect.bottom() - 0.5);
+        let bl_c = pos2((rect.left() + 30.0).min(rect.right() - 12.0), rect.bottom() - 0.5);
+        ui.painter().add(Shape::line(
+            vec![bl_a, bl_b, bl_c],
+            Stroke::new(2.0_f32, Color32::from_rgb(0x49, 0xE6, 0xFF)),
+        ));
+    }
+
+    // 顶内沿 2px 呼吸肺活量微线（嵌入输入舱顶边内侧，避开切角，零额外占行）
+    if let Some(v) = active_vitals {
+        let ratio = (v.usage_ratio as f32).clamp(0.0, 1.0);
+        let (_, bar_col, _) = compute_vitals_summary(&tp, v);
+        let left_x = rect.left() + 12.0;
+        let right_x = (rect.right() - 22.0).max(left_x + 24.0);
+        let y = rect.top() + 1.5;
+        let track_col = if tp.is_light {
+            palette::with_alpha(tp.hairline, 70)
         } else {
-            focus_t.clamp(0.0, 1.0)
+            Color32::from_rgba_unmultiplied(156, 197, 255, 24)
         };
-        if eff_strength > 0.02 {
-            let beam_radius = if tp.use_chamfer { 3.0 } else { 15.0 };
-            let beam_primary = if composer_state.drag_hover_active {
-                tp.accent_highlight
-            } else {
-                tp.accent_primary
-            };
-            crate::liquid_glass::paint_composer_role_beam(
-                ui.painter(),
-                comp_inner.response.rect.shrink(0.5),
-                beam_radius,
-                beam_primary,
-                tp.accent_secondary,
-                eff_strength,
-                elapsed,
-                motion_mode,
-            );
-            if active_beam && motion_mode != crate::theme::MotionMode::Off {
-                ui.ctx()
-                    .request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
-            }
-        }
+        ui.painter()
+            .line_segment([pos2(left_x, y), pos2(right_x, y)], Stroke::new(1.5_f32, track_col));
+        let fill_x = left_x + (right_x - left_x) * ratio.max(0.02);
+        ui.painter().line_segment(
+            [pos2(left_x, y), pos2(fill_x, y)],
+            Stroke::new(2.0_f32, palette::with_alpha(bar_col, 210)),
+        );
+    }
+
+    if send_sweep_p > 0.0 && send_sweep_p < 1.0 {
+        let x0 = rect.left() + 18.0;
+        let x1 = (rect.right() - 18.0).max(x0);
+        let pulse_x = x0 + (x1 - x0) * send_sweep_p;
+        let half_w = (rect.width() * 0.16).clamp(28.0, 96.0);
+        let env = (send_sweep_p * std::f32::consts::PI).sin();
+        let seg_l = (pulse_x - half_w).max(rect.left() + 14.0);
+        let seg_r = (pulse_x + half_w).min(rect.right() - 14.0);
+        ui.painter().line_segment(
+            [pos2(seg_l, rect.bottom() - 1.2), pos2(seg_r, rect.bottom() - 1.2)],
+            Stroke::new(
+                2.0_f32,
+                palette::with_alpha(tp.accent_primary, (220.0 * env) as u8),
+            ),
+        );
     }
 
     actions
@@ -1289,222 +1712,245 @@ mod ime_backspace_tests {
         assert_eq!(draft, "微调眼神");
         assert!(st.is_idle());
     }
+    #[test]
+    fn composer_shell_style_routes_all_theme_families() {
+        use super::ComposerShellStyle;
+        use crate::theme::ThemeId;
+        assert_eq!(
+            ComposerShellStyle::from_theme(&ThemeId::IonTide.palette()),
+            ComposerShellStyle::IonChamfer14
+        );
+        assert_eq!(
+            ComposerShellStyle::from_theme(&ThemeId::TideLetterR2.palette()),
+            ComposerShellStyle::EditorialFlat
+        );
+        assert_eq!(
+            ComposerShellStyle::from_theme(&ThemeId::WeaveLinenDay.palette()),
+            ComposerShellStyle::EditorialFlat
+        );
+        assert_eq!(
+            ComposerShellStyle::from_theme(&ThemeId::P3rReload.palette()),
+            ComposerShellStyle::P3rCut
+        );
+        assert_eq!(
+            ComposerShellStyle::from_theme(&ThemeId::SpatialAstralStudy.palette()),
+            ComposerShellStyle::SoftRounded
+        );
+    }
 }
 
-/// 提案 C：输入框紧上方 3.5px 呼吸「肺活量」微条 + 右侧紧凑百分比与一键换气入口。
-fn render_context_vitals_strip(
-    ui: &mut Ui,
-    tp: &crate::theme::ThemePalette,
-    vitals: &ContextVitalsResponse,
-    huanqi_busy: bool,
-    elapsed: f32,
-    actions: &mut Vec<ComposerAction>,
-) {
-    let ratio = (vitals.usage_ratio as f32).clamp(0.0, 1.0);
-    let pct_raw = ratio * 100.0;
-    let pct = if vitals.estimated_tokens > 0 && pct_raw > 0.0 && pct_raw < 1.0 {
-        1u32
+fn truncate_composer_label(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
     } else {
-        pct_raw.round().clamp(0.0, 100.0) as u32
-    };
-    let level = vitals.level.trim().to_ascii_lowercase();
-    let (bar_col, pulse_speed, level_zh) = match level.as_str() {
-        "emergency" => (tp.semantic_err, 3.8_f32, "紧急"),
-        "alert" => (tp.semantic_warn, 2.4_f32, "预警"),
-        "warn" => (tp.semantic_info, 1.5_f32, "温和"),
-        _ => (tp.accent_primary, 0.9_f32, "充沛"),
-    };
-    let pulse = crate::ui_motion::motion_pulse(elapsed as f64, pulse_speed as f64);
+        let mut s: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
 
-    let ws = vitals.working_set.as_ref();
-    let cache_hit = ws
-        .and_then(|w| w.cache_shield.hit_ratio)
-        .or(vitals.cache_hit_ratio);
-    let ptr_saved_tokens = ws.map(|w| w.pointers.saved_tokens).unwrap_or(0);
-    let step_masked_cnt = ws.map(|w| w.pointers.step_masked_count).unwrap_or(0);
-
-    let vm_extra = if let Some(w) = ws {
-        format!(
-            "\n换气 v3 虚拟内存: 前缀锁定 {} / 热工作集 {} / 温指针 {}\n无损指针已省: {} tok (步级遮蔽 {} 步) · 冷库已换出 {} 页",
-            w.layers.prefix_locked_tokens,
-            w.layers.hot_working_tokens,
-            w.layers.warm_pointer_tokens,
-            w.pointers.saved_tokens,
-            w.pointers.step_masked_count,
-            vitals.paged_out_count,
-        )
-    } else {
-        String::new()
-    };
-
-    let tooltip = format!(
-        "会话肺活量 · {level_zh} ({pct}%)\n估算 Token: {} / 有效窗口 {} ({})\n上下文帧数: {} / {}\n自动压缩触发线: {:.0}%  (warn {:.0}% / alert {:.0}% / emergency {:.0}%){vm_extra}",
-        vitals.estimated_tokens,
-        vitals.window_tokens,
-        if vitals.context_window_source.trim().is_empty() {
-            "default"
+fn paint_toolbar_split(ui: &mut Ui, tp: &ThemePalette) {
+    let (r, _) = ui.allocate_exact_size(vec2(7.0, 16.0), Sense::hover());
+    if ui.is_rect_visible(r) {
+        let col = if tp.is_light {
+            palette::with_alpha(tp.hairline, 140)
         } else {
-            vitals.context_window_source.as_str()
-        },
-        vitals.frame_count,
-        vitals.max_frames,
-        vitals.watermark.compact * 100.0,
-        vitals.watermark.warn * 100.0,
-        vitals.watermark.alert * 100.0,
-        vitals.watermark.emergency * 100.0,
-    );
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-
-        let mut right_reserve = 128.0_f32;
-        if cache_hit.is_some() {
-            right_reserve += 76.0;
-        }
-        if ptr_saved_tokens > 0 || step_masked_cnt > 0 {
-            right_reserve += 86.0;
-        }
-        let bar_w = (ui.available_width() - right_reserve).max(72.0);
-        let (bar_rect, bar_resp) = ui.allocate_exact_size(vec2(bar_w, 12.0), Sense::hover());
-        if ui.is_rect_visible(bar_rect) {
-            let p = ui.painter();
-            let cy = bar_rect.center().y;
-            let track_rect = Rect::from_min_max(
-                pos2(bar_rect.left(), cy - 2.25),
-                pos2(bar_rect.right(), cy + 2.25),
-            );
-            let cr = CornerRadius::same(2);
-            p.rect_filled(track_rect, cr, palette::with_alpha(tp.surface_3, 210));
-
-            let fill_alpha = (205.0 + 45.0 * pulse).round() as u8;
-            if let Some(w) = ws {
-                // v3.0 三段色虚拟内存绘制：前缀 Cache 锁定(青蓝) + 热工作集(状态主色) + 温指针骨架(紫)
-                let p_r = (w.layers.prefix_ratio as f32).clamp(0.0, 1.0);
-                let h_r = (w.layers.hot_ratio as f32).clamp(0.0, (1.0 - p_r).max(0.0));
-                let w_r = (w.layers.warm_ratio as f32).clamp(0.0, (1.0 - p_r - h_r).max(0.0));
-                let mut cur_x = track_rect.left();
-                let pw = track_rect.width() * p_r;
-                if pw > 0.8 {
-                    let r = Rect::from_min_max(
-                        pos2(cur_x, track_rect.min.y),
-                        pos2(cur_x + pw, track_rect.max.y),
-                    );
-                    p.rect_filled(r, cr, palette::with_alpha(tp.semantic_info, 225));
-                    cur_x += pw;
-                }
-                let hw = track_rect.width() * h_r;
-                if hw > 0.8 {
-                    let r = Rect::from_min_max(
-                        pos2(cur_x, track_rect.min.y),
-                        pos2(cur_x + hw, track_rect.max.y),
-                    );
-                    p.rect_filled(
-                        r,
-                        CornerRadius::ZERO,
-                        palette::with_alpha(bar_col, fill_alpha),
-                    );
-                    cur_x += hw;
-                }
-                let ww = track_rect.width() * w_r;
-                if ww > 0.8 {
-                    let r = Rect::from_min_max(
-                        pos2(cur_x, track_rect.min.y),
-                        pos2(cur_x + ww, track_rect.max.y),
-                    );
-                    p.rect_filled(r, cr, palette::with_alpha(tp.accent_secondary, 220));
-                }
-            } else {
-                let fill_w =
-                    (track_rect.width() * ratio).max(if ratio > 0.002 { 3.0 } else { 0.0 });
-                if fill_w > 0.5 {
-                    let fill_rect = Rect::from_min_max(
-                        track_rect.min,
-                        pos2(track_rect.left() + fill_w, track_rect.max.y),
-                    );
-                    p.rect_filled(fill_rect, cr, palette::with_alpha(bar_col, fill_alpha));
-                }
-            }
-
-            // 自动压缩触发线微刻痕
-            let compact_x = track_rect.left()
-                + track_rect.width() * (vitals.watermark.compact as f32).clamp(0.05, 0.98);
-            p.line_segment(
-                [pos2(compact_x, cy - 4.0), pos2(compact_x, cy + 4.0)],
-                Stroke::new(1.2_f32, palette::with_alpha(tp.text_muted, 175)),
-            );
-        }
-        bar_resp.on_hover_text(tooltip.clone());
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            let btn_lbl = if huanqi_busy {
-                "换气中..."
-            } else {
-                "换气"
-            };
-            let btn_resp = crate::ui_kit::micro_pill_button(
-                ui,
-                btn_lbl,
-                bar_col,
-                !huanqi_busy && matches!(level.as_str(), "alert" | "emergency"),
-            )
-            .on_hover_text("一键优雅换气压缩旧历史，立即释放上下文窗口");
-            if btn_resp.clicked() && !huanqi_busy {
-                actions.push(ComposerAction::TriggerHuanqi);
-            }
-            ui.label(mono_meta(
-                format!("肺活量 {pct}%"),
-                type_scale::MICRO,
-                bar_col,
-            ))
-            .on_hover_text(tooltip.clone());
-            if ptr_saved_tokens > 0 || step_masked_cnt > 0 {
-                let saved_k = (ptr_saved_tokens as f64) / 1000.0;
-                ui.label(mono_meta(
-                    format!("省 {saved_k:.1}K"),
-                    type_scale::MICRO,
-                    tp.accent_secondary,
-                ))
-                .on_hover_text(tooltip.clone());
-            }
-            if let Some(hit) = cache_hit {
-                let hit_pct = (hit * 100.0).round().clamp(0.0, 100.0) as u32;
-                let shield_col = if hit >= 0.80 {
-                    tp.semantic_ok
-                } else if hit >= 0.55 {
-                    tp.semantic_warn
-                } else {
-                    tp.semantic_err
-                };
-                ui.label(mono_meta(
-                    format!("Cache {hit_pct}%"),
-                    type_scale::MICRO,
-                    shield_col,
-                ))
-                .on_hover_text("Prompt KV Cache 前缀命中护盾");
-            }
-        });
-    });
+            Color32::from_rgba_unmultiplied(156, 197, 255, 42)
+        };
+        ui.painter().line_segment(
+            [
+                pos2(r.center().x, r.top() + 1.0),
+                pos2(r.center().x, r.bottom() - 1.0),
+            ],
+            Stroke::new(1.0_f32, col),
+        );
+    }
 }
 
-/// 主题变形主行动按钮（01 实心斜切翡翠块 / 02 发光冰蓝胶囊 / 03&08 利落青瓷实心方钮 / 09 菱形金钮）。
-fn render_themed_cta_button(
+/// 4.5.1 输入舱底行静默无框文字按钮：默认透明无描边，仅悬停浮现轻底雾。
+fn composer_ghost_btn(
     ui: &mut Ui,
-    tp: &crate::theme::ThemePalette,
-    cur_theme: ThemeId,
-    role: ControlRole,
+    tp: &ThemePalette,
+    label: &str,
+    accent: Option<Color32>,
+    active: bool,
+    show_dot: bool,
+) -> egui::Response {
+    let font = FontId::proportional(crate::theme::scaled_px(type_scale::CAPTION));
+    let fg_idle = if let Some(a) = accent {
+        if active {
+            a
+        } else {
+            palette::mix_color(tp.text_secondary, a, 0.55, 235)
+        }
+    } else if active {
+        tp.text_primary
+    } else if tp.is_light {
+        tp.text_secondary
+    } else {
+        Color32::from_rgb(0xBF, 0xD0, 0xEA)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, fg_idle);
+    let dot_pad = if show_dot { 11.0 } else { 0.0 };
+    let w = (galley.size().x + 14.0 + dot_pad).ceil();
+    let h = 26.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() || active {
+            let bg = if let Some(a) = accent {
+                palette::with_alpha(a, if resp.hovered() { 34 } else { 20 })
+            } else if tp.is_light {
+                palette::with_alpha(tp.text_primary, if resp.hovered() { 18 } else { 10 })
+            } else {
+                Color32::from_rgba_unmultiplied(119, 177, 245, if resp.hovered() { 28 } else { 16 })
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+        }
+        let fg = if resp.hovered() {
+            accent.unwrap_or(tp.text_primary)
+        } else {
+            fg_idle
+        };
+        let mut tx = rect.left() + 7.0;
+        if show_dot {
+            let dc = accent.unwrap_or(tp.accent_primary);
+            ui.painter()
+                .circle_filled(pos2(tx + 3.0, rect.center().y), 2.8, dc);
+            tx += 10.0;
+        }
+        ui.painter().galley(
+            pos2(tx, rect.center().y - galley.size().y * 0.5 - 0.5),
+            galley,
+            fg,
+        );
+    }
+    resp
+}
+
+/// 全屏唯一实心圆形发送键（35x35px，ION 135° 冰青渐变 `#9bf7ff -> #50dfff` + 深海纯矢量向上箭头）。
+fn paint_circular_send_button(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    shell_style: ComposerShellStyle,
+    enabled: bool,
+) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (hit, resp) = ui.allocate_exact_size(vec2(35.0, 35.0), sense);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(hit) {
+        let p = ui.painter();
+        let pressed = enabled && resp.is_pointer_button_down_on();
+        let r = if pressed && crate::theme::active_motion_mode() == crate::theme::MotionMode::Full {
+            16.7_f32
+        } else {
+            17.5_f32
+        };
+        let c = hit.center();
+        if enabled {
+            let (top_col, bot_col, icon_col) = match shell_style {
+                ComposerShellStyle::IonChamfer14 => (
+                    Color32::from_rgb(0x9B, 0xF7, 0xFF),
+                    Color32::from_rgb(0x50, 0xDF, 0xFF),
+                    Color32::from_rgb(0x05, 0x22, 0x34),
+                ),
+                _ => {
+                    let top = palette::shift_rgb(tp.accent_primary, 18, 18, 18, 255);
+                    let bot = tp.accent_primary;
+                    (top, bot, crate::theme::contrast_on(tp.accent_primary))
+                }
+            };
+            if resp.hovered() {
+                p.circle_filled(c, r + 2.5, palette::with_alpha(bot_col, 42));
+            }
+            // 用圆形顶点网格实现平滑 135° 渐变填充（零锯齿、零额外 shader 槽）
+            let mut mesh = egui::epaint::Mesh::default();
+            let segs = 28u32;
+            let mid = palette::mix_color(top_col, bot_col, 0.5, 255);
+            mesh.colored_vertex(c, mid);
+            for i in 0..=segs {
+                let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                let dx = a.cos();
+                let dy = a.sin();
+                let t = ((dx + dy) * 0.35 + 0.5).clamp(0.0, 1.0);
+                let col = palette::mix_color(top_col, bot_col, t, 255);
+                mesh.colored_vertex(pos2(c.x + dx * r, c.y + dy * r), col);
+                if i > 0 {
+                    mesh.add_triangle(0, i, i + 1);
+                }
+            }
+            p.add(Shape::mesh(mesh));
+            // 纯矢量向上箭头（2.3px 线宽，零 Unicode 豆腐块）
+            p.line_segment(
+                [pos2(c.x, c.y + 5.8), pos2(c.x, c.y - 5.2)],
+                Stroke::new(2.2_f32, icon_col),
+            );
+            p.add(Shape::line(
+                vec![
+                    pos2(c.x - 4.8, c.y - 0.8),
+                    pos2(c.x, c.y - 5.8),
+                    pos2(c.x + 4.8, c.y - 0.8),
+                ],
+                Stroke::new(2.2_f32, icon_col),
+            ));
+        } else {
+            let ring = if tp.is_light {
+                palette::with_alpha(tp.hairline, 165)
+            } else {
+                Color32::from_rgba_unmultiplied(156, 197, 255, 56)
+            };
+            p.circle_stroke(c, r - 0.5, Stroke::new(1.0_f32, ring));
+            let muted = palette::with_alpha(tp.text_muted, 165);
+            p.line_segment(
+                [pos2(c.x, c.y + 5.2), pos2(c.x, c.y - 4.6)],
+                Stroke::new(1.8_f32, muted),
+            );
+            p.add(Shape::line(
+                vec![
+                    pos2(c.x - 4.2, c.y - 0.6),
+                    pos2(c.x, c.y - 5.0),
+                    pos2(c.x + 4.2, c.y - 0.6),
+                ],
+                Stroke::new(1.8_f32, muted),
+            ));
+        }
+    }
+    resp
+}
+
+/// 流式态唯一主实心行动圆角钮（「本轮后发送」，高 32px，r=16）。
+fn paint_solid_pill_cta(
+    ui: &mut Ui,
+    tp: &ThemePalette,
     label: &str,
     accent: Color32,
     enabled: bool,
 ) -> egui::Response {
-    let font = FontId::new(type_scale::CAPTION, crate::theme::font_family_bold());
-    let text_w = ui
+    let font = FontId::new(
+        crate::theme::scaled_px(type_scale::CAPTION),
+        crate::theme::font_family_bold(),
+    );
+    let fg = if enabled {
+        crate::theme::contrast_on(accent)
+    } else {
+        tp.text_muted
+    };
+    let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), tp.text_primary)
-        .size()
-        .x;
-    let w = (text_w + 28.0).max(70.0).ceil();
-    let h = 28.0_f32;
+        .layout_no_wrap(label.to_string(), font, fg);
+    let w = (galley.size().x + 24.0).max(86.0).ceil();
+    let h = 32.0_f32;
     let sense = if enabled {
         Sense::click()
     } else {
@@ -1514,93 +1960,469 @@ fn render_themed_cta_button(
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-
     if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        if crate::ion::active(tp) && enabled && role == ControlRole::PrimaryCta {
-            let t = crate::ui_motion::animate_bool(
-                ui.ctx(),
-                resp.id.with("ion_cta"),
-                resp.hovered(),
-                0.12,
-            );
-            let fg = crate::ion::key(p, rect, accent, t, resp.is_pointer_button_down_on());
-            p.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
-            return resp;
-        }
-        let is_solid_hero = enabled
-            && role == ControlRole::PrimaryCta
-            && matches!(
-                cur_theme,
-                ThemeId::ObsidianPrism | ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
-            );
-
-        if is_solid_hero {
+        let r = CornerRadius::same(16);
+        if enabled {
             let fill = if resp.hovered() {
-                palette::shift_rgb(accent, 10, 10, 10, 255)
+                palette::shift_rgb(accent, 14, 14, 14, 255)
             } else {
                 accent
             };
-            let mut st = SdfSurfaceStyle::from_theme(
-                tp,
-                Some(if cur_theme == ThemeId::ObsidianPrism {
-                    0.0
-                } else {
-                    4.0
-                }),
-                Some(fill),
-                Some(accent),
-                None,
-                true,
-                None,
-            );
-            if cur_theme == ThemeId::ObsidianPrism {
-                // 1:1 呼应 `ui_page_01` 右下角左侧 45° 斜切翡翠实心 SEND 块
-                st.shape = ClipShape::Chamfer45 {
-                    corners: [10.0, 2.0, 6.0, 2.0],
-                };
-                st.dual_rail_glow = if resp.hovered() { 0.35 } else { 0.16 };
-            }
-            st.border_width = 0.0;
-            st.shadow_blur = if cur_theme == ThemeId::ObsidianPrism {
-                10.0
-            } else {
-                0.0
-            };
-            st.shadow_color = if cur_theme == ThemeId::ObsidianPrism {
-                palette::with_alpha(accent, 90)
-            } else {
-                Color32::TRANSPARENT
-            };
-            st.blur_layer = BlurSourceLayer::None;
-            soul_gfx::paint_sdf_surface(p, rect, &st);
-
-            let fg = crate::theme::contrast_on(fill);
-            p.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+            ui.painter().rect_filled(rect, r, fill);
         } else {
-            paint_themed_control_surface(
-                p,
+            ui.painter().rect_stroke(
                 rect,
-                tp,
-                role,
-                accent,
-                enabled,
-                enabled && resp.hovered(),
-                None,
+                r,
+                Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 120)),
+                StrokeKind::Inside,
             );
-            let fg = if !enabled {
-                tp.text_muted
-            } else if role == ControlRole::DangerCta {
-                tp.semantic_err
-            } else if cur_theme == ThemeId::ObsidianPrism || tp.is_light {
-                accent
+        }
+        ui.painter().galley(
+            pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5 - 0.5,
+            ),
+            galley,
+            fg,
+        );
+    }
+    resp
+}
+
+fn compute_vitals_summary(
+    tp: &ThemePalette,
+    vitals: &ContextVitalsResponse,
+) -> (u32, Color32, String) {
+    let ratio = (vitals.usage_ratio as f32).clamp(0.0, 1.0);
+    let pct_raw = ratio * 100.0;
+    let pct = if vitals.estimated_tokens > 0 && pct_raw > 0.0 && pct_raw < 1.0 {
+        1u32
+    } else {
+        pct_raw.round().clamp(0.0, 100.0) as u32
+    };
+    let level = vitals.level.trim().to_ascii_lowercase();
+    let (col, level_zh) = match level.as_str() {
+        "emergency" => (tp.semantic_err, "紧急"),
+        "alert" => (tp.semantic_warn, "预警"),
+        "warn" => (tp.semantic_info, "温和"),
+        _ => (tp.accent_primary, "充沛"),
+    };
+    let ws = vitals.working_set.as_ref();
+    let cache_hit = ws
+        .and_then(|w| w.cache_shield.hit_ratio)
+        .or(vitals.cache_hit_ratio);
+    let mut extra = String::new();
+    if let Some(hit) = cache_hit {
+        let hit_pct = (hit * 100.0).round().clamp(0.0, 100.0) as u32;
+        extra.push_str(&format!("\nPrompt KV Cache 命中率: {hit_pct}%"));
+    }
+    if let Some(w) = ws {
+        let saved_k = (w.pointers.saved_tokens as f64) / 1000.0;
+        extra.push_str(&format!(
+            "\n换气 v3 虚拟内存: 前缀 {} / 热工作集 {} / 温指针 {}\n无损指针已省: {saved_k:.1}K tok (步级遮蔽 {} 步) · 冷库换出 {} 页",
+            w.layers.prefix_locked_tokens,
+            w.layers.hot_working_tokens,
+            w.layers.warm_pointer_tokens,
+            w.pointers.step_masked_count,
+            vitals.paged_out_count,
+        ));
+    }
+    let tooltip = format!(
+        "会话肺活量 · {level_zh} ({pct}%)\n估算 Token: {} / 有效窗口 {} ({})\n上下文帧数: {} / {}{extra}",
+        vitals.estimated_tokens,
+        vitals.window_tokens,
+        if vitals.context_window_source.trim().is_empty() {
+            "default"
+        } else {
+            vitals.context_window_source.as_str()
+        },
+        vitals.frame_count,
+        vitals.max_frames,
+    );
+    (pct, col, tooltip)
+}
+
+fn composer_popover_row(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    title: &str,
+    sub: &str,
+    active: bool,
+    accent: Option<Color32>,
+) -> egui::Response {
+    let w = ui.available_width().max(180.0);
+    let h = if sub.is_empty() { 30.0 } else { 42.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() || active {
+            let bg = if active {
+                palette::with_alpha(accent.unwrap_or(tp.accent_primary), 32)
+            } else if tp.is_light {
+                palette::with_alpha(tp.text_primary, 16)
             } else {
-                tp.text_primary
+                Color32::from_rgba_unmultiplied(119, 177, 245, 28)
             };
-            p.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+            ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+        }
+        let tc = if active {
+            accent.unwrap_or(tp.accent_primary)
+        } else {
+            tp.text_primary
+        };
+        if sub.is_empty() {
+            ui.painter().text(
+                pos2(rect.left() + 10.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                title,
+                FontId::proportional(crate::theme::scaled_px(type_scale::CAPTION)),
+                tc,
+            );
+        } else {
+            ui.painter().text(
+                pos2(rect.left() + 10.0, rect.top() + 13.0),
+                Align2::LEFT_CENTER,
+                title,
+                FontId::proportional(crate::theme::scaled_px(type_scale::CAPTION)),
+                tc,
+            );
+            ui.painter().text(
+                pos2(rect.left() + 10.0, rect.top() + 29.0),
+                Align2::LEFT_CENTER,
+                sub,
+                FontId::proportional(crate::theme::scaled_px(type_scale::MICRO)),
+                tp.text_muted,
+            );
         }
     }
     resp
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_composer_attach_popover(
+    ctx: &egui::Context,
+    anchor: Rect,
+    tp: &ThemePalette,
+    model_label: &str,
+    model_supports_vision: Option<bool>,
+    input_text: &mut String,
+    composer_state: &mut ComposerUiState,
+    actions: &mut Vec<ComposerAction>,
+) {
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        composer_state.attach_menu_open = false;
+        return;
+    }
+    let pop_w = 236.0_f32;
+    let est_h = if model_supports_vision == Some(false) {
+        148.0
+    } else {
+        104.0
+    };
+    let screen = ctx.screen_rect();
+    let pos = pos2(
+        anchor.left().clamp(screen.left() + 8.0, screen.right() - pop_w - 8.0),
+        (anchor.top() - est_h - 8.0).max(screen.top() + 8.0),
+    );
+    let area = egui::Area::new(Id::new("ws_composer_attach_popover"))
+        .order(Order::Tooltip)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            ui.set_width(pop_w);
+            let slot = ui.painter().add(Shape::Noop);
+            let inner = Frame::NONE.inner_margin(Margin::same(8)).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                if composer_popover_row(
+                    ui,
+                    tp,
+                    "粘贴剪贴板图片 (Ctrl+V)",
+                    if model_supports_vision == Some(false) {
+                        "当前模型未开启图片识别"
+                    } else {
+                        "支持直接拖放图片或源码文件"
+                    },
+                    false,
+                    Some(tp.accent_primary),
+                )
+                .clicked()
+                {
+                    composer_state.attach_menu_open = false;
+                    if model_supports_vision == Some(false) {
+                        composer_state.vision_gate_warning = Some(format!(
+                            "当前模型「{model_label}」尚未开启多模态图片识别，请先在模型设置中打开图片识别开关。"
+                        ));
+                    } else {
+                        actions.push(ComposerAction::TriggerPasteImage);
+                    }
+                }
+                if composer_popover_row(
+                    ui,
+                    tp,
+                    "插入 @ 上下文引用",
+                    "快速引用 ECHO / 记忆 / 账本 / 文件",
+                    false,
+                    Some(tp.accent_secondary),
+                )
+                .clicked()
+                {
+                    composer_state.attach_menu_open = false;
+                    if !input_text.is_empty() && !input_text.ends_with(char::is_whitespace) {
+                        input_text.push(' ');
+                    }
+                    input_text.push('@');
+                }
+                if model_supports_vision == Some(false)
+                    && composer_popover_row(
+                        ui,
+                        tp,
+                        "开启模型图片识别",
+                        "前往设置页打开当前模型视觉开关",
+                        false,
+                        Some(tp.semantic_warn),
+                    )
+                    .clicked()
+                {
+                    composer_state.attach_menu_open = false;
+                    actions.push(ComposerAction::OpenVisionModelSettings);
+                }
+            });
+            let mut st = SdfSurfaceStyle::from_theme(
+                tp,
+                Some(12.0),
+                Some(tp.bg_glass_strong),
+                Some(tp.accent_primary),
+                None,
+                false,
+                None,
+            );
+            st.surface_role = SurfaceRole::ModalOverlay;
+            st.shadow_blur = 6.0;
+            soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, inner.response.rect, &st);
+        });
+    let clicked_outside = ctx.input(|i| {
+        i.pointer.any_click()
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|p| !area.response.rect.contains(p) && !anchor.contains(p))
+    });
+    if clicked_outside {
+        composer_state.attach_menu_open = false;
+    }
+}
+
+fn render_composer_workspace_popover(
+    ctx: &egui::Context,
+    anchor: Rect,
+    tp: &ThemePalette,
+    ws: &ComposerWorkspaceSlot<'_>,
+    composer_state: &mut ComposerUiState,
+    actions: &mut Vec<ComposerAction>,
+) {
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        composer_state.workspace_menu_open = false;
+        return;
+    }
+    let pop_w = 236.0_f32;
+    let est_h = ((ws.options.len() + 2) as f32 * 33.0 + 20.0).clamp(96.0, 260.0);
+    let screen = ctx.screen_rect();
+    let pos = pos2(
+        anchor.left().clamp(screen.left() + 8.0, screen.right() - pop_w - 8.0),
+        (anchor.top() - est_h - 8.0).max(screen.top() + 8.0),
+    );
+    let area = egui::Area::new(Id::new("ws_composer_workspace_popover"))
+        .order(Order::Tooltip)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            ui.set_width(pop_w);
+            let slot = ui.painter().add(Shape::Noop);
+            let inner = Frame::NONE.inner_margin(Margin::same(8)).show(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("ws_composer_workspace_scroll")
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for (wid, name) in ws.options {
+                            let is_cur = ws.current_workspace_id == Some(wid.as_str());
+                            if composer_popover_row(ui, tp, name, "", is_cur, Some(tp.accent_primary))
+                                .clicked()
+                            {
+                                composer_state.workspace_menu_open = false;
+                                actions.push(ComposerAction::PickWorkspace(Some(wid.clone())));
+                            }
+                        }
+                        if composer_popover_row(
+                            ui,
+                            tp,
+                            "临时会话",
+                            "",
+                            ws.temp_chosen,
+                            Some(tp.accent_secondary),
+                        )
+                        .clicked()
+                        {
+                            composer_state.workspace_menu_open = false;
+                            actions.push(ComposerAction::PickWorkspace(None));
+                        }
+                        if composer_popover_row(
+                            ui,
+                            tp,
+                            "+ 添加工作区文件夹...",
+                            "",
+                            false,
+                            Some(tp.accent_primary),
+                        )
+                        .clicked()
+                        {
+                            composer_state.workspace_menu_open = false;
+                            actions.push(ComposerAction::TriggerAddWorkspace);
+                        }
+                    });
+            });
+            let mut st = SdfSurfaceStyle::from_theme(
+                tp,
+                Some(12.0),
+                Some(tp.bg_glass_strong),
+                Some(tp.accent_primary),
+                None,
+                false,
+                None,
+            );
+            st.surface_role = SurfaceRole::ModalOverlay;
+            st.shadow_blur = 6.0;
+            soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, inner.response.rect, &st);
+        });
+    let clicked_outside = ctx.input(|i| {
+        i.pointer.any_click()
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|p| !area.response.rect.contains(p) && !anchor.contains(p))
+    });
+    if clicked_outside {
+        composer_state.workspace_menu_open = false;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_composer_more_popover(
+    ctx: &egui::Context,
+    anchor: Rect,
+    tp: &ThemePalette,
+    preset_label: &str,
+    step_budget: StepBudget,
+    compact_busy: bool,
+    composer_state: &mut ComposerUiState,
+    actions: &mut Vec<ComposerAction>,
+) {
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        composer_state.more_menu_open = false;
+        return;
+    }
+    let pop_w = 248.0_f32;
+    let est_h = 196.0_f32;
+    let screen = ctx.screen_rect();
+    let pos = pos2(
+        (anchor.right() - pop_w).clamp(screen.left() + 8.0, screen.right() - pop_w - 8.0),
+        (anchor.top() - est_h - 8.0).max(screen.top() + 8.0),
+    );
+    let area = egui::Area::new(Id::new("ws_composer_more_popover"))
+        .order(Order::Tooltip)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            ui.set_width(pop_w);
+            let slot = ui.painter().add(Shape::Noop);
+            let inner = Frame::NONE.inner_margin(Margin::same(8)).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                let compact_title = if compact_busy {
+                    "换气整理中..."
+                } else {
+                    "换气整理"
+                };
+                if composer_popover_row(
+                    ui,
+                    tp,
+                    compact_title,
+                    "安全压缩旧历史；保真未过保留原文",
+                    compact_busy,
+                    Some(tp.semantic_ok),
+                )
+                .on_hover_text(
+                    "手动整理历史上下文：尝试安全压缩旧历史以释放窗口；若保真检查未通过会保留原文不强压",
+                )
+                .clicked()
+                    && !compact_busy
+                {
+                    composer_state.more_menu_open = false;
+                    actions.push(ComposerAction::TriggerCompact);
+                }
+                if composer_popover_row(
+                    ui,
+                    tp,
+                    "Prompt 预览",
+                    "查看系统提示词与六槽位结构",
+                    false,
+                    Some(tp.accent_secondary),
+                )
+                .clicked()
+                {
+                    composer_state.more_menu_open = false;
+                    actions.push(ComposerAction::OpenPromptPreview);
+                }
+                let preset_sub = if preset_label.trim().is_empty() {
+                    "切换会话运行预设 (Preset)".to_string()
+                } else {
+                    format!("当前：{preset_label}")
+                };
+                if composer_popover_row(
+                    ui,
+                    tp,
+                    "切换运行预设",
+                    &preset_sub,
+                    false,
+                    Some(tp.accent_primary),
+                )
+                .clicked()
+                {
+                    composer_state.more_menu_open = false;
+                    actions.push(ComposerAction::TogglePresetPicker);
+                }
+                if composer_popover_row(
+                    ui,
+                    tp,
+                    "切换步数预算",
+                    &format!("当前：{} (120 步 / 300 步 / 无限续航)", step_budget.label_zh()),
+                    false,
+                    Some(tp.accent_secondary),
+                )
+                .clicked()
+                {
+                    composer_state.more_menu_open = false;
+                    actions.push(ComposerAction::CycleStepBudget);
+                }
+            });
+            let mut st = SdfSurfaceStyle::from_theme(
+                tp,
+                Some(12.0),
+                Some(tp.bg_glass_strong),
+                Some(tp.accent_secondary),
+                None,
+                false,
+                None,
+            );
+            st.surface_role = SurfaceRole::ModalOverlay;
+            st.shadow_blur = 6.0;
+            soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, inner.response.rect, &st);
+        });
+    let clicked_outside = ctx.input(|i| {
+        i.pointer.any_click()
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|p| !area.response.rect.contains(p) && !anchor.contains(p))
+    });
+    if clicked_outside {
+        composer_state.more_menu_open = false;
+    }
 }
 
 fn handle_dropped_path(

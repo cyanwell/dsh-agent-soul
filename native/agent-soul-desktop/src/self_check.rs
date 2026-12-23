@@ -367,6 +367,8 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
     let v_void = build_visuals_for(ThemeId::HorizonVoid);
     let v_endfield = build_visuals_for(ThemeId::EndfieldIndustrial);
     let v_ion = build_visuals_for(ThemeId::IonTide);
+    let v_weave_day = build_visuals_for(ThemeId::WeaveLinenDay);
+    let v_weave_night = build_visuals_for(ThemeId::WeaveIndigoNight);
     let wcag_res = verify_all_themes_wcag_compliance();
     let celadon_contrast = v_celadon
         .override_text_color
@@ -386,9 +388,11 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         && check_visuals_dark_luma(&v_void)
         && check_visuals_dark_luma(&v_endfield)
         && check_visuals_dark_luma(&v_ion)
+        && check_visuals_dark_luma(&v_weave_night)
         && check_visuals_light_contrast(&v_celadon)
         && check_visuals_light_contrast(&v_sunlit)
         && check_visuals_light_contrast(&v_porcelain)
+        && check_visuals_light_contrast(&v_weave_day)
         && wcag_res.is_ok()
         && v_astral.panel_fill != v_whale.panel_fill
         && v_astral.panel_fill != v_monolith.panel_fill
@@ -399,7 +403,8 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         ok: theme_ok,
         detail: match wcag_res {
             Ok(()) => format!(
-                "14 flagship themes verified (default ION Moonlit Tide + NeoCeladonEditorial {celadon_contrast:.1}:1 + P3R/Horizon), WCAG 2.1 gate PASS"
+                "{} flagship themes verified (default ION Moonlit Tide + Weave Linen/Indigo AAA + NeoCeladonEditorial {celadon_contrast:.1}:1 + P3R/Horizon), WCAG 2.1 gate PASS",
+                ThemeId::COUNT
             ),
             Err(errs) => format!("WCAG 2.1 violations: {}", errs.join("; ")),
         },
@@ -572,7 +577,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
             .map(|t| t.label_zh())
             .collect::<Vec<_>>()
             == vec!["对话", "灵境", "记忆", "团队", "AuraBot", "插件", "设置"]
-        && PluginsHubSubTab::ALL.len() == 3
+        && PluginsHubSubTab::ALL.len() == 4
         && SettingsSubTab::ALL.len() == 6;
     let ext_panels_clean = WorkspaceTab::ALL
         .iter()
@@ -1458,7 +1463,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["对话", "灵境", "记忆", "团队", "AuraBot", "插件", "设置"]
         );
-        assert_eq!(PluginsHubSubTab::ALL.len(), 3);
+        assert_eq!(PluginsHubSubTab::ALL.len(), 4);
         for tab in WorkspaceTab::ALL
             .iter()
             .chain(WorkspaceTab::PLUGIN_TABS.iter())
@@ -2119,11 +2124,7 @@ mod tests {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("unknown");
-            // 仅排除尚未完成红线迁移的遗留宿主文件（vm_panel / pet_app）；
-            // 其余全部业务文件（含 main/models/api/live2d/micro_motion/team_panel/chat_room_panel）均纳入严格门禁。
-            if matches!(fname, "vm_panel.rs" | "pet_app.rs") {
-                continue;
-            }
+            // 全部业务文件（含 main/models/api/live2d/micro_motion/team_panel/chat_room_panel/vm_panel）均纳入严格视觉红线门禁。
             if matches!(
                 fname,
                 "theme.rs"
@@ -2235,11 +2236,14 @@ mod tests {
         assert_eq!(icon.width, 256);
         assert_eq!(icon.height, 256);
 
-        // 行为校验 2 (P0-2): 带背景图的旗舰主题使用互不重复的 v2.2 WebP 舞台底图；纯海雾纸面 TideLetterR2 刻意无壁纸
+        // 行为校验 2 (P0-2): 带背景图的旗舰主题使用互不重复的 v2.2 WebP 舞台底图；纯纸墨主题（TideLetterR2 / WeaveLinenDay / WeaveIndigoNight）刻意无壁纸
         let mut backdrops = HashSet::new();
         for theme in ThemeId::ALL {
             let fname = theme.backdrop_filename();
-            if theme == ThemeId::TideLetterR2 {
+            if matches!(
+                theme,
+                ThemeId::TideLetterR2 | ThemeId::WeaveLinenDay | ThemeId::WeaveIndigoNight
+            ) {
                 assert!(
                     fname.is_empty(),
                     "theme {:?} must stay paper-clean without backdrop image, got {}",
@@ -2260,7 +2264,7 @@ mod tests {
                 fname
             );
         }
-        assert_eq!(backdrops.len(), ThemeId::COUNT - 1);
+        assert_eq!(backdrops.len(), ThemeId::COUNT - 3);
 
         // 行为校验 3 (P1-3): 工作台三栏布局偏好向后兼容反序列化与往返
         let empty_default: WorkspaceLayoutPrefs =
@@ -2282,12 +2286,10 @@ mod tests {
         assert!(harness_source.contains("harness_max_steps"));
         assert!(harness_source.contains("120") && harness_source.contains("300"));
         assert!(harness_source.contains("toggle_pill_switch"));
-        let pet_source = std::fs::read_to_string(src_root.join("pet_app.rs")).unwrap();
-        assert!(!pet_source.contains("egui::ComboBox::") && !pet_source.contains("ComboBox::from"));
 
-        // 行为校验 4: 版本号与 Cargo.toml 同步（严格锁定 4.5.0）、方案 B 顶栏 + ION 三态 + governance_panel 红线验收
+        // 行为校验 4: 版本号与 Cargo.toml 同步（严格锁定 4.5.1）、方案 B 顶栏 + ION 三态 + governance_panel 红线验收
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(APP_VERSION, "4.5.0");
+        assert_eq!(APP_VERSION, "4.5.1");
         assert!(
             src_root.join("panels").join("governance_panel.rs").exists(),
             "panels/governance_panel.rs must exist and pass redline static audit"

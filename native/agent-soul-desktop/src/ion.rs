@@ -1,6 +1,6 @@
 //! ION. Single-pass controls and the lunar welcome surface.
 //! Painter coordinates are logical points. Input rectangles never move while pressed.
-use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
+use crate::soul_gfx::{self, SdfSurfaceStyle};
 use crate::theme::{
     self, active_motion_mode, active_palette, palette, MotionMode, ThemeId, ThemePalette,
 };
@@ -80,6 +80,7 @@ pub fn is_focus_solid_canvas(mode: IonWindowMode) -> bool {
 }
 
 /// ION 04 三态背景壁纸/空海景通透系数（回家 100% / 陪伴 72% / 专注 0%）。
+/// 保留原签名供既有契约与单测向后兼容；运行时统一走 `backdrop_opacity_for_state`。
 #[inline]
 pub fn backdrop_opacity_for_mode(mode: IonWindowMode) -> f32 {
     match mode {
@@ -87,6 +88,81 @@ pub fn backdrop_opacity_for_mode(mode: IonWindowMode) -> f32 {
         IonWindowMode::Together => 0.72,
         IonWindowMode::Focus => 0.0,
     }
+}
+
+/// ION v2.0 三态单源背景壁纸通透度（严格单源、严禁与 `effective_backdrop_opacity(true)` 二次相乘）：
+/// - `Home`: `0.95`（右 58% 伴侣/立绘完整透出，配合左 90° 渐隐暗幕/雾纱护字）
+/// - `Together` + 阅读/密集页：暗色 `0.31`（对齐 Codex ION-04 `.reading #sky`）、浅色 `0.25`
+/// - `Together` + 非阅读过渡态：暗色 `0.58`、浅色 `0.48`
+/// - `Focus`: `0.0`（100% 纯色实底，0ms 瞬切）
+#[inline]
+pub fn backdrop_opacity_for_state(mode: IonWindowMode, is_reading: bool, is_light: bool) -> f32 {
+    match mode {
+        IonWindowMode::Home => 0.95,
+        IonWindowMode::Together if is_reading => {
+            if is_light {
+                0.25
+            } else {
+                0.31
+            }
+        }
+        IonWindowMode::Together => {
+            if is_light {
+                0.48
+            } else {
+                0.58
+            }
+        }
+        IonWindowMode::Focus => 0.0,
+    }
+}
+
+/// ION v2.0 90° 水平方向三态暗幕/雾纱（GPU 顶点渐变网格，零条带、零浅色黑块）：
+/// - 暗色主题：深海墨蓝暗幕（Home 左浓右完全透出 58% 人物；Together 阅读态柔和平铺护字）
+/// - 浅色主题：严格使用 `tp.bg_void` 暖宣纸/瓷白雾纱，绝不在 `tp.is_light` 上叠加任何深色黑块！
+pub fn paint_three_state_vignette(
+    painter: &Painter,
+    rect: Rect,
+    mode: IonWindowMode,
+    is_reading: bool,
+    tp: &ThemePalette,
+) {
+    if is_focus_solid_canvas(mode) || rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return;
+    }
+    let base = if tp.is_light {
+        tp.bg_void
+    } else if tp.id == ThemeId::IonTide {
+        Color32::from_rgb(0x03, 0x0B, 0x1B)
+    } else {
+        tp.bg_void
+    };
+
+    let stops: [(f32, u8); 5] = if tp.is_light {
+        if mode == IonWindowMode::Home || !is_reading {
+            [(0.0, 218), (0.24, 118), (0.46, 36), (0.68, 0), (1.0, 0)]
+        } else {
+            [(0.0, 168), (0.28, 184), (0.58, 192), (0.82, 138), (1.0, 88)]
+        }
+    } else if mode == IonWindowMode::Home || !is_reading {
+        [(0.0, 232), (0.24, 112), (0.44, 38), (0.68, 0), (1.0, 0)]
+    } else {
+        [(0.0, 174), (0.28, 188), (0.58, 198), (0.82, 132), (1.0, 72)]
+    };
+
+    let mut mesh = egui::epaint::Mesh::default();
+    for (idx, &(t, alpha)) in stops.iter().enumerate() {
+        let x = rect.left() + rect.width() * t;
+        let col = palette::with_alpha(base, alpha);
+        mesh.colored_vertex(pos2(x, rect.top()), col);
+        mesh.colored_vertex(pos2(x, rect.bottom()), col);
+        if idx > 0 {
+            let base_v = ((idx - 1) * 2) as u32;
+            mesh.add_triangle(base_v, base_v + 1, base_v + 2);
+            mesh.add_triangle(base_v + 2, base_v + 1, base_v + 3);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
 }
 
 /// ION 04 三态外舱表面不透明度（回家通透 / 陪伴柔化高对比 / 专注 255 实底）。
@@ -164,6 +240,12 @@ mod ion_04_tests {
         assert!((backdrop_opacity_for_mode(IonWindowMode::Home) - 1.0).abs() < 1e-6);
         assert!((backdrop_opacity_for_mode(IonWindowMode::Together) - 0.72).abs() < 1e-6);
         assert!((backdrop_opacity_for_mode(IonWindowMode::Focus) - 0.0).abs() < 1e-6);
+
+        assert!((super::backdrop_opacity_for_state(IonWindowMode::Home, false, false) - 0.95).abs() < 1e-6);
+        assert!((super::backdrop_opacity_for_state(IonWindowMode::Together, true, false) - 0.31).abs() < 1e-6);
+        assert!((super::backdrop_opacity_for_state(IonWindowMode::Together, true, true) - 0.25).abs() < 1e-6);
+        assert!((super::backdrop_opacity_for_state(IonWindowMode::Together, false, false) - 0.58).abs() < 1e-6);
+        assert!((super::backdrop_opacity_for_state(IonWindowMode::Focus, true, false) - 0.0).abs() < 1e-6);
 
         assert_eq!(panel_surface_alpha_for_mode(IonWindowMode::Home, true), 198);
         assert_eq!(panel_surface_alpha_for_mode(IonWindowMode::Home, false), 224);
@@ -267,6 +349,7 @@ pub fn tide_light(p: &Painter, rect: Rect, tp: &ThemePalette, opacity: f32) {
 
 /// One moon, a fine inclined orbit and the six intervals of the opening theme.
 /// The lit limb is a single non-overlapping strip with a one-pixel feather.
+#[allow(dead_code)]
 pub fn moon(p: &Painter, center: Pos2, r: f32, progress: f32, tp: &ThemePalette) {
     if !r.is_finite() || r < 6.0 {
         return;
@@ -676,84 +759,70 @@ fn rise(ui: &Ui) -> f32 {
     1. - (1. - linear).powi(3)
 }
 
-fn round_key(
+/// 4.5.1 ION v2.0 首页轻圆角建议胶囊（高 36px，r=20，无重阴影、无投影裁切，彻底取代 118px 重卡片）。
+fn suggestion_pill(
     ui: &mut Ui,
     entry: (IconKind, &str, &str, &str, Color32),
     n: usize,
-    w: f32,
-    h: f32,
-    compact: bool,
 ) -> bool {
     let (kind, title, detail, prompt, ink) = entry;
     let tp = active_palette();
-    let (hit, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
-    let focus = resp.hovered() || resp.has_focus();
-    let motion = active_motion_mode();
+    let scale = theme::font_scale();
+    let label_font = FontId::proportional(theme::scaled_px(13.0));
+    let galley = ui
+        .painter()
+        .layout_no_wrap(title.to_owned(), label_font, tp.text_primary);
+    let pill_h = (36.0 * scale.clamp(0.95, 1.18)).round();
+    let pill_w = (galley.size().x + 44.0).clamp(112.0, 240.0).ceil();
+    let (hit, resp) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::click());
+    let focused = resp.hovered() || resp.has_focus();
+    let pressed = resp.is_pointer_button_down_on();
     let hover =
-        crate::ui_motion::animate_bool(ui.ctx(), resp.id.with("ion_prompt_focus"), focus, 0.14);
-    let lift = if motion == MotionMode::Full && !resp.is_pointer_button_down_on() {
-        hover * 2.6
+        crate::ui_motion::animate_bool(ui.ctx(), resp.id.with("ion_pill_focus"), focused, 0.12);
+    let rect = if pressed && active_motion_mode() == MotionMode::Full {
+        hit.shrink2(vec2(hit.width() * 0.009, hit.height() * 0.009))
     } else {
-        0.
+        hit
     };
-    let rect = hit.translate(vec2(0., -lift));
-    let p = ui.painter().with_clip_rect(rect.expand(6.0));
-    let base = palette::mix_color(tp.surface_1, ink, 0.038 + 0.050 * hover, 215);
-    let mut style =
-        SdfSurfaceStyle::from_theme(&tp, Some(16.), Some(base), Some(ink), None, false, None);
-    style.blur_layer = BlurSourceLayer::None;
-    style.shadow_blur = 9.;
-    style.shadow_offset = vec2(0., 2.);
-    style.border_color = palette::with_alpha(ink, (45. + hover * 116.) as u8);
-    style.border_color_alt = palette::with_alpha(tp.specular_rim, (48. + hover * 75.) as u8);
-    style.refraction_strength = 0.;
-    soul_gfx::paint_sdf_surface(&p, rect, &style);
-    let glyph = rect.left_top() + vec2(25., if compact { h * 0.5 } else { 26. });
-    p.circle_filled(glyph, 14., palette::mix_color(tp.surface_1, ink, 0.21, 244));
-    paint_icon(&p, glyph, 16., kind, ink, 0.);
-    let mark = rect.right_top()
-        + vec2(
-            -19. + hover * 2.,
-            if compact { h * 0.5 } else { 20. - hover * 2. },
-        );
-    let arrow = palette::with_alpha(ink, (128. + hover * 127.) as u8);
-    p.line_segment(
-        [mark + vec2(-4., 4.), mark + vec2(4., -4.)],
-        Stroke::new(1.45_f32, arrow),
-    );
-    p.add(Shape::line(
-        vec![
-            mark + vec2(-3., -4.),
-            mark + vec2(4., -4.),
-            mark + vec2(4., 3.),
-        ],
-        Stroke::new(1.45_f32, arrow),
-    ));
-    let title_at = rect.left_top()
-        + if compact {
-            vec2(50., 12.)
-        } else {
-            vec2(15., 52.)
-        };
-    let label_size = theme::scaled_px(14.);
-    p.text(
-        title_at,
-        Align2::LEFT_TOP,
-        title,
-        FontId::new(label_size, theme::bold_family_for(ui.ctx())),
-        tp.text_primary,
-    );
-    let available = (rect.right() - title_at.x - if compact { 34. } else { 10. }).max(1.);
-    let layout = p.layout(
-        detail.to_owned(),
-        FontId::proportional(theme::scaled_px(12.)),
-        tp.text_secondary,
-        available,
+    let p = ui.painter();
+    let base_fill = if tp.is_light {
+        palette::mix_color(tp.surface_1, ink, 0.04 + 0.08 * hover, 228)
+    } else {
+        palette::mix_color(
+            Color32::from_rgba_unmultiplied(10, 24, 45, 168),
+            ink,
+            0.05 + 0.12 * hover,
+            (168.0 + 48.0 * hover) as u8,
+        )
+    };
+    let border_col = if tp.is_light {
+        palette::mix_color(tp.hairline, ink, 0.25 + 0.45 * hover, (115.0 + 95.0 * hover) as u8)
+    } else {
+        palette::mix_color(
+            Color32::from_rgba_unmultiplied(159, 189, 236, 56),
+            ink,
+            0.22 + 0.52 * hover,
+            (60.0 + 118.0 * hover) as u8,
+        )
+    };
+    let radius = CornerRadius::same((pill_h * 0.5).round().min(20.0) as u8);
+    p.rect_filled(rect, radius, base_fill);
+    p.rect_stroke(rect, radius, Stroke::new(1.0_f32, border_col), StrokeKind::Inside);
+    paint_icon(
+        p,
+        pos2(rect.left() + 18.0, rect.center().y),
+        14.0,
+        kind,
+        palette::mix_color(ink, tp.text_primary, 0.20 * hover, 255),
+        0.0,
     );
     p.galley(
-        title_at + vec2(0., label_size + 11.),
-        layout,
-        tp.text_secondary,
+        pos2(
+            rect.left() + 31.0,
+            rect.center().y - galley.size().y * 0.5 - 0.5,
+        ),
+        galley,
+        tp.text_primary,
     );
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -763,7 +832,7 @@ fn round_key(
         )
     });
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(prompt)
+        .on_hover_text(format!("{detail} · {prompt}"))
         .clicked()
 }
 
@@ -779,6 +848,7 @@ const WELCOME_ACTIONS: [WelcomeAction; 3] = [
     WelcomeAction::Plan,
 ];
 
+/// ION v2.0 首页左安全区诗意问候 + 3 枚轻圆角建议丸（右侧完整让出 58% 主角/海景画布）。
 pub fn welcome(
     ui: &mut Ui,
     max_w: f32,
@@ -786,82 +856,57 @@ pub fn welcome(
     sessions: Option<u64>,
 ) -> Option<WelcomeAction> {
     let tp = active_palette();
-    let w = ui.available_width().min(max_w).min(760.).max(1.);
+    let w = ui.available_width().min(max_w).min(640.0).max(1.0);
     let scale = theme::font_scale();
-    let narrow = w < 480. * scale;
-    let shallow = max_h < 368. * scale.max(1.);
-    let small_header = narrow || shallow;
-    let h = if shallow {
-        112.
-    } else if narrow {
-        146.
-    } else {
-        183.
-    };
-    ui.add_space(if shallow {
-        10.
-    } else if narrow {
-        16.
-    } else {
-        27.
-    });
-    let (hero, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-    let p = ui.painter().with_clip_rect(hero);
+    let shallow = max_h < 340.0 * scale.max(1.0);
     let intro = rise(ui);
-    let x = hero.left() + 7.;
-    let y = hero.top() + 7. + (1. - intro) * 6.;
-    if !narrow {
-        moon(
-            &p,
-            pos2(
-                hero.right() - w * 0.215,
-                hero.center().y - if shallow { 0. } else { 14. },
-            ),
-            (w * 0.067).min(if shallow { 30. } else { 42. }),
-            intro,
-            &tp,
-        );
-    }
+    let top_gap = if shallow {
+        16.0
+    } else {
+        (max_h * 0.14).clamp(28.0, 96.0)
+    };
+    ui.add_space(top_gap);
+
+    let header_h = if shallow { 92.0 } else { 118.0 };
+    let (hero, _) = ui.allocate_exact_size(vec2(w, header_h), Sense::hover());
+    let p = ui.painter().with_clip_rect(hero.expand(4.0));
+    let x = hero.left() + 4.0;
+    let y = hero.top() + (1.0 - intro) * 6.0;
+
     p.text(
-        pos2(x, y + 4.),
+        pos2(x, y + 6.0),
         Align2::LEFT_CENTER,
-        "I O N    /    A G E N T S O U L",
-        FontId::monospace(11.),
-        tp.accent_primary,
+        "I O N   /   A G E N T S O U L",
+        FontId::monospace(theme::scaled_px(12.0)),
+        palette::with_alpha(tp.accent_primary, 210),
     );
+    let greet_px = (w * 0.068).clamp(28.0, 40.0) * scale.min(1.12);
     p.text(
-        pos2(x, y + if small_header { 45. } else { 63. }),
+        pos2(x, y + if shallow { 42.0 } else { 54.0 }),
         Align2::LEFT_CENTER,
         "想从哪里接着聊？",
-        FontId::new(
-            (w * 0.072).clamp(21., 32.) * scale.min(1.12),
-            theme::bold_family_for(ui.ctx()),
-        ),
+        FontId::new(greet_px, theme::serif_family_for(ui.ctx())),
         tp.text_primary,
     );
     let note = match sessions {
         Some(0) => "开启一段新对话，或从一条记忆出发。".to_owned(),
-        Some(n) => format!("有 {n} 段会话可以继续。"),
+        Some(n) => format!("有 {n} 段会话可以继续 · 右侧随时为你留着海与光。"),
         None => "正在连接本机服务…".to_owned(),
     };
     let galley = p.layout(
         note,
-        FontId::proportional(theme::scaled_px(13.)),
+        FontId::proportional(theme::scaled_px(13.0)),
         tp.text_secondary,
-        if narrow { (w - 14.).max(1.) } else { w * 0.60 },
+        (w - 8.0).max(1.0),
     );
     p.galley(
-        pos2(x, y + if small_header { 74. } else { 99. }),
+        pos2(x, y + if shallow { 68.0 } else { 88.0 }),
         galley,
         tp.text_secondary,
     );
-    if !small_header {
-        crate::ui_kit::paint_ion_signature(
-            ui,
-            Rect::from_min_size(pos2(x, y + 134.), vec2(98., 23.)),
-            "ion_chat_phrase",
-        );
-    }
+
+    ui.add_space(if shallow { 10.0 } else { 16.0 });
+
     let entries = [
         (
             IconKind::SearchEcho,
@@ -886,28 +931,15 @@ pub fn welcome(
         ),
     ];
     let mut chosen = None;
-    if narrow {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
         for (i, item) in entries.into_iter().enumerate() {
-            if round_key(ui, item, i, w, 64. * scale.max(1.), true) {
+            if suggestion_pill(ui, item, i) {
                 chosen = Some(WELCOME_ACTIONS[i]);
             }
-            ui.add_space(7.);
         }
-    } else {
-        let gap = 12.;
-        let each = ((w - gap * 2.) / 3.).floor();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for (i, item) in entries.into_iter().enumerate() {
-                let side_by_side = shallow && each >= 171. * scale.max(1.);
-                let key_h = if side_by_side { 69. } else { 118. };
-                if round_key(ui, item, i, each, key_h * scale.max(1.), side_by_side) {
-                    chosen = Some(WELCOME_ACTIONS[i]);
-                }
-            }
-        });
-    }
-    ui.add_space(if shallow { 6. } else { 14. });
+    });
+    ui.add_space(if shallow { 8.0 } else { 14.0 });
     chosen
 }
 

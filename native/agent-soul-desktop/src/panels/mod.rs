@@ -354,6 +354,7 @@ impl EchoSubTab {
         }
     }
 
+    #[allow(dead_code)]
     pub fn icon(self) -> IconKind {
         match self {
             Self::Search => IconKind::SearchEcho,
@@ -400,6 +401,7 @@ impl VitalSubTab {
         }
     }
 
+    #[allow(dead_code)]
     pub fn icon(self) -> IconKind {
         match self {
             Self::Overview => IconKind::VitalPulse,
@@ -436,6 +438,7 @@ impl DejaVuSubTab {
         }
     }
 
+    #[allow(dead_code)]
     pub fn icon(self) -> IconKind {
         match self {
             Self::Cards => IconKind::EyeDejaVu,
@@ -472,6 +475,7 @@ impl CommitteeSubTab {
         }
     }
 
+    #[allow(dead_code)]
     pub fn icon(self) -> IconKind {
         match self {
             Self::StateMachine => IconKind::Galaxy,
@@ -508,6 +512,7 @@ impl CognitiveSubTab {
         }
     }
 
+    #[allow(dead_code)]
     pub fn icon(self) -> IconKind {
         match self {
             Self::Sentinel => IconKind::EyeDejaVu,
@@ -3292,6 +3297,7 @@ pub(super) fn render_semantic_accent_card(
         ui.ctx().input(|i| i.pointer.hover_pos()),
     );
     st.left_bar_width = 3.0;
+    st = crate::ui_kit::apply_embedded_relief(st, &tp);
     if highlighted {
         st.border_color = palette::mix_color(tp.border_glass, accent, 0.62, 215);
     }
@@ -3658,8 +3664,21 @@ pub(super) fn render_section_title(
 ) {
     let tp = active_palette();
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 7.0;
         render_inline_icon(ui, icon, 14.5, accent, elapsed);
         ui.label(crate::ui_kit::bold_text(title, 14.0, tp.text_primary));
+        let rem = ui.available_width();
+        if rem >= 24.0 {
+            let (r, _) = ui.allocate_exact_size(vec2(rem, 14.0), Sense::hover());
+            crate::ui_kit::paint_fading_hairline(
+                ui.painter(),
+                r.left(),
+                r.right(),
+                r.center().y,
+                0.8,
+                palette::with_alpha(tp.hairline, if tp.is_light { 165 } else { 125 }),
+            );
+        }
     });
 }
 

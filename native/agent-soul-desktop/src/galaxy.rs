@@ -166,6 +166,22 @@ impl GalaxyDimension {
                 Self::Ops => Color32::from_rgb(0xFF, 0xEE, 0x55),
                 Self::Events => Color32::from_rgb(0xFF, 0x6B, 0x4A),
             },
+            ThemeId::WeaveLinenDay => match self {
+                Self::Echo => Color32::from_rgb(0x23, 0x4B, 0x7A),
+                Self::Vital => Color32::from_rgb(0x23, 0x5A, 0x38),
+                Self::Capability => Color32::from_rgb(0x8C, 0x4E, 0x12),
+                Self::Archive => Color32::from_rgb(0x4E, 0x3F, 0x33),
+                Self::Ops => Color32::from_rgb(0x1A, 0x3B, 0x63),
+                Self::Events => Color32::from_rgb(0x99, 0x2F, 0x28),
+            },
+            ThemeId::WeaveIndigoNight => match self {
+                Self::Echo => Color32::from_rgb(0x7A, 0xB4, 0xF5),
+                Self::Vital => Color32::from_rgb(0x7F, 0xD1, 0xA1),
+                Self::Capability => Color32::from_rgb(0xF2, 0xBE, 0x6B),
+                Self::Archive => Color32::from_rgb(0xC5, 0xD1, 0xE3),
+                Self::Ops => Color32::from_rgb(0x9B, 0xC9, 0xFF),
+                Self::Events => Color32::from_rgb(0xF4, 0x94, 0x8C),
+            },
         }
     }
 }

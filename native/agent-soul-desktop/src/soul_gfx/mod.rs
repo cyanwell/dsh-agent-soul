@@ -90,6 +90,23 @@ pub enum BlurSourceLayer {
     L2ModalRackFocus,
 }
 
+/// Liquid Glass v2.0 光学层级角色（严格落实 LG-002 单层模糊边界，供 A2/B1/B2 统一调用）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SurfaceRole {
+    /// 最外层主舱、侧栏与独立导航轨：允许 L1 奶油散景 + 135° 镜面光泽 + 顶边受光
+    OuterShell,
+    /// 顶栏灵动岛、底坞、头像浮窗、Toast：允许 L1 模糊 + 4px 紧贴接触影零裁切
+    FloatingChrome,
+    /// 嵌套业务卡片（`block_card`/`glass_card`/气泡/代码块）：禁二次模糊，走高对比磨砂浮雕面 + 接触影
+    #[default]
+    EmbeddedRelief,
+    /// L2 模态弹窗主窗：使用 L2 Cinema Rack Focus 景深模糊 + 柔和扩散影
+    ModalOverlay,
+    /// Focus 实底 / 低功耗纯白 / 纸墨绝对实面：0 模糊、0 折射、0 阴影
+    Solid,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SdfSurfacePassMode {
     AllInOne,
@@ -119,7 +136,17 @@ pub struct SdfSurfaceStyle {
     pub shimmer_strength: f32,
     pub ion_frost: f32,
     pub mouse_pos: Option<Pos2>,
+    /// 外缘几何透镜折射强度（严格锁死 `<= 0.06` ST-LG-1，绝不畸变正文或人脸）
     pub refraction_strength: f32,
+    /// Liquid Glass v2.0 奶油散景混合度（`0.0` = 零模糊，`0.34..=0.52` = 通透外舱/浮层）
+    pub blur_mix: f32,
+    /// `135°` 对角轻镜面光泽强度（外舱 `0.85`，内卡 `0.35`，纸墨 `0.0`）
+    pub glass_gloss: f32,
+    /// 顶边差色受光与 `inset 1px` 玻璃厚度高光强度（`0.0..=1.0`）
+    pub top_border_boost: f32,
+    /// 当前表面所处光学层级（`LG-002`）
+    #[allow(dead_code)]
+    pub surface_role: SurfaceRole,
     pub blur_layer: BlurSourceLayer,
     pub noise_amount: f32,
     /// `TacticalHud` 纯算术 24px 微点阵透明度（默认 `0.0`，仅 `TacticalHud` 为 `0.06`）
@@ -319,7 +346,7 @@ impl SdfSurfaceStyle {
                 };
                 fill_top =
                     palette::mix_color(raw_fill, tint, if top_shimmer { 0.07 } else { 0.038 }, fa);
-                fill_bottom = palette::mix_color(raw_fill, tp.bg_void, 0.40, fa.saturating_add(15));
+                fill_bottom = palette::mix_color(raw_fill, tp.bg_void, 0.16, fa.saturating_add(10));
                 border_width = if near_mouse { 1.0 } else { 0.86 };
                 border_color =
                     palette::with_alpha(tp.accent_secondary, if near_mouse { 75 } else { 44 });
@@ -643,6 +670,21 @@ impl SdfSurfaceStyle {
         }
         let _ = fa;
 
+        let is_glassy_surface = matches!(
+            eff_surface,
+            SurfaceStyleOverride::Glass
+                | SurfaceStyleOverride::LiquidGlass
+                | SurfaceStyleOverride::DoubleRim
+                | SurfaceStyleOverride::Chamfer
+        ) && !crate::theme::is_low_power_lite_mode();
+        let default_blur_mix = if blur_layer != BlurSourceLayer::None {
+            (0.26 + blur_ratio * 0.18).clamp(0.24, 0.46)
+        } else {
+            0.0
+        };
+        let default_gloss = if is_glassy_surface { 0.35 } else { 0.0 };
+        let default_top_boost = if is_glassy_surface { 0.65 } else { 0.0 };
+
         Self {
             shape,
             fill_top,
@@ -664,6 +706,10 @@ impl SdfSurfaceStyle {
             ion_frost: 0.0,
             mouse_pos,
             refraction_strength,
+            blur_mix: default_blur_mix,
+            glass_gloss: default_gloss,
+            top_border_boost: default_top_boost,
+            surface_role: SurfaceRole::EmbeddedRelief,
             blur_layer,
             noise_amount,
             hud_grid_alpha,
@@ -672,7 +718,94 @@ impl SdfSurfaceStyle {
         }
     }
 
-    /// 仅供最外层主舱 / 悬浮灵动岛显式启用单层 L1 舞台背景模糊与 `<= 0.06` 轻折射（ST-LG-1 / LG-002）。
+    /// Liquid Glass v2.0 语义化构造入口（按 `SurfaceRole` 严格执行 LG-002 光学分层与 ST-LG-1 `<= 0.06` 护栏）。
+    #[allow(dead_code)]
+    pub fn for_surface(
+        tp: &ThemePalette,
+        role: SurfaceRole,
+        radius_override: Option<f32>,
+        base_fill: Option<Color32>,
+        accent: Option<Color32>,
+        mouse_pos: Option<Pos2>,
+    ) -> Self {
+        let mut st = Self::from_theme(
+            tp,
+            radius_override,
+            base_fill,
+            accent,
+            None,
+            matches!(
+                role,
+                SurfaceRole::OuterShell | SurfaceRole::FloatingChrome | SurfaceRole::ModalOverlay
+            ),
+            mouse_pos,
+        );
+        st.surface_role = role;
+        let ion_focus = crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode());
+        if role == SurfaceRole::Solid || ion_focus || crate::theme::is_low_power_lite_mode() {
+            st.blur_layer = BlurSourceLayer::None;
+            st.blur_mix = 0.0;
+            st.refraction_strength = 0.0;
+            st.ion_frost = 0.0;
+            st.glass_gloss = 0.0;
+            st.top_border_boost = 0.0;
+            st.shadow_blur = 0.0;
+            st.shadow_color = Color32::TRANSPARENT;
+            for c in [&mut st.fill_top, &mut st.fill_bottom] {
+                if c.a() > 0 {
+                    *c = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 255);
+                }
+            }
+            return st;
+        }
+        match role {
+            SurfaceRole::OuterShell => {
+                st = st.with_outer_l1_glass(tp);
+                st.glass_gloss = if tp.glass_refraction > 0.005 { 0.85 } else { 0.0 };
+                st.top_border_boost = if tp.glass_refraction > 0.005 { 0.85 } else { 0.0 };
+                st.shadow_blur = st.shadow_blur.min(10.0);
+                st.shadow_offset = vec2(0.0, 2.0);
+            }
+            SurfaceRole::FloatingChrome => {
+                st = st.with_outer_l1_glass(tp);
+                if st.blur_layer != BlurSourceLayer::None {
+                    st.blur_mix = st.blur_mix.max(0.42);
+                }
+                st.glass_gloss = if tp.glass_refraction > 0.005 { 0.90 } else { 0.0 };
+                st.top_border_boost = if tp.glass_refraction > 0.005 { 1.0 } else { 0.0 };
+                st.shadow_blur = 4.0;
+                st.shadow_offset = vec2(0.0, 1.5);
+                st.shadow_color = palette::with_alpha(tp.bg_deep, if tp.is_light { 24 } else { 46 });
+            }
+            SurfaceRole::EmbeddedRelief => {
+                st.blur_layer = BlurSourceLayer::None;
+                st.blur_mix = 0.0;
+                st.refraction_strength = 0.0;
+                st.ion_frost = 0.0;
+                st.glass_gloss = if tp.glass_refraction > 0.005 { 0.35 } else { 0.0 };
+                st.top_border_boost = if tp.glass_refraction > 0.005 { 0.65 } else { 0.0 };
+                st.shadow_blur = st.shadow_blur.min(3.5);
+                st.shadow_offset = vec2(0.0, 1.0);
+            }
+            SurfaceRole::ModalOverlay => {
+                if tp.glass_refraction > 0.005 {
+                    st.blur_layer = BlurSourceLayer::L2ModalRackFocus;
+                    st.blur_mix = 0.44;
+                    st.refraction_strength = tp.glass_refraction.clamp(0.0, 0.06);
+                    st.glass_gloss = 0.90;
+                    st.top_border_boost = 1.0;
+                }
+                st.shadow_blur = 18.0;
+                st.shadow_offset = vec2(0.0, 6.0);
+            }
+            SurfaceRole::Solid => {}
+        }
+        st
+    }
+
+    /// 仅供最外层主舱 / 悬浮灵动岛显式启用单层 L1 舞台背景模糊与 Liquid Glass v2.0 光学参数（ST-LG-1 / LG-002）。
+    /// - `refraction_strength` 严格锁死 `<= 0.06`（仅控外缘透镜畸变，绝不扭曲正文/人脸）；
+    /// - `blur_mix` 独立承载奶油散景混合度（`0.34..=0.50`），Focus 纯实底 / 低功耗 / 纸墨严格归零。
     #[allow(dead_code)]
     #[inline]
     pub fn with_outer_l1_glass(mut self, tp: &ThemePalette) -> Self {
@@ -680,6 +813,9 @@ impl SdfSurfaceStyle {
         if crate::ion::is_focus_solid_canvas(ion_mode) {
             self.ion_frost = 0.0;
             self.refraction_strength = 0.0;
+            self.blur_mix = 0.0;
+            self.glass_gloss = 0.0;
+            self.top_border_boost = 0.0;
             self.blur_layer = BlurSourceLayer::None;
             for c in [&mut self.fill_top, &mut self.fill_bottom] {
                 if c.a() > 0 {
@@ -688,36 +824,90 @@ impl SdfSurfaceStyle {
             }
             return self;
         }
-        let mut clamped = tp.glass_refraction.clamp(0.0, 0.06);
-        if tp.id == crate::theme::ThemeId::IonTide {
-            let ov = crate::theme::active_theme_overrides();
+        let ov = crate::theme::active_theme_overrides();
+        if crate::theme::is_low_power_lite_mode()
+            || ov.glass_blur_px == Some(0)
+            || tp.glass_refraction <= 0.005
+        {
+            self.ion_frost = 0.0;
+            self.refraction_strength = 0.0;
+            self.blur_mix = 0.0;
+            self.blur_layer = BlurSourceLayer::None;
+            return self;
+        }
+
+        let norm_glass = (tp.glass_refraction / 0.06).clamp(0.0, 1.0);
+        let blur_scale = ov
+            .glass_blur_px
+            .map(|px| (px.min(48) as f32 / 24.0).clamp(0.35, 1.25))
+            .unwrap_or(1.0);
+
+        let mix_val = if tp.id == crate::theme::ThemeId::IonTide {
             let amount = ov
                 .glass_blur_px
-                .map(|px| px.min(48) as f32 / 48.)
-                .unwrap_or(clamped / 0.06);
-            if crate::theme::is_low_power_lite_mode() || amount <= 0.02 {
-                clamped = 0.0;
-            } else if ov.surface_style.is_none() {
-                self.ion_frost = amount;
-                clamped = 0.025 + 0.029 * amount;
+                .map(|px| px.min(48) as f32 / 48.0)
+                .unwrap_or((tp.glass_refraction / 0.06).clamp(0.45, 1.0));
+            if ov.surface_style.is_none() {
+                self.ion_frost = amount.clamp(0.35, 1.0);
             }
-        }
-        self.refraction_strength = clamped;
-        self.blur_layer = if clamped > 0.02 {
-            BlurSourceLayer::L1StageBackdrop
+            (0.36 + 0.12 * amount).clamp(0.34, 0.50)
         } else {
-            BlurSourceLayer::None
+            ((0.34 + 0.14 * norm_glass) * blur_scale).clamp(0.32, 0.50)
         };
+
+        self.refraction_strength = tp.glass_refraction.clamp(0.0, 0.06);
+        self.blur_mix = mix_val;
+        self.glass_gloss = self.glass_gloss.max(0.82);
+        self.top_border_boost = self.top_border_boost.max(0.85);
+        self.blur_layer = BlurSourceLayer::L1StageBackdrop;
+
+        // 适度通透外舱底色以透出 Dual-Kawase 奶油散景，同时以高下限守住 16 主题正文可读性
         let target_alpha = crate::ion::panel_surface_alpha_for_mode(ion_mode, !tp.is_light);
+        let glass_floor = if tp.is_light {
+            target_alpha.saturating_sub(14).max(212)
+        } else {
+            target_alpha.saturating_sub(24).max(178)
+        };
+        let glass_ceil = if tp.is_light { 232 } else { 208 };
         for c in [&mut self.fill_top, &mut self.fill_bottom] {
             if c.a() > 0 && c.a() < 255 {
-                *c = Color32::from_rgba_unmultiplied(
-                    c.r(),
-                    c.g(),
-                    c.b(),
-                    c.a().max(target_alpha.saturating_sub(24)),
-                );
+                let a = c.a().clamp(glass_floor, glass_ceil);
+                *c = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a);
             }
+        }
+        self
+    }
+
+    /// 供输入舱、焦点胶囊、右翼停靠坞等工作台内层玻璃组件启用受控 L1 柔化模糊。
+    /// Focus 纯实底态 / 低功耗模式 / 纸墨零折射主题严格返回 0 模糊，绝不误开。
+    #[inline]
+    pub fn with_inner_l1_glass(mut self, tp: &ThemePalette, strength_scale: f32) -> Self {
+        let ion_mode = crate::theme::active_ion_window_mode();
+        let ov = crate::theme::active_theme_overrides();
+        if crate::ion::is_focus_solid_canvas(ion_mode)
+            || crate::theme::is_low_power_lite_mode()
+            || ov.glass_blur_px == Some(0)
+            || tp.glass_refraction <= 0.005
+        {
+            self.ion_frost = 0.0;
+            self.refraction_strength = 0.0;
+            self.blur_mix = 0.0;
+            self.blur_layer = BlurSourceLayer::None;
+            return self;
+        }
+        let scale = strength_scale.clamp(0.35, 1.25);
+        let norm_glass = (tp.glass_refraction / 0.06).clamp(0.0, 1.0);
+        let blur_scale = ov
+            .glass_blur_px
+            .map(|px| (px.min(48) as f32 / 24.0).clamp(0.35, 1.25))
+            .unwrap_or(1.0);
+        self.blur_layer = BlurSourceLayer::L1StageBackdrop;
+        self.refraction_strength = (tp.glass_refraction * 0.75).clamp(0.0, 0.05);
+        self.blur_mix = ((0.22 + 0.14 * norm_glass) * scale * blur_scale).clamp(0.18, 0.38);
+        self.glass_gloss = self.glass_gloss.max(0.45);
+        self.top_border_boost = self.top_border_boost.max(0.70);
+        if tp.id == crate::theme::ThemeId::IonTide && ov.surface_style.is_none() {
+            self.ion_frost = (0.42 * scale).clamp(0.20, 0.65);
         }
         self
     }
@@ -841,8 +1031,8 @@ where
 #[inline]
 pub(crate) fn shadow_pad_points(style: &SdfSurfaceStyle) -> f32 {
     let mut pad = if style.shadow_color.a() > 2 && style.shadow_blur > 0.5 {
-        (style.shadow_blur * 1.15 + style.shadow_offset.x.abs().max(style.shadow_offset.y.abs()))
-            .clamp(2.0, 28.0)
+        (style.shadow_blur * 2.2 + style.shadow_offset.x.abs().max(style.shadow_offset.y.abs()))
+            .clamp(2.0, 44.0)
     } else {
         2.0
     };
@@ -937,6 +1127,49 @@ pub fn paint_sdf_surface_into_slot(
 ) {
     let shapes = build_sdf_surface_shapes(rect, style);
     painter.set(slot, Shape::Vec(shapes));
+}
+
+/// 解析送入 `FRAG_SDF_SURFACE` 的实际奶油散景混合度 (`u_blur_mix`)：
+/// 1. Focus 纯实底 / 低功耗 / 无模糊层或无模糊纹理时严格返回 `0.0`；
+/// 2. 优先使用 `style.blur_mix`；若旧调用方仅设置了 `blur_layer` 或 `refraction_strength`，平滑兜底到 `0.28..=0.46`。
+#[inline]
+pub fn effective_gl_blur_mix(style: &SdfSurfaceStyle, has_blur_tex: bool) -> f32 {
+    if !has_blur_tex
+        || style.blur_layer == BlurSourceLayer::None
+        || crate::theme::is_low_power_lite_mode()
+        || crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+    {
+        return 0.0;
+    }
+    if style.blur_mix > 0.002 {
+        return style.blur_mix.clamp(0.0, 0.62);
+    }
+    let r = style.refraction_strength;
+    if r <= 0.002 {
+        match style.blur_layer {
+            BlurSourceLayer::L2ModalRackFocus => 0.42,
+            BlurSourceLayer::L1StageBackdrop => 0.34,
+            BlurSourceLayer::None => 0.0,
+        }
+    } else if r <= 0.08 {
+        let t = (r / 0.06).clamp(0.0, 1.0);
+        0.28 + t * 0.16
+    } else {
+        r.clamp(0.0, 0.62)
+    }
+}
+
+/// 解析送入 `FRAG_SDF_SURFACE` 的几何透镜折射增益 (`u_refract_gain`)，严格锁死 `<= 0.06`（ST-LG-1）。
+#[inline]
+pub fn effective_gl_refraction_gain(style: &SdfSurfaceStyle, has_blur_tex: bool) -> f32 {
+    if effective_gl_blur_mix(style, has_blur_tex) <= 0.002 {
+        return 0.0;
+    }
+    if style.refraction_strength <= 0.002 {
+        0.04
+    } else {
+        style.refraction_strength.clamp(0.0, 0.06)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1101,6 +1334,9 @@ pub(crate) unsafe fn emit_gl_sdf_draw(
             style.shadow_offset.y * ppp,
         );
     }
+    if let Some(loc) = &u.shadow_pad {
+        gl.uniform_1_f32(Some(loc), shadow_pad_points(style) * ppp);
+    }
 
     set_u3_color(gl, u.rim_col.as_ref(), style.specular_rim);
     set_u3_color(gl, u.accent_col.as_ref(), style.accent_color);
@@ -1144,14 +1380,32 @@ pub(crate) unsafe fn emit_gl_sdf_draw(
         };
         gl.uniform_1_f32(Some(loc), p);
     }
+    let eff_blur_mix = effective_gl_blur_mix(style, blur_tex_opt.is_some());
+    let eff_refract = effective_gl_refraction_gain(style, blur_tex_opt.is_some());
     if let Some(loc) = &u.ion_frost {
-        gl.uniform_1_f32(Some(loc), style.ion_frost.clamp(0.0, 1.0));
+        gl.uniform_1_f32(
+            Some(loc),
+            if eff_blur_mix > 0.002 {
+                style.ion_frost.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        );
     }
     if let Some(loc) = &u.refract_gain {
-        gl.uniform_1_f32(Some(loc), style.refraction_strength);
+        gl.uniform_1_f32(Some(loc), eff_refract);
+    }
+    if let Some(loc) = &u.blur_mix {
+        gl.uniform_1_f32(Some(loc), eff_blur_mix);
+    }
+    if let Some(loc) = &u.glass_gloss {
+        gl.uniform_1_f32(Some(loc), style.glass_gloss.clamp(0.0, 1.2));
+    }
+    if let Some(loc) = &u.top_border_boost {
+        gl.uniform_1_f32(Some(loc), style.top_border_boost.clamp(0.0, 1.2));
     }
 
-    if let Some(tex) = blur_tex_opt {
+    if let Some(tex) = blur_tex_opt.filter(|_| eff_blur_mix > 0.002) {
         gl.active_texture(glow::TEXTURE1);
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
         if let Some(loc) = &u.blur_tex {
@@ -1229,7 +1483,16 @@ mod tests {
                 assert_eq!(style.ion_frost, 0.0);
                 let shell = style.with_outer_l1_glass(&tp);
                 assert_eq!(shell.blur_layer, BlurSourceLayer::L1StageBackdrop);
-                assert!((0.0..=0.06).contains(&shell.refraction_strength));
+                assert!(
+                    (0.0..=0.06).contains(&shell.refraction_strength),
+                    "IonTide ST-LG-1 UV refraction must stay <= 0.06, got {}",
+                    shell.refraction_strength
+                );
+                assert!(
+                    (0.32..=0.50).contains(&shell.blur_mix),
+                    "IonTide outer L1 glass blur_mix must sit in visible frosted range 0.32..=0.50, got {}",
+                    shell.blur_mix
+                );
                 assert!(shell.ion_frost > 0.);
             }
             let min_a = if tp.is_light { 228 } else { 196 };
@@ -1431,5 +1694,74 @@ mod tests {
         let rect = Rect::from_min_size(pos2(16.0, 16.0), vec2(240.0, 120.0));
         let tactical_shapes = build_sdf_surface_shapes(rect, &swept);
         assert!(!tactical_shapes.is_empty());
+    }
+
+    #[test]
+    fn v45_liquid_glass_refraction_lift_no_zero_short_circuit_and_focus_solid_guard() {
+        use crate::ion::IonWindowMode;
+        use crate::theme::{set_active_ion_window_mode, ThemeId};
+
+        set_active_ion_window_mode(IonWindowMode::Together);
+        let tp = ThemeId::P3rReload.palette();
+        let base = SdfSurfaceStyle::from_theme(&tp, None, None, None, None, true, None);
+
+        // 1. 仅设置 blur_layer 但 blur_mix/refraction == 0.0 时，不再短路归零，且 UV 折射严守 <= 0.06
+        let mut bare_l1 = base;
+        bare_l1.blur_layer = BlurSourceLayer::L1StageBackdrop;
+        bare_l1.refraction_strength = 0.0;
+        bare_l1.blur_mix = 0.0;
+        assert!(effective_gl_blur_mix(&bare_l1, true) >= 0.32);
+        assert!(effective_gl_refraction_gain(&bare_l1, true) <= 0.06);
+
+        let mut bare_l2 = base;
+        bare_l2.blur_layer = BlurSourceLayer::L2ModalRackFocus;
+        bare_l2.refraction_strength = 0.0;
+        bare_l2.blur_mix = 0.0;
+        assert!(effective_gl_blur_mix(&bare_l2, true) >= 0.40);
+        assert!(effective_gl_refraction_gain(&bare_l2, true) <= 0.06);
+
+        // 2. 旧调用方 0.05 值自动映射至肉眼可见磨砂区间，无纹理时严格 0.0
+        let mut legacy = base;
+        legacy.blur_layer = BlurSourceLayer::L1StageBackdrop;
+        legacy.refraction_strength = 0.05;
+        legacy.blur_mix = 0.0;
+        let remapped = effective_gl_blur_mix(&legacy, true);
+        assert!((0.36..=0.46).contains(&remapped), "got {remapped}");
+        assert_eq!(effective_gl_blur_mix(&legacy, false), 0.0);
+        assert_eq!(effective_gl_refraction_gain(&legacy, false), 0.0);
+
+        // 3. for_surface & with_outer_l1_glass / with_inner_l1_glass 输出真实液态玻璃增益并严守 LG-002
+        let outer = SdfSurfaceStyle::for_surface(&tp, SurfaceRole::OuterShell, None, None, None, None);
+        assert_eq!(outer.blur_layer, BlurSourceLayer::L1StageBackdrop);
+        assert!((0.32..=0.50).contains(&outer.blur_mix));
+        assert!(outer.refraction_strength <= 0.06);
+
+        let chrome = SdfSurfaceStyle::for_surface(&tp, SurfaceRole::FloatingChrome, None, None, None, None);
+        assert_eq!(chrome.blur_layer, BlurSourceLayer::L1StageBackdrop);
+        assert!(chrome.blur_mix >= 0.42);
+        assert!(chrome.shadow_blur <= 4.0);
+
+        let relief = SdfSurfaceStyle::for_surface(&tp, SurfaceRole::EmbeddedRelief, None, None, None, None);
+        assert_eq!(relief.blur_layer, BlurSourceLayer::None);
+        assert_eq!(relief.blur_mix, 0.0);
+        assert!(relief.shadow_blur <= 3.5);
+
+        let inner = base.with_inner_l1_glass(&tp, 0.85);
+        assert_eq!(inner.blur_layer, BlurSourceLayer::L1StageBackdrop);
+        assert!((0.18..=0.38).contains(&inner.blur_mix));
+        assert!(inner.refraction_strength <= 0.06);
+
+        // 4. Focus 纯实底模式严格 0 模糊 + alpha 255
+        set_active_ion_window_mode(IonWindowMode::Focus);
+        let focus_outer = base.with_outer_l1_glass(&tp);
+        assert_eq!(focus_outer.blur_layer, BlurSourceLayer::None);
+        assert_eq!(focus_outer.blur_mix, 0.0);
+        assert_eq!(focus_outer.refraction_strength, 0.0);
+        assert_eq!(focus_outer.fill_top.a(), 255);
+        assert_eq!(effective_gl_blur_mix(&outer, true), 0.0);
+        assert_eq!(effective_gl_refraction_gain(&outer, true), 0.0);
+
+        // 恢复 Together 避免污染并行单测
+        set_active_ion_window_mode(IonWindowMode::Together);
     }
 }

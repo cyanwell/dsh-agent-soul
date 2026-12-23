@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PLUGIN_ID_RE } from '../kernel/plugin-host.mjs';
+import { createCompanionWhatToEatPlugin } from './companion-what-to-eat.mjs';
 
 const HERE_DIR = path.dirname(fileURLToPath(import.meta.url));
 function resolveDefaultRepoPluginsDir() {
@@ -241,6 +242,10 @@ export function createBuiltinPluginDescriptors(deps = {}) {
 
   if (deps.includeTelemetry !== false) {
     pushNormalized(createSoulEchoTelemetryPlugin(), { category: 'telemetry' });
+  }
+
+  if (deps.includeCompanionWhatToEat !== false) {
+    pushNormalized(createCompanionWhatToEatPlugin(), { category: 'companion' });
   }
 
   // 预留标准内置插件槽位：由 Lead 按需传入对应模块或工厂函数，避免强耦合未创建文件
