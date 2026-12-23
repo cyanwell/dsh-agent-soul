@@ -913,6 +913,7 @@ export function createHoldoutSealLedger({ dataDir } = {}) {
       if (write) {
         db.exec(`PRAGMA synchronous=FULL;
           CREATE TABLE IF NOT EXISTS seals (id TEXT PRIMARY KEY, record TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS exposed (digest TEXT PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS sources (digest TEXT PRIMARY KEY, seal TEXT NOT NULL);`);
       }
       return fn(db);
@@ -927,6 +928,19 @@ export function createHoldoutSealLedger({ dataDir } = {}) {
   return {
     isUnsealed: id => getRecord(id) !== null,
     getRecord,
+    recordExposure(keys) {
+      return access(true, db => {
+        db.exec('BEGIN IMMEDIATE');
+        const seen = db.prepare('SELECT 1 FROM sources WHERE digest=?');
+        const insert = db.prepare('INSERT OR IGNORE INTO exposed VALUES (?)');
+        for (const key of new Set(keys)) {
+          const digest = sha256Hex('source/v1:' + key);
+          if (seen.get(digest)) throw makeCodedError('Holdout used as training data', 'HOLDOUT_ALREADY_UNSEALED');
+          insert.run(digest);
+        }
+        db.exec('COMMIT');
+      });
+    },
     markUnsealed(holdoutSealId, meta = {}, sourceKeys = []) {
       const id = String(holdoutSealId || '').trim();
       if (!id) throw makeCodedError('holdoutSealId must be non-empty', 'INVALID_HOLDOUT_SEAL_ID', RangeError);
@@ -941,7 +955,9 @@ export function createHoldoutSealLedger({ dataDir } = {}) {
           const seal = db.prepare('INSERT INTO seals VALUES (?, ?) ON CONFLICT(id) DO NOTHING');
           if (!seal.run(id, JSON.stringify(record)).changes) reject();
           const claim = db.prepare('INSERT INTO sources VALUES (?, ?) ON CONFLICT(digest) DO NOTHING');
+          const exposed = db.prepare('SELECT 1 FROM exposed WHERE digest=?');
           for (const digest of digests) {
+            if (exposed.get(digest)) throw makeCodedError('Previously exposed development source', 'HOLDOUT_CONTAMINATED');
             if (!claim.run(digest, id).changes) reject();
           }
           db.exec('COMMIT');
@@ -1090,6 +1106,8 @@ export async function runSafeOfflineRsiSearch({
 
   // Step 1: 评估基线（仅 dev）
   Object.freeze(baseParams);
+  holdoutLedger.recordExposure([...partition.clusters.dev, ...partition.clusters.val,
+    ...partition.dev.map(defaultClusterKeyFn), ...partition.val.map(defaultClusterKeyFn)]);
   const baseDevEval = await evaluator(baseParams, partition.dev, {
     split: 'dev',
     isBaseline: true,

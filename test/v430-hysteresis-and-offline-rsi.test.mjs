@@ -616,7 +616,7 @@ test('4. runSafeOfflineRsiSearch：仅在 dev 搜索、Pareto 前沿无支配、
 
   // 额外验证：若所有候选未过 val 门，尝试解封 lockedHoldout 必须抛 VAL_GATE_NOT_PASSED
   const flatRes = await runSafeOfflineRsiSearch({
-    dataset: dataset.slice(0, 60),
+    dataset: dataset.slice(0, 60).map(item => ({ ...item, clusterId:'flat-' + item.clusterId })),
     evaluator: (_params, splitItems) => {
       const clusterScores = {};
       for (const it of splitItems) clusterScores[it.clusterId] = 0.70;
