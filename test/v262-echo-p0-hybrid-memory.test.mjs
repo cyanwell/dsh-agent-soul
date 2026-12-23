@@ -633,9 +633,11 @@ test('6. P1 Cross-Encoder rerankerFn 插件槽无缝对接 + 废止防诈尸 + �
   }
 });
 
-test('7. HTTP GET /api/echo/hybrid-search（鉴权+脱敏）与 MCP soul_echo_search(mode=hybrid) 闭环及 42 工具零增殖', async () => {
-  // 严格维持 42 个静态 MCP 工具零增殖红线
-  assert.equal(TOOLS.length, 42);
+test('7. HTTP GET /api/echo/hybrid-search（鉴权+脱敏）与 MCP soul_echo_search(mode=hybrid) 闭环及 v4.5 工具清单', async () => {
+  const added = ['soul_echo_event_diagnose', 'soul_echo_topic_card', 'soul_companion_bus'];
+  for (const name of added) assert.equal(TOOLS.filter(t => t.name === name).length, 1, name);
+  assert.equal(TOOLS.filter(t => !added.includes(t.name)).length, 42);
+  assert.equal(new Set(TOOLS.map(t => t.name)).size, 45);
   const echoSearchDef = TOOLS.find((t) => t.name === 'soul_echo_search');
   assert.ok(echoSearchDef);
   assert.deepEqual(echoSearchDef.inputSchema.properties.mode.enum, ['fts', 'hybrid']);
