@@ -18,6 +18,7 @@
 //      optional greedy-feasible fallback accounting (`rawDsbObjectiveValue`, `usedGreedyFallback`).
 
 import { estimateSegmentedTokens } from '../../llm/token-estimate.mjs';
+import { verifyDerivationLineage } from './lineage-epoch-guard.mjs';
 
 export const INFEASIBLE_HARD_BUDGET = 'INFEASIBLE_HARD_BUDGET';
 
@@ -1454,18 +1455,188 @@ function buildAtomicGroupReport(atomicGroups, states, omittedTyped, selected, ma
   };
 }
 
+function remapNumericIndexRef(ref, oldToNew) {
+  if (typeof ref === 'number' && Number.isInteger(ref)) {
+    return oldToNew.has(ref) ? oldToNew.get(ref) : undefined;
+  }
+  return ref;
+}
+
+function remapCouplingsList(rawCouplings, oldToNew) {
+  if (!Array.isArray(rawCouplings) || rawCouplings.length === 0) return [];
+  const out = [];
+  for (let i = 0; i < rawCouplings.length; i += 1) {
+    const e = rawCouplings[i];
+    if (!e || typeof e !== 'object') continue;
+    const rawU = e.uIdx !== undefined ? e.uIdx : e.fromIdx;
+    const rawV = e.vIdx !== undefined ? e.vIdx : e.toIdx;
+    if (!Number.isInteger(rawU) || !Number.isInteger(rawV)) continue;
+    const newU = oldToNew.get(rawU);
+    const newV = oldToNew.get(rawV);
+    if (newU === undefined || newV === undefined || newU === newV) continue;
+    const next = { ...e, uIdx: newU, vIdx: newV };
+    if ('fromIdx' in next) next.fromIdx = newU;
+    if ('toIdx' in next) next.toIdx = newV;
+    out.push(next);
+  }
+  return out;
+}
+
+function pickFirstNonNullishKey(obj, keys) {
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    if (obj[k] !== undefined && obj[k] !== null) return k;
+  }
+  return null;
+}
+
+function remapPairCouplingsList(rawPairs, oldToNew) {
+  if (!Array.isArray(rawPairs) || rawPairs.length === 0) return rawPairs;
+  const out = [];
+  for (let i = 0; i < rawPairs.length; i += 1) {
+    const p = rawPairs[i];
+    if (!p || typeof p !== 'object') continue;
+    const uKey = pickFirstNonNullishKey(p, ['uIdx', 'fromIdx', 'uId', 'u']);
+    const vKey = pickFirstNonNullishKey(p, ['vIdx', 'toIdx', 'vId', 'v']);
+    if (!uKey || !vKey) continue;
+    const next = { ...p };
+    if (typeof p[uKey] === 'number' && Number.isInteger(p[uKey])) {
+      const mapped = oldToNew.get(p[uKey]);
+      if (mapped === undefined) continue;
+      next[uKey] = mapped;
+    }
+    if (typeof p[vKey] === 'number' && Number.isInteger(p[vKey])) {
+      const mapped = oldToNew.get(p[vKey]);
+      if (mapped === undefined) continue;
+      next[vKey] = mapped;
+    }
+    if (typeof next[uKey] === 'number' && typeof next[vKey] === 'number' && next[uKey] === next[vKey]) {
+      continue;
+    }
+    out.push(next);
+  }
+  return out;
+}
+
+function remapAtomicGroupsList(rawGroups, oldToNew) {
+  if (!Array.isArray(rawGroups) || rawGroups.length === 0) return rawGroups;
+  const out = [];
+  for (let i = 0; i < rawGroups.length; i += 1) {
+    const g = rawGroups[i];
+    if (Array.isArray(g)) {
+      const remapped = [];
+      for (const m of g) {
+        const mapped = remapNumericIndexRef(m, oldToNew);
+        if (mapped !== undefined) remapped.push(mapped);
+      }
+      if (remapped.length >= 2) out.push(remapped);
+      continue;
+    }
+    if (!g || typeof g !== 'object') continue;
+    const next = { ...g };
+    for (const field of ['memberIndices', 'members', 'memberIds']) {
+      if (Array.isArray(g[field])) {
+        const remapped = [];
+        for (const m of g[field]) {
+          const mapped = remapNumericIndexRef(m, oldToNew);
+          if (mapped !== undefined) remapped.push(mapped);
+        }
+        next[field] = remapped;
+      }
+    }
+    out.push(next);
+  }
+  return out;
+}
+
+/**
+ * Filter context packing candidates via Theorem 5 transitive derivation lineage gate.
+ * When `lineageRecords` is omitted (undefined/null), all candidates pass unchanged.
+ * When `lineageRecords` is provided, every candidate is checked using its `lineageKey`
+ * (or string `id` if `lineageKey` is absent); any non-`ok` result is placed in `rejected`
+ * and never enters the packer's candidate pool.
+ */
+export function filterCandidatesByLineage(candidates, { lineageRecords, lineageOpts } = {}) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  if (lineageRecords === undefined || lineageRecords === null) {
+    return {
+      accepted: list.slice(),
+      rejected: [],
+      acceptedIndices: list.map((_, i) => i),
+      oldToNew: new Map(list.map((_, i) => [i, i])),
+    };
+  }
+  const accepted = [];
+  const rejected = [];
+  const acceptedIndices = [];
+  const oldToNew = new Map();
+  const baseOpts = (lineageOpts && typeof lineageOpts === 'object') ? lineageOpts : {};
+  const effectiveOpts = { enabled: true, ...baseOpts };
+
+  for (let i = 0; i < list.length; i += 1) {
+    const cand = list[i];
+    const hasExplicitKey = Boolean(
+      cand
+      && typeof cand === 'object'
+      && Object.prototype.hasOwnProperty.call(cand, 'lineageKey')
+      && cand.lineageKey !== undefined
+      && cand.lineageKey !== null,
+    );
+    const key = hasExplicitKey
+      ? cand.lineageKey
+      : (cand && typeof cand === 'object' && cand.id !== undefined && cand.id !== null ? String(cand.id) : '');
+    const check = verifyDerivationLineage(lineageRecords, key, effectiveOpts);
+    if (check.status === 'ok') {
+      oldToNew.set(i, accepted.length);
+      accepted.push(cand);
+      acceptedIndices.push(i);
+    } else {
+      rejected.push({
+        originalIdx: i,
+        id: cand?.id ?? `cand-${i}`,
+        ptr: cand?.ptr ?? null,
+        lineageKey: typeof key === 'string' ? key : String(key ?? ''),
+        status: check.status,
+        pending: check.pending,
+        grantsPermission: check.grantsPermission,
+      });
+    }
+  }
+
+  return { accepted, rejected, acceptedIndices, oldToNew };
+}
+
 /**
  * Pack context candidates into tri-state memory slots {-1, 0, +1} under the A4 unified cost model.
  *
  * Supports `mode: 'dsb' | 'greedy' | 'knapsack-density'`, plus optional v4.3
- * `opts.atomicGroups` (homomorphic all-or-nothing group selection) and
- * `opts.pairCouplings` (marginal pair bonuses from `buildEvidenceBundles`).
+ * `opts.atomicGroups` (homomorphic all-or-nothing group selection),
+ * `opts.pairCouplings` (marginal pair bonuses from `buildEvidenceBundles`), and
+ * optional v4.5.2 `opts.lineageRecords` / `opts.lineageOpts` (Theorem 5 pre-pack gate).
  * Returns `{ ok: false, code: 'INFEASIBLE_HARD_BUDGET' }` if `envelopeTokens + sum(hard fullCost) > budget`
  * (NEVER silently drops hard constraints or splits hard atomic groups).
  */
 export function packContextWithDsb(candidates, couplings = [], opts = {}) {
   const t0 = performance.now();
-  const list = Array.isArray(candidates) ? candidates : [];
+  const rawList = Array.isArray(candidates) ? candidates : [];
+  const hasLineageGate = opts.lineageRecords !== undefined && opts.lineageRecords !== null;
+  let list = rawList;
+  let activeCouplings = couplings;
+  let activePairCouplings = opts.pairCouplings;
+  let activeAtomicGroups = opts.atomicGroups;
+  let lineageRejected = null;
+
+  if (hasLineageGate) {
+    const filtered = filterCandidatesByLineage(rawList, {
+      lineageRecords: opts.lineageRecords,
+      lineageOpts: opts.lineageOpts,
+    });
+    list = filtered.accepted;
+    lineageRejected = filtered.rejected;
+    activeCouplings = remapCouplingsList(couplings, filtered.oldToNew);
+    activePairCouplings = remapPairCouplingsList(opts.pairCouplings, filtered.oldToNew);
+    activeAtomicGroups = remapAtomicGroupsList(opts.atomicGroups, filtered.oldToNew);
+  }
   const n = list.length;
 
   const rawMode = String(opts.mode || DEFAULT_DSB_PACKER_OPTS.mode).toLowerCase();
@@ -1475,7 +1646,7 @@ export function packContextWithDsb(candidates, couplings = [], opts = {}) {
   const budget = Math.max(0, Math.floor(Number.isFinite(Number(opts.budget)) ? Number(opts.budget) : DEFAULT_DSB_PACKER_OPTS.budget));
   const envelopeTokens = Math.max(0, Math.round(Number(opts.envelopeTokens) || 0));
 
-  const effectiveCouplings = mergeCouplingsWithPairCouplings(list, couplings, opts.pairCouplings);
+  const effectiveCouplings = mergeCouplingsWithPairCouplings(list, activeCouplings, activePairCouplings);
   const graph = buildCouplingGraph(n, effectiveCouplings);
 
   if (n === 0) {
@@ -1489,6 +1660,7 @@ export function packContextWithDsb(candidates, couplings = [], opts = {}) {
       foldedPointers: [],
       omittedPointers: [],
       counterfactuals: [],
+      ...(hasLineageGate ? { lineageRejected } : {}),
       usedTokens: envelopeTokens,
       envelopeTokens,
       budget,
@@ -1514,6 +1686,7 @@ export function packContextWithDsb(candidates, couplings = [], opts = {}) {
         positivePairsKept: 0,
         negativePairsTotal: 0,
         negativePairsTriggered: 0,
+        ...(hasLineageGate ? { lineageRejectedCount: lineageRejected.length } : {}),
         budgetCompliant: feasible,
         infeasibleHardBudget: !feasible,
         steps: 0,
@@ -1563,7 +1736,7 @@ export function packContextWithDsb(candidates, couplings = [], opts = {}) {
     }
   }
 
-  const atomicGroups = normalizeAtomicGroups(list, opts.atomicGroups, hardFlags);
+  const atomicGroups = normalizeAtomicGroups(list, activeAtomicGroups, hardFlags);
   if (atomicGroups.length > 0) {
     // Hard atomic groups lock all their members together before hard-budget feasibility verification
     for (const grp of atomicGroups) {
@@ -1611,6 +1784,7 @@ export function packContextWithDsb(candidates, couplings = [], opts = {}) {
       foldedPointers: [],
       omittedPointers: [],
       counterfactuals: [],
+      ...(hasLineageGate ? { lineageRejected } : {}),
       usedTokens: minHardRequiredTokens,
       minRequiredTokens: minHardRequiredTokens,
       hardConstraintTokens,
@@ -1638,6 +1812,7 @@ export function packContextWithDsb(candidates, couplings = [], opts = {}) {
         positivePairsKept: 0,
         negativePairsTotal: 0,
         negativePairsTriggered: 0,
+        ...(hasLineageGate ? { lineageRejectedCount: lineageRejected.length } : {}),
         budgetCompliant: false,
         infeasibleHardBudget: true,
         steps: 0,
@@ -1901,6 +2076,7 @@ export function packContextWithDsb(candidates, couplings = [], opts = {}) {
         counterfactuals: [],
         materialItems: [],
         ...(atomicGroups.length > 0 ? { atomicGroupStates: failReport.groups, atomicGroupReport: failReport } : {}),
+        ...(hasLineageGate ? { lineageRejected } : {}),
         usedTokens: serializedTokens,
         serializedTokens,
         minRequiredTokens: serializedTokens,
@@ -1930,6 +2106,7 @@ export function packContextWithDsb(candidates, couplings = [], opts = {}) {
           negativePairsTotal: 0,
           negativePairsTriggered: 0,
           ...(atomicGroups.length > 0 ? { atomicGroupCount: atomicGroups.length, atomicGroupsIntact: failReport.intact } : {}),
+          ...(hasLineageGate ? { lineageRejectedCount: lineageRejected.length } : {}),
           serializedEvictedCount,
           budgetCompliant: false,
           infeasibleHardBudget: true,
@@ -2024,6 +2201,7 @@ export function packContextWithDsb(candidates, couplings = [], opts = {}) {
     counterfactuals,
     ...(materialItems !== null ? { materialItems } : {}),
     ...(atomicGroups.length > 0 ? { atomicGroupStates, atomicGroupReport } : {}),
+    ...(hasLineageGate ? { lineageRejected } : {}),
     usedTokens: finalUsedTokens,
     ...(serializedTokens !== null ? { serializedTokens } : {}),
     envelopeTokens,
@@ -2051,6 +2229,7 @@ export function packContextWithDsb(candidates, couplings = [], opts = {}) {
       negativePairsTotal: evalRes.negativePairsTotal,
       negativePairsTriggered: evalRes.negativePairsTriggered,
       ...(atomicGroups.length > 0 ? { atomicGroupCount: atomicGroups.length, atomicGroupsIntact } : {}),
+      ...(hasLineageGate ? { lineageRejectedCount: lineageRejected.length } : {}),
       ...(runSerializedCheck ? { serializedEvictedCount } : {}),
       budgetCompliant: finalUsedTokens <= budget,
       infeasibleHardBudget: false,

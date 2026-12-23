@@ -1,3 +1,23 @@
+## [4.5.2] — 2026-12-24
+
+AgentSoul v4.5.2（数理内核增量加固版：新增三个仅依赖 `node:crypto` 的零外部依赖叶子模块，统一透传导出，保持既有调用路径 100% 向后兼容）：
+
+- **ECHO-Pulse 有界投影算子（`src/memory/echo-pulse-projection.mjs`）**：
+  - 实现定理 1–4 对应的投影与校验算子（`projectEchoPulseAtlas` / `verifyEchoPulseProjection` 等 12 项导出），覆盖 13 组门禁编号（`GATE_00`–`GATE_12`）共 20 项 Fail-Closed 不变量校验、`supplementEdges` 无损节点/边双分区、`JSON.stringify` 无碰撞有向多重键、交换结合重边归并、Pass 1 同象限锁槽 + Pass 2 `(priorityBucket, canonicalId)`、隐私保护 `redactedReviewCount`（不泄露 `permission_denied` ID）与可选 `expectedLedgerFrozen` 绑定。
+  - 封口红队 MINOR：`GATE_01_INVALID_LIMITS` 强校验 `proj.limits`（`maxVisible` `1..32`、`maxPerQuadrant` `1..8` 整数）；`GATE_10_SPILLOVER_ORDER_VIOLATION` 强校验 `pulseSummary.spilloverReviewIds` 原始数组顺序严格符合规范序。
+  - 经 `src/memory/echo-pulse-review.mjs` 末尾透传导出 `projectEchoPulseAtlas`、`verifyEchoPulseProjection`（未修改既有行）。
+- **Huanqi 传递谱系门控与代际去重状态机（`src/memory/huanqi/lineage-epoch-guard.mjs`）**：
+  - 实现定理 5–6（`sha256RawBytes`、`sha256LfHex`、`createCountReadsProxy`、`verifyDerivationLineage`、`transitionCompactionEpoch`、`verifyCompactionTransition`），单读标量与 `parts`/`parents` 数组快照防止 TOCTOU，`createCountReadsProxy` 补齐 `concat`、`toReversed`、`toSorted`、`toSpliced`、`with`、`toString`、`toLocaleString` 与 `ownKeys` 读数捕获。
+  - `src/memory/huanqi/dsb-packer.mjs` 新增可选向后兼容接线 `filterCandidatesByLineage` 与 `opts.lineageRecords`（未传时行为零变化；传入时同步过滤/重映射 `couplings`、`pairCouplings`、`atomicGroups` 并附带 `lineageRejected` 与 `metrics.lineageRejectedCount`），并引入 `pickFirstNonNullishKey` 修复 `remapPairCouplingsList` 对 `null ?? fallback` 端点主键的错位问题。
+  - `src/memory/huanqi/context-compiler.mjs` 保留既有 `reconcileHandoff` 不变，新增 `reconcileCompactionEpochHandoff`；`src/memory/huanqi/index.mjs` 新增 `export * from './lineage-epoch-guard.mjs';`。
+- **耐久度格偏序局部遮蔽层与 1-Hop 派生级联失效句柄（`src/memory/echo-durability-handles.mjs`）**：
+  - 实现定理 7–8（`DURABILITY_LEVELS`、`resolveDurabilityOverlay`、`createDerivedHandleRegistry`）：对 `r.id`/`sourceId` 等标识统一 `.trim()`，严拒 `stable + overlay_partly`、`temporary + assert`、无效遮蔽目标、非字符串/空白/稀疏 `targets` 与不可 `structuredClone` 值（冻结返回 `invalid_value`）；采用原始字节 SHA-256 区分 CRLF/LF、`rev` 严格单调递增、`withdrawn` 不可逆、错 `targetScope`/`NaN`/`now < issuedAt` 返回拒绝状态且不误删句柄（防 DoS）、禁 2-hop 再派生、测试注入钩子不暴露，返回值深冻结且 `grantsPermission: false` 为不可写不可配置 data descriptor。
+  - 经 `src/memory/echo-proof.mjs` 末尾透传导出（未修改既有行）。
+- **零回指叶子约束、Wave 1 实测与已知边界**：
+  - 三个新增核心模块均仅导入 `node:crypto`，零外部依赖，零回指 `echo-kernel.mjs` 或 `context-manager.mjs`；不含任何闭源模板源码拷贝与隐私数据。
+  - Wave 1 独立红队验收实测：`v452` 新测试 **28/28**（`echo-pulse-projection` 8、`durability-handles` 8、`huanqi-lineage-epoch` 12）、对应回归 **37/37**（`v440-proof-and-competition` 8、`v451-echo-math-core` 15、`v4-w3-dsb-packer` 6、`v330-ccp-focus-manifest` 8），合计 **65/65 PASS**；`node .githooks/privacy-guard.mjs --check-repo` 通过（2,709 tracked / 2,556 text / 153 binary skipped）。全量回归与 Wave 2 终审结果见 [docs/releases/release-notes-4.5.2.md](docs/releases/release-notes-4.5.2.md)（待终审核对）。
+  - 已知非阻塞边界：`echo-pulse-projection.mjs` `GATE_01` 尚未拒绝原型继承的 `limits` 属性（数值范围仍受严格约束）；`echo-durability-handles.mjs` 中 `Map`/`Set` 值经 `Object.freeze` 无法冻结内部条目。两者均不构成安全或数理不变量绕过。
+
 ## [4.5.0] — 2026-12-22
 
 AgentSoul v4.5.0（全栈重构升级版：ECHO 4.5 事件世界数理内核 × Swarm v2 蜂群深度融合 × ION 三态桌面工作台 × 手机端 0.5.0 FFI 21 × 四层基准全绿）：

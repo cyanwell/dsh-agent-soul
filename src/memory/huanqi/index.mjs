@@ -13,6 +13,7 @@ export * from './open-questions-watch.mjs';
 export * from './open-questions-defer.mjs';
 export * from './open-questions-pursuit.mjs';
 export * from './open-questions-ledger.mjs';
+export * from './lineage-epoch-guard.mjs';
 export {
   SIX_SLOT_ORDER,
   CHECKPOINT_CONTEXT_TAG,

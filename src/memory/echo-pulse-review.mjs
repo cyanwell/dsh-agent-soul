@@ -292,3 +292,4 @@ export function pulseReply(board,command,caller) {
       error:bad?error.message:'复核服务暂不可用，请稍后重试'}};
   }
 }
+export { projectEchoPulseAtlas, verifyEchoPulseProjection } from './echo-pulse-projection.mjs';

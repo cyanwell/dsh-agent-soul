@@ -374,3 +374,4 @@ export function evaluateAsideSurfaceValue({
     alterBaseline: false,
   };
 }
+export { DURABILITY_LEVELS, resolveDurabilityOverlay, createDerivedHandleRegistry } from './echo-durability-handles.mjs';

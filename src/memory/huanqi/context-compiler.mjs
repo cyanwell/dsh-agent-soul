@@ -24,6 +24,10 @@ import {
   MANIFEST_MAX_INJECTED_MEMORIES,
   MANIFEST_MAX_FOLDED_STEPS,
 } from './compile-manifest.mjs';
+import {
+  transitionCompactionEpoch,
+  verifyCompactionTransition,
+} from './lineage-epoch-guard.mjs';
 
 export const CCP_VERSION = 'ccp/1.0';
 
@@ -182,6 +186,41 @@ export function reconcileHandoff(sections, presented = [], cold = [], denied = [
     return !pool.some(entry => entry?.ptr === section.ptr &&
       (!entry.sourceId || !section.sourceId || entry.sourceId === section.sourceId));
   });
+}
+
+/**
+ * Theorem 6 compaction epoch transition wrapper over reconcileHandoff:
+ *   D_{e+1} = D_e ∪ D_new
+ *   P_{e+1} = (P_e ∩ H_{e+1}) \ D_{e+1}
+ */
+export function reconcileCompactionEpochHandoff({
+  sections = [],
+  prevPresented = [],
+  prevDenied = [],
+  nextHotWindow = [],
+  newDenied = [],
+  cold = [],
+} = {}) {
+  const { nextPresented, nextDenied } = transitionCompactionEpoch({
+    prevPresented,
+    prevDenied,
+    nextHotWindow,
+    newDenied,
+  });
+  verifyCompactionTransition({
+    prevPresented,
+    prevDenied,
+    nextHotWindow,
+    newDenied,
+    nextPresented,
+    nextDenied,
+  });
+  const filtered = reconcileHandoff(sections, nextPresented, cold, nextDenied);
+  return {
+    sections: filtered,
+    nextPresented,
+    nextDenied,
+  };
 }
 
 export function buildCcpTailSections({
