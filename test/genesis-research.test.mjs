@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createResearch } from '../src/memory/genesis-research.mjs';
-import { executeUnit } from '../src/memory/genesis-scheduler.mjs';
+import { executeUnit, startResearch } from '../src/memory/genesis-scheduler.mjs';
+import { SessionStore } from '../src/session/store.mjs';
 import { createHoldoutSealLedger, buildCalibratedProfile, loadCalibratedProfileSafe,
   getPreviousProfilePath, canonicalJson, sha256Hex } from '../src/memory/echo-offline-rsi.mjs';
 import { createEchoMemoryKernel } from '../src/memory/echo-kernel.mjs';
@@ -13,6 +14,48 @@ import { openMetaStore, buildSearchText } from '../src/db/index.mjs';
 const sessionId = 'demo';
 const query = '编译参数 remap path prefix 有啥用？';
 const correction = '--remap-path-prefix';
+
+test('scheduler defers inaccessible session checks and revokes only on confirmed removal', async t => {
+  const { dir, lab, act } = setup(t);
+  const store = new SessionStore(dir);
+  const live = path.join(store.root,sessionId);
+  fs.mkdirSync(live);
+  act('confirm',{query,correction});
+  let tick;
+  const timer = t.mock.method(globalThis,'setInterval',fn => {
+    tick = fn;
+    return { unref() {} };
+  });
+  const stop = startResearch(dir,{liveSession:id=>store.researchSessionLive(id)});
+  timer.mock.restore();
+  t.after(stop);
+  await tick();
+  assert.equal(lab.state().pending,1);
+  const stat = fs.lstatSync;
+  const fault = t.mock.method(fs,'lstatSync',function(file,...args) {
+    if(file===live) throw Object.assign(new Error('busy'),{code:'EBUSY'});
+    return stat.call(this,file,...args);
+  });
+  await tick();
+  fault.mock.restore();
+  assert.equal(lab.state().pending,1);
+  fs.renameSync(live,path.join(dir,'archived'));
+  await tick();
+  assert.equal(lab.state().enabled,false);
+  assert.equal(lab.state().pending,0);
+});
+
+test('worker preemption releases the lease and removes its temporary directory', async t => {
+  const { dir, lab, act } = setup(t);
+  act('confirm',{query,correction});
+  const task = lab.claim(false,()=>true);
+  const base = path.join(dir,'scratch');
+  fs.mkdirSync(base);
+  t.mock.method(os,'tmpdir',()=>base);
+  await executeUnit(lab,task,()=>true);
+  assert.deepEqual(fs.readdirSync(base),[]);
+  assert.equal(lab.claim(false,()=>true).phase,'baseline');
+});
 test('expiration and explicit revocation erase local records and invalidate late workers', t => {
   const { lab, dir, act } = setup(t);
   for (const revoke of [true, false]) {

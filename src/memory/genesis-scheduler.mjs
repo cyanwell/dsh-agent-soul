@@ -1,4 +1,6 @@
 import os from 'node:os';
+import fs from 'node:fs';
+import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -25,11 +27,15 @@ async function onAcPower() {
 }
 
 export async function executeUnit(research, task, busy) {
-  const worker = new Worker(new URL('./genesis-trial.mjs', import.meta.url), {
-    workerData:{ genesisTrial:task }, execArgv:[], resourceLimits:{ maxOldGenerationSizeMb:256 },
-  });
+  let worker, tmp;
   let outcome = 'error';
   try {
+    // Worker.terminate() can bypass the evaluator's own finally block.
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(),'genesis-unit-'));
+    worker = new Worker(new URL('./genesis-trial.mjs', import.meta.url), {
+      env:{ ...process.env, TEMP:tmp, TMP:tmp, TMPDIR:tmp },
+      workerData:{ genesisTrial:task }, execArgv:[], resourceLimits:{ maxOldGenerationSizeMb:256 },
+    });
     outcome = await new Promise(resolve => {
       const timer = setTimeout(() => resolve('error'), 12000);
       const watch = setInterval(() => {
@@ -42,8 +48,12 @@ export async function executeUnit(research, task, busy) {
       worker.once('exit', () => { clearInterval(watch); clearTimeout(timer); resolve('yield'); });
     });
   } finally {
-    await worker.terminate();
-    research.finish(task.id, busy() ? 'yield' : outcome);
+    try {
+      await worker?.terminate();
+      research.finish(task.id, busy() ? 'yield' : outcome);
+    } finally {
+      if (tmp) await fs.promises.rm(tmp,{recursive:true,force:true,maxRetries:4});
+    }
   }
 }
 
@@ -55,15 +65,18 @@ export function startResearch(dir, { independent=false, busy=()=>false, liveSess
     if (running || stopped) return;
     running = true;
     try {
+      if (Date.now()-lastMaintenance > 60000) {
+        research.maintain();
+        lastMaintenance = Date.now();
+      }
       const state = research.state();
-      if (!state.enabled) {
-        if (Date.now()-lastMaintenance > 60000) {
-          research.maintain();
-          lastMaintenance = Date.now();
-        }
+      if (!state.enabled || (independent && state.mode !== 'independent')) {
+        if (independent) stop();
         return;
       }
-      if (liveSession && liveSession(state.sessionId) === false) {
+      const live = liveSession ? liveSession(state.sessionId) : true;
+      if (live !== true) {
+        if (live !== false) return;
         research.action({ action:'revoke', sessionId:state.sessionId, revision:state.revision });
         return;
       }
@@ -95,5 +108,6 @@ export function startResearch(dir, { independent=false, busy=()=>false, liveSess
   }
   const timer = setInterval(tick, 10000);
   if (!independent) timer.unref();
-  return () => { stopped = true; clearInterval(timer); presence.delete(dir); };
+  function stop() { stopped = true; clearInterval(timer); presence.delete(dir); }
+  return stop;
 }

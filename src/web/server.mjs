@@ -6743,7 +6743,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
     server.once('listening', () => {
       const stop = startResearch(config.dataDir, {
         busy: () => Boolean(harnessRuntime?.activeTurns?.size),
-        liveSession: id => typeof store?.locateSession === 'function' ? store.locateSession(id) === 'live' : undefined,
+        liveSession: id => store?.researchSessionLive?.(id),
       });
       server.once('close', stop);
     });

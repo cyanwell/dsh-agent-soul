@@ -130,6 +130,7 @@ fn render_genesis_report(ui: &mut Ui, report: &Value) {
 
 #[derive(Debug, Clone, Default)]
 pub struct GenesisResearch {
+    current_session: Option<String>,
     state: Option<Value>,
     pending: bool,
     error: Option<String>,
@@ -142,6 +143,20 @@ pub struct GenesisResearch {
 }
 
 impl GenesisResearch {
+    // Core still checks that this session exists and is not archived.
+    fn valid_session(id: &str) -> bool {
+        (1..=128).contains(&id.len())
+            && !matches!(id, "default" | "inspector")
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    }
+
+    pub fn set_current_session(&mut self, id: Option<&str>) {
+        let id = id.filter(|s| Self::valid_session(s));
+        if self.current_session.as_deref() != id {
+            self.current_session = id.map(str::to_owned);
+        }
+    }
+
     pub fn receive(&mut self, result: Result<Value, String>) {
         self.pending = false;
         self.confirm_revoke = false;
@@ -201,6 +216,16 @@ impl GenesisResearch {
             ui.label(format!("授权会话  {}", self.session));
         } else {
             ui.add(egui::TextEdit::singleline(&mut self.session).hint_text("填写要授权的会话 ID"));
+            if let Some(id) = &self.current_session {
+                if micro_pill_button(ui, "填入当前会话", tp.accent_primary, false).clicked() {
+                    self.session.clone_from(id);
+                }
+            } else {
+                ui.label("可在对话页选择已有会话后返回填入，也可手动填写会话 ID。");
+            }
+            if !self.session.trim().is_empty() && !Self::valid_session(self.session.trim()) {
+                ui.colored_label(tp.semantic_warn, "请填写独立会话 ID，限 1–128 位英文字母、数字、下划线或连字符，不支持 default 和 inspector。");
+            }
         }
         ui.horizontal_wrapped(|ui| {
             for (key, label) in [("energy", "节能"), ("tray", "托盘常驻"), ("independent", "独立研究")] {
@@ -217,7 +242,7 @@ impl GenesisResearch {
         }
         if !enabled || state["mode"].as_str() != Some(&self.mode) {
             let label = if enabled { "保存运行模式" } else { "授权此会话 30 天" };
-            if !self.session.trim().is_empty() && micro_pill_button(ui, label, tp.accent_primary, true).clicked() {
+            if Self::valid_session(self.session.trim()) && micro_pill_button(ui, label, tp.accent_primary, true).clicked() {
                 action = Some(json!({ "action": "enable", "mode": self.mode }));
             }
         }
@@ -297,6 +322,27 @@ impl GenesisResearch {
             api.genesis_research(Some(payload));
         }
     }
+}
+
+#[test]
+fn genesis_research_current_session_never_changes_authorization_or_draft() {
+    let mut ui = GenesisResearch::default();
+    ui.session = "typed".into();
+    for id in ["", "default", "inspector", "a.b", "a:b", "a/b", " a", "中文", &"x".repeat(129)] {
+        ui.set_current_session(Some(id));
+        assert!(ui.current_session.is_none());
+    }
+    assert!(GenesisResearch::valid_session(&"x".repeat(128)));
+    ui.set_current_session(Some("desktop-live_42"));
+    assert_eq!(ui.current_session.as_deref(), Some("desktop-live_42"));
+    assert_eq!(ui.session, "typed");
+    assert!(!ui.pending && ui.state.is_none());
+    ui.receive(Ok(json!({"ok":true,"state":{"enabled":true,"sessionId":"bound","mode":"energy","revision":1}})));
+    ui.set_current_session(Some("other"));
+    assert_eq!(ui.session, "bound");
+    ui.set_current_session(None);
+    assert!(ui.current_session.is_none());
+    assert_eq!(ui.session, "bound");
 }
 
 #[test]

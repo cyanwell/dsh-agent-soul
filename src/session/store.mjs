@@ -1941,6 +1941,18 @@ export class SessionStore {
     } catch { /* sidecar 写失败不影响主流程 */ }
   }
 
+  // Only a confirmed absence under a readable root may invalidate a research grant.
+  researchSessionLive(id) {
+    const { rootAbs, targetAbs } = this.#resolveSafeSessionDir(this.root, id);
+    try {
+      const entry = fs.lstatSync(targetAbs);
+      return entry.isDirectory() && !entry.isSymbolicLink();
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      return fs.readdirSync(rootAbs).includes(id) ? undefined : false;
+    }
+  }
+
   /** 检查会话是否存在（返回 'live' | 'archive' | null）。 */
   locateSession(id) {
     try {

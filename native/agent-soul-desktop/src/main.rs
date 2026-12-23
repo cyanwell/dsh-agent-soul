@@ -16106,6 +16106,7 @@ impl eframe::App for AgentSoulApp {
                     }
                     WorkspaceTab::Team => self.render_tools_workspace(ctx, ui),
                     WorkspaceTab::Echo => {
+                        self.panels.echo_v3.research.set_current_session(self.chat.selected_session_id.as_deref());
                         let is_tide_arc = self.shell_mode == DesktopShellMode::TideArc;
                         ctx.data_mut(|d| {
                             d.insert_temp(
