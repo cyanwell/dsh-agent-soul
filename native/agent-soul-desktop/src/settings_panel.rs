@@ -3317,10 +3317,11 @@ fn render_settings_content(
     let cap_px = crate::theme::scaled_px(type_scale::CAPTION);
     ui.horizontal_wrapped(|ui| {
         ui.label(crate::ui_kit::bold_text("设置搜索", cap_px, tp_search.text_primary));
+        let search_w = (ui.available_width() - 96.0).clamp(340.0, 460.0);
         ui.add(
             egui::TextEdit::singleline(&mut state.settings_search_query)
-                .desired_width(290.0)
-                .hint_text("搜口语或旧名：如「别念出来」「系统体征」「单次任务步数」"),
+                .desired_width(search_w)
+                .hint_text("搜口语或旧名：如 别念出来 / 系统体征 / 最大步数"),
         );
         if !search_query.is_empty()
             && crate::ui_kit::interactive_chip(ui, &tp_search, "清空", false, tp_search.text_secondary)

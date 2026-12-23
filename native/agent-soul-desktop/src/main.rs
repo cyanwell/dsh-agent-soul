@@ -1791,7 +1791,7 @@ impl AgentSoulApp {
         } else {
             P3rWallpaperCatalog::discover()
         };
-        Self {
+        let mut app = Self {
             cfg,
             prefs_dir,
             api,
@@ -1931,6 +1931,79 @@ impl AgentSoulApp {
             last_remote_theme_updated_at: None,
             toast: initial_toast,
             powertools,
+        };
+        app.apply_start_view_from_env();
+        app
+    }
+
+    /// 只读确定性视觉回归钩子：仅当 `AGENT_SOUL_NO_SINGLE_INSTANCE=1` 时读取一次 `AGENT_SOUL_START_VIEW`，
+    /// 将初始窗口精准定位到目标页面/三态/弹层，零写盘、不影响常规单实例启动路径。
+    fn apply_start_view_from_env(&mut self) {
+        if std::env::var("AGENT_SOUL_NO_SINGLE_INSTANCE")
+            .ok()
+            .as_deref()
+            != Some("1")
+        {
+            return;
+        }
+        let Ok(raw_view) = std::env::var("AGENT_SOUL_START_VIEW") else {
+            return;
+        };
+        let view = raw_view.trim().to_ascii_lowercase();
+        if view.is_empty() {
+            return;
+        }
+        // 确定性视觉回归模式下抑制首次聚光灯询问与新手向导弹窗，避免遮挡目标场景
+        self.spotlight_tour.completed = true;
+        self.spotlight_tour.prompted_this_launch = true;
+        self.setup_wizard_auto_prompted = true;
+        match view.as_str() {
+            "workbench" => {
+                self.switch_to_tab(WorkspaceTab::Chat);
+                self.chat.set_ion_window_mode(ion::IonWindowMode::Together);
+                theme::set_active_ion_window_mode(ion::IonWindowMode::Together);
+                self.chat.inspector.open = false;
+            }
+            "workbench-focus" => {
+                self.switch_to_tab(WorkspaceTab::Chat);
+                self.chat.set_ion_window_mode(ion::IonWindowMode::Focus);
+                theme::set_active_ion_window_mode(ion::IonWindowMode::Focus);
+                self.chat.inspector.open = false;
+            }
+            "workbench-drafts" => {
+                self.switch_to_tab(WorkspaceTab::Chat);
+                self.chat.set_ion_window_mode(ion::IonWindowMode::Together);
+                theme::set_active_ion_window_mode(ion::IonWindowMode::Together);
+                self.chat.left_rail_open = true;
+                self.chat.inspector.open = true;
+                self.chat.inspector.active_tab =
+                    workspace::right_inspector::InspectorTab::DraftReview;
+            }
+            "avatar-popover" => {
+                self.switch_to_tab(WorkspaceTab::Chat);
+                self.chat.inspector.open = false;
+                self.role_quick_popover_open = true;
+            }
+            "memory" => {
+                self.memory_view_tab = MemoryViewTab::Echo;
+                self.switch_to_tab(WorkspaceTab::Echo);
+            }
+            "tools-automation" => {
+                self.select_tools_sub_section(ToolsSubSection::Automation);
+            }
+            "tools-collab" => {
+                self.select_tools_sub_section(ToolsSubSection::Collaboration);
+            }
+            "tools-extensions" => {
+                self.select_tools_sub_section(ToolsSubSection::Extensions);
+            }
+            "tools-governance" => {
+                self.select_tools_sub_section(ToolsSubSection::Governance);
+            }
+            "settings" => {
+                self.switch_to_tab(WorkspaceTab::Settings);
+            }
+            _ => {}
         }
     }
 
@@ -9179,6 +9252,9 @@ impl AgentSoulApp {
                             let mut new_b: Option<CloseWindowBehavior> = None;
                             let mut refresh_clicked = false;
                             let mut toggle_dashboard_clicked = false;
+                            let mut more_wizard_clicked = false;
+                            let mut more_tour_clicked = false;
+                            let mut more_feedback_clicked = false;
 
                             let more_btn = action_pill_button(
                                 ui,
@@ -9322,6 +9398,48 @@ impl AgentSoulApp {
 
                                     ui.add_space(4.0);
                                     ui.separator();
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                                        if ui_kit::interactive_chip(
+                                            ui,
+                                            &tp,
+                                            "新手向导",
+                                            false,
+                                            tp.accent_highlight,
+                                        )
+                                        .clicked()
+                                        {
+                                            more_wizard_clicked = true;
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                        if ui_kit::interactive_chip(
+                                            ui,
+                                            &tp,
+                                            "界面指引",
+                                            false,
+                                            tp.accent_primary,
+                                        )
+                                        .clicked()
+                                        {
+                                            more_tour_clicked = true;
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                        if ui_kit::interactive_chip(
+                                            ui,
+                                            &tp,
+                                            "反馈 / 提 Issue",
+                                            false,
+                                            tp.accent_secondary,
+                                        )
+                                        .clicked()
+                                        {
+                                            more_feedback_clicked = true;
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                    });
+
+                                    ui.add_space(4.0);
+                                    ui.separator();
                                     ui.label(
                                         RichText::new("点关闭按钮（X）时")
                                             .size(11.5)
@@ -9357,6 +9475,23 @@ impl AgentSoulApp {
                             if refresh_clicked {
                                 self.refresh_active_page(true);
                                 self.show_toast("已刷新当前页面", true);
+                            }
+                            if more_wizard_clicked {
+                                self.open_setup_wizard();
+                            }
+                            if more_tour_clicked {
+                                self.switch_to_tab(WorkspaceTab::Chat);
+                                self.chat.left_rail_open = true;
+                                self.chat.show_archived = false;
+                                self.spotlight_tour.start_now();
+                            }
+                            if more_feedback_clicked {
+                                if !self.github_feedback.open {
+                                    soul_gfx::bump_modal_rack_focus_epoch();
+                                }
+                                self.github_feedback.open_modal();
+                                self.github_feedback.busy = true;
+                                self.api.fetch_github_status(false);
                             }
                             if let Some(b) = new_b {
                                 self.close_behavior = b;
@@ -9588,7 +9723,7 @@ impl AgentSoulApp {
         let border_col = palette::with_alpha(tp.border_glass, if tp.is_light { 165 } else { 140 });
 
         let area_resp = egui::Area::new(Id::new("plan_b_role_quick_popover"))
-            .order(Order::Foreground)
+            .order(Order::Tooltip)
             .fixed_pos(pos2(pop_x, pop_y))
             .interactable(true)
             .show(ctx, |ui| {
@@ -10114,6 +10249,7 @@ impl AgentSoulApp {
     fn render_p3r_soul_dock(&mut self, ctx: &egui::Context) {
         if self.low_power_lite_mode
             || self.pure_wallpaper_mode
+            || self.role_quick_popover_open
             || self.wallpaper_mount.is_some()
             || ion::is_focus_solid_canvas(self.effective_ion_window_mode())
             || active_theme() != ThemeId::P3rReload
@@ -10478,14 +10614,27 @@ impl AgentSoulApp {
                 );
 
                 let narrow_bar = bar_rect.width() < 1160.0;
+                let compact_bar = bar_rect.width() < 920.0;
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = if narrow_bar { 6.0 } else { 8.0 };
+                    ui.spacing_mut().item_spacing.x = if compact_bar {
+                        5.0
+                    } else if narrow_bar {
+                        6.0
+                    } else {
+                        8.0
+                    };
 
                     if is_obsidian {
                         // 01 玄曜终末战术左下状态列
                         let (pr, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
                         paint_emerald_prism_logo(ui.painter(), pr.center(), 6.0, tp.accent_primary);
-                        let sys_txt = if self.online {
+                        let sys_txt = if compact_bar {
+                            if self.online {
+                                "ONLINE".to_string()
+                            } else {
+                                "STANDBY".to_string()
+                            }
+                        } else if self.online {
                             format!("SYSTEM ONLINE · STABLE v{APP_VERSION}")
                         } else {
                             format!("SYSTEM STANDBY · v{APP_VERSION}")
@@ -10599,7 +10748,7 @@ impl AgentSoulApp {
                     if render_bottom_link_pill(
                         ui,
                         IconKind::SearchEcho,
-                        "指令板 Ctrl+K",
+                        if compact_bar { "指令板" } else { "指令板 Ctrl+K" },
                         tp.accent_primary,
                         self.elapsed,
                     )
@@ -10608,55 +10757,56 @@ impl AgentSoulApp {
                     {
                         open_lingxi_clicked = true;
                     }
-                    render_micro_dot(ui);
-                    if render_bottom_link_pill(
-                        ui,
-                        IconKind::Sparkles,
-                        "新手向导",
-                        tp.accent_highlight,
-                        self.elapsed,
-                    )
-                    .on_hover_text("随时打开 AgentSoul 5 步新手向导（换肤、配大模型、建记忆索引与 QQ 联动）")
-                    .clicked()
-                    {
-                        open_setup_wizard_clicked = true;
-                    }
-                    render_micro_dot(ui);
-                    let tour_pill_resp = render_bottom_link_pill(
-                        ui,
-                        IconKind::Sparkles,
-                        "界面指引",
-                        tp.accent_primary,
-                        self.elapsed,
-                    )
-                    .on_hover_text("启动聚光灯交互式界面指引，快速认识各核心功能区");
-                    self.spotlight_tour.anchors.bottom_tour_btn = Some(tour_pill_resp.rect);
-                    if tour_pill_resp.clicked() {
-                        open_spotlight_tour_clicked = true;
-                    }
-                    render_micro_dot(ui);
-                    if render_bottom_link_pill(
-                        ui,
-                        IconKind::CeladonLeaf,
-                        if lite_mode_on { "极简省电: 开" } else { "极简低功耗" },
-                        if lite_mode_on {
-                            tp.semantic_ok
-                        } else if self.hardware_rec.recommend_lite_mode {
-                            tp.semantic_warn
+                    if !compact_bar {
+                        render_micro_dot(ui);
+                        if render_bottom_link_pill(
+                            ui,
+                            IconKind::Sparkles,
+                            "新手向导",
+                            tp.accent_highlight,
+                            self.elapsed,
+                        )
+                        .on_hover_text("随时打开 AgentSoul 5 步新手向导（换肤、配大模型、建记忆索引与 QQ 联动）")
+                        .clicked()
+                        {
+                            open_setup_wizard_clicked = true;
+                        }
+                        render_micro_dot(ui);
+                        let tour_pill_resp = render_bottom_link_pill(
+                            ui,
+                            IconKind::Sparkles,
+                            "界面指引",
+                            tp.accent_primary,
+                            self.elapsed,
+                        )
+                        .on_hover_text("启动聚光灯交互式界面指引，快速认识各核心功能区");
+                        self.spotlight_tour.anchors.bottom_tour_btn = Some(tour_pill_resp.rect);
+                        if tour_pill_resp.clicked() {
+                            open_spotlight_tour_clicked = true;
+                        }
+                        render_micro_dot(ui);
+                        if render_bottom_link_pill(
+                            ui,
+                            IconKind::CeladonLeaf,
+                            if lite_mode_on { "极简省电: 开" } else { "极简低功耗" },
+                            if lite_mode_on {
+                                tp.semantic_ok
+                            } else if self.hardware_rec.recommend_lite_mode {
+                                tp.semantic_warn
+                            } else {
+                                tp.accent_secondary
+                            },
+                            self.elapsed,
+                        )
+                        .on_hover_text(if lite_mode_on {
+                            "纯白极简低功耗模式已开启（零活体/零壁纸/零模糊，已释放显存）\n点击一键切回华丽活体主题"
                         } else {
-                            tp.accent_secondary
-                        },
-                        self.elapsed,
-                    )
-                    .on_hover_text(if lite_mode_on {
-                        "纯白极简低功耗模式已开启（零活体/零壁纸/零模糊，已释放显存）
-点击一键切回华丽活体主题"
-                    } else {
-                        "一键开启纯白极简低功耗模式：释放 .microrig 与 2K/4K 壁纸显存、关闭粒子与模糊着色器（预计节省 > 800 MB 显存）"
-                    })
-                    .clicked()
-                    {
-                        toggle_lite_mode_clicked = Some(!lite_mode_on);
+                            "一键开启纯白极简低功耗模式：释放 .microrig 与 2K/4K 壁纸显存、关闭粒子与模糊着色器（预计节省 > 800 MB 显存）"
+                        })
+                        .clicked()
+                        {
+                            toggle_lite_mode_clicked = Some(!lite_mode_on);
+                        }
                     }
 
                     let parallel_tools = self
@@ -10710,8 +10860,8 @@ impl AgentSoulApp {
                             update_pill_clicked = Some(click);
                         }
 
-                        // v2.6.0 底栏常驻「反馈 / 提 Issue」社区协作胶囊（内置 gh CLI + 强制双重脱敏）
-                        {
+                        // v2.6.0 底栏常驻「反馈 / 提 Issue」社区协作胶囊（窄屏 < 920pt 收进顶栏「···」避免挤裁 v4.5.0）
+                        if !compact_bar {
                             let fb_col = tp.accent_secondary;
                             let fb_resp = ui.add(
                                 egui::Button::new(

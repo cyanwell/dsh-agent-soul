@@ -56,6 +56,7 @@ pub enum InspectorTab {
 }
 
 impl InspectorTab {
+    #[allow(dead_code)]
     pub const ALL: [Self; 7] = [
         Self::DraftReview,
         Self::SoulRig,
@@ -463,6 +464,48 @@ pub fn render_right_inspector(
     };
 
     let ion = crate::ion::active(&tp);
+    const PRIMARY_TABS: [InspectorTab; 4] = [
+        InspectorTab::DraftReview,
+        InspectorTab::SoulRig,
+        InspectorTab::Artifact,
+        InspectorTab::Diff,
+    ];
+    const OVERFLOW_TABS: [InspectorTab; 3] = [
+        InspectorTab::Media,
+        InspectorTab::Telemetry,
+        InspectorTab::Runs,
+    ];
+    let more_open_id = Id::new("inspector_more_tabs_open");
+    let more_skip_id = Id::new("inspector_more_tabs_skip");
+    let mut more_open = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(more_open_id).unwrap_or(false));
+    let mut more_btn_rect: Option<Rect> = None;
+
+    let tab_label_with_count = |tab: InspectorTab, dense: bool| -> String {
+        if dense {
+            return tab.label_zh().to_string();
+        }
+        if tab == InspectorTab::Artifact && !inspector.artifacts.is_empty() {
+            format!("{}({})", tab.label_zh(), inspector.artifacts.len())
+        } else if tab == InspectorTab::Media && !gallery.is_empty() {
+            format!("{}({})", tab.label_zh(), gallery.len())
+        } else if tab == InspectorTab::Runs {
+            if let Some(cnt) = inspector
+                .coding_cockpit
+                .as_ref()
+                .map(|c| c.runs.len())
+                .filter(|&n| n > 0)
+            {
+                format!("{}({cnt})", tab.label_zh())
+            } else {
+                tab.label_zh().to_string()
+            }
+        } else {
+            tab.label_zh().to_string()
+        }
+    };
+
     Frame::NONE
         .fill(if ion { tp.bg_glass_strong } else { tab_bar_bg })
         .corner_radius(CornerRadius::same(if ion { 15 } else { 0 }))
@@ -474,28 +517,11 @@ pub fn render_right_inspector(
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                let dense = ion && ui.available_width() < 353.;
-                for tab in InspectorTab::ALL {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let dense = ui.available_width() < 340.0;
+                for tab in PRIMARY_TABS {
                     let active = inspector.active_tab == tab;
-                    let mut lbl = tab.label_zh().to_string();
-                    if tab == InspectorTab::Artifact && !inspector.artifacts.is_empty() {
-                        lbl = format!("{}({})", tab.label_zh(), inspector.artifacts.len());
-                    } else if tab == InspectorTab::Media && !gallery.is_empty() {
-                        lbl = format!("{}({})", tab.label_zh(), gallery.len());
-                    } else if tab == InspectorTab::Runs {
-                        if let Some(cnt) = inspector
-                            .coding_cockpit
-                            .as_ref()
-                            .map(|c| c.runs.len())
-                            .filter(|&n| n > 0)
-                        {
-                            lbl = format!("{}({cnt})", tab.label_zh());
-                        }
-                    }
-                    if dense {
-                        lbl = tab.label_zh().into();
-                    }
+                    let lbl = tab_label_with_count(tab, dense);
                     let tab_accent = if ion { tp.accent_primary } else { tab.accent() };
                     let font = if active {
                         FontId::new(type_scale::MICRO + 1.0, crate::theme::font_family_bold())
@@ -513,9 +539,9 @@ pub fn render_right_inspector(
                     };
                     let galley = ui.painter().layout_no_wrap(lbl, font, text_col);
                     let w = if dense {
-                        (galley.size().x + 8.0).max(33.0).ceil()
+                        (galley.size().x + 10.0).max(36.0).ceil()
                     } else {
-                        (galley.size().x + 14.0).max(40.0).ceil()
+                        (galley.size().x + 14.0).max(42.0).ceil()
                     };
                     let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
                     if resp.hovered() {
@@ -547,17 +573,102 @@ pub fn render_right_inspector(
                     }
                     if resp.clicked() {
                         inspector.active_tab = tab;
+                        more_open = false;
                         if tab == InspectorTab::Artifact {
                             inspector.artifacts_loading = true;
                             api.list_artifacts(session_id.map(str::to_string), None);
-                        } else if tab == InspectorTab::Runs {
-                            inspector.coding_loaded = true;
-                            inspector.coding_loading = true;
-                            inspector.coding_needs_refresh = false;
-                            api.fetch_coding_cockpit();
                         }
                     }
                 }
+
+                // 轻量「更多」下拉按钮（容纳 媒体 / 遥测 / 工程，选中任一子项时高亮显示该子项名）
+                let overflow_active = OVERFLOW_TABS.contains(&inspector.active_tab);
+                let more_lbl = if overflow_active {
+                    tab_label_with_count(inspector.active_tab, dense)
+                } else {
+                    "更多".to_string()
+                };
+                let more_accent = if overflow_active {
+                    if ion {
+                        tp.accent_primary
+                    } else {
+                        inspector.active_tab.accent()
+                    }
+                } else {
+                    tp.accent_secondary
+                };
+                let more_font = if overflow_active {
+                    FontId::new(type_scale::MICRO + 1.0, crate::theme::font_family_bold())
+                } else {
+                    FontId::proportional(type_scale::MICRO + 1.0)
+                };
+                let more_text_col = if overflow_active {
+                    if tp.is_light || cur_theme == ThemeId::ObsidianPrism {
+                        more_accent
+                    } else {
+                        tp.text_primary
+                    }
+                } else {
+                    tp.text_muted
+                };
+                let more_galley = ui
+                    .painter()
+                    .layout_no_wrap(more_lbl, more_font, more_text_col);
+                let more_w = (more_galley.size().x + 24.0).max(52.0).ceil();
+                let (mrect, mresp) = ui.allocate_exact_size(vec2(more_w, 26.0), Sense::click());
+                more_btn_rect = Some(mrect);
+                let mresp = mresp.on_hover_text("展开更多检查器页签（媒体 / 遥测 / 工程）");
+                if mresp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if ui.is_rect_visible(mrect) {
+                    paint_themed_control_surface(
+                        ui.painter(),
+                        mrect,
+                        &tp,
+                        ControlRole::SubtleTab,
+                        more_accent,
+                        overflow_active || more_open,
+                        mresp.hovered(),
+                        None,
+                    );
+                    let fg = if overflow_active || more_open {
+                        more_text_col
+                    } else if mresp.hovered() {
+                        tp.text_primary
+                    } else {
+                        tp.text_muted
+                    };
+                    let tpos = pos2(
+                        mrect.left() + 8.0,
+                        mrect.center().y - more_galley.size().y * 0.5 - 0.5,
+                    );
+                    ui.painter().galley(tpos, more_galley, fg);
+                    // 纯矢量向下尖角（零豆腐块）
+                    let cx = mrect.right() - 9.0;
+                    let cy = mrect.center().y;
+                    let pts = if more_open {
+                        vec![
+                            pos2(cx - 3.0, cy + 1.5),
+                            pos2(cx, cy - 2.0),
+                            pos2(cx + 3.0, cy + 1.5),
+                        ]
+                    } else {
+                        vec![
+                            pos2(cx - 3.0, cy - 1.5),
+                            pos2(cx, cy + 2.0),
+                            pos2(cx + 3.0, cy - 1.5),
+                        ]
+                    };
+                    ui.painter().add(Shape::line(pts, Stroke::new(1.25_f32, fg)));
+                }
+                if mresp.clicked() {
+                    more_open = !more_open;
+                    if more_open {
+                        ui.ctx().data_mut(|d| d.insert_temp(more_skip_id, true));
+                    }
+                }
+
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let close_galley = ui.painter().layout_no_wrap(
                         "收起".to_string(),
@@ -596,6 +707,7 @@ pub fn render_right_inspector(
                         );
                     }
                     if cresp.clicked() {
+                        more_open = false;
                         inspector.open = false;
                         if inspector.active_tab == InspectorTab::DraftReview {
                             inspector
@@ -606,6 +718,74 @@ pub fn render_right_inspector(
                 });
             });
         });
+
+    // 渲染「更多」轻量下拉菜单（媒体 / 遥测 / 工程）
+    if let (true, Some(btn_rect)) = (more_open, more_btn_rect) {
+        let screen = ui.ctx().screen_rect();
+        let popup_w = 128.0_f32;
+        let popup_pos = pos2(
+            btn_rect
+                .left()
+                .min(screen.right() - popup_w - 8.0)
+                .max(8.0),
+            (btn_rect.bottom() + 4.0).min(screen.bottom() - 110.0),
+        );
+        let mut close_popup = false;
+        let area_resp = egui::Area::new(Id::new("inspector_more_tabs_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(popup_pos)
+            .show(ui.ctx(), |ui| {
+                let p_slot = ui.painter().add(Shape::Noop);
+                let p_inner = Frame::NONE.inner_margin(Margin::same(5)).show(ui, |ui| {
+                    ui.set_width(popup_w - 10.0);
+                    for tab in OVERFLOW_TABS {
+                        let is_cur = inspector.active_tab == tab;
+                        let lbl = tab_label_with_count(tab, false);
+                        let accent = if ion { tp.accent_primary } else { tab.accent() };
+                        if crate::ui_kit::styled_dropdown_option(ui, &lbl, is_cur, accent).clicked()
+                        {
+                            inspector.active_tab = tab;
+                            if tab == InspectorTab::Runs {
+                                inspector.coding_loaded = true;
+                                inspector.coding_loading = true;
+                                inspector.coding_needs_refresh = false;
+                                api.fetch_coding_cockpit();
+                            }
+                            close_popup = true;
+                        }
+                    }
+                });
+                let p_st = SdfSurfaceStyle::from_theme(
+                    &tp,
+                    None,
+                    Some(tp.bg_glass_strong),
+                    Some(tp.accent_secondary),
+                    None,
+                    true,
+                    None,
+                );
+                soul_gfx::paint_sdf_surface_into_slot(
+                    ui.painter(),
+                    p_slot,
+                    p_inner.response.rect,
+                    &p_st,
+                );
+            });
+
+        let skip_frame = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(more_skip_id).unwrap_or(false));
+        if skip_frame {
+            ui.ctx().data_mut(|d| d.insert_temp(more_skip_id, false));
+        }
+        let clicked_outside = !skip_frame
+            && ui.ctx().input(|i| i.pointer.any_click())
+            && !area_resp.response.contains_pointer();
+        if close_popup || clicked_outside || ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
+            more_open = false;
+        }
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(more_open_id, more_open));
 
     let sep_y = ui.cursor().top();
     if ion {

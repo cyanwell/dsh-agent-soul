@@ -713,7 +713,7 @@ fn render_ask_prompt(
             ui.painter().rect_filled(r, CornerRadius::ZERO, dim_color);
         });
 
-    let card_w = 430.0_f32.min(screen.width() - 32.0);
+    let card_w = 456.0_f32.min(screen.width() - 32.0);
     let card_bg = if tp.is_light {
         Color32::from_rgb(252, 253, 255)
     } else {
@@ -749,7 +749,7 @@ fn render_ask_prompt(
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new(
-                            "检测到你是第一次使用 AgentSoul！\n需要带你做一遍「零基础全模块界面指引」吗？\n\n我们会高亮角色头像、3 域灵动岛（工作台 / 记忆 / 工具）、ION 三态与设置等全部核心入口，随时都可以跳过。",
+                            "检测到你是第一次使用 AgentSoul！\n需要带你做一遍「零基础全模块界面指引」吗？\n\n我们会依次高亮角色头像、3 域灵动岛（工作台、记忆、工具）、\nION 三态与设置等核心入口，随时都可以跳过。",
                         )
                         .size(13.5)
                         .color(tp.text_primary),

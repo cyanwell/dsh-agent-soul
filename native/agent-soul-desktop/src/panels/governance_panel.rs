@@ -1118,32 +1118,47 @@ fn render_six_release_gates_strip(ui: &mut Ui, items: &[GovernanceLedgerItem]) {
                 );
             });
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                for g in gates {
-                    let col = g.evidence_tier.color();
-                    Frame::NONE
-                        .fill(palette::mix_color(tp.surface_1, col, 0.08, 224))
-                        .stroke(Stroke::new(0.85_f32, palette::with_alpha(col, 130)))
-                        .corner_radius(CornerRadius::same(5))
-                        .inner_margin(Margin::symmetric(8, 4))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.label(bold_text(
-                                    g.title.as_str(),
-                                    scaled_px(type_scale::CAPTION),
-                                    tp.text_primary,
-                                ));
-                                ui.label(mono_meta(
-                                    g.evidence_tier.label_zh(),
-                                    scaled_px(type_scale::CAPTION),
-                                    col,
-                                ));
+            let avail_w = ui.available_width().max(320.0);
+            let cols = if avail_w >= 840.0 {
+                3
+            } else if avail_w >= 540.0 {
+                2
+            } else {
+                1
+            };
+            let cell_w = ((avail_w - 8.0 * ((cols as f32) - 1.0)) / (cols as f32)).max(200.0);
+            for row_gates in gates.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    for g in row_gates {
+                        let col = g.evidence_tier.color();
+                        Frame::NONE
+                            .fill(palette::mix_color(tp.surface_1, col, 0.08, 224))
+                            .stroke(Stroke::new(0.85_f32, palette::with_alpha(col, 130)))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.set_width((cell_w - 16.0).max(160.0));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(bold_text(
+                                        g.title.as_str(),
+                                        scaled_px(type_scale::CAPTION),
+                                        tp.text_primary,
+                                    ));
+                                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(mono_meta(
+                                            g.evidence_tier.label_zh(),
+                                            scaled_px(type_scale::CAPTION),
+                                            col,
+                                        ));
+                                    });
+                                });
                             });
-                        });
-                }
-            });
+                    }
+                });
+                ui.add_space(6.0);
+            }
         });
 }
 

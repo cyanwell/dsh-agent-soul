@@ -1100,6 +1100,7 @@ pub struct ChatPanelState {
     pub viewing_version: Option<u32>,
     pub target_group_id: Option<String>,
     pub fullpage_review_active: bool,
+    pub narrow_band_active: bool,
     pub narrow_page: NarrowWorkspacePage,
     pub pin_picker_message_key: Option<String>,
     pub pin_picker_scope: MemoryScope,
@@ -1288,6 +1289,7 @@ impl Default for ChatPanelState {
             viewing_version: None,
             target_group_id: None,
             fullpage_review_active: false,
+            narrow_band_active: false,
             narrow_page: NarrowWorkspacePage::Chat,
             pin_picker_message_key: None,
             pin_picker_scope: MemoryScope::ThisRound,
@@ -5218,6 +5220,7 @@ pub fn render_chat_panel_with_companion(
     let splitter_w = if is_structural { 5.0_f32 } else { 8.0_f32 };
 
     let is_narrow_band = total_w < 960.0;
+    state.narrow_band_active = is_narrow_band;
     state.compact_layout = total_w < 1280.0;
     if state.compact_layout && !is_narrow_band && state.inspector.open {
         state.compact_inspector = true;
@@ -5281,13 +5284,6 @@ pub fn render_chat_panel_with_companion(
                             }
                         }
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(mono_meta(
-                            format!("发往: {}", state.sending_target_label()),
-                            type_scale::MICRO,
-                            tp.accent_primary,
-                        ));
-                    });
                 });
             });
         page_h = (ui.available_height()).max(260.0);
@@ -6192,7 +6188,7 @@ fn render_chat_workspace_header(
             ui.set_min_height(30.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if !state.zen_mode && ui.available_width() >= 480.0 {
+                if !state.zen_mode && !state.narrow_band_active && ui.available_width() >= 480.0 {
                     if interactive_chip(
                         ui,
                         &tp,
@@ -6289,21 +6285,23 @@ fn render_chat_workspace_header(
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    if interactive_chip(
-                        ui,
-                        &tp,
-                        if state.inspector_is_visible() {
-                            "右翼:开"
-                        } else {
-                            "右翼:关"
-                        },
-                        state.inspector_is_visible(),
-                        tp.accent_secondary,
-                    )
-                    .on_hover_text("开关右翼检查器 (Ctrl+\\)")
-                    .clicked()
-                    {
-                        state.toggle_inspector();
+                    if !state.narrow_band_active {
+                        if interactive_chip(
+                            ui,
+                            &tp,
+                            if state.inspector_is_visible() {
+                                "右翼:开"
+                            } else {
+                                "右翼:关"
+                            },
+                            state.inspector_is_visible(),
+                            tp.accent_secondary,
+                        )
+                        .on_hover_text("开关右翼检查器 (Ctrl+\\)")
+                        .clicked()
+                        {
+                            state.toggle_inspector();
+                        }
                     }
 
                     if interactive_chip(
