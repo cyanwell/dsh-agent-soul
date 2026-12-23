@@ -28,7 +28,7 @@
     margin-left: 6px;
     border-radius: 999px;
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
-    font-size: 11px;
+    font-size: 11.5px;
     background: var(--status-info-bg);
     color: var(--accent-ice);
   }
@@ -76,7 +76,7 @@
   }
   .qq-step-num {
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted);
   }
   .qq-step-title {
@@ -532,9 +532,9 @@ function renderQqProbeResult(probe) {
 
   const slParts = [];
   if (slMeta) {
-    slParts.push(`<span class="as-pill ${slMeta.cls}" style="font-size:11px;padding:1px 7px">${escapeHtml(slMeta.label)}</span>`);
+    slParts.push(`<span class="as-pill ${slMeta.cls}" style="font-size:11.5px;padding:1px 7px">${escapeHtml(slMeta.label)}</span>`);
   } else if (slStatus) {
-    slParts.push(`<span class="as-pill info" style="font-size:11px;padding:1px 7px">${escapeHtml(slStatus)}</span>`);
+    slParts.push(`<span class="as-pill info" style="font-size:11.5px;padding:1px 7px">${escapeHtml(slStatus)}</span>`);
   }
   if (slInstall) {
     const dirTag = slInstall.hasDir ? '目录已配置' : '自动探测';
@@ -745,7 +745,7 @@ function renderWaker() {
           '<span class="as-pill info">10m 在途投递 ' + inf + '</span>' +
           (fails > 0 ? '<span class="as-pill bad">近期失败 ' + fails + '</span>' : '') +
         '</div>' +
-        '<span style="font-size:11px;color:var(--text-muted)">' +
+        '<span style="font-size:11.5px;color:var(--text-muted)">' +
           ((st.inflight || st.fails) ? ('另有更早历史记录已折叠（在途 ' + (st.inflight || 0) + ' / 失败 ' + (st.fails || 0) + '）') : '全部为 10 分钟内实时态') +
         '</span>' +
       '</div>';

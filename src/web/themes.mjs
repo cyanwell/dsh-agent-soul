@@ -112,6 +112,7 @@ const ALLOWED_SURFACE_STYLES = new Set([
   'bookmark',
   'double-rim',
   'solid',
+  'tactical-hud',
 ]);
 const ALLOWED_BACKDROP_MODES = new Set(['image', 'ambient', 'minimal', 'none']);
 const ALLOWED_MOTION_MODES = new Set(['full', 'reduced', 'off']);

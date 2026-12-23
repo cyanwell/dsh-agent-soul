@@ -125,7 +125,7 @@ pub fn onyx_for(theme_id: ThemeId) -> OnyxTokens {
 
 static THEMED_ONYX_CACHE: OnceLock<[OnyxTokens; ThemeId::COUNT]> = OnceLock::new();
 
-/// 获取与当前全局活跃 `ThemeId`（及 5 轴 `palette_theme_id` 混搭覆写）实时同步的 `OnyxTokens`（完整覆盖八曜旗舰主题）。
+/// 获取与当前全局活跃 `ThemeId`（及 5 轴 `palette_theme_id` 混搭覆写）实时同步的 `OnyxTokens`（完整覆盖全系列旗舰主题）。
 pub fn onyx() -> &'static OnyxTokens {
     let table = THEMED_ONYX_CACHE.get_or_init(|| ThemeId::ALL.map(onyx_for));
     let resolved = active_theme_overrides()

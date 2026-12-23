@@ -271,8 +271,9 @@ test('3. theme_runtime_v11.rs 结构审计：P0-01 完整 SFNT/epaint 校验 + P
 // ── 2. Pure Protocol, Contrast, SVG Data URI & Redline Tests ────────────────
 
 test('4. 纯函数校验：WCAG 0.04045 对比度、默认草稿空 sceneSlots 无悬空引用、无渲染证据显示 pending', () => {
-  assert.equal(STUDIO_SURFACE_STYLES.length, 7);
+  assert.equal(STUDIO_SURFACE_STYLES.length, 8);
   assert.ok(STUDIO_SURFACE_STYLES.some((s) => s.id === 'solid'));
+  assert.ok(STUDIO_SURFACE_STYLES.some((s) => s.id === 'tactical-hud'));
   assert.equal(STUDIO_ICON_KINDS.length, 27);
   assert.equal(STUDIO_DENSITIES.length, 4);
   assert.ok(ALLOWED_FONT_ENV_VARS.includes('AGENT_SOUL_DISPLAY_FONT'));

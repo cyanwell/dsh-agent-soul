@@ -19,6 +19,7 @@ export const STUDIO_SURFACE_STYLES = Object.freeze([
   { id: 'bookmark', label: '藏书票签', desc: '侧边书签索引结构' },
   { id: 'double-rim', label: '极光双线', desc: '内缩双细线镜框' },
   { id: 'solid', label: '纯色素面', desc: '低功耗零模糊不透明' },
+  { id: 'tactical-hud', label: '战术视窗', desc: '24px 坐标微网格与非对称斜切' },
 ]);
 
 export const STUDIO_ICON_KINDS = Object.freeze([
@@ -253,7 +254,7 @@ const STUDIO_CHROME_CSS = `
 }
 .ts-val {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--accent-ice);
 }
 .ts-color-ctrl {
@@ -312,7 +313,7 @@ const STUDIO_CHROME_CSS = `
   background: var(--bg-elevated);
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 11.5px;
   cursor: pointer;
 }
 .ts-density-btn.active {
@@ -351,7 +352,7 @@ const STUDIO_CHROME_CSS = `
   overflow: hidden;
 }
 .ts-preview-nav-item {
-  font-size: 11px;
+  font-size: 11.5px;
   padding: 2px 7px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-subtle);
@@ -382,7 +383,7 @@ const STUDIO_CHROME_CSS = `
   padding: 6px;
   box-sizing: border-box;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 11.5px;
 }
 .ts-preview-head-safe {
   width: 70%;
@@ -392,7 +393,7 @@ const STUDIO_CHROME_CSS = `
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 11px;
+  font-size: 11.5px;
 }
 .ts-meter-card {
   padding: 10px 11px;
@@ -416,7 +417,7 @@ const STUDIO_CHROME_CSS = `
   padding: 2px 8px;
   border-radius: var(--radius-pill);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   border: 1px solid var(--border-default);
   background: var(--bg-surface);

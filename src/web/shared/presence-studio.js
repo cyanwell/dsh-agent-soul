@@ -972,7 +972,7 @@ function injectPresenceStyles(doc) {
   color: var(--text-primary);
 }
 .pr-layer-detail {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-muted);
   line-height: 1.45;
 }
@@ -1064,7 +1064,7 @@ function injectPresenceStyles(doc) {
   border: 1px solid var(--border-subtle);
 }
 .pr-kpi-k {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-muted);
 }
 .pr-kpi-v {

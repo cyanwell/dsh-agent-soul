@@ -49,7 +49,7 @@ window.__ModuleLoader__.load({
       ".asb-ok{color:#1f9d63;}",
       ".asb-no{color:#d4563f;}",
       ".asb-mut{opacity:.6;}",
-      ".asb-note{margin-top:6px;font-size:10.5px;opacity:.6;}"
+      ".asb-note{margin-top:6px;font-size:11.5px;opacity:.6;}"
     ].join("");
 
     function injectCss() {

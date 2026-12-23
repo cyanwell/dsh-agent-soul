@@ -1754,24 +1754,52 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
     } catch { return { llmUsable: null, llmLastError: null }; }
   };
   const PAGE_OF = Object.freeze({
+    '/shell': 'shell.html',
+    '/shell.html': 'shell.html',
     '/settings': 'settings.html',
+    '/settings.html': 'settings.html',
     '/organs': 'organs.html',
+    '/organs.html': 'organs.html',
     '/context': 'context.html',
+    '/context.html': 'context.html',
     '/diary': 'diary.html',
+    '/diary.html': 'diary.html',
     '/yantai': 'yantai.html',
+    '/yantai.html': 'yantai.html',
     '/aurabot': 'aurabot.html',
+    '/aurabot.html': 'aurabot.html',
     '/echo': 'echo.html',
+    '/echo.html': 'echo.html',
     '/waker': 'waker.html',
+    '/waker.html': 'waker.html',
     '/vital': 'vital.html',
+    '/vital.html': 'vital.html',
     '/lumen': 'vital.html',
-    '/lumen.html': 'vital.html',
+    '/lumen-classic': 'lumen.html',
+    '/lumen-classic.html': 'lumen.html',
+    '/lumen.html': 'lumen.html',
+    '/galaxy': 'galaxy.html',
+    '/galaxy.html': 'galaxy.html',
+    '/galaxy-lab': 'galaxy-lab.html',
+    '/galaxy-lab.html': 'galaxy-lab.html',
+    '/sphere': 'sphere.html',
+    '/sphere.html': 'sphere.html',
     '/events': 'events.html',
+    '/events.html': 'events.html',
     '/plugins': 'plugins.html',
+    '/plugins.html': 'plugins.html',
     '/setup': 'setup.html',
+    '/setup.html': 'setup.html',
     '/pairing': 'pairing.html',
+    '/pairing.html': 'pairing.html',
     '/ask': 'ask.html',
+    '/ask.html': 'ask.html',
     '/status': 'status.html',
+    '/status.html': 'status.html',
     '/themes': 'themes.html',
+    '/themes.html': 'themes.html',
+    '/phone': 'phone.html',
+    '/phone.html': 'phone.html',
   });
   // ★ 2026-11-10（概览状态面板）：四块只读状态 —— 控制通道 / MCP Hub / DSH 心跳 / 模型。
   //   在 createServer 里只建一次，是为了让「上次读到的值」能跨请求活下来：
@@ -2906,11 +2934,8 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
         const html = injectPageForReq(rawShell, req);
         return sendBody(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) }, html, isHead);
       }
-      // 单跳 302 兼容旧书签（/lumen 直接 200 渲染带统一 shell.js 顶栏的灵境/体征总览页；/sphere /galaxy 兼容跳转至 /lumen）
-      if (isGetOrHead && (p === '/sphere' || p === '/sphere.html' || p === '/galaxy')) {
-        res.writeHead(302, { Location: '/lumen' });
-        return res.end();
-      }
+      // ★ Phase 3 (Wave A3)：保留 /lumen -> vital.html 灵境体征总览主入口，
+      //   同时解除 /lumen.html、/galaxy、/galaxy-lab、/sphere 遮蔽与 302 劫持，并在 /lumen-classic 暴露 lumen.html。
       if (isGetOrHead && (p === '/params' || p === '/params.html')) {
         res.writeHead(302, { Location: '/settings' });
         return res.end();
@@ -2918,6 +2943,25 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
       if (isGetOrHead && (p === '/aurabot-legacy' || p === '/aurabot-legacy/')) {
         res.writeHead(302, { Location: '/aurabot' });
         return res.end();
+      }
+      if (isGetOrHead && (p === '/committee' || p === '/committee/' || p === '/committee.html')) {
+        if (pluginHost && typeof pluginHost.dispatchRoute === 'function') {
+          if (await pluginHost.dispatchRoute(req, res, '/committee')) return;
+        }
+        const committeeCandidates = [
+          path.resolve(HERE, '..', '..', 'plugins', 'agent-committee', 'ui', 'committee.html'),
+          path.resolve(HERE, '..', '..', '..', '..', 'plugins', 'agent-committee', 'ui', 'committee.html'),
+        ];
+        let rawCommittee = null;
+        for (const cand of committeeCandidates) {
+          rawCommittee = await readStaticFileCached(cand, { asUtf8: true });
+          if (rawCommittee != null) break;
+        }
+        if (rawCommittee == null) {
+          rawCommittee = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>AgentSoul · 智能体委员会</title><link rel="stylesheet" href="/shared/tokens.css"><link rel="stylesheet" href="/shared/base.css"><link rel="stylesheet" href="/shared/components.css"></head><body><main class="as-page"><div class="as-card as-empty"><div>智能体委员会插件尚未启用</div></div></main><script type="module">import("/shared/shell.js").then(({initShell})=>initShell({active:"committee",title:"AgentSoul · 智能体委员会"})).catch(()=>{});</script></body></html>';
+        }
+        const html = injectPageForReq(rawCommittee, req);
+        return sendBody(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html), 'Cache-Control': 'no-store' }, html, isHead);
       }
       if (isGetOrHead && PAGE_OF[p]) {
         const name = PAGE_OF[p];

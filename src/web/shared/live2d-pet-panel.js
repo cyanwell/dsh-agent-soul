@@ -319,7 +319,7 @@ function injectPanelStyles(doc) {
   font-weight: 500;
 }
 .l2d-hint {
-  font-size: 0.8rem;
+  font-size: 0.822rem;
   color: var(--text-secondary);
 }
 .l2d-input,
@@ -356,7 +356,7 @@ function injectPanelStyles(doc) {
   align-items: center;
   padding: 2px 10px;
   border-radius: var(--radius-pill);
-  font-size: 0.76rem;
+  font-size: 0.822rem;
   border: var(--surface-border-width) solid var(--border-subtle);
   background: var(--bg-elevated);
   color: var(--text-secondary);
@@ -384,7 +384,7 @@ function injectPanelStyles(doc) {
 .l2d-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 0.82rem;
+  font-size: 0.822rem;
 }
 .l2d-table th,
 .l2d-table td {

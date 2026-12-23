@@ -98,7 +98,7 @@
   button.sm { padding: 3px 9px; font-size: 12px; }
   .badge {
     display: inline-flex; align-items: center; gap: 4px;
-    font-size: 11px; padding: 2px 8px; border-radius: 999px;
+    font-size: 11.5px; padding: 2px 8px; border-radius: 999px;
     background: #1e293b; color: var(--accent); border: 1px solid var(--border);
     white-space: nowrap;
   }
@@ -2037,7 +2037,7 @@ function renderEmotion(d) {
         return `<div class="emo-box" style="padding:8px 10px;">
           <div class="emo-head">
             <span style="font-size:12.5px;font-weight:600;">${esc(EMO_ZH[em])} <span class="muted">(${em})</span></span>
-            <span class="emo-pill ${CLUSTER_PILL_CLS[EMO_CLUSTER[em]] || ''}" style="font-size:11px;padding:1px 6px;">${esc(CLUSTER_ZH[EMO_CLUSTER[em]])}</span>
+            <span class="emo-pill ${CLUSTER_PILL_CLS[EMO_CLUSTER[em]] || ''}" style="font-size:11.5px;padding:1px 6px;">${esc(CLUSTER_ZH[EMO_CLUSTER[em]])}</span>
           </div>
           <input type="number" id="emoOv-${em}" step="0.05" min="0.30" max="2.00" placeholder="自动 (${Number(p.emotionSensitivities?.[em] ?? 1).toFixed(2)})" value="${esc(val)}" oninput="markEmoCalDirty()" />
         </div>`;

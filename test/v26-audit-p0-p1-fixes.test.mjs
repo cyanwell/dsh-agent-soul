@@ -199,10 +199,17 @@ test('P0-3 & P0-4: /lumen serves 200 with unified shell.js, /sphere redirects to
     assert.ok(lumenHtml.includes('/shared/shell.js'));
     assert.ok(lumenHtml.includes("active: 'lumen'"));
 
-    // /sphere -> 302 to /lumen
+    // /sphere -> 200 serving sphere.html directly (Wave A3 removes 302 redirect)
     const sphereRes = await fetch(`${base}/sphere`, { redirect: 'manual' });
-    assert.equal(sphereRes.status, 302);
-    assert.equal(sphereRes.headers.get('location'), '/lumen');
+    assert.equal(sphereRes.status, 200);
+    const sphereHtml = await sphereRes.text();
+    assert.ok(sphereHtml.includes('状态球'));
+
+    // /lumen-classic -> 200 serving lumen.html directly
+    const lumenClassicRes = await fetch(`${base}/lumen-classic`, { redirect: 'manual' });
+    assert.equal(lumenClassicRes.status, 200);
+    const lumenClassicHtml = await lumenClassicRes.text();
+    assert.ok(lumenClassicHtml.includes('星系'));
 
     // Concurrent config writes: 8 parallel writes to distinct provider model lists -> 0 lost updates
     const writes = [];

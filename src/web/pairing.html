@@ -105,7 +105,7 @@
     font-variant-numeric: tabular-nums;
   }
   .timer-txt strong { font-size: 18px; color: var(--text-primary, #eef3ff); }
-  .timer-txt span { font-size: 11px; color: var(--text-muted, #8693ad); margin-top: 2px; }
+  .timer-txt span { font-size: 11.5px; color: var(--text-muted, #8693ad); margin-top: 2px; }
 
   .url-row {
     display: flex;
@@ -398,7 +398,7 @@ function renderStatus() {
       return '<div class="dev-row">' +
         '<div style="min-width:0;flex:1">' +
           '<div style="font-size:13.5px;font-weight:500;color:var(--text-primary,#eef3ff)">' + escapeHtml(dev.label || '手机设备') + '</div>' +
-          '<div style="font-size:11px;color:var(--text-muted,#8693ad);font-family:var(--font-mono,monospace);margin-top:3px">' +
+          '<div style="font-size:11.5px;color:var(--text-muted,#8693ad);font-family:var(--font-mono,monospace);margin-top:3px">' +
             'ID ' + escapeHtml(dev.id) + ' · 配对于 ' + escapeHtml(created) + ' · 最近活动 ' + escapeHtml(seen) +
           '</div>' +
         '</div>' +
@@ -441,7 +441,7 @@ function renderMemsync(ms) {
     return '<div class="dev-row">' +
       '<div style="min-width:0;flex:1">' +
         '<div style="font-size:13px;font-weight:500">' + escapeHtml(o.label || ('sync:' + o.instanceId.slice(0, 8))) + '</div>' +
-        '<div style="font-size:11px;color:var(--text-muted,#8693ad);font-family:var(--font-mono,monospace);margin-top:3px">' +
+        '<div style="font-size:11.5px;color:var(--text-muted,#8693ad);font-family:var(--font-mono,monospace);margin-top:3px">' +
           '实例 ' + escapeHtml(o.instanceId.slice(0, 8)) + '… · 已收 ' + escapeHtml(o.rows == null ? '?' : o.rows) + ' 条 · 进度 墨:' + escapeHtml(o.lastRow || 0) +
           ' · 最近 ' + escapeHtml(seen) + (o.epochRecorded ? '' : ' · 纪元未记录') +
         '</div>' +

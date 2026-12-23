@@ -1,9 +1,9 @@
 /* ============================================================================
    AgentSoul v4 Declarative Surface Craft & Motion Discipline System
-   6 Bespoke Surface Crafts: glass | liquid-glass | double-rim | chamfer | paper | bookmark
+   8 Bespoke Surface Crafts: glass | liquid-glass | double-rim | chamfer | paper | bookmark | solid | tactical-hud
    + gemini-starcat Holographic Iridescent Sweep
    + p3r-reload Persona 3 Reload Tactical Cyan & Crimson Rim
-   + data-motion="reduced" | "zen" Tranquil Degradation
+   + data-motion="reduced" | "zen" | "off" Tranquil Degradation
    ============================================================================ */
 
 /* ── 1. GLASS — 墨曜冰棱玻璃（单一外层折射 + 高可读磨砂浮雕内层） ─────────── */
@@ -118,11 +118,13 @@
   box-shadow: inset 0 0 0 2px transparent, inset 0 0 0 3px var(--border-subtle);
 }
 
-/* ── 3. CHAMFER — 切角工业机甲（45° 精确斜切装甲 + 精密扫描线） ─────────────── */
+/* ── 3. CHAMFER — 切角工业机甲（45° 精确斜切装甲 + 双多边形斜边边框代理） ─────────────── */
 [data-surface-style="chamfer"] .as-card,
 [data-surface-style="chamfer"] .as-modal,
 [data-surface-style="chamfer"] .as-theme-popover {
   border-radius: 2px;
+  border: none;
+  box-shadow: none;
   clip-path: polygon(
     12px 0%,
     100% 0%,
@@ -131,7 +133,7 @@
     0% 100%,
     0% 12px
   );
-  border: var(--surface-border-width, 1px) solid var(--border-default);
+  filter: drop-shadow(0 8px 20px rgba(3, 6, 16, 0.36));
   background-image:
     repeating-linear-gradient(
       180deg,
@@ -140,6 +142,41 @@
       transparent 1px,
       transparent 4px
     );
+}
+
+/* 双多边形切角边框代理（防止 clip-path 裁切 45° 斜边描边） */
+[data-surface-style="chamfer"] .as-card::before,
+[data-surface-style="chamfer"] .as-modal::before,
+[data-surface-style="chamfer"] .as-theme-popover::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 2px;
+  pointer-events: none;
+  z-index: 2;
+  opacity: 1 !important;
+  background: var(--stroke-strong, var(--border-default));
+  clip-path: polygon(
+    evenodd,
+    12px 0%,
+    100% 0%,
+    100% calc(100% - 12px),
+    calc(100% - 12px) 100%,
+    0% 100%,
+    0% 12px,
+    12px 0%,
+    12.4px 1px,
+    1px 12.4px,
+    1px calc(100% - 1px),
+    calc(100% - 12.4px) calc(100% - 1px),
+    calc(100% - 1px) calc(100% - 12.4px),
+    calc(100% - 1px) 1px,
+    12.4px 1px
+  );
+}
+
+[data-surface-style="chamfer"] .as-card:hover::before {
+  background: var(--border-glow, var(--accent-ice));
 }
 
 [data-surface-style="chamfer"] .as-card::after {
@@ -165,13 +202,14 @@
   clip-path: polygon(7px 0%, 100% 0%, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0% 100%, 0% 7px);
 }
 
-/* ── 4. PAPER — 宣纸手作书房（内联微纤维纸纹 + 温润亚光叠层） ───────────────── */
+/* ── 4. PAPER — 宣纸手作书房（零模糊纯实底护眼 + 内联微纤维纸纹） ───────────────── */
 [data-surface-style="paper"] .as-card,
 [data-surface-style="paper"] .as-drawer,
 [data-surface-style="paper"] .as-modal,
 [data-surface-style="paper"] .as-theme-popover {
-  backdrop-filter: blur(min(var(--glass-blur-px, 10px), 10px)) saturate(108%);
-  -webkit-backdrop-filter: blur(min(var(--glass-blur-px, 10px), 10px)) saturate(108%);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background-color: var(--bg-surface-strong, var(--bg-surface));
   border: var(--surface-border-width, 1px) solid var(--border-default);
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120'%3E%3Cfilter id='p'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23p)' opacity='0.045'/%3E%3C/svg%3E");
   box-shadow:
@@ -215,6 +253,119 @@
 
 [data-surface-style="bookmark"] .as-modal {
   border-top: 3.5px solid var(--accent-ice);
+}
+
+/* ── 5b. SOLID — 纯色素面（零模糊、零折射、零投影纯实底高可读） ──────────────── */
+[data-surface-style="solid"] .as-card,
+[data-surface-style="solid"] .as-drawer,
+[data-surface-style="solid"] .as-modal,
+[data-surface-style="solid"] .as-theme-popover {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background: var(--bg-surface-strong, var(--bg-surface));
+  background-image: none;
+  border: var(--surface-border-width, 1px) solid var(--border-default);
+  box-shadow: none;
+}
+
+[data-surface-style="solid"] .as-card::after {
+  opacity: 0;
+}
+
+/* ── 5c. TACTICAL-HUD — 精密工业战术视窗（24px 微网格 + [2,14,2,14] 非对称切角 + 双多边形描边代理） ─ */
+[data-surface-style="tactical-hud"] .as-card,
+[data-surface-style="tactical-hud"] .as-modal,
+[data-surface-style="tactical-hud"] .as-theme-popover {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border-radius: 0;
+  border: none;
+  box-shadow: none;
+  background-color: var(--bg-surface-strong, var(--bg-surface));
+  background-image:
+    radial-gradient(circle, rgba(255, 255, 255, 0.06) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+  background-size: 24px 24px;
+  clip-path: polygon(
+    2px 0%,
+    calc(100% - 14px) 0%,
+    100% 14px,
+    100% calc(100% - 2px),
+    calc(100% - 2px) 100%,
+    14px 100%,
+    0% calc(100% - 14px),
+    0% 2px
+  );
+  filter: drop-shadow(0 6px 16px rgba(3, 6, 16, 0.34));
+}
+
+[data-surface-style="tactical-hud"][data-color-scheme="light"] .as-card,
+[data-surface-style="tactical-hud"][data-color-scheme="light"] .as-modal,
+[data-surface-style="tactical-hud"][data-color-scheme="light"] .as-theme-popover {
+  background-image:
+    radial-gradient(circle, rgba(16, 24, 40, 0.06) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(16, 24, 40, 0.025) 1px, transparent 1px),
+    linear-gradient(180deg, rgba(16, 24, 40, 0.025) 1px, transparent 1px);
+}
+
+[data-surface-style="tactical-hud"] .as-card::before,
+[data-surface-style="tactical-hud"] .as-modal::before,
+[data-surface-style="tactical-hud"] .as-theme-popover::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 0;
+  pointer-events: none;
+  z-index: 2;
+  opacity: 1 !important;
+  background: var(--stroke-strong, var(--border-default));
+  clip-path: polygon(
+    evenodd,
+    2px 0%,
+    calc(100% - 14px) 0%,
+    100% 14px,
+    100% calc(100% - 2px),
+    calc(100% - 2px) 100%,
+    14px 100%,
+    0% calc(100% - 14px),
+    0% 2px,
+    2px 0%,
+    2.4px 1px,
+    1px 2.4px,
+    1px calc(100% - 14.4px),
+    14.4px calc(100% - 1px),
+    calc(100% - 2.4px) calc(100% - 1px),
+    calc(100% - 1px) calc(100% - 2.4px),
+    calc(100% - 1px) 14.4px,
+    calc(100% - 14.4px) 1px,
+    2.4px 1px
+  );
+}
+
+[data-surface-style="tactical-hud"] .as-card:hover::before {
+  background: var(--accent-ice, var(--border-glow));
+}
+
+[data-surface-style="tactical-hud"] .as-card::after {
+  left: 2px;
+  right: 14px;
+  height: 1.5px;
+  background: linear-gradient(90deg, var(--accent-ice, #FFE100) 0%, var(--accent-violet, #00D4AA) 42%, transparent 100%);
+  opacity: 0.92;
+}
+
+[data-surface-style="tactical-hud"] .as-drawer {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border-radius: 0;
+  border-left: 1.5px solid var(--stroke-strong, var(--border-default));
+  clip-path: polygon(14px 0%, 100% 0%, 100% 100%, 0% 100%, 0% 14px);
+}
+
+[data-surface-style="tactical-hud"] .as-btn {
+  border-radius: 0;
+  clip-path: polygon(2px 0%, calc(100% - 7px) 0%, 100% 7px, 100% calc(100% - 2px), calc(100% - 2px) 100%, 7px 100%, 0% calc(100% - 7px), 0% 2px);
 }
 
 /* ── 6. GEMINI-STARCAT 专属极光镭射扫光（Iridescent Prism Sweep） ─────────── */
@@ -271,6 +422,20 @@
 }
 
 /* ── 6b. P3R-RELOAD 与 9 位 P3R AI 娘主题（形状严格受 data-surface-style 统一开关控制，绝不按 ThemeId 硬编码切角） ── */
+/* p3r-reload surface0-2 边界描边派生令牌 (#4C74B7 仅作用域 surface0-2，绝不覆盖深层弹层) */
+[data-theme="p3r-reload"] {
+  --stroke-strong: #4C74B7;
+}
+[data-theme="p3r-reload"] .as-card,
+[data-theme="p3r-reload"] .as-topbar {
+  border-color: var(--stroke-strong, #4C74B7);
+}
+[data-theme="p3r-reload"] .as-card .as-card,
+[data-theme="p3r-reload"] .as-modal,
+[data-theme="p3r-reload"] .as-drawer {
+  border-color: var(--border-default);
+}
+
 [data-surface-style="chamfer"][data-theme="p3r-reload"] .as-card,
 [data-surface-style="chamfer"][data-theme="p3r-reload"] .as-modal,
 [data-surface-style="chamfer"][data-theme="p3r-reload"] .as-theme-popover,
@@ -278,6 +443,7 @@
 [data-surface-style="chamfer"][data-theme^="p3r-"] .as-modal,
 [data-surface-style="chamfer"][data-theme^="p3r-"] .as-theme-popover {
   border-radius: 2px;
+  border: none;
   clip-path: polygon(
     0% 0%,
     calc(100% - 12px) 0%,
@@ -285,6 +451,31 @@
     100% 100%,
     12px 100%,
     0% calc(100% - 12px)
+  );
+}
+
+[data-surface-style="chamfer"][data-theme="p3r-reload"] .as-card::before,
+[data-surface-style="chamfer"][data-theme="p3r-reload"] .as-modal::before,
+[data-surface-style="chamfer"][data-theme="p3r-reload"] .as-theme-popover::before,
+[data-surface-style="chamfer"][data-theme^="p3r-"] .as-card::before,
+[data-surface-style="chamfer"][data-theme^="p3r-"] .as-modal::before,
+[data-surface-style="chamfer"][data-theme^="p3r-"] .as-theme-popover::before {
+  clip-path: polygon(
+    evenodd,
+    0% 0%,
+    calc(100% - 12px) 0%,
+    100% 12px,
+    100% 100%,
+    12px 100%,
+    0% calc(100% - 12px),
+    0% 0%,
+    1px 1px,
+    1px calc(100% - 12.4px),
+    12.4px calc(100% - 1px),
+    calc(100% - 1px) calc(100% - 1px),
+    calc(100% - 1px) 12.4px,
+    calc(100% - 12.4px) 1px,
+    1px 1px
   );
 }
 

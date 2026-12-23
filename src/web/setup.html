@@ -251,7 +251,7 @@
     box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.22);
   }
   .theme-scheme-tag {
-    font-size: 11px;
+    font-size: 11.5px;
     padding: 2px 8px;
     border-radius: 999px;
     font-weight: 600;
@@ -583,7 +583,7 @@
     line-height: 1.5;
   }
   .rerank-tier-fit {
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted);
     line-height: 1.45;
   }
@@ -1544,7 +1544,7 @@ function renderFeaturedThemes() {
           </div>
           <div class="theme-preview-mock">
             <span>${escapeHtml((t && t.meta && t.meta.name) || item.title)}</span>
-            <span style="opacity:.85;font-size:11px">${isAct ? '✓ 使用中' : '点击试穿'}</span>
+            <span style="opacity:.85;font-size:11.5px">${isAct ? '✓ 使用中' : '点击试穿'}</span>
           </div>
         </div>
         <div class="theme-meta-row">
@@ -1584,7 +1584,7 @@ function renderProviderGrid() {
       <button type="button" class="prov-card${isAct ? ' active' : ''}" data-qprov="${escapeHtml(p.id)}">
         <div class="prov-card-head">
           <strong>${escapeHtml(p.name)}</strong>
-          <span class="as-pill${p.keyless ? ' ok' : (p.later ? '' : ' info')}" style="padding:1px 7px;font-size:11px">${escapeHtml(p.badge)}</span>
+          <span class="as-pill${p.keyless ? ' ok' : (p.later ? '' : ' info')}" style="padding:1px 7px;font-size:11.5px">${escapeHtml(p.badge)}</span>
         </div>
         <span>${escapeHtml(p.desc)}</span>
       </button>
@@ -2074,8 +2074,8 @@ function renderRerankerCard() {
       ? '0 MB · 零下载即用'
       : `约 ${t.approxSizeMb} MB${isInst && t.installedBytes ? `（本地 ${formatBytes(t.installedBytes)}）` : ''}`;
     const badges = [];
-    if (isRec) badges.push('<span class="as-pill ok" style="padding:1px 7px;font-size:11px">为你推荐</span>');
-    if (isInst) badges.push('<span class="as-pill info" style="padding:1px 7px;font-size:11px">✓ 已安装</span>');
+    if (isRec) badges.push('<span class="as-pill ok" style="padding:1px 7px;font-size:11.5px">为你推荐</span>');
+    if (isInst) badges.push('<span class="as-pill info" style="padding:1px 7px;font-size:11.5px">✓ 已安装</span>');
     return `
       <button type="button" class="rerank-tier-card${isSel ? ' active' : ''}" data-rerank-tier="${escapeHtml(t.tier)}">
         <div class="rerank-tier-head">
@@ -2244,7 +2244,7 @@ function renderElasticEmbedderCard() {
       <button type="button" class="rerank-tier-card${isSel ? ' selected' : ''}${isRec ? ' recommended' : ''}" data-elastic-subtier="${escapeHtml(t.id)}" data-elastic-default-dim="${t.dimension}">
         <div class="rerank-tier-head">
           <strong style="font-size:13px">${escapeHtml(t.displayName)}</strong>
-          ${isRec ? '<span class="as-pill ok" style="font-size:11px">推荐</span>' : ''}
+          ${isRec ? '<span class="as-pill ok" style="font-size:11.5px">推荐</span>' : ''}
         </div>
         <div class="rerank-tier-meta">${escapeHtml(t.shortName)} · ${escapeHtml(t.sizeHint || '')}</div>
         <div class="rerank-tier-desc">${escapeHtml(t.tagline || t.recommendedFor || '')}</div>

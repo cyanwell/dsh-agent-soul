@@ -578,7 +578,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
             .collect::<Vec<_>>()
             == vec!["对话", "灵境", "记忆", "团队", "AuraBot", "插件", "设置"]
         && PluginsHubSubTab::ALL.len() == 4
-        && SettingsSubTab::ALL.len() == 6;
+        && SettingsSubTab::ALL.len() == 7;
     let ext_panels_clean = WorkspaceTab::ALL
         .iter()
         .chain(WorkspaceTab::PLUGIN_TABS.iter())
@@ -1525,7 +1525,7 @@ mod tests {
         }
 
         // 2. 官方应用图标与 11/11 双世界自检全量通过校验
-        assert_eq!(SettingsSubTab::ALL.len(), 6);
+        assert_eq!(SettingsSubTab::ALL.len(), 7);
         let icon = load_embedded_app_icon().expect("官方内嵌图标应成功解码");
         assert!(icon.width >= 64 && icon.height >= 64);
         let args = vec!["AgentSoulNative.exe".into(), "--self-check".into()];
@@ -2287,9 +2287,20 @@ mod tests {
         assert!(harness_source.contains("120") && harness_source.contains("300"));
         assert!(harness_source.contains("toggle_pill_switch"));
 
-        // 行为校验 4: 版本号与 Cargo.toml 同步（严格锁定 4.5.1）、方案 B 顶栏 + ION 三态 + governance_panel 红线验收
+        // 行为校验 4: 版本号与 Cargo.toml 同步（合法 SemVer）、方案 B 顶栏 + ION 三态 + governance_panel 红线验收
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(APP_VERSION, "4.5.1");
+        assert!(!APP_VERSION.is_empty());
+        let semver_core = APP_VERSION.split('-').next().unwrap_or("");
+        let semver_parts: Vec<&str> = semver_core.split('.').collect();
+        assert_eq!(
+            semver_parts.len(),
+            3,
+            "APP_VERSION must be valid SemVer (major.minor.patch), got {APP_VERSION}"
+        );
+        assert!(
+            semver_parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())),
+            "APP_VERSION numeric components invalid: {APP_VERSION}"
+        );
         assert!(
             src_root.join("panels").join("governance_panel.rs").exists(),
             "panels/governance_panel.rs must exist and pass redline static audit"

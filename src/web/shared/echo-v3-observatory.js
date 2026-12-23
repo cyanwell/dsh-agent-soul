@@ -170,14 +170,14 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
           <div class="as-card" style="padding:14px 16px">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
               <strong style="font-size:13px;color:var(--text-primary)">L0 置顶规则</strong>
-              <span id="v3L0Count" style="font-size:11px;color:var(--text-muted)">0 条</span>
+              <span id="v3L0Count" style="font-size:11.5px;color:var(--text-muted)">0 条</span>
             </div>
             <div id="v3L0List" style="display:flex;flex-direction:column;gap:8px;max-height:240px;overflow-y:auto;font-size:12px"></div>
           </div>
           <div class="as-card" style="padding:14px 16px">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
               <strong style="font-size:13px;color:var(--text-primary)">L2 休眠记录</strong>
-              <span id="v3L2Count" style="font-size:11px;color:var(--text-muted)">0 条</span>
+              <span id="v3L2Count" style="font-size:11.5px;color:var(--text-muted)">0 条</span>
             </div>
             <div id="v3L2List" style="display:flex;flex-direction:column;gap:8px;max-height:240px;overflow-y:auto;font-size:12px"></div>
           </div>
@@ -188,7 +188,7 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
           <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px">
             <div>
               <strong style="font-size:13px;color:var(--text-primary)">Darwin-ECHO 权重竞争进化实验室</strong>
-              <span id="v3DarwinGen" style="margin-left:8px;font-size:11px;color:var(--text-muted)">Gen #0</span>
+              <span id="v3DarwinGen" style="margin-left:8px;font-size:11.5px;color:var(--text-muted)">Gen #0</span>
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
               <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer">
@@ -209,7 +209,7 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
               <strong style="font-size:14px;color:var(--text-primary)">ECHO v3.1 · 脏库治理与元认知</strong>
               <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">历史脏库三分类可逆自净 · 条件级负路由（notApplicableWhen）· 元认知盲区地图（self_check）</div>
             </div>
-            <span id="v31StatusBadge" class="as-badge" style="font-size:11px">echo/3.1</span>
+            <span id="v31StatusBadge" class="as-badge" style="font-size:11.5px">echo/3.1</span>
           </div>
 
           <div id="v31Notice" style="display:none;padding:8px 10px;border-radius:8px;border:1px solid var(--status-warn-border);background:var(--status-warn-bg);color:var(--status-warn);font-size:12px"></div>
@@ -219,7 +219,7 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
             <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
               <div>
                 <strong style="font-size:13px;color:var(--text-primary)">脏库可逆自净</strong>
-                <span style="margin-left:8px;font-size:11px;color:var(--status-ok)">原话永不删除，隔离随时可逆</span>
+                <span style="margin-left:8px;font-size:11.5px;color:var(--status-ok)">原话永不删除，隔离随时可逆</span>
               </div>
               <div style="display:flex;flex-wrap:wrap;gap:8px">
                 <button id="v31HygieneScanBtn" class="as-btn as-btn-ghost as-btn-sm" type="button">扫描脏库</button>
@@ -228,7 +228,7 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
               </div>
             </div>
             <div id="v31HygieneMetrics" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px"></div>
-            <div id="v31HygieneMeta" style="margin-top:8px;font-size:11px;color:var(--text-muted)">等待拉取脏库治理状态…</div>
+            <div id="v31HygieneMeta" style="margin-top:8px;font-size:11.5px;color:var(--text-muted)">等待拉取脏库治理状态…</div>
             <div id="v31HygieneSamples" style="margin-top:8px;display:flex;flex-direction:column;gap:6px"></div>
           </div>
 
@@ -239,8 +239,8 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
               <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px">
                 <strong style="font-size:13px;color:var(--text-primary)">条件级负路由（notApplicableWhen）</strong>
                 <div style="display:flex;gap:6px;flex-wrap:wrap">
-                  <span id="v31CondCountBadge" class="as-badge" style="font-size:11px">条件 0 条</span>
-                  <span id="v31CondExcludedBadge" class="as-badge" style="font-size:11px">拦截 0 次</span>
+                  <span id="v31CondCountBadge" class="as-badge" style="font-size:11.5px">条件 0 条</span>
+                  <span id="v31CondExcludedBadge" class="as-badge" style="font-size:11.5px">拦截 0 次</span>
                 </div>
               </div>
               <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
@@ -259,11 +259,11 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
               <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px">
                 <strong style="font-size:13px;color:var(--text-primary)">元认知盲区地图（self_check）</strong>
                 <div style="display:flex;gap:6px;flex-wrap:wrap">
-                  <span id="v31BlindOpenBadge" class="as-badge" style="font-size:11px">待补齐 0</span>
-                  <span id="v31BlindResolvedBadge" class="as-badge" style="font-size:11px">已补齐 0</span>
+                  <span id="v31BlindOpenBadge" class="as-badge" style="font-size:11.5px">待补齐 0</span>
+                  <span id="v31BlindResolvedBadge" class="as-badge" style="font-size:11.5px">已补齐 0</span>
                 </div>
               </div>
-              <div style="font-size:11px;color:var(--text-secondary)">自动汇总高频 CRAG 弃权主题，帮助你定位知识库尚未覆盖的真实盲区。</div>
+              <div style="font-size:11.5px;color:var(--text-secondary)">自动汇总高频 CRAG 弃权主题，帮助你定位知识库尚未覆盖的真实盲区。</div>
               <div id="v31BlindList" style="display:flex;flex-direction:column;gap:6px;max-height:270px;overflow-y:auto;font-size:12px"></div>
             </div>
           </div>
@@ -277,14 +277,14 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
               <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">双 model_key 零覆盖共存 · 后台增量建窗零停机热过渡 · 随时一键无损切回轻量档</div>
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
-              <span id="v31EmbActiveBadge" class="as-badge" style="font-size:11px">活跃档位: —</span>
-              <span id="v31EmbSearchBadge" class="as-badge" style="font-size:11px">实际热检索: —</span>
-              <span id="v31EmbRecommendBadge" class="as-badge" style="display:none;font-size:11px;border-color:var(--status-ok-border);background:var(--status-ok-bg);color:var(--status-ok)">硬件推荐旗舰</span>
+              <span id="v31EmbActiveBadge" class="as-badge" style="font-size:11.5px">活跃档位: —</span>
+              <span id="v31EmbSearchBadge" class="as-badge" style="font-size:11.5px">实际热检索: —</span>
+              <span id="v31EmbRecommendBadge" class="as-badge" style="display:none;font-size:11.5px;border-color:var(--status-ok-border);background:var(--status-ok-bg);color:var(--status-ok)">硬件推荐旗舰</span>
             </div>
           </div>
 
           <div id="v31EmbNotice" style="display:none;padding:8px 10px;border-radius:8px;border:1px solid var(--status-warn-border);background:var(--status-warn-bg);color:var(--status-warn);font-size:12px"></div>
-          <div id="v31EmbHwMeta" style="font-size:11px;color:var(--text-muted)">正在检测本机向量底座与硬件推荐…</div>
+          <div id="v31EmbHwMeta" style="font-size:11.5px;color:var(--text-muted)">正在检测本机向量底座与硬件推荐…</div>
 
           <div id="v31EmbTiersGrid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:10px"></div>
 
@@ -542,9 +542,9 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
     ];
     rootEl.querySelector('#v3ObsKpiRow').innerHTML = cards.map(([title, val, sub]) => `
       <div class="as-card" style="padding:10px 12px">
-        <div style="font-size:11px;color:var(--text-muted)">${esc(title)}</div>
+        <div style="font-size:11.5px;color:var(--text-muted)">${esc(title)}</div>
         <div style="font-size:18px;font-weight:700;color:var(--text-primary);margin-top:3px;font-variant-numeric:tabular-nums">${esc(val)}</div>
-        <div style="font-size:11px;color:var(--text-secondary);margin-top:2px">${esc(sub)}</div>
+        <div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px">${esc(sub)}</div>
       </div>
     `).join('');
   }
@@ -579,9 +579,9 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
     ];
     rootEl.querySelector('#v31HygieneMetrics').innerHTML = hygieneCards.map(([title, val, sub, colorVar]) => `
       <div style="padding:8px 10px;border-radius:var(--radius-sm);border:1px solid var(--border-subtle);background:var(--bg-input)">
-        <div style="font-size:11px;color:var(--text-muted)">${esc(title)}</div>
+        <div style="font-size:11.5px;color:var(--text-muted)">${esc(title)}</div>
         <div style="font-size:17px;font-weight:700;color:${colorVar};margin-top:2px;font-variant-numeric:tabular-nums">${esc(val)}</div>
-        <div style="font-size:11px;color:var(--text-secondary);margin-top:2px">${esc(sub)}</div>
+        <div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px">${esc(sub)}</div>
       </div>
     `).join('');
 
@@ -592,9 +592,9 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
     const samplesEl = rootEl.querySelector('#v31HygieneSamples');
     samplesEl.innerHTML = lastScanSamples.length
       ? lastScanSamples.map((s) => `
-          <div style="padding:6px 10px;border-radius:var(--radius-sm);border:1px solid var(--border-subtle);background:var(--bg-input);font-size:11px;display:flex;justify-content:space-between;gap:8px;align-items:center">
+          <div style="padding:6px 10px;border-radius:var(--radius-sm);border:1px solid var(--border-subtle);background:var(--bg-input);font-size:11.5px;display:flex;justify-content:space-between;gap:8px;align-items:center">
             <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-primary)">
-              <span class="as-badge" style="font-size:11px;margin-right:6px">${esc(s.kind || 'suspect')}</span>
+              <span class="as-badge" style="font-size:11.5px;margin-right:6px">${esc(s.kind || 'suspect')}</span>
               <code>${esc(s.ptr || s.id || '-')}</code>
               ${s.snippet ? ' · ' + esc(String(s.snippet).slice(0, 80)) : ''}
             </span>
@@ -612,16 +612,16 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
       ? condItems.map((it) => {
           const notApps = Array.isArray(it.notApplicableWhen) ? it.notApplicableWhen : [];
           const apps = Array.isArray(it.applicableWhen) ? it.applicableWhen : [];
-          const tagsHtml = notApps.map((t) => `<span class="as-badge" style="font-size:11px;border-color:var(--status-warn-border);background:var(--status-warn-bg);color:var(--status-warn)">排除: ${esc(t)}</span>`).join('');
-          const appHtml = apps.map((t) => `<span class="as-badge" style="font-size:11px;border-color:var(--status-ok-border);background:var(--status-ok-bg);color:var(--status-ok)">适用: ${esc(t)}</span>`).join('');
+          const tagsHtml = notApps.map((t) => `<span class="as-badge" style="font-size:11.5px;border-color:var(--status-warn-border);background:var(--status-warn-bg);color:var(--status-warn)">排除: ${esc(t)}</span>`).join('');
+          const appHtml = apps.map((t) => `<span class="as-badge" style="font-size:11.5px;border-color:var(--status-ok-border);background:var(--status-ok-bg);color:var(--status-ok)">适用: ${esc(t)}</span>`).join('');
           return `
             <div style="padding:8px 10px;border-radius:var(--radius-sm);border:1px solid var(--border-subtle);background:var(--bg-input);display:flex;flex-direction:column;gap:4px">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-                <span style="font-family:var(--font-mono);font-size:11px;color:var(--accent-ice)">moId #${esc(it.moId)}</span>
-                <span style="font-size:11px;color:var(--text-muted)">规则 #${esc(it.id)}</span>
+                <span style="font-family:var(--font-mono);font-size:11.5px;color:var(--accent-ice)">moId #${esc(it.moId)}</span>
+                <span style="font-size:11.5px;color:var(--text-muted)">规则 #${esc(it.id)}</span>
               </div>
               <div style="display:flex;flex-wrap:wrap;gap:5px">${tagsHtml}${appHtml}</div>
-              ${it.note ? `<div style="font-size:11px;color:var(--text-secondary)">${esc(it.note)}</div>` : ''}
+              ${it.note ? `<div style="font-size:11.5px;color:var(--text-secondary)">${esc(it.note)}</div>` : ''}
             </div>`;
         }).join('')
       : '<div style="color:var(--text-muted);padding:8px 0">暂无已挂载的负路由条件，可在上方填入 moId 与不适用场景挂载。</div>';
@@ -642,13 +642,13 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
               <div style="min-width:0;flex:1">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                   <strong style="font-size:12px;color:var(--text-primary)">${esc(it.topic)}</strong>
-                  <span class="as-badge" style="font-size:11px">${isResolved ? '已补齐' : '待补齐'}</span>
+                  <span class="as-badge" style="font-size:11.5px">${isResolved ? '已补齐' : '待补齐'}</span>
                 </div>
-                <div style="font-size:11px;color:var(--text-muted);margin-top:3px">弃权 ${Number(it.abstainCount || 0)} 次 · 最近提问 ${esc(it.lastQueriedAt || '—')}</div>
-                ${samples.length ? `<div style="font-size:11px;color:var(--text-secondary);margin-top:3px">例问：${esc(samples.join(' / '))}</div>` : ''}
+                <div style="font-size:11.5px;color:var(--text-muted);margin-top:3px">弃权 ${Number(it.abstainCount || 0)} 次 · 最近提问 ${esc(it.lastQueriedAt || '—')}</div>
+                ${samples.length ? `<div style="font-size:11.5px;color:var(--text-secondary);margin-top:3px">例问：${esc(samples.join(' / '))}</div>` : ''}
               </div>
               ${isResolved
-                ? '<span style="font-size:11px;color:var(--status-ok);flex:none">已归档</span>'
+                ? '<span style="font-size:11.5px;color:var(--status-ok);flex:none">已归档</span>'
                 : `<button class="as-btn as-btn-ghost as-btn-sm v31-resolve-btn" data-topic="${esc(it.topic)}" type="button" style="flex:none">标记已补齐</button>`}
             </div>`;
         }).join('')
@@ -786,13 +786,13 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
       const borderCol = isActive ? 'var(--accent-ice)' : (isRec ? 'var(--status-ok-border)' : 'var(--border-subtle)');
       const barCol = isQwen ? 'var(--accent-violet)' : 'var(--accent-ice)';
       const badges = [
-        t.bundled ? '<span class="as-badge" style="font-size:11px">出厂内置</span>' : '',
+        t.bundled ? '<span class="as-badge" style="font-size:11.5px">出厂内置</span>' : '',
         t.installed
-          ? '<span class="as-badge" style="font-size:11px;border-color:var(--status-ok-border);background:var(--status-ok-bg);color:var(--status-ok)">已安装</span>'
-          : '<span class="as-badge" style="font-size:11px">未安装</span>',
-        isActive ? '<span class="as-badge" style="font-size:11px;border-color:var(--accent-ice);color:var(--accent-ice)">当前活跃</span>' : '',
-        isEff ? '<span class="as-badge" style="font-size:11px">热检索生效</span>' : '',
-        isRec ? '<span class="as-badge" style="font-size:11px;border-color:var(--status-ok-border);background:var(--status-ok-bg);color:var(--status-ok)">硬件推荐</span>' : '',
+          ? '<span class="as-badge" style="font-size:11.5px;border-color:var(--status-ok-border);background:var(--status-ok-bg);color:var(--status-ok)">已安装</span>'
+          : '<span class="as-badge" style="font-size:11.5px">未安装</span>',
+        isActive ? '<span class="as-badge" style="font-size:11.5px;border-color:var(--accent-ice);color:var(--accent-ice)">当前活跃</span>' : '',
+        isEff ? '<span class="as-badge" style="font-size:11.5px">热检索生效</span>' : '',
+        isRec ? '<span class="as-badge" style="font-size:11.5px;border-color:var(--status-ok-border);background:var(--status-ok-bg);color:var(--status-ok)">硬件推荐</span>' : '',
       ].filter(Boolean).join('');
 
       return `
@@ -800,16 +800,16 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
           <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:6px">
             <div style="min-width:0">
               <strong style="font-size:13px;color:var(--text-primary)">${esc(t.displayName || tierId)}</strong>
-              <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted);margin-top:2px">${esc(t.modelId || tierId)}</div>
+              <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--text-muted);margin-top:2px">${esc(t.modelId || tierId)}</div>
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:5px">${badges}</div>
           </div>
-          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;font-size:11px;color:var(--text-secondary)">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;font-size:11.5px;color:var(--text-secondary)">
             <span>维度: <strong style="color:var(--text-primary)">${Number(t.dimension || 0)}d</strong> · 体积约 ${Number(t.approxSizeMb || 0)} MB</span>
             <span style="font-variant-numeric:tabular-nums">已建句窗: <strong style="color:var(--text-primary)">${Number(t.windowCount || 0).toLocaleString()}</strong></span>
           </div>
           <div>
-            <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-muted);margin-bottom:4px">
+            <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--text-muted);margin-bottom:4px">
               <span>句窗覆盖率</span>
               <span style="font-family:var(--font-mono);color:var(--text-primary)">${covPct.toFixed(covPct % 1 === 0 ? 0 : 1)}%</span>
             </div>
@@ -847,7 +847,7 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
         : `最近建窗记录（${esc(buildJob.tier || activeTier)}）· 已处理 ${Number(buildJob.processedWords || 0)} 词 · 写入 ${Number(buildJob.writtenWindows || 0)} 句窗`;
       buildBox.innerHTML = `
         <div style="font-size:12px;color:${isBuilding ? 'var(--accent-ice)' : 'var(--text-secondary)'}">${statusText}</div>
-        ${buildJob.lastError ? `<div style="font-size:11px;color:var(--status-warn);margin-top:4px">建窗提示：${esc(buildJob.lastError)}</div>` : ''}
+        ${buildJob.lastError ? `<div style="font-size:11.5px;color:var(--status-warn);margin-top:4px">建窗提示：${esc(buildJob.lastError)}</div>` : ''}
       `;
     } else {
       buildBox.style.display = 'none';
@@ -924,8 +924,8 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
       ? l0List.map((x) => `
           <div style="padding:8px 10px;border-radius:8px;border:1px solid var(--border-subtle);display:flex;justify-content:space-between;align-items:center;gap:8px">
             <div style="min-width:0">
-              <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-primary)">${esc(x.id)}</div>
-              <div style="font-size:11px;color:var(--text-muted)">fitness=${Number(x.fitness || 0).toFixed(2)} · 胜场=${x.wins || 0}</div>
+              <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--text-primary)">${esc(x.id)}</div>
+              <div style="font-size:11.5px;color:var(--text-muted)">fitness=${Number(x.fitness || 0).toFixed(2)} · 胜场=${x.wins || 0}</div>
             </div>
             <button class="as-btn as-btn-ghost as-btn-sm v3-act-btn" data-id="${esc(x.id)}" data-act="dormant" type="button">休眠</button>
           </div>`).join('')
@@ -936,8 +936,8 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
       ? l2List.map((x) => `
           <div style="padding:8px 10px;border-radius:8px;border:1px solid var(--border-subtle);display:flex;justify-content:space-between;align-items:center;gap:8px">
             <div style="min-width:0">
-              <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-primary)">${esc(x.id)}</div>
-              <div style="font-size:11px;color:var(--text-muted)">fitness=${Number(x.fitness || 0).toFixed(2)} · 连续忽略=${x.missStreak || 0}</div>
+              <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--text-primary)">${esc(x.id)}</div>
+              <div style="font-size:11.5px;color:var(--text-muted)">fitness=${Number(x.fitness || 0).toFixed(2)} · 连续忽略=${x.missStreak || 0}</div>
             </div>
             <button class="as-btn as-btn-ghost as-btn-sm v3-act-btn" data-id="${esc(x.id)}" data-act="wake" type="button">一键唤醒</button>
           </div>`).join('')
@@ -952,7 +952,7 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
     const hist = Array.isArray(dar.history) ? dar.history : [];
     rootEl.querySelector('#v3DarwinBody').innerHTML = hist.length
       ? `<div style="display:flex;flex-wrap:wrap;gap:8px">${hist.slice(-8).map((h) => `
-          <div style="padding:6px 10px;border-radius:8px;border:1px solid var(--border-subtle);font-size:11px">
+          <div style="padding:6px 10px;border-radius:8px;border:1px solid var(--border-subtle);font-size:11.5px">
             Gen #${esc(h.generation)} · Score <strong>${Number(h.objectiveFitness || h.score || 0).toFixed(2)}</strong>
           </div>`).join('')}</div>`
       : '<div>本机尚无历史评测。可用 80 道固定回归题比较候选参数，通过签认后才会更换现用参数。</div>';
@@ -962,12 +962,12 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
       ? traces.map((t) => `
           <div style="padding:6px 10px;border-radius:8px;border:1px solid var(--border-subtle);display:flex;justify-content:space-between;gap:10px;align-items:center">
             <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
-              <span class="as-badge" style="font-size:11px;margin-right:6px">${esc(t.stage)}</span>
-              <span class="as-badge" style="font-size:11px;margin-right:6px">${esc(verdictLabel(t))}</span>
+              <span class="as-badge" style="font-size:11.5px;margin-right:6px">${esc(t.stage)}</span>
+              <span class="as-badge" style="font-size:11.5px;margin-right:6px">${esc(verdictLabel(t))}</span>
               <span class="ion-route">${esc(ROLE_COPY[t.vectorRole] || '—')}　</span>
               <span style="color:var(--text-primary)">${esc(t.queryPreview)}</span>
             </div>
-            <span style="flex:none;font-family:var(--font-mono);font-size:11px;color:var(--text-muted)">${Number(t.ms || 0)}ms · 命中 ${t.returnedCount || 0}</span>
+            <span style="flex:none;font-family:var(--font-mono);font-size:11.5px;color:var(--text-muted)">${Number(t.ms || 0)}ms · 命中 ${t.returnedCount || 0}</span>
           </div>`).join('')
       : '<div style="color:var(--text-muted);padding:8px 0">暂无本轮会话反射弧遥测，可在上方透视测试或在对话中自然触发。</div>';
   }

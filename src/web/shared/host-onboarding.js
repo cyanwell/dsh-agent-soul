@@ -791,7 +791,7 @@ function injectHostOnboardingStyles(doc) {
   gap: 4px;
   padding: 2px 8px;
   border-radius: var(--radius-pill);
-  font-size: 11px;
+  font-size: 11.5px;
   font-family: var(--font-mono);
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
@@ -916,7 +916,7 @@ function injectHostOnboardingStyles(doc) {
 }
 .ho-kv-k,
 .cq-kv-k {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-muted);
 }
 .ho-kv-v,

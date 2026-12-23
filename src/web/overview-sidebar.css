@@ -44,7 +44,7 @@
 .ov-root .ov-launcher:hover { color: var(--foreground); border-color: color-mix(in srgb, var(--foreground) 22%, var(--border)); }
 .ov-root .ov-launcher:focus-visible { outline: 1px solid var(--ring); outline-offset: 2px; }
 .ov-root .ov-launcher[aria-expanded="true"] { border-color: color-mix(in srgb, var(--primary) 55%, var(--border)); color: var(--foreground); }
-.ov-root .ov-launcher-sub { font-size: 11px; font-weight: 400; color: var(--muted-foreground); font-variant-numeric: tabular-nums; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-root .ov-launcher-sub { font-size: 11.5px; font-weight: 400; color: var(--muted-foreground); font-variant-numeric: tabular-nums; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ov-root .ov-launcher-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted-foreground); flex: none; }
 .ov-root .ov-launcher-dot[data-tone="ok"] { background: var(--success); }
 .ov-root .ov-launcher-dot[data-tone="error"] { background: var(--error); }
@@ -128,7 +128,7 @@
 .ov-root .pt-ov-toggle:focus-visible { box-shadow: 0 0 0 1px var(--ring); }
 .ov-root .pt-ov-title { font-size: 12px; line-height: 16px; font-weight: 500; opacity: 0.5; transition: opacity var(--motion-base) ease; }
 .ov-root .pt-ov-badge {
-  font-size: 11px; line-height: 1; font-weight: 500; padding: 2px 6px; border-radius: 9999px;
+  font-size: 11.5px; line-height: 1; font-weight: 500; padding: 2px 6px; border-radius: 9999px;
   background: var(--border); color: var(--foreground); opacity: 0.5; font-variant-numeric: tabular-nums; white-space: nowrap;
   transition: opacity var(--motion-base) ease;
 }
@@ -152,7 +152,7 @@
 }
 .ov-root .ov-sub-item:hover { background: color-mix(in srgb, var(--secondary) 68%, transparent); color: var(--foreground); }
 .ov-root .ov-sub-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ov-root .ov-sub-meta { flex: none; font-size: 11px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.ov-root .ov-sub-meta { flex: none; font-size: 11.5px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
 .ov-root .ov-sub-meta[data-tone="run"] { color: var(--primary); }
 .ov-root .ov-sub-meta[data-tone="error"] { color: var(--pt-error-text); }
 .ov-root .ov-sub-empty { padding: 4px 8px 6px; font-size: 11.5px; color: var(--muted-foreground); }
@@ -208,11 +208,11 @@
   75%, 100% { box-shadow: 0 0 0 2.5px var(--background), 0 0 0 7px transparent; }
 }
 .ov-root .pt-trail-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--secondary-foreground); }
-.ov-root .pt-trail-label small { color: var(--muted-foreground); font-size: 11px; margin-left: 4px; }
+.ov-root .pt-trail-label small { color: var(--muted-foreground); font-size: 11.5px; margin-left: 4px; }
 .ov-root .pt-trail-node[data-status="running"] .pt-trail-label { color: var(--foreground); font-weight: 500; }
-.ov-root .pt-trail-dur { flex: none; font-size: 11px; font-variant-numeric: tabular-nums; color: var(--muted-foreground); }
+.ov-root .pt-trail-dur { flex: none; font-size: 11.5px; font-variant-numeric: tabular-nums; color: var(--muted-foreground); }
 .ov-root .pt-trail-node[data-status="running"] .pt-trail-dur { color: var(--primary); }
-.ov-root .pt-trail-more { font-size: 11px; color: var(--muted-foreground); padding: 0 6px 0 24px; }
+.ov-root .pt-trail-more { font-size: 11.5px; color: var(--muted-foreground); padding: 0 6px 0 24px; }
 
 .ov-root .pt-progress-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
 
@@ -228,10 +228,10 @@
 .ov-root .pt-ov-quota-pills { display: grid; grid-auto-flow: column; grid-auto-columns: 72px; gap: 6px; flex: none; font-variant-numeric: tabular-nums; }
 .ov-root .pt-ov-qpill {
   position: relative; overflow: hidden; display: inline-flex; align-items: center; justify-content: space-between; gap: 4px;
-  width: 72px; height: 21px; padding: 0 6px; border-radius: 6px; font-size: 11px; white-space: nowrap;
+  width: 72px; height: 21px; padding: 0 6px; border-radius: 6px; font-size: 11.5px; white-space: nowrap;
   background: var(--pt-pill-bg); color: var(--foreground);
 }
-.ov-root .pt-ov-qpill-win { font-size: 11px; color: var(--muted-foreground); }
+.ov-root .pt-ov-qpill-win { font-size: 11.5px; color: var(--muted-foreground); }
 .ov-root .pt-ov-qpill-val { overflow: hidden; text-overflow: ellipsis; }
 .ov-root .pt-ov-qpill-bar { position: absolute; left: 0; bottom: 0; height: 2px; background: var(--primary); transition: width 260ms var(--ease-out); }
 .ov-root .pt-ov-qpill[data-tone="warning"] { color: var(--warning); }

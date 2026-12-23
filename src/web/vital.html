@@ -140,7 +140,7 @@
   }
   .prov-line {
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted, #7f8da8);
     padding-top: 8px;
     border-top: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.1));
@@ -262,7 +262,7 @@
     word-break: break-word;
   }
   .ledger-meta {
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted, #8693ad);
     margin-top: 3px;
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
@@ -330,7 +330,7 @@
     border: 1px solid rgba(94, 234, 212, 0.28);
     color: var(--status-ok, #5eead4);
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
-    font-size: 11px;
+    font-size: 11.5px;
     cursor: pointer;
     transition: transform .15s ease;
   }
@@ -747,7 +747,7 @@ function renderResourcesAndCaps() {
       const mbStr = it.mb == null ? '不存在 / 未建立' : (it.mb + ' MB' + (row.extra ? ' · ' + row.extra : '') + (it.files != null ? ' · ' + formatNum(it.files) + ' 文件' + (it.truncated ? '+' : '') : ''));
       return '<div class="layer-row" style="padding:9px 2px">' +
         '<div><div style="font-size:13px;color:var(--text-primary,#eef3ff)">' + escapeHtml(row.label) + '</div>' +
-        '<div style="font-size:11px;font-family:var(--font-mono,monospace);color:var(--text-muted,#8693ad)">' + escapeHtml(it.path || '—') + '</div></div>' +
+        '<div style="font-size:11.5px;font-family:var(--font-mono,monospace);color:var(--text-muted,#8693ad)">' + escapeHtml(it.path || '—') + '</div></div>' +
         '<span class="lv' + (it.mb == null ? ' na' : '') + '">' + escapeHtml(mbStr) + '</span>' +
       '</div>';
     }).join('');
@@ -763,7 +763,7 @@ function renderResourcesAndCaps() {
           '<span class="cap-name">' + escapeHtml(f.name || f.id) + '</span>' +
           '<span class="as-pill ' + (f.available ? 'ok' : 'warn') + '">' + (f.available ? '就绪' : '未就绪') + '</span>' +
         '</div>' +
-        '<div style="display:flex;gap:6px;flex-wrap:wrap;font-size:11px;color:var(--text-muted,#8693ad);font-family:var(--font-mono,monospace)">' +
+        '<div style="display:flex;gap:6px;flex-wrap:wrap;font-size:11.5px;color:var(--text-muted,#8693ad);font-family:var(--font-mono,monospace)">' +
           '<span>id: ' + escapeHtml(f.id) + '</span><span>· needs: ' + escapeHtml(f.needs || 'none') + '</span>' +
           (f.connectedCount != null ? '<span>· 在线宿主 ' + f.connectedCount + '</span>' : '') +
         '</div>' +
@@ -797,7 +797,7 @@ function renderYantai() {
       (rows.length
         ? rows.map((r) => '<div class="layer-row" style="align-items:flex-start"><span class="as-pill ' + (r.type === 'promise' ? 'warn' : 'info') + '" style="flex:none">' + escapeHtml(r.label || r.type) + '</span>' +
             '<div style="flex:1;min-width:0;padding:0 8px;font-size:12.5px;color:var(--text-primary,#eef3ff)">' + escapeHtml(r.text || '—') + '</div>' +
-            '<span class="lk" style="font-size:11px">' + escapeHtml(r.age || '') + '</span></div>').join('')
+            '<span class="lk" style="font-size:11.5px">' + escapeHtml(r.age || '') + '</span></div>').join('')
         : '<div class="as-empty" style="padding:14px 0">' + escapeHtml(open.hint || '当前没有欠着的活') + '</div>');
   }
 
@@ -811,9 +811,9 @@ function renderYantai() {
     gates.map((g, i) => (
       '<div class="layer-row" style="align-items:center">' +
         '<div style="min-width:0;flex:1"><div style="font-size:12.5px;color:var(--text-primary,#eef3ff)">' + escapeHtml(g.label) + '</div>' +
-        '<div style="font-size:11px;color:var(--text-muted,#8693ad)">' + escapeHtml(g.ready ? g.hint : (g.why || '未配置')) + '</div></div>' +
+        '<div style="font-size:11.5px;color:var(--text-muted,#8693ad)">' + escapeHtml(g.ready ? g.hint : (g.why || '未配置')) + '</div></div>' +
         (g.ready
-          ? '<button class="as-btn as-btn-ghost" type="button" data-gate-copy="' + i + '" style="padding:3px 9px;font-size:11px">复制</button>'
+          ? '<button class="as-btn as-btn-ghost" type="button" data-gate-copy="' + i + '" style="padding:3px 9px;font-size:11.5px">复制</button>'
           : '<span class="as-pill warn">未配</span>') +
       '</div>'
     )).join('');
@@ -869,7 +869,7 @@ function renderYantai() {
           '<div class="ledger-text">' + escapeHtml(r.text || '（无正文）') + '</div>' +
           '<div class="ledger-meta">' + [r.by ? 'by ' + r.by : '', r.feel ? '感受：' + r.feel : '', r.ref ? 'ref ' + r.ref : ''].filter(Boolean).map(escapeHtml).join(' · ') + '</div>' +
         '</div>' +
-        '<div style="font-size:11px;color:var(--text-muted,#8693ad);white-space:nowrap">' + escapeHtml(r.age || String(r.t || '').slice(0, 16)) + '</div>' +
+        '<div style="font-size:11.5px;color:var(--text-muted,#8693ad);white-space:nowrap">' + escapeHtml(r.age || String(r.t || '').slice(0, 16)) + '</div>' +
       '</div>'
     )).join('');
   }

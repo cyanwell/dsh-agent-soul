@@ -16,7 +16,7 @@ const LEGACY_THEME_KEY = 'as-theme';
 const RECENT_KEY = 'as-theme-recent-v1';
 const STYLE_EL_ID = 'as-theme-vars';
 
-const SURFACE_STYLES = new Set(['glass', 'liquid-glass', 'chamfer', 'double-rim', 'paper', 'bookmark', 'solid']);
+const SURFACE_STYLES = new Set(['glass', 'liquid-glass', 'chamfer', 'double-rim', 'paper', 'bookmark', 'solid', 'tactical-hud']);
 const MOTION_MODES = new Set(['full', 'rich', 'normal', 'reduced', 'off', 'zen']);
 
 export const P3R_CHARACTER_IDS = Object.freeze([
@@ -30,6 +30,18 @@ export const P3R_CHARACTER_IDS = Object.freeze([
   'p3r-minimax',
   'p3r-qwen',
 ]);
+
+export const P3R_CAST_ACCENTS = Object.freeze({
+  'p3r-gemini': '#FF6BB5',
+  'p3r-deepseek': '#38DCFF',
+  'p3r-gpt': '#384AD4',
+  'p3r-claude': '#FF9B42',
+  'p3r-kimi': '#A8C4FF',
+  'p3r-qwen': '#2B45C7',
+  'p3r-minimax': '#FF8F7D',
+  'p3r-grok': '#FF5C82',
+  'p3r-glm': '#34E89E', // DEC-001 authoritative jade accent lock
+});
 
 // 9 位 P3R 角色 Style 1 负空间立绘（2160x3240）实测边缘中位纯色表（与桌面端 0 色差对齐）
 export const P3R_NEGATIVE_SPACE_BG_MAP = Object.freeze({
@@ -263,652 +275,2502 @@ export function getThemeWcag(theme) {
 
 export const FALLBACK_THEMES = Object.freeze([
   {
-    schema: 'agentsoul.theme/v1',
-    id: 'obsidian-starlight',
-    builtin: true,
-    meta: {
-      codeNum: '01',
-      name: '月曜星夜',
-      shortLabel: '月曜',
-      subtitle: '墨曜玻璃与冰蓝紫微光，AgentSoul 默认深空星轨旗舰态',
-      colorScheme: 'dark',
-      category: 'signature',
-      tags: ['默认', '深空', '墨曜玻璃', '旗舰'],
-      characterId: 'default',
-      aliases: ['dark', 'default', 'obsidian'],
-    },
-    palette: {
-      surface: {
-        void: '#070A12',
-        canvas: '#0B101D',
-        surface: 'rgba(15, 22, 38, 0.72)',
-        surfaceStrong: 'rgba(18, 26, 46, 0.88)',
-        elevated: 'rgba(24, 34, 58, 0.82)',
-        input: 'rgba(10, 15, 28, 0.78)',
-        hover: 'rgba(118, 169, 250, 0.09)',
-        active: 'rgba(118, 169, 250, 0.16)',
-      },
-      text: { primary: '#EEF3FF', secondary: '#A6B4D0', muted: '#6C7C9D' },
-      accent: {
-        primary: '#76A9FA',
-        secondary: '#A78BFA',
-        gradient: 'linear-gradient(135deg, #76A9FA 0%, #A78BFA 100%)',
-      },
-      border: {
-        subtle: 'rgba(148, 179, 255, 0.12)',
-        default: 'rgba(148, 179, 255, 0.18)',
-        glow: 'rgba(147, 197, 253, 0.30)',
-        violet: 'rgba(167, 139, 250, 0.32)',
-      },
-      semantic: { ok: '#3DD9B3', warn: '#F5B841', bad: '#F87171', info: '#60A5FA' },
-      layers: {
-        echo: '#76A9FA',
-        vital: '#3DD9B3',
-        capability: '#A78BFA',
-        archive: '#C4D4FF',
-        ops: '#34D399',
-        events: '#C084FC',
-      },
-      onyx: {
-        background: '#050507',
-        card: '#18171D',
-        border: '#303035',
-        secondary: '#323137',
-        foreground: '#F4F4F6',
-        primary: '#76A9FA',
-        charts: ['#76A9FA', '#3DD9B3', '#A78BFA', '#F5B841', '#F472B6'],
-      },
-    },
-    surface: {
-      style: 'glass',
-      radiusSm: 10,
-      radiusMd: 14,
-      radiusLg: 20,
-      borderWidth: 1,
-      doubleBorderInset: 5,
-      glassBlurPx: 16,
-      glassSaturatePct: 148,
-      noiseOpacity: 0.03,
-      topEdgeGradient: 'linear-gradient(90deg, transparent 0%, rgba(196, 220, 255, 0.36) 28%, rgba(196, 181, 253, 0.30) 72%, transparent 100%)',
-      spotlightPrimary: 'rgba(118, 169, 250, 0.15)',
-      spotlightSecondary: 'rgba(167, 139, 250, 0.08)',
-    },
-    backdrop: {
-      image: '',
-      assetUrl: '/assets/bg-nebula-ink.jpg',
-      fallbackAsset: '/assets/bg-nebula-ink.jpg',
-      opacity: 0.76,
-      stageOpacity: 0.28,
-      ambientGradients: [
-        'radial-gradient(960px 520px at 14% -8%, rgba(118, 169, 250, 0.13), transparent 62%)',
-        'radial-gradient(840px 480px at 86% 6%, rgba(167, 139, 250, 0.11), transparent 60%)',
-        'radial-gradient(760px 440px at 50% 108%, rgba(61, 217, 179, 0.06), transparent 64%)',
+    "schema": "agentsoul.theme/v1.1",
+    "id": "agentsoul-ion",
+    "builtin": true,
+    "archetype": "IonFrameless",
+    "meta": {
+      "codeNum": "17",
+      "name": "ION · 月蝶星潮",
+      "shortLabel": "星潮",
+      "subtitle": "深蓝礼裙上，六颗星随 ION 回响。",
+      "colorScheme": "dark",
+      "category": "signature",
+      "tags": [
+        "默认",
+        "ION",
+        "星潮",
+        "液态玻璃",
+        "旗舰"
       ],
-      scrim: 'radial-gradient(88% 72% at 50% 38%, rgba(7, 10, 18, 0.44) 0%, rgba(7, 10, 18, 0.78) 68%, rgba(7, 10, 18, 0.94) 100%)',
-      starfield: true,
+      "characterId": "default",
+      "aliases": [
+        "ion-star-tide",
+        "IonTide",
+        "obsidian-starlight"
+      ]
     },
-    motion: {
-      defaultMode: 'normal',
-      ease: 'cubic-bezier(0.22, 1, 0.36, 1)',
-      spring: 'cubic-bezier(0.34, 1.36, 0.64, 1)',
-      ambientPulseSec: 8,
-      iridescentSweep: false,
+    "palette": {
+      "surface": {
+        "void": "#040D22",
+        "canvas": "#040D22",
+        "surface": "rgba(10, 28, 54, 0.84)",
+        "surfaceStrong": "rgba(10, 28, 54, 0.94)",
+        "elevated": "rgba(16, 41, 73, 0.88)",
+        "input": "rgba(6, 21, 45, 0.84)",
+        "hover": "rgba(85, 244, 241, 0.1)",
+        "active": "rgba(85, 244, 241, 0.17)",
+        "codeBg": "#06132A"
+      },
+      "text": {
+        "primary": "#EFF8FF",
+        "secondary": "#B5CCE5",
+        "muted": "#8FAFCC",
+        "code": "#DCF6FF"
+      },
+      "accent": {
+        "primary": "#55F4F1",
+        "secondary": "#8FAEFF",
+        "highlight": "#ADFFFC",
+        "warm": "#FFCC80",
+        "gradient": "linear-gradient(135deg, #55F4F1 0%, #8FAEFF 100%)"
+      },
+      "border": {
+        "subtle": "rgba(56, 93, 124, 0.55)",
+        "default": "#385D7C",
+        "glow": "rgba(85, 244, 241, 0.4)",
+        "violet": "rgba(143, 174, 255, 0.38)",
+        "hairlineDecorative": "#385D7C",
+        "strokeStrong": "#4E7290"
+      },
+      "semantic": {
+        "ok": "#66E6BB",
+        "warn": "#FFCC80",
+        "bad": "#FF95A1",
+        "err": "#FF95A1",
+        "info": "#8FAEFF"
+      },
+      "layers": {
+        "echo": "#55F4F1",
+        "vital": "#66E6BB",
+        "capability": "#8FAEFF",
+        "archive": "#B5CCE5",
+        "ops": "#66E6BB",
+        "events": "#8FAEFF"
+      },
+      "onyx": {
+        "background": "#040D22",
+        "card": "#17171C",
+        "border": "#385D7C",
+        "secondary": "#0C203A",
+        "foreground": "#EFF8FF",
+        "primary": "#55F4F1",
+        "charts": [
+          "#55F4F1",
+          "#66E6BB",
+          "#8FAEFF",
+          "#FFCC80",
+          "#FF95A1"
+        ]
+      }
     },
-    typography: {
-      sans: "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
-      display: "'Segoe UI Variable Display', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
-      mono: "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
-      scale: 1,
+    "surface": {
+      "style": "liquid-glass",
+      "radiusSm": 11,
+      "radiusMd": 19,
+      "radiusLg": 23,
+      "borderWidth": 0.85,
+      "doubleBorderInset": 0,
+      "chamferPx": 0,
+      "chamferCorners": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "glassBlurPx": 16,
+      "glassSaturatePct": 148,
+      "noiseOpacity": 0.006,
+      "floatingIsland": true
     },
-    companion: {
-      avatarId: 'default',
-      defaultStageMode: 'galaxy',
-      badgeMotif: 'butterfly',
-      stageAuraRgb: [118, 169, 250],
-      stageSecondaryRgb: [167, 139, 250],
-      stageGoldRgb: [245, 184, 65],
-      greetingLines: ['月光刚好，今天也一起稳稳推进吧 ✦', '星辉蝶羽已就位，随时听候调遣。'],
+    "backdrop": {
+      "image": "ion-tide.jpg",
+      "assetUrl": "/api/themes/asset/agentsoul-ion/ion-tide.jpg",
+      "fallbackAsset": "",
+      "opacity": 0.44,
+      "stageOpacity": 0.28,
+      "ambientGradients": [
+        "radial-gradient(960px 520px at 14% -8%, rgba(85, 244, 241, 0.13), transparent 62%)",
+        "radial-gradient(840px 480px at 86% 6%, rgba(143, 174, 255, 0.11), transparent 60%)"
+      ],
+      "scrim": "radial-gradient(88% 72% at 50% 38%, rgba(4, 13, 34, 0.44) 0%, rgba(4, 13, 34, 0.78) 68%, rgba(4, 13, 34, 0.94) 100%)",
+      "starfield": true
     },
+    "motion": {
+      "defaultMode": "normal",
+      "ease": "cubic-bezier(0.20, 0.75, 0.20, 1.00)",
+      "spring": "cubic-bezier(0.22, 0.88, 0.24, 1.00)",
+      "ambientPulseSec": 8,
+      "iridescentSweep": false
+    },
+    "typography": {
+      "sans": "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "display": "'Noto Serif SC', 'Songti SC', Georgia, serif",
+      "mono": "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      "scale": 1
+    },
+    "companion": {
+      "avatarId": "default",
+      "defaultStageMode": "galaxy",
+      "badgeMotif": "butterfly",
+      "stageAuraRgb": [
+        85,
+        244,
+        241
+      ],
+      "stageSecondaryRgb": [
+        143,
+        174,
+        255
+      ],
+      "stageGoldRgb": [
+        255,
+        204,
+        128
+      ]
+    }
   },
   {
-    schema: 'agentsoul.theme/v1',
-    id: 'gemini-starcat',
-    builtin: true,
-    meta: {
-      codeNum: '02',
-      name: '星语猫娘',
-      shortLabel: '星猫',
-      subtitle: '银白异瞳极光棱镜 × 软绒星云微光，专属全息镭射扫光与猫耳星环',
-      colorScheme: 'dark',
-      category: 'character',
-      tags: ['角色联动', '星语猫娘', '异瞳极光', '镭射扫光'],
-      characterId: 'starcat',
-      aliases: ['starcat', 'catgirl', 'gemini'],
-    },
-    palette: {
-      surface: {
-        void: '#0A0816',
-        canvas: '#120E24',
-        surface: 'rgba(24, 19, 44, 0.74)',
-        surfaceStrong: 'rgba(28, 22, 52, 0.90)',
-        elevated: 'rgba(38, 30, 68, 0.84)',
-        input: 'rgba(15, 11, 30, 0.80)',
-        hover: 'rgba(244, 143, 212, 0.11)',
-        active: 'rgba(130, 196, 255, 0.18)',
-      },
-      text: { primary: '#FAF5FF', secondary: '#C9BFE0', muted: '#8E82AA' },
-      accent: {
-        primary: '#7AD7FF',
-        secondary: '#F48FD4',
-        gradient: 'linear-gradient(135deg, #7AD7FF 0%, #C084FC 52%, #F48FD4 100%)',
-      },
-      border: {
-        subtle: 'rgba(216, 180, 254, 0.16)',
-        default: 'rgba(192, 168, 255, 0.24)',
-        glow: 'rgba(122, 215, 255, 0.42)',
-        violet: 'rgba(244, 143, 212, 0.42)',
-      },
-      semantic: { ok: '#5EEAD4', warn: '#FCD34D', bad: '#FB7185', info: '#7AD7FF' },
-      layers: {
-        echo: '#7AD7FF',
-        vital: '#5EEAD4',
-        capability: '#F48FD4',
-        archive: '#FDE68A',
-        ops: '#A78BFA',
-        events: '#F9A8D4',
-      },
-      onyx: {
-        background: '#080612',
-        card: '#19142B',
-        border: '#382D54',
-        secondary: '#2B2244',
-        foreground: '#FAF5FF',
-        primary: '#7AD7FF',
-        charts: ['#7AD7FF', '#F48FD4', '#C084FC', '#FCD34D', '#5EEAD4'],
-      },
-    },
-    surface: {
-      style: 'glass',
-      radiusSm: 12,
-      radiusMd: 16,
-      radiusLg: 22,
-      borderWidth: 1,
-      doubleBorderInset: 5,
-      glassBlurPx: 18,
-      glassSaturatePct: 168,
-      noiseOpacity: 0.025,
-      topEdgeGradient: 'linear-gradient(90deg, transparent 0%, rgba(122, 215, 255, 0.52) 25%, rgba(244, 143, 212, 0.48) 65%, rgba(252, 211, 77, 0.42) 85%, transparent 100%)',
-      spotlightPrimary: 'rgba(122, 215, 255, 0.17)',
-      spotlightSecondary: 'rgba(244, 143, 212, 0.12)',
-    },
-    backdrop: {
-      image: '',
-      assetUrl: '/assets/bg-yanqing-sanctum.jpg',
-      fallbackAsset: '/assets/bg-nebula-ink.jpg',
-      opacity: 0.72,
-      stageOpacity: 0.34,
-      ambientGradients: [
-        'radial-gradient(900px 500px at 14% -6%, rgba(122, 215, 255, 0.16), transparent 60%)',
-        'radial-gradient(860px 500px at 88% 8%, rgba(244, 143, 212, 0.15), transparent 60%)',
-        'radial-gradient(720px 420px at 52% 106%, rgba(252, 211, 77, 0.09), transparent 62%)',
+    "schema": "agentsoul.theme/v1",
+    "id": "obsidian-prism",
+    "builtin": true,
+    "archetype": "CharacterTactical",
+    "meta": {
+      "codeNum": "01",
+      "name": "玄曜棱镜 · Prism",
+      "shortLabel": "棱镜",
+      "subtitle": "45° 精密斜切装甲角与翡翠冷光，为硬核工程与双核监控而生",
+      "colorScheme": "dark",
+      "category": "industrial",
+      "tags": [
+        "切角工业",
+        "硬核",
+        "工程终端",
+        "深色"
       ],
-      scrim: 'radial-gradient(88% 72% at 50% 38%, rgba(10, 8, 22, 0.42) 0%, rgba(10, 8, 22, 0.76) 68%, rgba(10, 8, 22, 0.94) 100%)',
-      starfield: true,
+      "characterId": "default",
+      "aliases": [
+        "obsidian_prism",
+        "kinetic-monolith",
+        "kinetic_monolith",
+        "cyber-chamfer"
+      ]
     },
-    motion: {
-      defaultMode: 'rich',
-      ease: 'cubic-bezier(0.22, 1, 0.36, 1)',
-      spring: 'cubic-bezier(0.34, 1.42, 0.64, 1)',
-      ambientPulseSec: 6.5,
-      iridescentSweep: true,
+    "palette": {
+      "surface": {
+        "void": "#090C0E",
+        "canvas": "#090C0E",
+        "surface": "rgba(16, 20, 24, 0.84)",
+        "surfaceStrong": "rgba(16, 20, 24, 0.94)",
+        "elevated": "rgba(23, 29, 35, 0.88)",
+        "input": "rgba(12, 15, 18, 0.84)",
+        "hover": "rgba(28, 229, 168, 0.1)",
+        "active": "rgba(28, 229, 168, 0.17)",
+        "codeBg": "#0A0D10"
+      },
+      "text": {
+        "primary": "#F2F5F8",
+        "secondary": "#AAB4C0",
+        "muted": "#929EAD",
+        "code": "#E4EEF4"
+      },
+      "accent": {
+        "primary": "#1CE5A8",
+        "secondary": "#69B4FF",
+        "highlight": "#36EBB5",
+        "warm": "#F59E3D",
+        "gradient": "linear-gradient(135deg, #1CE5A8 0%, #69B4FF 100%)"
+      },
+      "border": {
+        "subtle": "rgba(50, 62, 74, 0.55)",
+        "default": "#323E4A",
+        "glow": "rgba(28, 229, 168, 0.4)",
+        "violet": "rgba(105, 180, 255, 0.38)",
+        "hairlineDecorative": "#323E4A",
+        "strokeStrong": "#5E6A78"
+      },
+      "semantic": {
+        "ok": "#1CE5A8",
+        "warn": "#F5A63D",
+        "bad": "#FF6B78",
+        "err": "#FF6B78",
+        "info": "#69B4FF"
+      },
+      "layers": {
+        "echo": "#1CE5A8",
+        "vital": "#1CE5A8",
+        "capability": "#69B4FF",
+        "archive": "#AAB4C0",
+        "ops": "#1CE5A8",
+        "events": "#69B4FF"
+      },
+      "onyx": {
+        "background": "#050708",
+        "card": "#101418",
+        "border": "#323E4A",
+        "secondary": "#171D23",
+        "foreground": "#F2F5F8",
+        "primary": "#1CE5A8",
+        "charts": [
+          "#1CE5A8",
+          "#1CE5A8",
+          "#69B4FF",
+          "#F5A63D",
+          "#FF6B78"
+        ]
+      }
     },
-    typography: {
-      sans: "'Segoe UI Variable Display', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
-      display: "'Segoe UI Variable Display', 'PingFang SC', system-ui, sans-serif",
-      mono: "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
-      scale: 1,
-    },
-    companion: {
-      avatarId: 'default',
-      defaultStageMode: 'live2d',
-      badgeMotif: 'starcat',
-      stageAuraRgb: [122, 215, 255],
-      stageSecondaryRgb: [244, 143, 212],
-      stageGoldRgb: [252, 211, 77],
-      greetingLines: [
-        '喵呜～星语频率已对齐，异瞳极光为你亮着呢 ✦',
-        '尾巴尖捕捉到一条灵感信号，要现在一起拆开看吗？',
+    "surface": {
+      "style": "chamfer",
+      "radiusSm": 2,
+      "radiusMd": 0,
+      "radiusLg": 4,
+      "borderWidth": 1,
+      "doubleBorderInset": 0,
+      "chamferPx": 8,
+      "chamferCorners": [
+        3,
+        10,
+        3,
+        10
       ],
+      "glassBlurPx": 16,
+      "glassSaturatePct": 148,
+      "noiseOpacity": 0.03,
+      "floatingIsland": false
     },
+    "backdrop": {
+      "image": "",
+      "assetUrl": "/assets/bg-workshop-sanctum.jpg",
+      "fallbackAsset": "/assets/bg-workshop-sanctum.jpg",
+      "opacity": 0.72,
+      "stageOpacity": 0.3,
+      "ambientGradients": [
+        "radial-gradient(960px 520px at 14% -8%, rgba(28, 229, 168, 0.13), transparent 62%)",
+        "radial-gradient(840px 480px at 86% 6%, rgba(105, 180, 255, 0.11), transparent 60%)"
+      ],
+      "scrim": "radial-gradient(88% 72% at 50% 38%, rgba(9, 12, 14, 0.44) 0%, rgba(9, 12, 14, 0.78) 68%, rgba(9, 12, 14, 0.94) 100%)",
+      "starfield": true
+    },
+    "motion": {
+      "defaultMode": "normal",
+      "ease": "cubic-bezier(0.16, 1.00, 0.30, 1.00)",
+      "spring": "cubic-bezier(0.20, 0.90, 0.26, 1.00)",
+      "ambientPulseSec": 7,
+      "iridescentSweep": false
+    },
+    "typography": {
+      "sans": "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "display": "'Segoe UI Variable Display', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "mono": "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      "scale": 1
+    },
+    "companion": {
+      "avatarId": "default",
+      "defaultStageMode": "galaxy",
+      "badgeMotif": "prism",
+      "stageAuraRgb": [
+        28,
+        229,
+        168
+      ],
+      "stageSecondaryRgb": [
+        105,
+        180,
+        255
+      ],
+      "stageGoldRgb": [
+        245,
+        158,
+        61
+      ]
+    }
   },
   {
-    schema: 'agentsoul.theme/v1',
-    id: 'xuanzhi-paper',
-    builtin: true,
-    meta: {
-      codeNum: '03',
-      name: '宣纸书房',
-      shortLabel: '宣纸',
-      subtitle: '温润宣纸纤维与松烟墨青，日间长阅读高对比留白雅境',
-      colorScheme: 'light',
-      category: 'editorial',
-      tags: ['浅色', '宣纸', '书房', '护眼'],
-      characterId: 'default',
-      aliases: ['paper', 'light', 'xuanzhi'],
-    },
-    palette: {
-      surface: {
-        void: '#F3EFE6',
-        canvas: '#FAF7F0',
-        surface: 'rgba(255, 253, 248, 0.90)',
-        surfaceStrong: 'rgba(255, 253, 248, 0.97)',
-        elevated: 'rgba(246, 241, 232, 0.96)',
-        input: 'rgba(255, 255, 255, 0.96)',
-        hover: 'rgba(29, 78, 216, 0.075)',
-        active: 'rgba(29, 78, 216, 0.14)',
-      },
-      text: { primary: '#131C2E', secondary: '#3B4960', muted: '#586880' },
-      accent: {
-        primary: '#1D4ED8',
-        secondary: '#6D28D9',
-        gradient: 'linear-gradient(135deg, #2563EB 0%, #7C3AED 100%)',
-      },
-      border: {
-        subtle: 'rgba(22, 32, 51, 0.12)',
-        default: 'rgba(22, 32, 51, 0.19)',
-        glow: 'rgba(37, 99, 235, 0.36)',
-        violet: 'rgba(124, 58, 237, 0.34)',
-      },
-      semantic: { ok: '#0B876F', warn: '#B46906', bad: '#C81E1E', info: '#1D4ED8' },
-      layers: {
-        echo: '#1D4ED8',
-        vital: '#0B876F',
-        capability: '#6D28D9',
-        archive: '#475569',
-        ops: '#047857',
-        events: '#7E22CE',
-      },
-      onyx: {
-        background: '#F4F1EA',
-        card: '#FFFDF8',
-        border: '#DDD6C7',
-        secondary: '#ECE6DA',
-        foreground: '#131C2E',
-        primary: '#1D4ED8',
-        charts: ['#1D4ED8', '#0B876F', '#6D28D9', '#B46906', '#BE185D'],
-      },
-    },
-    surface: {
-      style: 'paper',
-      radiusSm: 8,
-      radiusMd: 12,
-      radiusLg: 16,
-      borderWidth: 1,
-      doubleBorderInset: 4,
-      glassBlurPx: 10,
-      glassSaturatePct: 112,
-      noiseOpacity: 0.045,
-      topEdgeGradient: 'linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.96) 50%, transparent 100%)',
-      spotlightPrimary: 'rgba(37, 99, 235, 0.075)',
-      spotlightSecondary: 'rgba(124, 58, 237, 0.045)',
-    },
-    backdrop: {
-      image: '',
-      assetUrl: '',
-      fallbackAsset: '',
-      opacity: 0.04,
-      stageOpacity: 0.16,
-      ambientGradients: [
-        'radial-gradient(920px 520px at 12% -6%, rgba(37, 99, 235, 0.06), transparent 60%)',
-        'radial-gradient(820px 480px at 88% 4%, rgba(124, 58, 237, 0.05), transparent 60%)',
+    "schema": "agentsoul.theme/v1",
+    "id": "neo-celadon-editorial",
+    "builtin": true,
+    "archetype": "EditorialPaper",
+    "meta": {
+      "codeNum": "03",
+      "name": "天青宋韵 · Celadon",
+      "shortLabel": "天青",
+      "subtitle": "温润宣纸纤维与天青宋韵，日间长阅读高对比零模糊雅境",
+      "colorScheme": "light",
+      "category": "editorial",
+      "tags": [
+        "浅色",
+        "宣纸",
+        "宋韵",
+        "护眼"
       ],
-      scrim: 'linear-gradient(180deg, rgba(243, 239, 230, 0.72) 0%, rgba(250, 247, 240, 0.92) 100%)',
-      starfield: false,
+      "characterId": "default",
+      "aliases": [
+        "paper",
+        "light",
+        "neo_celadon_editorial",
+        "celadon-light",
+        "xuanzhi",
+        "xuanzhi-paper"
+      ]
     },
-    motion: {
-      defaultMode: 'normal',
-      ease: 'cubic-bezier(0.22, 1, 0.36, 1)',
-      spring: 'cubic-bezier(0.34, 1.24, 0.64, 1)',
-      ambientPulseSec: 12,
-      iridescentSweep: false,
+    "palette": {
+      "surface": {
+        "void": "#F4F1EA",
+        "canvas": "#F4F1EA",
+        "surface": "rgba(250, 248, 243, 0.94)",
+        "surfaceStrong": "rgba(250, 248, 243, 0.98)",
+        "elevated": "rgba(235, 232, 223, 0.96)",
+        "input": "rgba(255, 254, 251, 0.96)",
+        "hover": "rgba(32, 98, 91, 0.08)",
+        "active": "rgba(32, 98, 91, 0.14)",
+        "codeBg": "#EAE7DE"
+      },
+      "text": {
+        "primary": "#1E2421",
+        "secondary": "#3B4643",
+        "muted": "#54605C",
+        "code": "#1B2220"
+      },
+      "accent": {
+        "primary": "#20625B",
+        "secondary": "#2F5070",
+        "highlight": "#1B5E58",
+        "warm": "#824508",
+        "gradient": "linear-gradient(135deg, #20625B 0%, #2F5070 100%)"
+      },
+      "border": {
+        "subtle": "rgba(188, 191, 180, 0.55)",
+        "default": "#BCBFB4",
+        "glow": "rgba(32, 98, 91, 0.4)",
+        "violet": "rgba(47, 80, 112, 0.38)",
+        "hairlineDecorative": "#BCBFB4",
+        "strokeStrong": "#7D857E"
+      },
+      "semantic": {
+        "ok": "#196348",
+        "warn": "#874908",
+        "bad": "#9C2B21",
+        "err": "#9C2B21",
+        "info": "#244D75"
+      },
+      "layers": {
+        "echo": "#20625B",
+        "vital": "#196348",
+        "capability": "#2F5070",
+        "archive": "#3B4643",
+        "ops": "#196348",
+        "events": "#2F5070"
+      },
+      "onyx": {
+        "background": "#E4E0D5",
+        "card": "#FAF8F3",
+        "border": "#BCBFB4",
+        "secondary": "#EBE8DF",
+        "foreground": "#1E2421",
+        "primary": "#20625B",
+        "charts": [
+          "#20625B",
+          "#196348",
+          "#2F5070",
+          "#874908",
+          "#9C2B21"
+        ]
+      }
     },
-    typography: {
-      sans: "'Segoe UI Variable Display', 'PingFang SC', 'Noto Serif SC', 'Microsoft YaHei UI', system-ui, sans-serif",
-      display: "'Noto Serif SC', 'Songti SC', 'STSong', Georgia, serif",
-      mono: "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
-      scale: 1,
+    "surface": {
+      "style": "paper",
+      "radiusSm": 4,
+      "radiusMd": 6,
+      "radiusLg": 10,
+      "borderWidth": 0.65,
+      "doubleBorderInset": 0,
+      "chamferPx": 0,
+      "chamferCorners": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "glassBlurPx": 0,
+      "glassSaturatePct": 100,
+      "noiseOpacity": 0.035,
+      "floatingIsland": false
     },
-    companion: {
-      avatarId: 'default',
-      defaultStageMode: 'galaxy',
-      badgeMotif: 'seal',
-      stageAuraRgb: [37, 99, 235],
-      stageSecondaryRgb: [11, 135, 111],
-      stageGoldRgb: [180, 105, 6],
-      greetingLines: ['茶烟轻扬，案头卷宗已理顺，请慢用。', '宣纸留白，思绪也能更清澈地落下。'],
+    "backdrop": {
+      "image": "",
+      "assetUrl": "",
+      "fallbackAsset": "",
+      "opacity": 0.04,
+      "stageOpacity": 0.16,
+      "ambientGradients": [
+        "radial-gradient(960px 520px at 14% -8%, rgba(32, 98, 91, 0.07), transparent 62%)",
+        "radial-gradient(840px 480px at 86% 6%, rgba(47, 80, 112, 0.055), transparent 60%)"
+      ],
+      "scrim": "linear-gradient(180deg, rgba(244, 241, 234, 0.72) 0%, rgba(244, 241, 234, 0.92) 100%)",
+      "starfield": false
     },
+    "motion": {
+      "defaultMode": "normal",
+      "ease": "cubic-bezier(0.25, 0.65, 0.35, 1.00)",
+      "spring": "cubic-bezier(0.25, 0.65, 0.35, 1.00)",
+      "ambientPulseSec": 12,
+      "iridescentSweep": false
+    },
+    "typography": {
+      "sans": "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "display": "'Noto Serif SC', 'Songti SC', Georgia, serif",
+      "mono": "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      "scale": 1
+    },
+    "companion": {
+      "avatarId": "default",
+      "defaultStageMode": "galaxy",
+      "badgeMotif": "seal",
+      "stageAuraRgb": [
+        32,
+        98,
+        91
+      ],
+      "stageSecondaryRgb": [
+        47,
+        80,
+        112
+      ],
+      "stageGoldRgb": [
+        130,
+        69,
+        8
+      ]
+    }
   },
   {
-    schema: 'agentsoul.theme/v1',
-    id: 'celadon-double-rim',
-    builtin: true,
-    meta: {
-      codeNum: '04',
-      name: '青瓷双檐',
-      shortLabel: '青瓷',
-      subtitle: '黛墨底色配天青翡翠与鎏金双檐细框，沉稳东方典藏器物感',
-      colorScheme: 'dark',
-      category: 'craft',
-      tags: ['双檐镶边', '东方器物', '天青', '深色'],
-      characterId: 'default',
-      aliases: ['celadon', 'jade', 'double-rim'],
-    },
-    palette: {
-      surface: {
-        void: '#071110',
-        canvas: '#0C1917',
-        surface: 'rgba(14, 29, 27, 0.78)',
-        surfaceStrong: 'rgba(16, 34, 31, 0.92)',
-        elevated: 'rgba(22, 44, 40, 0.86)',
-        input: 'rgba(9, 20, 18, 0.82)',
-        hover: 'rgba(79, 209, 197, 0.10)',
-        active: 'rgba(79, 209, 197, 0.18)',
-      },
-      text: { primary: '#ECF7F4', secondary: '#A2C2BA', muted: '#698A82' },
-      accent: {
-        primary: '#4FD1C5',
-        secondary: '#D6B26E',
-        gradient: 'linear-gradient(135deg, #4FD1C5 0%, #D6B26E 100%)',
-      },
-      border: {
-        subtle: 'rgba(129, 230, 217, 0.14)',
-        default: 'rgba(129, 230, 217, 0.24)',
-        glow: 'rgba(214, 178, 110, 0.42)',
-        violet: 'rgba(79, 209, 197, 0.38)',
-      },
-      semantic: { ok: '#4FD1C5', warn: '#E4B865', bad: '#F07178', info: '#7AC7E8' },
-      layers: {
-        echo: '#4FD1C5',
-        vital: '#68D391',
-        capability: '#D6B26E',
-        archive: '#C6E6DF',
-        ops: '#38B2AC',
-        events: '#ECC97B',
-      },
-      onyx: {
-        background: '#050C0B',
-        card: '#11211F',
-        border: '#24413C',
-        secondary: '#1B3430',
-        foreground: '#ECF7F4',
-        primary: '#4FD1C5',
-        charts: ['#4FD1C5', '#D6B26E', '#68D391', '#7AC7E8', '#E9A87C'],
-      },
-    },
-    surface: {
-      style: 'double-rim',
-      radiusSm: 6,
-      radiusMd: 10,
-      radiusLg: 14,
-      borderWidth: 1,
-      doubleBorderInset: 5,
-      glassBlurPx: 14,
-      glassSaturatePct: 132,
-      noiseOpacity: 0.035,
-      topEdgeGradient: 'linear-gradient(90deg, transparent 0%, rgba(214, 178, 110, 0.46) 35%, rgba(79, 209, 197, 0.42) 65%, transparent 100%)',
-      spotlightPrimary: 'rgba(79, 209, 197, 0.14)',
-      spotlightSecondary: 'rgba(214, 178, 110, 0.09)',
-    },
-    backdrop: {
-      image: '',
-      assetUrl: '/assets/bg-whale-abyss.jpg',
-      fallbackAsset: '/assets/bg-nebula-ink.jpg',
-      opacity: 0.68,
-      stageOpacity: 0.28,
-      ambientGradients: [
-        'radial-gradient(900px 520px at 16% -6%, rgba(79, 209, 197, 0.13), transparent 62%)',
-        'radial-gradient(840px 480px at 86% 10%, rgba(214, 178, 110, 0.10), transparent 60%)',
+    "schema": "agentsoul.theme/v1",
+    "id": "spatial-astral-study",
+    "builtin": true,
+    "archetype": "IonFrameless",
+    "meta": {
+      "codeNum": "02",
+      "name": "星穹液璃 · Astral",
+      "shortLabel": "星穹",
+      "subtitle": "星穹深空液态玻璃与极光微折射，高对比沉浸研究空间",
+      "colorScheme": "dark",
+      "category": "signature",
+      "tags": [
+        "深空",
+        "星穹",
+        "液态玻璃"
       ],
-      scrim: 'radial-gradient(88% 72% at 50% 38%, rgba(7, 17, 16, 0.46) 0%, rgba(7, 17, 16, 0.80) 68%, rgba(7, 17, 16, 0.95) 100%)',
-      starfield: true,
+      "characterId": "default",
+      "aliases": [
+        "dark",
+        "default",
+        "obsidian",
+        "spatial_astral_study",
+        "astral-liquid-glass",
+        "yanqing-obsidian",
+        "moonlight-glass"
+      ]
     },
-    motion: {
-      defaultMode: 'normal',
-      ease: 'cubic-bezier(0.22, 1, 0.36, 1)',
-      spring: 'cubic-bezier(0.34, 1.28, 0.64, 1)',
-      ambientPulseSec: 10,
-      iridescentSweep: false,
+    "palette": {
+      "surface": {
+        "void": "#070B14",
+        "canvas": "#070B14",
+        "surface": "rgba(12, 18, 32, 0.84)",
+        "surfaceStrong": "rgba(12, 18, 32, 0.94)",
+        "elevated": "rgba(18, 26, 46, 0.88)",
+        "input": "rgba(9, 14, 27, 0.84)",
+        "hover": "rgba(107, 184, 255, 0.1)",
+        "active": "rgba(107, 184, 255, 0.17)",
+        "codeBg": "#080C17"
+      },
+      "text": {
+        "primary": "#EEF3FF",
+        "secondary": "#A8B7D8",
+        "muted": "#8FA2C9",
+        "code": "#DCEAFF"
+      },
+      "accent": {
+        "primary": "#6BB8FF",
+        "secondary": "#A98CFF",
+        "highlight": "#52DFC4",
+        "warm": "#E6B86A",
+        "gradient": "linear-gradient(135deg, #6BB8FF 0%, #A98CFF 100%)"
+      },
+      "border": {
+        "subtle": "rgba(46, 64, 99, 0.55)",
+        "default": "#2E4063",
+        "glow": "rgba(107, 184, 255, 0.4)",
+        "violet": "rgba(169, 140, 255, 0.38)",
+        "hairlineDecorative": "#2E4063",
+        "strokeStrong": "#57698E"
+      },
+      "semantic": {
+        "ok": "#4ADEB8",
+        "warn": "#F0BC5E",
+        "bad": "#FF8282",
+        "err": "#FF8282",
+        "info": "#6BB8FF"
+      },
+      "layers": {
+        "echo": "#6BB8FF",
+        "vital": "#4ADEB8",
+        "capability": "#A98CFF",
+        "archive": "#A8B7D8",
+        "ops": "#4ADEB8",
+        "events": "#A98CFF"
+      },
+      "onyx": {
+        "background": "#04070E",
+        "card": "#0C1220",
+        "border": "#2E4063",
+        "secondary": "#121A2E",
+        "foreground": "#EEF3FF",
+        "primary": "#6BB8FF",
+        "charts": [
+          "#6BB8FF",
+          "#4ADEB8",
+          "#A98CFF",
+          "#F0BC5E",
+          "#FF8282"
+        ]
+      }
     },
-    typography: {
-      sans: "'Segoe UI Variable Display', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
-      display: "'Noto Serif SC', 'Songti SC', serif",
-      mono: "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
-      scale: 1,
+    "surface": {
+      "style": "liquid-glass",
+      "radiusSm": 12,
+      "radiusMd": 20,
+      "radiusLg": 24,
+      "borderWidth": 1,
+      "doubleBorderInset": 0,
+      "chamferPx": 0,
+      "chamferCorners": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "glassBlurPx": 16,
+      "glassSaturatePct": 148,
+      "noiseOpacity": 0.032,
+      "floatingIsland": true
     },
-    companion: {
-      avatarId: 'deepseek-whale',
-      defaultStageMode: 'galaxy',
-      badgeMotif: 'jade',
-      stageAuraRgb: [79, 209, 197],
-      stageSecondaryRgb: [214, 178, 110],
-      stageGoldRgb: [236, 201, 123],
-      greetingLines: ['天青釉色静定，所有脉络都在掌握之中。'],
+    "backdrop": {
+      "image": "",
+      "assetUrl": "/assets/bg-nebula-ink.jpg",
+      "fallbackAsset": "/assets/bg-nebula-ink.jpg",
+      "opacity": 0.76,
+      "stageOpacity": 0.28,
+      "ambientGradients": [
+        "radial-gradient(960px 520px at 14% -8%, rgba(107, 184, 255, 0.13), transparent 62%)",
+        "radial-gradient(840px 480px at 86% 6%, rgba(169, 140, 255, 0.11), transparent 60%)"
+      ],
+      "scrim": "radial-gradient(88% 72% at 50% 38%, rgba(7, 11, 20, 0.44) 0%, rgba(7, 11, 20, 0.78) 68%, rgba(7, 11, 20, 0.94) 100%)",
+      "starfield": true
     },
+    "motion": {
+      "defaultMode": "normal",
+      "ease": "cubic-bezier(0.20, 0.75, 0.20, 1.00)",
+      "spring": "cubic-bezier(0.22, 0.88, 0.24, 1.00)",
+      "ambientPulseSec": 8,
+      "iridescentSweep": false
+    },
+    "typography": {
+      "sans": "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "display": "'Noto Serif SC', 'Songti SC', Georgia, serif",
+      "mono": "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      "scale": 1
+    },
+    "companion": {
+      "avatarId": "default",
+      "defaultStageMode": "galaxy",
+      "badgeMotif": "butterfly",
+      "stageAuraRgb": [
+        107,
+        184,
+        255
+      ],
+      "stageSecondaryRgb": [
+        169,
+        140,
+        255
+      ],
+      "stageGoldRgb": [
+        230,
+        184,
+        106
+      ]
+    }
   },
   {
-    schema: 'agentsoul.theme/v1',
-    id: 'cyber-chamfer',
-    builtin: true,
-    meta: {
-      codeNum: '05',
-      name: '棱镜工坊',
-      shortLabel: '棱镜',
-      subtitle: '45° 精密斜切装甲角与琥珀青冷光，为硬核工程与双核监控而生',
-      colorScheme: 'dark',
-      category: 'industrial',
-      tags: ['切角工业', '硬核', '工程终端', '深色'],
-      characterId: 'default',
-      aliases: ['chamfer', 'industrial', 'workshop'],
-    },
-    palette: {
-      surface: {
-        void: '#080B10',
-        canvas: '#0E131B',
-        surface: 'rgba(17, 23, 33, 0.82)',
-        surfaceStrong: 'rgba(20, 27, 39, 0.94)',
-        elevated: 'rgba(27, 36, 51, 0.88)',
-        input: 'rgba(10, 14, 21, 0.86)',
-        hover: 'rgba(56, 189, 248, 0.10)',
-        active: 'rgba(245, 158, 11, 0.16)',
-      },
-      text: { primary: '#EAF0F7', secondary: '#9AA9BE', muted: '#64748B' },
-      accent: {
-        primary: '#38BDF8',
-        secondary: '#F59E0B',
-        gradient: 'linear-gradient(135deg, #38BDF8 0%, #F59E0B 100%)',
-      },
-      border: {
-        subtle: 'rgba(148, 163, 184, 0.16)',
-        default: 'rgba(148, 163, 184, 0.25)',
-        glow: 'rgba(56, 189, 248, 0.44)',
-        violet: 'rgba(245, 158, 11, 0.40)',
-      },
-      semantic: { ok: '#22C55E', warn: '#F59E0B', bad: '#EF4444', info: '#38BDF8' },
-      layers: {
-        echo: '#38BDF8',
-        vital: '#22C55E',
-        capability: '#F59E0B',
-        archive: '#CBD5E1',
-        ops: '#10B981',
-        events: '#FB923C',
-      },
-      onyx: {
-        background: '#06080C',
-        card: '#131924',
-        border: '#293548',
-        secondary: '#1E293B',
-        foreground: '#EAF0F7',
-        primary: '#38BDF8',
-        charts: ['#38BDF8', '#22C55E', '#F59E0B', '#FB923C', '#94A3B8'],
-      },
-    },
-    surface: {
-      style: 'chamfer',
-      radiusSm: 2,
-      radiusMd: 4,
-      radiusLg: 6,
-      borderWidth: 1,
-      doubleBorderInset: 4,
-      glassBlurPx: 12,
-      glassSaturatePct: 128,
-      noiseOpacity: 0.04,
-      topEdgeGradient: 'linear-gradient(90deg, rgba(56, 189, 248, 0.55) 0%, rgba(245, 158, 11, 0.45) 40%, transparent 100%)',
-      spotlightPrimary: 'rgba(56, 189, 248, 0.14)',
-      spotlightSecondary: 'rgba(245, 158, 11, 0.08)',
-    },
-    backdrop: {
-      image: '',
-      assetUrl: '/assets/bg-workshop-sanctum.jpg',
-      fallbackAsset: '/assets/bg-workshop-sanctum.jpg',
-      opacity: 0.72,
-      stageOpacity: 0.30,
-      ambientGradients: [
-        'radial-gradient(900px 460px at 14% -8%, rgba(56, 189, 248, 0.12), transparent 60%)',
-        'radial-gradient(760px 440px at 88% 12%, rgba(245, 158, 11, 0.09), transparent 60%)',
+    "schema": "agentsoul.theme/v1",
+    "id": "abyssal-biolume",
+    "builtin": true,
+    "archetype": "AtmosphericGlass",
+    "meta": {
+      "codeNum": "04",
+      "name": "深海鲸歌 · Abyssal",
+      "shortLabel": "鲸歌",
+      "subtitle": "深海鲸歌幽蓝生物荧光与沉浸式玻璃磨砂质感",
+      "colorScheme": "dark",
+      "category": "signature",
+      "tags": [
+        "深海",
+        "鲸歌",
+        "玻璃",
+        "深色"
       ],
-      scrim: 'radial-gradient(88% 72% at 50% 38%, rgba(8, 11, 16, 0.48) 0%, rgba(8, 11, 16, 0.82) 68%, rgba(8, 11, 16, 0.96) 100%)',
-      starfield: true,
+      "characterId": "default",
+      "aliases": [
+        "abyssal_biolume",
+        "abyssal-whale-song",
+        "deepseek-whale",
+        "deepseek_whale"
+      ]
     },
-    motion: {
-      defaultMode: 'normal',
-      ease: 'cubic-bezier(0.2, 0.9, 0.25, 1)',
-      spring: 'cubic-bezier(0.25, 1.15, 0.5, 1)',
-      ambientPulseSec: 7,
-      iridescentSweep: false,
+    "palette": {
+      "surface": {
+        "void": "#040D16",
+        "canvas": "#040D16",
+        "surface": "rgba(8, 23, 38, 0.84)",
+        "surfaceStrong": "rgba(8, 23, 38, 0.94)",
+        "elevated": "rgba(14, 34, 56, 0.88)",
+        "input": "rgba(6, 18, 32, 0.84)",
+        "hover": "rgba(44, 230, 216, 0.1)",
+        "active": "rgba(44, 230, 216, 0.17)",
+        "codeBg": "#05101C"
+      },
+      "text": {
+        "primary": "#EFF7FF",
+        "secondary": "#A4C6E4",
+        "muted": "#8CB2D6",
+        "code": "#E0F2FF"
+      },
+      "accent": {
+        "primary": "#2CE6D8",
+        "secondary": "#54ACFF",
+        "highlight": "#5CEBDF",
+        "warm": "#EBC278",
+        "gradient": "linear-gradient(135deg, #2CE6D8 0%, #54ACFF 100%)"
+      },
+      "border": {
+        "subtle": "rgba(33, 69, 105, 0.55)",
+        "default": "#214569",
+        "glow": "rgba(44, 230, 216, 0.4)",
+        "violet": "rgba(84, 172, 255, 0.38)",
+        "hairlineDecorative": "#214569",
+        "strokeStrong": "#4A6E92"
+      },
+      "semantic": {
+        "ok": "#36E5BA",
+        "warn": "#F2C15E",
+        "bad": "#FF8288",
+        "err": "#FF8288",
+        "info": "#5AB0FF"
+      },
+      "layers": {
+        "echo": "#2CE6D8",
+        "vital": "#36E5BA",
+        "capability": "#54ACFF",
+        "archive": "#A4C6E4",
+        "ops": "#36E5BA",
+        "events": "#54ACFF"
+      },
+      "onyx": {
+        "background": "#02080E",
+        "card": "#081726",
+        "border": "#214569",
+        "secondary": "#0E2238",
+        "foreground": "#EFF7FF",
+        "primary": "#2CE6D8",
+        "charts": [
+          "#2CE6D8",
+          "#36E5BA",
+          "#54ACFF",
+          "#F2C15E",
+          "#FF8288"
+        ]
+      }
     },
-    typography: {
-      sans: "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', system-ui, sans-serif",
-      display: "'Cascadia Code', 'JetBrains Mono', 'Segoe UI', sans-serif",
-      mono: "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
-      scale: 1,
+    "surface": {
+      "style": "glass",
+      "radiusSm": 10,
+      "radiusMd": 16,
+      "radiusLg": 20,
+      "borderWidth": 1,
+      "doubleBorderInset": 0,
+      "chamferPx": 0,
+      "chamferCorners": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "glassBlurPx": 16,
+      "glassSaturatePct": 148,
+      "noiseOpacity": 0.03,
+      "floatingIsland": false
     },
-    companion: {
-      avatarId: 'default',
-      defaultStageMode: 'galaxy',
-      badgeMotif: 'prism',
-      stageAuraRgb: [56, 189, 248],
-      stageSecondaryRgb: [245, 158, 11],
-      stageGoldRgb: [251, 191, 36],
-      greetingLines: ['棱镜工坊遥测锁相完成，双核链路全速待命。'],
+    "backdrop": {
+      "image": "",
+      "assetUrl": "/assets/bg-whale-abyss.jpg",
+      "fallbackAsset": "/assets/bg-whale-abyss.jpg",
+      "opacity": 0.68,
+      "stageOpacity": 0.28,
+      "ambientGradients": [
+        "radial-gradient(960px 520px at 14% -8%, rgba(44, 230, 216, 0.13), transparent 62%)",
+        "radial-gradient(840px 480px at 86% 6%, rgba(84, 172, 255, 0.11), transparent 60%)"
+      ],
+      "scrim": "radial-gradient(88% 72% at 50% 38%, rgba(4, 13, 22, 0.44) 0%, rgba(4, 13, 22, 0.78) 68%, rgba(4, 13, 22, 0.94) 100%)",
+      "starfield": true
     },
+    "motion": {
+      "defaultMode": "normal",
+      "ease": "cubic-bezier(0.22, 1.00, 0.36, 1.00)",
+      "spring": "cubic-bezier(0.34, 1.28, 0.64, 1.00)",
+      "ambientPulseSec": 10,
+      "iridescentSweep": false
+    },
+    "typography": {
+      "sans": "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "display": "'Segoe UI Variable Display', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "mono": "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      "scale": 1
+    },
+    "companion": {
+      "avatarId": "default",
+      "defaultStageMode": "live2d",
+      "badgeMotif": "whale",
+      "stageAuraRgb": [
+        44,
+        230,
+        216
+      ],
+      "stageSecondaryRgb": [
+        84,
+        172,
+        255
+      ],
+      "stageGoldRgb": [
+        235,
+        194,
+        120
+      ]
+    }
   },
   {
-    schema: 'agentsoul.theme/v1',
-    id: 'atelier-bookmark',
-    builtin: true,
-    meta: {
-      codeNum: '06',
-      name: '藏书票签',
-      shortLabel: '藏书',
-      subtitle: '朱砂书脊丝带与象牙铜版纸装帧，典雅实验室笔记浅色系',
-      colorScheme: 'light',
-      category: 'editorial',
-      tags: ['浅色', '藏书票签', '书脊', '复古'],
-      characterId: 'default',
-      aliases: ['bookmark', 'atelier', 'ivory'],
-    },
-    palette: {
-      surface: {
-        void: '#EFE9DE',
-        canvas: '#F8F4EC',
-        surface: 'rgba(255, 252, 246, 0.92)',
-        surfaceStrong: 'rgba(255, 252, 246, 0.98)',
-        elevated: 'rgba(244, 237, 226, 0.96)',
-        input: 'rgba(255, 255, 255, 0.96)',
-        hover: 'rgba(180, 68, 52, 0.075)',
-        active: 'rgba(180, 68, 52, 0.14)',
-      },
-      text: { primary: '#1F1B18', secondary: '#52473E', muted: '#7A6C60' },
-      accent: {
-        primary: '#B44434',
-        secondary: '#2B5B6C',
-        gradient: 'linear-gradient(135deg, #B44434 0%, #2B5B6C 100%)',
-      },
-      border: {
-        subtle: 'rgba(48, 36, 26, 0.12)',
-        default: 'rgba(48, 36, 26, 0.20)',
-        glow: 'rgba(180, 68, 52, 0.38)',
-        violet: 'rgba(43, 91, 108, 0.36)',
-      },
-      semantic: { ok: '#1F7A61', warn: '#B86A14', bad: '#BE2E2E', info: '#2B5B6C' },
-      layers: {
-        echo: '#2B5B6C',
-        vital: '#1F7A61',
-        capability: '#B44434',
-        archive: '#6B5A4E',
-        ops: '#3D6B59',
-        events: '#8C4A5E',
-      },
-      onyx: {
-        background: '#EFE9DE',
-        card: '#FFFCF6',
-        border: '#DDD2C1',
-        secondary: '#EAE1D2',
-        foreground: '#1F1B18',
-        primary: '#B44434',
-        charts: ['#B44434', '#2B5B6C', '#1F7A61', '#B86A14', '#8C4A5E'],
-      },
-    },
-    surface: {
-      style: 'bookmark',
-      radiusSm: 6,
-      radiusMd: 10,
-      radiusLg: 14,
-      borderWidth: 1,
-      doubleBorderInset: 4,
-      glassBlurPx: 8,
-      glassSaturatePct: 110,
-      noiseOpacity: 0.04,
-      topEdgeGradient: 'linear-gradient(90deg, rgba(180, 68, 52, 0.65) 0%, rgba(43, 91, 108, 0.35) 55%, transparent 100%)',
-      spotlightPrimary: 'rgba(180, 68, 52, 0.08)',
-      spotlightSecondary: 'rgba(43, 91, 108, 0.05)',
-    },
-    backdrop: {
-      image: '',
-      assetUrl: '',
-      fallbackAsset: '',
-      opacity: 0.03,
-      stageOpacity: 0.14,
-      ambientGradients: [
-        'radial-gradient(900px 480px at 10% 0%, rgba(180, 68, 52, 0.06), transparent 62%)',
-        'radial-gradient(840px 460px at 90% 8%, rgba(43, 91, 108, 0.06), transparent 62%)',
+    "schema": "agentsoul.theme/v1",
+    "id": "sunlit-conservatory",
+    "builtin": true,
+    "archetype": "EditorialPaper",
+    "meta": {
+      "codeNum": "08",
+      "name": "白昼温室 · Sunlit",
+      "shortLabel": "温室",
+      "subtitle": "白昼温室象牙纸页与松绿藏书票签，日间笔记本雅致装帧",
+      "colorScheme": "light",
+      "category": "editorial",
+      "tags": [
+        "浅色",
+        "藏书票签",
+        "温室",
+        "复古"
       ],
-      scrim: 'linear-gradient(180deg, rgba(239, 233, 222, 0.72) 0%, rgba(248, 244, 236, 0.94) 100%)',
-      starfield: false,
+      "characterId": "default",
+      "aliases": [
+        "sunlit_conservatory",
+        "atelier-bookmark"
+      ]
     },
-    motion: {
-      defaultMode: 'normal',
-      ease: 'cubic-bezier(0.22, 1, 0.36, 1)',
-      spring: 'cubic-bezier(0.34, 1.24, 0.64, 1)',
-      ambientPulseSec: 12,
-      iridescentSweep: false,
+    "palette": {
+      "surface": {
+        "void": "#F7F3EB",
+        "canvas": "#F7F3EB",
+        "surface": "rgba(252, 249, 243, 0.94)",
+        "surfaceStrong": "rgba(252, 249, 243, 0.98)",
+        "elevated": "rgba(237, 232, 222, 0.96)",
+        "input": "rgba(255, 253, 249, 0.96)",
+        "hover": "rgba(36, 95, 74, 0.08)",
+        "active": "rgba(36, 95, 74, 0.14)",
+        "codeBg": "#ECE6DB"
+      },
+      "text": {
+        "primary": "#29241E",
+        "secondary": "#4E453B",
+        "muted": "#685D51",
+        "code": "#26211B"
+      },
+      "accent": {
+        "primary": "#245F4A",
+        "secondary": "#6E4726",
+        "highlight": "#1E5C46",
+        "warm": "#854616",
+        "gradient": "linear-gradient(135deg, #245F4A 0%, #6E4726 100%)"
+      },
+      "border": {
+        "subtle": "rgba(198, 187, 168, 0.55)",
+        "default": "#C6BBA8",
+        "glow": "rgba(36, 95, 74, 0.4)",
+        "violet": "rgba(110, 71, 38, 0.38)",
+        "hairlineDecorative": "#C6BBA8",
+        "strokeStrong": "#8E8374"
+      },
+      "semantic": {
+        "ok": "#1F6347",
+        "warn": "#84480A",
+        "bad": "#9A2D22",
+        "err": "#9A2D22",
+        "info": "#254F73"
+      },
+      "layers": {
+        "echo": "#245F4A",
+        "vital": "#1F6347",
+        "capability": "#6E4726",
+        "archive": "#4E453B",
+        "ops": "#1F6347",
+        "events": "#6E4726"
+      },
+      "onyx": {
+        "background": "#E8E1D3",
+        "card": "#FCF9F3",
+        "border": "#C6BBA8",
+        "secondary": "#EDE8DE",
+        "foreground": "#29241E",
+        "primary": "#245F4A",
+        "charts": [
+          "#245F4A",
+          "#1F6347",
+          "#6E4726",
+          "#84480A",
+          "#9A2D22"
+        ]
+      }
     },
-    typography: {
-      sans: "'Segoe UI Variable Display', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
-      display: "'Noto Serif SC', Georgia, serif",
-      mono: "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
-      scale: 1,
+    "surface": {
+      "style": "bookmark",
+      "radiusSm": 7,
+      "radiusMd": 12,
+      "radiusLg": 16,
+      "borderWidth": 1,
+      "doubleBorderInset": 0,
+      "chamferPx": 0,
+      "chamferCorners": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "glassBlurPx": 16,
+      "glassSaturatePct": 148,
+      "noiseOpacity": 0.034,
+      "floatingIsland": false
     },
-    companion: {
-      avatarId: 'default',
-      defaultStageMode: 'galaxy',
-      badgeMotif: 'bookmark',
-      stageAuraRgb: [180, 68, 52],
-      stageSecondaryRgb: [43, 91, 108],
-      stageGoldRgb: [184, 106, 20],
-      greetingLines: ['今日书签已夹好，从上一页的脉络接着写吧。'],
+    "backdrop": {
+      "image": "",
+      "assetUrl": "",
+      "fallbackAsset": "",
+      "opacity": 0.03,
+      "stageOpacity": 0.14,
+      "ambientGradients": [
+        "radial-gradient(960px 520px at 14% -8%, rgba(36, 95, 74, 0.07), transparent 62%)",
+        "radial-gradient(840px 480px at 86% 6%, rgba(110, 71, 38, 0.055), transparent 60%)"
+      ],
+      "scrim": "linear-gradient(180deg, rgba(247, 243, 235, 0.72) 0%, rgba(247, 243, 235, 0.92) 100%)",
+      "starfield": false
     },
+    "motion": {
+      "defaultMode": "normal",
+      "ease": "cubic-bezier(0.25, 0.65, 0.35, 1.00)",
+      "spring": "cubic-bezier(0.25, 0.65, 0.35, 1.00)",
+      "ambientPulseSec": 12,
+      "iridescentSweep": false
+    },
+    "typography": {
+      "sans": "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "display": "'Noto Serif SC', 'Songti SC', Georgia, serif",
+      "mono": "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      "scale": 1
+    },
+    "companion": {
+      "avatarId": "default",
+      "defaultStageMode": "galaxy",
+      "badgeMotif": "bookmark",
+      "stageAuraRgb": [
+        36,
+        95,
+        74
+      ],
+      "stageSecondaryRgb": [
+        110,
+        71,
+        38
+      ],
+      "stageGoldRgb": [
+        133,
+        70,
+        22
+      ]
+    }
   },
+  {
+    "schema": "agentsoul.theme/v1",
+    "id": "astrolabe-lattice",
+    "builtin": true,
+    "archetype": "AtmosphericGlass",
+    "meta": {
+      "codeNum": "09",
+      "name": "星象仪轨 · Astrolabe",
+      "shortLabel": "星象",
+      "subtitle": "香槟鎏金双檐细框与星象仪轨刻度，典藏天文馆书斋",
+      "colorScheme": "dark",
+      "category": "craft",
+      "tags": [
+        "双檐镶边",
+        "星象仪轨",
+        "香槟金",
+        "深色"
+      ],
+      "characterId": "default",
+      "aliases": [
+        "astrolabe_lattice",
+        "celadon-double-rim"
+      ]
+    },
+    "palette": {
+      "surface": {
+        "void": "#070A18",
+        "canvas": "#070A18",
+        "surface": "rgba(13, 18, 40, 0.84)",
+        "surfaceStrong": "rgba(13, 18, 40, 0.94)",
+        "elevated": "rgba(20, 28, 59, 0.88)",
+        "input": "rgba(10, 14, 32, 0.84)",
+        "hover": "rgba(228, 195, 128, 0.1)",
+        "active": "rgba(228, 195, 128, 0.17)",
+        "codeBg": "#080C1D"
+      },
+      "text": {
+        "primary": "#F2F4FF",
+        "secondary": "#AEB9DC",
+        "muted": "#96A4CE",
+        "code": "#EAEEFF"
+      },
+      "accent": {
+        "primary": "#E4C380",
+        "secondary": "#52C7FF",
+        "highlight": "#9D82FF",
+        "warm": "#F0CB85",
+        "gradient": "linear-gradient(135deg, #E4C380 0%, #52C7FF 100%)"
+      },
+      "border": {
+        "subtle": "rgba(63, 61, 94, 0.55)",
+        "default": "#3F3D5E",
+        "glow": "rgba(228, 195, 128, 0.4)",
+        "violet": "rgba(82, 199, 255, 0.38)",
+        "hairlineDecorative": "#3F3D5E",
+        "strokeStrong": "#63678C"
+      },
+      "semantic": {
+        "ok": "#4EE0BA",
+        "warn": "#F2C265",
+        "bad": "#FF858E",
+        "err": "#FF858E",
+        "info": "#52C7FF"
+      },
+      "layers": {
+        "echo": "#E4C380",
+        "vital": "#4EE0BA",
+        "capability": "#52C7FF",
+        "archive": "#AEB9DC",
+        "ops": "#4EE0BA",
+        "events": "#52C7FF"
+      },
+      "onyx": {
+        "background": "#040610",
+        "card": "#0D1228",
+        "border": "#3F3D5E",
+        "secondary": "#141C3B",
+        "foreground": "#F2F4FF",
+        "primary": "#E4C380",
+        "charts": [
+          "#E4C380",
+          "#4EE0BA",
+          "#52C7FF",
+          "#F2C265",
+          "#FF858E"
+        ]
+      }
+    },
+    "surface": {
+      "style": "double-rim",
+      "radiusSm": 2,
+      "radiusMd": 0,
+      "radiusLg": 4,
+      "borderWidth": 1,
+      "doubleBorderInset": 3.5,
+      "chamferPx": 6,
+      "chamferCorners": [
+        6,
+        6,
+        6,
+        6
+      ],
+      "glassBlurPx": 16,
+      "glassSaturatePct": 148,
+      "noiseOpacity": 0.03,
+      "floatingIsland": false
+    },
+    "backdrop": {
+      "image": "",
+      "assetUrl": "/assets/bg-nebula-ink.jpg",
+      "fallbackAsset": "/assets/bg-nebula-ink.jpg",
+      "opacity": 0.68,
+      "stageOpacity": 0.28,
+      "ambientGradients": [
+        "radial-gradient(960px 520px at 14% -8%, rgba(228, 195, 128, 0.13), transparent 62%)",
+        "radial-gradient(840px 480px at 86% 6%, rgba(82, 199, 255, 0.11), transparent 60%)"
+      ],
+      "scrim": "radial-gradient(88% 72% at 50% 38%, rgba(7, 10, 24, 0.44) 0%, rgba(7, 10, 24, 0.78) 68%, rgba(7, 10, 24, 0.94) 100%)",
+      "starfield": true
+    },
+    "motion": {
+      "defaultMode": "normal",
+      "ease": "cubic-bezier(0.22, 1.00, 0.36, 1.00)",
+      "spring": "cubic-bezier(0.34, 1.28, 0.64, 1.00)",
+      "ambientPulseSec": 10,
+      "iridescentSweep": false
+    },
+    "typography": {
+      "sans": "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "display": "'Segoe UI Variable Display', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "mono": "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      "scale": 1
+    },
+    "companion": {
+      "avatarId": "default",
+      "defaultStageMode": "galaxy",
+      "badgeMotif": "jade",
+      "stageAuraRgb": [
+        228,
+        195,
+        128
+      ],
+      "stageSecondaryRgb": [
+        82,
+        199,
+        255
+      ],
+      "stageGoldRgb": [
+        240,
+        203,
+        133
+      ]
+    }
+  },
+  {
+    "schema": "agentsoul.theme/v1",
+    "id": "golden-dusk-study",
+    "builtin": true,
+    "archetype": "AtmosphericGlass",
+    "meta": {
+      "codeNum": "10",
+      "name": "暖暮书斋 · Dusk",
+      "shortLabel": "暖暮",
+      "subtitle": "暖暮琥珀紫晕与柔光磨砂书斋，柔和夜间陪伴视界",
+      "colorScheme": "dark",
+      "category": "signature",
+      "tags": [
+        "暖暮",
+        "玻璃",
+        "书斋",
+        "深色"
+      ],
+      "characterId": "default",
+      "aliases": [
+        "golden_dusk_study"
+      ]
+    },
+    "palette": {
+      "surface": {
+        "void": "#16111D",
+        "canvas": "#16111D",
+        "surface": "rgba(31, 24, 41, 0.84)",
+        "surfaceStrong": "rgba(31, 24, 41, 0.94)",
+        "elevated": "rgba(41, 32, 54, 0.88)",
+        "input": "rgba(25, 19, 34, 0.84)",
+        "hover": "rgba(244, 155, 96, 0.1)",
+        "active": "rgba(244, 155, 96, 0.17)",
+        "codeBg": "#181220"
+      },
+      "text": {
+        "primary": "#FDF4EC",
+        "secondary": "#D5C2D1",
+        "muted": "#B9A6BF",
+        "code": "#FBECE1"
+      },
+      "accent": {
+        "primary": "#F49B60",
+        "secondary": "#C4A1F5",
+        "highlight": "#FFB87A",
+        "warm": "#F7B26A",
+        "gradient": "linear-gradient(135deg, #F49B60 0%, #C4A1F5 100%)"
+      },
+      "border": {
+        "subtle": "rgba(81, 63, 100, 0.55)",
+        "default": "#513F64",
+        "glow": "rgba(244, 155, 96, 0.4)",
+        "violet": "rgba(196, 161, 245, 0.38)",
+        "hairlineDecorative": "#513F64",
+        "strokeStrong": "#7A6787"
+      },
+      "semantic": {
+        "ok": "#5CE0B8",
+        "warn": "#F7BA58",
+        "bad": "#FF8C8C",
+        "err": "#FF8C8C",
+        "info": "#82BEFF"
+      },
+      "layers": {
+        "echo": "#F49B60",
+        "vital": "#5CE0B8",
+        "capability": "#C4A1F5",
+        "archive": "#D5C2D1",
+        "ops": "#5CE0B8",
+        "events": "#C4A1F5"
+      },
+      "onyx": {
+        "background": "#0E0A14",
+        "card": "#1F1829",
+        "border": "#513F64",
+        "secondary": "#292036",
+        "foreground": "#FDF4EC",
+        "primary": "#F49B60",
+        "charts": [
+          "#F49B60",
+          "#5CE0B8",
+          "#C4A1F5",
+          "#F7BA58",
+          "#FF8C8C"
+        ]
+      }
+    },
+    "surface": {
+      "style": "glass",
+      "radiusSm": 10,
+      "radiusMd": 16,
+      "radiusLg": 20,
+      "borderWidth": 1,
+      "doubleBorderInset": 0,
+      "chamferPx": 0,
+      "chamferCorners": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "glassBlurPx": 16,
+      "glassSaturatePct": 148,
+      "noiseOpacity": 0.032,
+      "floatingIsland": false
+    },
+    "backdrop": {
+      "image": "",
+      "assetUrl": "/assets/bg-yanqing-sanctum.jpg",
+      "fallbackAsset": "/assets/bg-yanqing-sanctum.jpg",
+      "opacity": 0.72,
+      "stageOpacity": 0.28,
+      "ambientGradients": [
+        "radial-gradient(960px 520px at 14% -8%, rgba(244, 155, 96, 0.13), transparent 62%)",
+        "radial-gradient(840px 480px at 86% 6%, rgba(196, 161, 245, 0.11), transparent 60%)"
+      ],
+      "scrim": "radial-gradient(88% 72% at 50% 38%, rgba(22, 17, 29, 0.44) 0%, rgba(22, 17, 29, 0.78) 68%, rgba(22, 17, 29, 0.94) 100%)",
+      "starfield": true
+    },
+    "motion": {
+      "defaultMode": "normal",
+      "ease": "cubic-bezier(0.22, 1.00, 0.36, 1.00)",
+      "spring": "cubic-bezier(0.34, 1.28, 0.64, 1.00)",
+      "ambientPulseSec": 9,
+      "iridescentSweep": false
+    },
+    "typography": {
+      "sans": "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "display": "'Segoe UI Variable Display', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "mono": "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      "scale": 1
+    },
+    "companion": {
+      "avatarId": "default",
+      "defaultStageMode": "galaxy",
+      "badgeMotif": "butterfly",
+      "stageAuraRgb": [
+        244,
+        155,
+        96
+      ],
+      "stageSecondaryRgb": [
+        196,
+        161,
+        245
+      ],
+      "stageGoldRgb": [
+        247,
+        178,
+        106
+      ]
+    }
+  },
+  {
+    "schema": "agentsoul.theme/v1",
+    "id": "gemini-starcat",
+    "builtin": true,
+    "archetype": "CharacterTactical",
+    "meta": {
+      "codeNum": "11",
+      "name": "Gemini 星语猫娘 · Starcat",
+      "shortLabel": "星语猫娘",
+      "subtitle": "银白异瞳极光棱镜 × 软绒星云微光，专属全息镭射扫光与双细线框",
+      "colorScheme": "dark",
+      "category": "character",
+      "tags": [
+        "角色联动",
+        "星语猫娘",
+        "异瞳极光",
+        "双檐镶边"
+      ],
+      "characterId": "starcat",
+      "aliases": [
+        "gemini_starcat",
+        "starcat",
+        "catgirl",
+        "gemini"
+      ]
+    },
+    "palette": {
+      "surface": {
+        "void": "#060918",
+        "canvas": "#060918",
+        "surface": "rgba(11, 16, 36, 0.84)",
+        "surfaceStrong": "rgba(11, 16, 36, 0.94)",
+        "elevated": "rgba(19, 27, 58, 0.88)",
+        "input": "rgba(8, 13, 32, 0.84)",
+        "hover": "rgba(246, 200, 110, 0.1)",
+        "active": "rgba(246, 200, 110, 0.17)",
+        "codeBg": "#070B1C"
+      },
+      "text": {
+        "primary": "#F3F5FF",
+        "secondary": "#B8C3E6",
+        "muted": "#8F9DC6",
+        "code": "#E6ECFF"
+      },
+      "accent": {
+        "primary": "#F6C86E",
+        "secondary": "#F59AC2",
+        "highlight": "#C7A6FF",
+        "warm": "#F6C86E",
+        "gradient": "linear-gradient(135deg, #F6C86E 0%, #F59AC2 100%)"
+      },
+      "border": {
+        "subtle": "rgba(49, 61, 107, 0.55)",
+        "default": "#313D6B",
+        "glow": "rgba(246, 200, 110, 0.4)",
+        "violet": "rgba(245, 154, 194, 0.38)",
+        "hairlineDecorative": "#313D6B",
+        "strokeStrong": "#596692"
+      },
+      "semantic": {
+        "ok": "#5CE6C8",
+        "warn": "#F6C86E",
+        "bad": "#FF8AA8",
+        "err": "#FF8AA8",
+        "info": "#9BB6FF"
+      },
+      "layers": {
+        "echo": "#F6C86E",
+        "vital": "#5CE6C8",
+        "capability": "#F59AC2",
+        "archive": "#B8C3E6",
+        "ops": "#5CE6C8",
+        "events": "#F59AC2"
+      },
+      "onyx": {
+        "background": "#030510",
+        "card": "#0B1024",
+        "border": "#313D6B",
+        "secondary": "#131B3A",
+        "foreground": "#F3F5FF",
+        "primary": "#F6C86E",
+        "charts": [
+          "#F6C86E",
+          "#5CE6C8",
+          "#F59AC2",
+          "#F6C86E",
+          "#FF8AA8"
+        ]
+      }
+    },
+    "surface": {
+      "style": "double-rim",
+      "radiusSm": 10,
+      "radiusMd": 16,
+      "radiusLg": 20,
+      "borderWidth": 1,
+      "doubleBorderInset": 3,
+      "chamferPx": 0,
+      "chamferCorners": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "glassBlurPx": 16,
+      "glassSaturatePct": 148,
+      "noiseOpacity": 0.03,
+      "floatingIsland": false
+    },
+    "backdrop": {
+      "image": "backdrop.webp",
+      "assetUrl": "/api/themes/asset/gemini-starcat/backdrop.webp",
+      "fallbackAsset": "/assets/bg-nebula-ink.jpg",
+      "opacity": 0.72,
+      "stageOpacity": 0.34,
+      "ambientGradients": [
+        "radial-gradient(960px 520px at 14% -8%, rgba(246, 200, 110, 0.13), transparent 62%)",
+        "radial-gradient(840px 480px at 86% 6%, rgba(245, 154, 194, 0.11), transparent 60%)"
+      ],
+      "scrim": "radial-gradient(88% 72% at 50% 38%, rgba(6, 9, 24, 0.44) 0%, rgba(6, 9, 24, 0.78) 68%, rgba(6, 9, 24, 0.94) 100%)",
+      "starfield": true
+    },
+    "motion": {
+      "defaultMode": "rich",
+      "ease": "cubic-bezier(0.22, 1.00, 0.36, 1.00)",
+      "spring": "cubic-bezier(0.34, 1.42, 0.64, 1.00)",
+      "ambientPulseSec": 6.5,
+      "iridescentSweep": true
+    },
+    "typography": {
+      "sans": "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "display": "'Segoe UI Variable Display', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "mono": "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      "scale": 1
+    },
+    "companion": {
+      "avatarId": "gemini-starcat",
+      "defaultStageMode": "live2d",
+      "badgeMotif": "starcat",
+      "stageAuraRgb": [
+        246,
+        200,
+        110
+      ],
+      "stageSecondaryRgb": [
+        245,
+        154,
+        194
+      ],
+      "stageGoldRgb": [
+        246,
+        200,
+        110
+      ]
+    }
+  },
+  {
+    "schema": "agentsoul.theme/v1",
+    "id": "p3r-reload",
+    "builtin": true,
+    "archetype": "CharacterTactical",
+    "meta": {
+      "codeNum": "12",
+      "name": "P3R ION · Midnight Signal",
+      "shortLabel": "P3R电青",
+      "subtitle": "Persona 3 Reload 深钴午夜 · 冰电青高能切角 · 绯红战术印记",
+      "colorScheme": "dark",
+      "category": "character",
+      "tags": [
+        "dark",
+        "community",
+        "p3r",
+        "chamfer",
+        "cobalt",
+        "cyan"
+      ],
+      "characterId": "p3r",
+      "aliases": [
+        "p3r",
+        "p3r_reload",
+        "persona3",
+        "reload"
+      ]
+    },
+    "palette": {
+      "surface": {
+        "void": "#030714",
+        "canvas": "#050C1F",
+        "surface": "rgba(8, 21, 56, 0.84)",
+        "surfaceStrong": "rgba(8, 21, 56, 0.94)",
+        "elevated": "rgba(14, 36, 94, 0.88)",
+        "input": "rgba(6, 16, 41, 0.84)",
+        "hover": "rgba(73, 230, 255, 0.1)",
+        "active": "rgba(73, 230, 255, 0.17)",
+        "codeBg": "#040A1A"
+      },
+      "text": {
+        "primary": "#F5FAFF",
+        "secondary": "#B6D8FA",
+        "muted": "#9AC0EA",
+        "code": "#E6F4FF"
+      },
+      "accent": {
+        "primary": "#49E6FF",
+        "secondary": "#AE9DFF",
+        "highlight": "#7AF0FF",
+        "warm": "#FFE100",
+        "gradient": "linear-gradient(135deg, #49E6FF 0%, #AE9DFF 100%)"
+      },
+      "border": {
+        "subtle": "rgba(45, 86, 163, 0.55)",
+        "default": "#2D56A3",
+        "glow": "rgba(73, 230, 255, 0.4)",
+        "violet": "rgba(174, 157, 255, 0.38)",
+        "hairlineDecorative": "#2D56A3",
+        "strokeStrong": "#4C74B7",
+        "strokeStrongScope": "surface0-2"
+      },
+      "semantic": {
+        "ok": "#3BE8B0",
+        "warn": "#FFBE55",
+        "bad": "#FF7C9A",
+        "err": "#FF7C9A",
+        "info": "#49E6FF"
+      },
+      "layers": {
+        "echo": "#49E6FF",
+        "vital": "#3BE8B0",
+        "capability": "#AE9DFF",
+        "archive": "#B6D8FA",
+        "ops": "#3BE8B0",
+        "events": "#AE9DFF"
+      },
+      "onyx": {
+        "background": "#020510",
+        "card": "#081538",
+        "border": "#2D56A3",
+        "secondary": "#0D1F4F",
+        "foreground": "#F5FAFF",
+        "primary": "#49E6FF",
+        "charts": [
+          "#49E6FF",
+          "#3BE8B0",
+          "#AE9DFF",
+          "#FFBE55",
+          "#FF7C9A"
+        ]
+      }
+    },
+    "surface": {
+      "style": "chamfer",
+      "radiusSm": 8,
+      "radiusMd": 14,
+      "radiusLg": 18,
+      "borderWidth": 1.2,
+      "doubleBorderInset": 0,
+      "chamferPx": 10,
+      "chamferCorners": [
+        0,
+        12,
+        0,
+        12
+      ],
+      "glassBlurPx": 16,
+      "glassSaturatePct": 148,
+      "noiseOpacity": 0.025,
+      "floatingIsland": false
+    },
+    "backdrop": {
+      "image": "backdrop.webp",
+      "assetUrl": "/api/themes/asset/p3r-reload/backdrop.webp",
+      "fallbackAsset": "/assets/bg-whale-abyss.jpg",
+      "opacity": 0.36,
+      "stageOpacity": 0.28,
+      "ambientGradients": [
+        "radial-gradient(960px 520px at 14% -8%, rgba(73, 230, 255, 0.13), transparent 62%)",
+        "radial-gradient(840px 480px at 86% 6%, rgba(174, 157, 255, 0.11), transparent 60%)"
+      ],
+      "scrim": "radial-gradient(88% 72% at 50% 38%, rgba(3, 7, 20, 0.44) 0%, rgba(3, 7, 20, 0.78) 68%, rgba(3, 7, 20, 0.94) 100%)",
+      "starfield": true
+    },
+    "motion": {
+      "defaultMode": "normal",
+      "ease": "cubic-bezier(0.12, 0.92, 0.18, 1.00)",
+      "spring": "cubic-bezier(0.12, 0.92, 0.18, 1.00)",
+      "ambientPulseSec": 7,
+      "iridescentSweep": false
+    },
+    "typography": {
+      "sans": "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "display": "'Segoe UI Variable Display', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "mono": "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      "scale": 1
+    },
+    "companion": {
+      "avatarId": "deepseek-whale",
+      "defaultStageMode": "live2d",
+      "badgeMotif": "prism",
+      "stageAuraRgb": [
+        73,
+        230,
+        255
+      ],
+      "stageSecondaryRgb": [
+        174,
+        157,
+        255
+      ],
+      "stageGoldRgb": [
+        255,
+        225,
+        0
+      ]
+    }
+  },
+  {
+    "schema": "agentsoul.theme/v1",
+    "id": "horizon-porcelain",
+    "builtin": true,
+    "archetype": "IonFrameless",
+    "meta": {
+      "codeNum": "13",
+      "name": "视界瓷白 · Horizon Porcelain",
+      "shortLabel": "视界瓷白",
+      "subtitle": "瓷白晴空光学液璃 · 深渊钴蓝水墨 · 悬浮极简空间感",
+      "colorScheme": "light",
+      "category": "signature",
+      "tags": [
+        "light",
+        "community",
+        "horizon",
+        "liquid-glass",
+        "porcelain",
+        "cobalt"
+      ],
+      "characterId": "default",
+      "aliases": [
+        "horizon",
+        "horizon_porcelain",
+        "porcelain"
+      ]
+    },
+    "palette": {
+      "surface": {
+        "void": "#E6EFFA",
+        "canvas": "#F3F7FD",
+        "surface": "rgba(251, 253, 255, 0.94)",
+        "surfaceStrong": "rgba(251, 253, 255, 0.98)",
+        "elevated": "rgba(232, 240, 252, 0.96)",
+        "input": "rgba(255, 255, 255, 0.96)",
+        "hover": "rgba(22, 70, 204, 0.08)",
+        "active": "rgba(22, 70, 204, 0.14)",
+        "codeBg": "#EDF3FC"
+      },
+      "text": {
+        "primary": "#0B1E46",
+        "secondary": "#234170",
+        "muted": "#3D5B88",
+        "code": "#0D2356"
+      },
+      "accent": {
+        "primary": "#1646CC",
+        "secondary": "#035E91",
+        "highlight": "#133EB0",
+        "warm": "#964406",
+        "gradient": "linear-gradient(135deg, #1646CC 0%, #035E91 100%)"
+      },
+      "border": {
+        "subtle": "rgba(152, 179, 219, 0.55)",
+        "default": "#98B3DB",
+        "glow": "rgba(22, 70, 204, 0.4)",
+        "violet": "rgba(3, 94, 145, 0.38)",
+        "hairlineDecorative": "#98B3DB",
+        "strokeStrong": "#6B88B2"
+      },
+      "semantic": {
+        "ok": "#046A4C",
+        "warn": "#964406",
+        "bad": "#AE1238",
+        "err": "#AE1238",
+        "info": "#035E91"
+      },
+      "layers": {
+        "echo": "#1646CC",
+        "vital": "#046A4C",
+        "capability": "#035E91",
+        "archive": "#234170",
+        "ops": "#046A4C",
+        "events": "#035E91"
+      },
+      "onyx": {
+        "background": "#D8E5F6",
+        "card": "#FBFDFF",
+        "border": "#98B3DB",
+        "secondary": "#EAF0FA",
+        "foreground": "#0B1E46",
+        "primary": "#1646CC",
+        "charts": [
+          "#1646CC",
+          "#046A4C",
+          "#035E91",
+          "#964406",
+          "#AE1238"
+        ]
+      }
+    },
+    "surface": {
+      "style": "liquid-glass",
+      "radiusSm": 11,
+      "radiusMd": 18,
+      "radiusLg": 22,
+      "borderWidth": 1,
+      "doubleBorderInset": 1.5,
+      "chamferPx": 0,
+      "chamferCorners": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "glassBlurPx": 16,
+      "glassSaturatePct": 148,
+      "noiseOpacity": 0.015,
+      "floatingIsland": true
+    },
+    "backdrop": {
+      "mode": "ambient",
+      "image": "",
+      "assetUrl": "",
+      "fallbackAsset": "",
+      "opacity": 0.24,
+      "stageOpacity": 0.16,
+      "ambientGradients": [
+        "radial-gradient(960px 520px at 14% -8%, rgba(22, 70, 204, 0.07), transparent 62%)",
+        "radial-gradient(840px 480px at 86% 6%, rgba(3, 94, 145, 0.055), transparent 60%)"
+      ],
+      "scrim": "linear-gradient(180deg, rgba(230, 239, 250, 0.72) 0%, rgba(243, 247, 253, 0.92) 100%)",
+      "starfield": false
+    },
+    "motion": {
+      "defaultMode": "normal",
+      "ease": "cubic-bezier(0.20, 0.75, 0.20, 1.00)",
+      "spring": "cubic-bezier(0.22, 0.88, 0.24, 1.00)",
+      "ambientPulseSec": 8,
+      "iridescentSweep": false
+    },
+    "typography": {
+      "sans": "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "display": "'Noto Serif SC', 'Songti SC', Georgia, serif",
+      "mono": "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      "scale": 1
+    },
+    "companion": {
+      "avatarId": "default",
+      "defaultStageMode": "galaxy",
+      "badgeMotif": "butterfly",
+      "stageAuraRgb": [
+        22,
+        70,
+        204
+      ],
+      "stageSecondaryRgb": [
+        3,
+        94,
+        145
+      ],
+      "stageGoldRgb": [
+        150,
+        68,
+        6
+      ]
+    }
+  },
+  {
+    "schema": "agentsoul.theme/v1",
+    "id": "horizon-void",
+    "builtin": true,
+    "archetype": "IonFrameless",
+    "meta": {
+      "codeNum": "14",
+      "name": "事件视界 · Horizon Void",
+      "shortLabel": "事件视界",
+      "subtitle": "深空黑洞吸积盘 · 冰川蓝移液态玻璃 · 引力红移琥珀星芒",
+      "colorScheme": "dark",
+      "category": "signature",
+      "tags": [
+        "dark",
+        "community",
+        "horizon",
+        "liquid-glass",
+        "space",
+        "blackhole"
+      ],
+      "characterId": "default",
+      "aliases": [
+        "horizon_void",
+        "event-horizon",
+        "blackhole"
+      ]
+    },
+    "palette": {
+      "surface": {
+        "void": "#01030A",
+        "canvas": "#030816",
+        "surface": "rgba(9, 22, 52, 0.84)",
+        "surfaceStrong": "rgba(9, 22, 52, 0.94)",
+        "elevated": "rgba(16, 36, 78, 0.88)",
+        "input": "rgba(5, 14, 34, 0.84)",
+        "hover": "rgba(56, 189, 248, 0.1)",
+        "active": "rgba(56, 189, 248, 0.17)",
+        "codeBg": "#040C1E"
+      },
+      "text": {
+        "primary": "#F4F9FF",
+        "secondary": "#BFD7F0",
+        "muted": "#98BADE",
+        "code": "#E6F4FF"
+      },
+      "accent": {
+        "primary": "#38BDF8",
+        "secondary": "#78B8FF",
+        "highlight": "#6EE7B7",
+        "warm": "#FBBF24",
+        "gradient": "linear-gradient(135deg, #38BDF8 0%, #78B8FF 100%)"
+      },
+      "border": {
+        "subtle": "rgba(46, 87, 146, 0.55)",
+        "default": "#2E5792",
+        "glow": "rgba(56, 189, 248, 0.4)",
+        "violet": "rgba(120, 184, 255, 0.38)",
+        "hairlineDecorative": "#2E5792",
+        "strokeStrong": "#456DA3"
+      },
+      "semantic": {
+        "ok": "#6EE7B7",
+        "warn": "#FBBF24",
+        "bad": "#FF8298",
+        "err": "#FF8298",
+        "info": "#7DD3FC"
+      },
+      "layers": {
+        "echo": "#38BDF8",
+        "vital": "#6EE7B7",
+        "capability": "#78B8FF",
+        "archive": "#BFD7F0",
+        "ops": "#6EE7B7",
+        "events": "#78B8FF"
+      },
+      "onyx": {
+        "background": "#010207",
+        "card": "#091634",
+        "border": "#2E5792",
+        "secondary": "#0F2149",
+        "foreground": "#F4F9FF",
+        "primary": "#38BDF8",
+        "charts": [
+          "#38BDF8",
+          "#6EE7B7",
+          "#78B8FF",
+          "#FBBF24",
+          "#FF8298"
+        ]
+      }
+    },
+    "surface": {
+      "style": "liquid-glass",
+      "radiusSm": 11,
+      "radiusMd": 18,
+      "radiusLg": 22,
+      "borderWidth": 1,
+      "doubleBorderInset": 1.5,
+      "chamferPx": 0,
+      "chamferCorners": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "glassBlurPx": 16,
+      "glassSaturatePct": 148,
+      "noiseOpacity": 0.02,
+      "floatingIsland": true
+    },
+    "backdrop": {
+      "mode": "ambient",
+      "image": "",
+      "assetUrl": "",
+      "fallbackAsset": "",
+      "opacity": 0.42,
+      "stageOpacity": 0.24,
+      "ambientGradients": [
+        "radial-gradient(960px 520px at 14% -8%, rgba(56, 189, 248, 0.13), transparent 62%)",
+        "radial-gradient(840px 480px at 86% 6%, rgba(120, 184, 255, 0.11), transparent 60%)"
+      ],
+      "scrim": "radial-gradient(88% 72% at 50% 38%, rgba(1, 3, 10, 0.44) 0%, rgba(1, 3, 10, 0.78) 68%, rgba(1, 3, 10, 0.94) 100%)",
+      "starfield": true
+    },
+    "motion": {
+      "defaultMode": "normal",
+      "ease": "cubic-bezier(0.20, 0.75, 0.20, 1.00)",
+      "spring": "cubic-bezier(0.22, 0.88, 0.24, 1.00)",
+      "ambientPulseSec": 8,
+      "iridescentSweep": true
+    },
+    "typography": {
+      "sans": "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "display": "'Noto Serif SC', 'Songti SC', Georgia, serif",
+      "mono": "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      "scale": 1
+    },
+    "companion": {
+      "avatarId": "default",
+      "defaultStageMode": "live2d",
+      "badgeMotif": "butterfly",
+      "stageAuraRgb": [
+        56,
+        189,
+        248
+      ],
+      "stageSecondaryRgb": [
+        120,
+        184,
+        255
+      ],
+      "stageGoldRgb": [
+        251,
+        191,
+        36
+      ]
+    }
+  },
+  {
+    "schema": "agentsoul.theme/v1",
+    "id": "tide-letter-r2",
+    "builtin": true,
+    "archetype": "EditorialPaper",
+    "meta": {
+      "codeNum": "15",
+      "name": "潮汐来信 · Tide R2",
+      "shortLabel": "潮汐来信",
+      "subtitle": "海岸图纸克莱因蓝 · 零噪点纯实底宣纸手账",
+      "colorScheme": "light",
+      "category": "editorial",
+      "tags": [
+        "浅色",
+        "潮汐来信",
+        "克莱因蓝",
+        "宣纸"
+      ],
+      "characterId": "default",
+      "aliases": [
+        "tide_letter_r2",
+        "tide-r2"
+      ]
+    },
+    "palette": {
+      "surface": {
+        "void": "#ECF1F3",
+        "canvas": "#ECF1F3",
+        "surface": "rgba(245, 250, 246, 0.94)",
+        "surfaceStrong": "rgba(245, 250, 246, 0.98)",
+        "elevated": "rgba(255, 255, 255, 0.96)",
+        "input": "rgba(255, 255, 255, 0.96)",
+        "hover": "rgba(0, 47, 167, 0.08)",
+        "active": "rgba(0, 47, 167, 0.14)",
+        "codeBg": "#F5FAF6"
+      },
+      "text": {
+        "primary": "#081922",
+        "secondary": "#3F5066",
+        "muted": "#3F5066",
+        "code": "#081922"
+      },
+      "accent": {
+        "primary": "#002FA7",
+        "secondary": "#3A5B79",
+        "highlight": "#002FA7",
+        "warm": "#844008",
+        "gradient": "linear-gradient(135deg, #002FA7 0%, #3A5B79 100%)"
+      },
+      "border": {
+        "subtle": "rgba(150, 169, 187, 0.55)",
+        "default": "#96A9BB",
+        "glow": "rgba(0, 47, 167, 0.4)",
+        "violet": "rgba(58, 91, 121, 0.38)",
+        "hairlineDecorative": "#96A9BB",
+        "strokeStrong": "#718497"
+      },
+      "semantic": {
+        "ok": "#005E53",
+        "warn": "#844008",
+        "bad": "#982623",
+        "err": "#982623",
+        "info": "#3F5066"
+      },
+      "layers": {
+        "echo": "#002FA7",
+        "vital": "#005E53",
+        "capability": "#3A5B79",
+        "archive": "#3F5066",
+        "ops": "#005E53",
+        "events": "#3A5B79"
+      },
+      "onyx": {
+        "background": "#ECF1F3",
+        "card": "#F5FAF6",
+        "border": "#96A9BB",
+        "secondary": "#FFFFFF",
+        "foreground": "#081922",
+        "primary": "#002FA7",
+        "charts": [
+          "#002FA7",
+          "#005E53",
+          "#3A5B79",
+          "#844008",
+          "#982623"
+        ]
+      }
+    },
+    "surface": {
+      "style": "paper",
+      "radiusSm": 2,
+      "radiusMd": 2,
+      "radiusLg": 6,
+      "borderWidth": 1,
+      "doubleBorderInset": 0,
+      "chamferPx": 0,
+      "chamferCorners": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "glassBlurPx": 0,
+      "glassSaturatePct": 100,
+      "noiseOpacity": 0,
+      "floatingIsland": false
+    },
+    "backdrop": {
+      "mode": "none",
+      "image": "",
+      "assetUrl": "",
+      "fallbackAsset": "",
+      "opacity": 0.02,
+      "stageOpacity": 0.12,
+      "ambientGradients": [
+        "radial-gradient(960px 520px at 14% -8%, rgba(0, 47, 167, 0.07), transparent 62%)",
+        "radial-gradient(840px 480px at 86% 6%, rgba(58, 91, 121, 0.055), transparent 60%)"
+      ],
+      "scrim": "linear-gradient(180deg, rgba(236, 241, 243, 0.72) 0%, rgba(236, 241, 243, 0.92) 100%)",
+      "starfield": false
+    },
+    "motion": {
+      "defaultMode": "normal",
+      "ease": "cubic-bezier(0.25, 0.65, 0.35, 1.00)",
+      "spring": "cubic-bezier(0.25, 0.65, 0.35, 1.00)",
+      "ambientPulseSec": 12,
+      "iridescentSweep": false
+    },
+    "typography": {
+      "sans": "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "display": "'Noto Serif SC', 'Songti SC', Georgia, serif",
+      "mono": "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      "scale": 1
+    },
+    "companion": {
+      "avatarId": "default",
+      "defaultStageMode": "galaxy",
+      "badgeMotif": "seal",
+      "stageAuraRgb": [
+        0,
+        47,
+        167
+      ],
+      "stageSecondaryRgb": [
+        58,
+        91,
+        121
+      ],
+      "stageGoldRgb": [
+        132,
+        64,
+        8
+      ]
+    }
+  },
+  {
+    "schema": "agentsoul.theme/v1",
+    "id": "endfield-industrial",
+    "builtin": true,
+    "archetype": "CharacterTactical",
+    "meta": {
+      "codeNum": "16",
+      "name": "终末纪元 · Endfield",
+      "shortLabel": "16 终末",
+      "subtitle": "精密工业极简 · 24px 坐标微网格 × 非对称战术切角 × 安全明黄聚焦",
+      "colorScheme": "dark",
+      "category": "industrial",
+      "tags": [
+        "终末工业",
+        "tactical-hud",
+        "微网格",
+        "切角",
+        "深色"
+      ],
+      "characterId": "default",
+      "aliases": [
+        "endfield",
+        "endfield_industrial"
+      ]
+    },
+    "palette": {
+      "surface": {
+        "void": "#0B0D10",
+        "canvas": "#0B0D10",
+        "surface": "rgba(18, 21, 25, 0.84)",
+        "surfaceStrong": "rgba(18, 21, 25, 0.94)",
+        "elevated": "rgba(25, 29, 35, 0.88)",
+        "input": "rgba(14, 17, 21, 0.84)",
+        "hover": "rgba(255, 225, 0, 0.1)",
+        "active": "rgba(255, 225, 0, 0.17)",
+        "codeBg": "#0B0D10"
+      },
+      "text": {
+        "primary": "#E8ECF0",
+        "secondary": "#9AA5B1",
+        "muted": "#8B97A4",
+        "code": "#E8ECF0"
+      },
+      "accent": {
+        "primary": "#FFE100",
+        "secondary": "#00D4AA",
+        "highlight": "#FFEE55",
+        "warm": "#FFE100",
+        "gradient": "linear-gradient(135deg, #FFE100 0%, #00D4AA 100%)"
+      },
+      "border": {
+        "subtle": "rgba(58, 67, 78, 0.55)",
+        "default": "#3A434E",
+        "glow": "rgba(255, 225, 0, 0.4)",
+        "violet": "rgba(0, 212, 170, 0.38)",
+        "hairlineDecorative": "#3A434E",
+        "strokeStrong": "#616B77"
+      },
+      "semantic": {
+        "ok": "#00D4AA",
+        "warn": "#FFE100",
+        "bad": "#FF6B4A",
+        "err": "#FF6B4A",
+        "info": "#5CC8FF"
+      },
+      "layers": {
+        "echo": "#FFE100",
+        "vital": "#00D4AA",
+        "capability": "#00D4AA",
+        "archive": "#9AA5B1",
+        "ops": "#00D4AA",
+        "events": "#00D4AA"
+      },
+      "onyx": {
+        "background": "#07090B",
+        "card": "#121519",
+        "border": "#3A434E",
+        "secondary": "#191D23",
+        "foreground": "#E8ECF0",
+        "primary": "#FFE100",
+        "charts": [
+          "#FFE100",
+          "#00D4AA",
+          "#00D4AA",
+          "#FFE100",
+          "#FF6B4A"
+        ]
+      }
+    },
+    "surface": {
+      "style": "tactical-hud",
+      "radiusSm": 2,
+      "radiusMd": 0,
+      "radiusLg": 4,
+      "borderWidth": 1.15,
+      "doubleBorderInset": 0,
+      "chamferPx": 14,
+      "chamferCorners": [
+        2,
+        14,
+        2,
+        14
+      ],
+      "glassBlurPx": 0,
+      "glassSaturatePct": 100,
+      "noiseOpacity": 0.014,
+      "floatingIsland": false
+    },
+    "backdrop": {
+      "mode": "ambient",
+      "image": "",
+      "assetUrl": "",
+      "fallbackAsset": "",
+      "opacity": 0.38,
+      "stageOpacity": 0.22,
+      "ambientGradients": [
+        "radial-gradient(960px 520px at 14% -8%, rgba(255, 225, 0, 0.13), transparent 62%)",
+        "radial-gradient(840px 480px at 86% 6%, rgba(0, 212, 170, 0.11), transparent 60%)"
+      ],
+      "scrim": "radial-gradient(88% 72% at 50% 38%, rgba(11, 13, 16, 0.44) 0%, rgba(11, 13, 16, 0.78) 68%, rgba(11, 13, 16, 0.94) 100%)",
+      "starfield": false
+    },
+    "motion": {
+      "defaultMode": "normal",
+      "ease": "cubic-bezier(0.16, 1.00, 0.30, 1.00)",
+      "spring": "cubic-bezier(0.16, 1.00, 0.30, 1.00)",
+      "ambientPulseSec": 7,
+      "iridescentSweep": false
+    },
+    "typography": {
+      "sans": "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "display": "'Segoe UI Variable Display', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "mono": "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      "scale": 1
+    },
+    "companion": {
+      "avatarId": "default",
+      "defaultStageMode": "galaxy",
+      "badgeMotif": "prism",
+      "stageAuraRgb": [
+        255,
+        225,
+        0
+      ],
+      "stageSecondaryRgb": [
+        0,
+        212,
+        170
+      ],
+      "stageGoldRgb": [
+        255,
+        225,
+        0
+      ]
+    }
+  },
+  {
+    "schema": "agentsoul.theme/v1",
+    "id": "weave-linen-day",
+    "builtin": true,
+    "archetype": "EditorialPaper",
+    "meta": {
+      "codeNum": "18",
+      "name": "暖亚麻昼织 · Weave Linen",
+      "shortLabel": "18 昼织",
+      "subtitle": "暖亚麻昼织宣纸与青蓝经纬线，柔润日间织锦阅读面",
+      "colorScheme": "light",
+      "category": "editorial",
+      "tags": [
+        "浅色",
+        "昼织",
+        "宣纸",
+        "织锦"
+      ],
+      "characterId": "default",
+      "aliases": [
+        "weave_linen_day",
+        "weave-day"
+      ]
+    },
+    "palette": {
+      "surface": {
+        "void": "#F7F2E8",
+        "canvas": "#F7F2E8",
+        "surface": "rgba(252, 249, 242, 0.94)",
+        "surfaceStrong": "rgba(252, 249, 242, 0.98)",
+        "elevated": "rgba(255, 253, 248, 0.96)",
+        "input": "rgba(255, 253, 249, 0.96)",
+        "hover": "rgba(35, 75, 122, 0.08)",
+        "active": "rgba(35, 75, 122, 0.14)",
+        "codeBg": "#F2ECE0"
+      },
+      "text": {
+        "primary": "#231B15",
+        "secondary": "#4E3F33",
+        "muted": "#635244",
+        "code": "#231B15"
+      },
+      "accent": {
+        "primary": "#234B7A",
+        "secondary": "#8C4E12",
+        "highlight": "#1A3B63",
+        "warm": "#8C4E12",
+        "gradient": "linear-gradient(135deg, #234B7A 0%, #8C4E12 100%)"
+      },
+      "border": {
+        "subtle": "rgba(158, 137, 116, 0.55)",
+        "default": "#9E8974",
+        "glow": "rgba(35, 75, 122, 0.4)",
+        "violet": "rgba(140, 78, 18, 0.38)",
+        "hairlineDecorative": "#9E8974",
+        "strokeStrong": "#95806C"
+      },
+      "semantic": {
+        "ok": "#235A38",
+        "warn": "#874B0E",
+        "bad": "#992F28",
+        "err": "#992F28",
+        "info": "#234B7A"
+      },
+      "layers": {
+        "echo": "#234B7A",
+        "vital": "#235A38",
+        "capability": "#8C4E12",
+        "archive": "#4E3F33",
+        "ops": "#235A38",
+        "events": "#8C4E12"
+      },
+      "onyx": {
+        "background": "#EFE8DB",
+        "card": "#FCF9F2",
+        "border": "#9E8974",
+        "secondary": "#F5EFE3",
+        "foreground": "#231B15",
+        "primary": "#234B7A",
+        "charts": [
+          "#234B7A",
+          "#235A38",
+          "#8C4E12",
+          "#874B0E",
+          "#992F28"
+        ]
+      }
+    },
+    "surface": {
+      "style": "paper",
+      "radiusSm": 6,
+      "radiusMd": 10,
+      "radiusLg": 14,
+      "borderWidth": 0.9,
+      "doubleBorderInset": 0,
+      "chamferPx": 0,
+      "chamferCorners": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "glassBlurPx": 0,
+      "glassSaturatePct": 100,
+      "noiseOpacity": 0.008,
+      "floatingIsland": false
+    },
+    "backdrop": {
+      "mode": "none",
+      "image": "",
+      "assetUrl": "",
+      "fallbackAsset": "",
+      "opacity": 0.02,
+      "stageOpacity": 0.12,
+      "ambientGradients": [
+        "radial-gradient(960px 520px at 14% -8%, rgba(35, 75, 122, 0.07), transparent 62%)",
+        "radial-gradient(840px 480px at 86% 6%, rgba(140, 78, 18, 0.055), transparent 60%)"
+      ],
+      "scrim": "linear-gradient(180deg, rgba(247, 242, 232, 0.72) 0%, rgba(247, 242, 232, 0.92) 100%)",
+      "starfield": false
+    },
+    "motion": {
+      "defaultMode": "normal",
+      "ease": "cubic-bezier(0.25, 0.65, 0.35, 1.00)",
+      "spring": "cubic-bezier(0.25, 0.65, 0.35, 1.00)",
+      "ambientPulseSec": 12,
+      "iridescentSweep": false
+    },
+    "typography": {
+      "sans": "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "display": "'Noto Serif SC', 'Songti SC', Georgia, serif",
+      "mono": "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      "scale": 1
+    },
+    "companion": {
+      "avatarId": "default",
+      "defaultStageMode": "galaxy",
+      "badgeMotif": "seal",
+      "stageAuraRgb": [
+        35,
+        75,
+        122
+      ],
+      "stageSecondaryRgb": [
+        140,
+        78,
+        18
+      ],
+      "stageGoldRgb": [
+        140,
+        78,
+        18
+      ]
+    }
+  },
+  {
+    "schema": "agentsoul.theme/v1",
+    "id": "weave-indigo-night",
+    "builtin": true,
+    "archetype": "EditorialPaper",
+    "meta": {
+      "codeNum": "19",
+      "name": "深海靛夜织 · Weave Indigo",
+      "shortLabel": "19 夜织",
+      "subtitle": "深海靛夜织与象牙墨色，夜间零模糊护眼织锦读本",
+      "colorScheme": "dark",
+      "category": "editorial",
+      "tags": [
+        "深色",
+        "夜织",
+        "宣纸",
+        "织锦"
+      ],
+      "characterId": "default",
+      "aliases": [
+        "weave_indigo_night",
+        "weave-night"
+      ]
+    },
+    "palette": {
+      "surface": {
+        "void": "#0D1522",
+        "canvas": "#0D1522",
+        "surface": "rgba(20, 32, 51, 0.84)",
+        "surfaceStrong": "rgba(20, 32, 51, 0.94)",
+        "elevated": "rgba(30, 46, 71, 0.88)",
+        "input": "rgba(16, 26, 42, 0.84)",
+        "hover": "rgba(122, 180, 245, 0.1)",
+        "active": "rgba(122, 180, 245, 0.17)",
+        "codeBg": "#0A111C"
+      },
+      "text": {
+        "primary": "#F1EADF",
+        "secondary": "#C5D1E3",
+        "muted": "#9AB0CE",
+        "code": "#F1EADF"
+      },
+      "accent": {
+        "primary": "#7AB4F5",
+        "secondary": "#F2BE6B",
+        "highlight": "#9BC9FF",
+        "warm": "#F2BE6B",
+        "gradient": "linear-gradient(135deg, #7AB4F5 0%, #F2BE6B 100%)"
+      },
+      "border": {
+        "subtle": "rgba(67, 91, 125, 0.55)",
+        "default": "#435B7D",
+        "glow": "rgba(122, 180, 245, 0.4)",
+        "violet": "rgba(242, 190, 107, 0.38)",
+        "hairlineDecorative": "#435B7D",
+        "strokeStrong": "#5B7394"
+      },
+      "semantic": {
+        "ok": "#7FD1A1",
+        "warn": "#F2BE6B",
+        "bad": "#F4948C",
+        "err": "#F4948C",
+        "info": "#8ABDF7"
+      },
+      "layers": {
+        "echo": "#7AB4F5",
+        "vital": "#7FD1A1",
+        "capability": "#F2BE6B",
+        "archive": "#C5D1E3",
+        "ops": "#7FD1A1",
+        "events": "#F2BE6B"
+      },
+      "onyx": {
+        "background": "#090F19",
+        "card": "#142033",
+        "border": "#435B7D",
+        "secondary": "#1A2840",
+        "foreground": "#F1EADF",
+        "primary": "#7AB4F5",
+        "charts": [
+          "#7AB4F5",
+          "#7FD1A1",
+          "#F2BE6B",
+          "#F2BE6B",
+          "#F4948C"
+        ]
+      }
+    },
+    "surface": {
+      "style": "paper",
+      "radiusSm": 6,
+      "radiusMd": 10,
+      "radiusLg": 14,
+      "borderWidth": 0.9,
+      "doubleBorderInset": 0,
+      "chamferPx": 0,
+      "chamferCorners": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "glassBlurPx": 0,
+      "glassSaturatePct": 100,
+      "noiseOpacity": 0.008,
+      "floatingIsland": false
+    },
+    "backdrop": {
+      "mode": "none",
+      "image": "",
+      "assetUrl": "",
+      "fallbackAsset": "",
+      "opacity": 0.04,
+      "stageOpacity": 0.14,
+      "ambientGradients": [
+        "radial-gradient(960px 520px at 14% -8%, rgba(122, 180, 245, 0.13), transparent 62%)",
+        "radial-gradient(840px 480px at 86% 6%, rgba(242, 190, 107, 0.11), transparent 60%)"
+      ],
+      "scrim": "radial-gradient(88% 72% at 50% 38%, rgba(13, 21, 34, 0.44) 0%, rgba(13, 21, 34, 0.78) 68%, rgba(13, 21, 34, 0.94) 100%)",
+      "starfield": false
+    },
+    "motion": {
+      "defaultMode": "normal",
+      "ease": "cubic-bezier(0.25, 0.65, 0.35, 1.00)",
+      "spring": "cubic-bezier(0.25, 0.65, 0.35, 1.00)",
+      "ambientPulseSec": 12,
+      "iridescentSweep": false
+    },
+    "typography": {
+      "sans": "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      "display": "'Noto Serif SC', 'Songti SC', Georgia, serif",
+      "mono": "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      "scale": 1
+    },
+    "companion": {
+      "avatarId": "default",
+      "defaultStageMode": "galaxy",
+      "badgeMotif": "seal",
+      "stageAuraRgb": [
+        122,
+        180,
+        245
+      ],
+      "stageSecondaryRgb": [
+        242,
+        190,
+        107
+      ],
+      "stageGoldRgb": [
+        242,
+        190,
+        107
+      ]
+    }
+  }
 ]);
 
 // ── Manifest Normalization & CSS Variable Compiler ──────────────────────────
@@ -1051,6 +2913,10 @@ export function normalizeTheme(raw) {
   const srcBdr = (srcPal.border && typeof srcPal.border === 'object') ? srcPal.border : {};
   const srcSem = (srcPal.semantic && typeof srcPal.semantic === 'object') ? srcPal.semantic : {};
   const srcDecor = (srcPal.decor && typeof srcPal.decor === 'object') ? srcPal.decor : {};
+  const rawThemeId = String(raw.id || '').trim().toLowerCase();
+  const dec001Accent = (rawThemeId === 'p3r-glm' && (!srcAcc.primary || String(srcAcc.primary).trim().toUpperCase() === '#49E6FF'))
+    ? { primary: '#34E89E' }
+    : {};
 
   const palette = {
     surface: {
@@ -1065,11 +2931,13 @@ export function normalizeTheme(raw) {
     accent: {
       ...base.palette.accent,
       ...srcAcc,
+      ...dec001Accent,
       ...(srcDecor.auroraSweep ? { iridescentSheen: srcDecor.auroraSweep } : {}),
     },
     border: {
       ...base.palette.border,
       ...srcBdr,
+      ...(rawThemeId === 'p3r-reload' ? { strokeStrong: '#4C74B7', strokeStrongScope: 'surface0-2' } : {}),
       ...(srcDecor.doubleRim ? { doubleRim: srcDecor.doubleRim } : {}),
     },
     semantic: {
@@ -1202,6 +3070,10 @@ export function compileThemeCss(rawTheme, rawOverrides = {}, runtimeMeta = {}) {
   const borderDefault = pb.default || (isLight ? 'rgba(22,32,51,0.18)' : 'rgba(148,179,255,0.18)');
   const borderGlow = ov.accentColor ? rgbaStr(accentPrimaryRgb, isLight ? 0.40 : 0.38) : (pb.glow || rgbaStr(accentPrimaryRgb, 0.34));
   const borderViolet = pb.violet || rgbaStr(accentSecondaryRgb, 0.34);
+  const hairlineDecorative = pb.hairlineDecorative || borderDefault;
+  const strokeStrong = String(theme.id || '').toLowerCase() === 'p3r-reload'
+    ? '#4C74B7'
+    : (pb.strokeStrong || (isLight ? '#7D857E' : '#4E7290'));
 
   const innerHairline = isLight
     ? rgbaStr(parseColorToRgb(borderDefault) || [22, 32, 51], 0.14)
@@ -1226,7 +3098,7 @@ export function compileThemeCss(rawTheme, rawOverrides = {}, runtimeMeta = {}) {
 
   const surfaceStyle = ov.surfaceStyle || sf.style || (isLight ? 'paper' : 'glass');
   const motionMode = ov.motionMode || mo.defaultMode || 'normal';
-  const glassBlurPx = surfaceStyle === 'solid'
+  const glassBlurPx = (surfaceStyle === 'solid' || surfaceStyle === 'paper' || surfaceStyle === 'tactical-hud')
     ? 0
     : (ov.glassBlurPx !== undefined ? ov.glassBlurPx : clamp(sf.glassBlurPx ?? 16, 0, 48));
   const glassSaturatePct = clamp(sf.glassSaturatePct ?? 148, 80, 220);
@@ -1355,6 +3227,8 @@ export function compileThemeCss(rawTheme, rawOverrides = {}, runtimeMeta = {}) {
     `--border-default: ${borderDefault};`,
     `--border-glow: ${borderGlow};`,
     `--border-violet: ${borderViolet};`,
+    `--hairline-decorative: ${hairlineDecorative};`,
+    `--stroke-strong: ${strokeStrong};`,
 
     `--text-primary: ${textPrimary};`,
     `--text-secondary: ${textSecondary};`,
@@ -1752,7 +3626,7 @@ const _bootCache = (function hydrateSyncOnLoad() {
 export function createThemeEngine() {
   let themes = FALLBACK_THEMES.map((t) => normalizeTheme(t));
   let savedState = {
-    activeThemeId: (_bootCache && _bootCache.activeThemeId) || 'obsidian-starlight',
+    activeThemeId: (_bootCache && _bootCache.activeThemeId) || 'agentsoul-ion',
     overrides: sanitizeOverrides((_bootCache && _bootCache.overrides) || {}),
   };
   let currentState = {
@@ -2680,6 +4554,7 @@ export function createThemeEngine() {
     resolveP3rNegativeSpaceColor,
     isNegativeSpacePortraitBackdrop,
     P3R_CHARACTER_IDS,
+    P3R_CAST_ACCENTS,
     P3R_NEGATIVE_SPACE_BG_MAP,
   };
 

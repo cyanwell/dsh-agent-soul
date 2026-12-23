@@ -89,7 +89,7 @@
     background: var(--status-warn-bg, rgba(64, 42, 16, 0.28));
   }
   .dv-stat-label {
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted, #8693ad);
     margin-bottom: 4px;
     display: flex;
@@ -105,7 +105,7 @@
   }
   .dv-stat.armed .dv-stat-val { color: var(--status-warn, #fbbf24); }
   .dv-stat-sub {
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-secondary, #b2bfd6);
     margin-top: 2px;
   }
@@ -319,7 +319,7 @@
   }
   .dv-card-id {
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted, #8693ad);
   }
   .dv-card-body {
@@ -339,7 +339,7 @@
   .dv-meter-label {
     display: flex;
     justify-content: space-between;
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted, #8c99b2);
     font-variant-numeric: tabular-nums;
   }
@@ -373,7 +373,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
-    font-size: 11px;
+    font-size: 11.5px;
     padding: 2px 7px;
     border-radius: 6px;
     border: 1px solid var(--status-info-border, rgba(138, 196, 255, 0.28));
@@ -700,7 +700,7 @@
       </button>
       <button class="cog-subtab-btn" data-sub="always-on" type="button" role="tab" aria-selected="false">
         <span>◎ 常驻意图与情绪池 · Always-On v2.5</span>
-        <span class="as-pill info" id="aoiNavBadge" style="font-size:11px;padding:1px 6px">待探测</span>
+        <span class="as-pill info" id="aoiNavBadge" style="font-size:11.5px;padding:1px 6px">待探测</span>
       </button>
     </div>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
@@ -734,7 +734,7 @@
       <div class="dv-stat clickable" id="statContinuityCard" title="点击切到新会话初始化工作区">
         <div class="dv-stat-label">
           <span>新会话初始化</span>
-          <button class="as-btn as-btn-ghost" id="btnQuickDisarm" type="button" style="display:none;padding:1px 6px;font-size:11px">撤回</button>
+          <button class="as-btn as-btn-ghost" id="btnQuickDisarm" type="button" style="display:none;padding:1px 6px;font-size:11.5px">撤回</button>
         </div>
         <div class="dv-stat-val" id="stArmState">待命</div>
         <div class="dv-stat-sub" id="stArmSub">默认不自动注入</div>
@@ -1321,7 +1321,7 @@ async function loadCognitiveOverview() {
   const terms = Array.isArray(hmm.activeTopicTerms) ? hmm.activeTopicTerms : [];
   $('hmmTermsRow').innerHTML = '<span>活跃主题词：</span>' + (
     terms.length
-      ? terms.slice(0, 14).map((t) => '<span class="as-pill info" style="font-size:11px;padding:1px 7px">' + escapeHtml(t) + '</span>').join('')
+      ? terms.slice(0, 14).map((t) => '<span class="as-pill info" style="font-size:11.5px;padding:1px 7px">' + escapeHtml(t) + '</span>').join('')
       : '<span style="color:var(--text-muted)">当前处于静默待机，产生对话观测后将实时提取主题词</span>'
   );
 }
@@ -1350,14 +1350,14 @@ async function loadCognitiveTimeline() {
     return '<div class="cog-tl-item src-' + escapeHtml(ev.source || 'cognitive') + '">' +
       '<div class="cog-tl-head">' +
         '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-          '<span class="as-pill ' + pCls + '" style="font-size:11px">' + escapeHtml(pLabel) + '</span>' +
-          (ev.eventType ? '<span class="as-pill" style="font-size:11px;font-family:var(--font-mono)">' + escapeHtml(ev.eventType) + '</span>' : '') +
+          '<span class="as-pill ' + pCls + '" style="font-size:11.5px">' + escapeHtml(pLabel) + '</span>' +
+          (ev.eventType ? '<span class="as-pill" style="font-size:11.5px;font-family:var(--font-mono)">' + escapeHtml(ev.eventType) + '</span>' : '') +
           '<strong>' + escapeHtml(ev.title || ev.eventType || '认知事件') + '</strong>' +
         '</div>' +
-        '<span style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono)">' + fmtTime(ev.at) + '</span>' +
+        '<span style="font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono)">' + fmtTime(ev.at) + '</span>' +
       '</div>' +
       (ev.summary ? '<div style="font-size:12.5px;color:var(--text-secondary);line-height:1.55">' + escapeHtml(ev.summary) + '</div>' : '') +
-      '<div style="display:flex;gap:8px;flex-wrap:wrap;font-size:11px;color:var(--text-muted);font-family:var(--font-mono)">' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono)">' +
         (ev.sessionId ? '<span>sid: ' + escapeHtml(String(ev.sessionId).slice(0, 20)) + '</span>' : '') +
         (ev.cardId ? '<span>card: ' + escapeHtml(ev.cardId) + '</span>' : '') +
         (ev.ptr ? '<span style="color:var(--accent-ice)">ptr: ' + escapeHtml(ev.ptr) + '</span>' : '') +
@@ -1441,7 +1441,7 @@ async function loadContinuity() {
         '<tr>' +
           '<td style="white-space:nowrap">' + fmtTime(l.at) + '</td>' +
           '<td><span class="as-pill info">' + escapeHtml(hostText(l.host)) + '</span></td>' +
-          '<td style="font-family:var(--font-mono,monospace);font-size:11px">' + escapeHtml(String(l.sessionId || '').slice(0, 22)) + '</td>' +
+          '<td style="font-family:var(--font-mono,monospace);font-size:11.5px">' + escapeHtml(String(l.sessionId || '').slice(0, 22)) + '</td>' +
           '<td style="max-width:260px">' + escapeHtml(l.sourceSummary || l.mode) + '</td>' +
           '<td style="white-space:nowrap;font-variant-numeric:tabular-nums">' + l.chars + '字 / ~' + l.estTokens + ' tok</td>' +
           '<td style="max-width:240px;color:var(--text-secondary,#b2bfd6)">' + escapeHtml(l.firstUserPreview || '—') + '</td>' +
@@ -1610,7 +1610,7 @@ function renderCardHtml(c, isArchived) {
                 '<div style="color:var(--text-primary,#dde6f7);line-height:1.45">' + escapeHtml(h.text) + '</div>' +
                 '<div style="color:var(--text-muted,#8693ad);margin-top:2px">' + escapeHtml(h.reason || 'old') + ' · 截止 ' + fmtTime(h.validUntil) + '</div>' +
               '</div>' +
-              '<button class="as-btn as-btn-ghost act-rollback" data-hid="' + h.id + '" type="button" style="flex:none;padding:3px 8px;font-size:11px">回滚此版</button>' +
+              '<button class="as-btn as-btn-ghost act-rollback" data-hid="' + h.id + '" type="button" style="flex:none;padding:3px 8px;font-size:11.5px">回滚此版</button>' +
             '</div>'
           )).join('') +
         '</div>'
@@ -1680,10 +1680,10 @@ function renderSeeds() {
   $('seedsBody').innerHTML = S.seeds.map((s) => (
     '<tr>' +
       '<td><strong>' + escapeHtml(s.seedTopic || s.seedId) + '</strong></td>' +
-      '<td style="font-family:var(--font-mono,monospace);font-size:11px">' + escapeHtml(String(s.sessionId || '').slice(0, 18)) + '</td>' +
+      '<td style="font-family:var(--font-mono,monospace);font-size:11.5px">' + escapeHtml(String(s.sessionId || '').slice(0, 18)) + '</td>' +
       '<td style="max-width:340px;line-height:1.45">' + escapeHtml(s.note || '') + '</td>' +
       '<td>' + fmtTime(s.createdAt) + '</td>' +
-      '<td style="font-family:var(--font-mono,monospace);font-size:11px;color:var(--accent-ice,#8ac4ff)">' + escapeHtml(s.triggerPtr || '—') + '</td>' +
+      '<td style="font-family:var(--font-mono,monospace);font-size:11.5px;color:var(--accent-ice,#8ac4ff)">' + escapeHtml(s.triggerPtr || '—') + '</td>' +
       '<td><button class="as-btn as-btn-ghost act-del-seed" data-sid="' + escapeHtml(s.seedId) + '" type="button" style="padding:3px 8px;font-size:11.5px">删除</button></td>' +
     '</tr>'
   )).join('');
@@ -1708,7 +1708,7 @@ function renderEvents() {
       '<td>' + escapeHtml(e.rawRelation || '—') + (e.effRelation && e.effRelation !== e.rawRelation ? ' → ' + escapeHtml(e.effRelation) : '') + ' / ' + escapeHtml(e.hardness || '—') + '</td>' +
       '<td style="font-variant-numeric:tabular-nums">+' + Number(e.deltaScore || 0).toFixed(2) + ' → ' + Number(e.scoreAfter || 0).toFixed(2) + ' / T=' + Number(e.threshold || 0).toFixed(2) + '</td>' +
       '<td><span class="as-pill ' + (e.action === 'flip' ? 'warn' : 'info') + '">' + escapeHtml(e.action || '—') + '</span></td>' +
-      '<td style="max-width:340px">' + escapeHtml(e.candidate || '') + (e.triggerPtr ? '<div style="font-size:11px;color:var(--accent-ice,#8ac4ff);font-family:var(--font-mono,monospace)">' + escapeHtml(e.triggerPtr) + '</div>' : '') + '</td>' +
+      '<td style="max-width:340px">' + escapeHtml(e.candidate || '') + (e.triggerPtr ? '<div style="font-size:11.5px;color:var(--accent-ice,#8ac4ff);font-family:var(--font-mono,monospace)">' + escapeHtml(e.triggerPtr) + '</div>' : '') + '</td>' +
     '</tr>'
   )).join('');
 }
@@ -1831,7 +1831,7 @@ async function runRecallTest() {
         ? '<span class="as-pill violet">HMM +' + Number(m.hmmContextBoost).toFixed(2) + '</span>'
         : '';
       const termsTxt = Array.isArray(m.matchedTerms) && m.matchedTerms.length
-        ? '<span style="font-size:11px;color:var(--text-muted)">共振词：' + escapeHtml(m.matchedTerms.join(' / ')) + '</span>'
+        ? '<span style="font-size:11.5px;color:var(--text-muted)">共振词：' + escapeHtml(m.matchedTerms.join(' / ')) + '</span>'
         : '';
       return '<div class="fusion-hit' + (m.isRisk ? ' risk' : '') + '">' +
         '<div class="fusion-hit-head">' +
@@ -2000,11 +2000,11 @@ function renderAlwaysOnIntent(d) {
     const meta = EMO_META[em] || { zh: em, cluster: '情绪', grad: 'linear-gradient(90deg, var(--accent-ice), var(--accent-violet))' };
     return '<div class="aoi-emo-card">' +
       '<div class="aoi-emo-top">' +
-        '<span><strong>' + escapeHtml(meta.zh) + '</strong> <span style="font-size:11px;color:var(--text-muted)">' + escapeHtml(em) + '</span></span>' +
+        '<span><strong>' + escapeHtml(meta.zh) + '</strong> <span style="font-size:11.5px;color:var(--text-muted)">' + escapeHtml(em) + '</span></span>' +
         '<span class="aoi-emo-val">' + val.toFixed(2) + 'x</span>' +
       '</div>' +
       '<div class="aoi-emo-bar"><div class="aoi-emo-fill" style="width:' + pct.toFixed(1) + '%;background:' + meta.grad + '"></div></div>' +
-      '<div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-muted)">' +
+      '<div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--text-muted)">' +
         '<span>语用簇：' + escapeHtml(meta.cluster) + '</span>' +
         '<span>0.30 – 2.00</span>' +
       '</div>' +
@@ -2016,7 +2016,7 @@ function renderAlwaysOnIntent(d) {
     recentEmos.length
       ? recentEmos.slice(-8).map((em) => {
           const m = EMO_META[em] || { zh: em };
-          return '<span class="as-pill violet" style="font-size:11px;padding:1px 7px">' + escapeHtml(m.zh) + ' (' + escapeHtml(em) + ')</span>';
+          return '<span class="as-pill violet" style="font-size:11.5px;padding:1px 7px">' + escapeHtml(m.zh) + ' (' + escapeHtml(em) + ')</span>';
         }).join('')
       : '<span style="color:var(--text-muted)">暂无近期触发轨迹</span>'
   );
@@ -2030,7 +2030,7 @@ function renderAlwaysOnIntent(d) {
         const srcText = rp.source === 'user_edited' ? '用户手调' : (rp.source === 'audit' ? '12h 审计' : '档案默认');
         const pills = (rp.items || []).map((it) => {
           const m = EMO_META[it.emotion] || { zh: it.emotion };
-          return '<span class="as-pill info" style="font-size:11px">' + escapeHtml(m.zh) + ' ' + Math.round(Number(it.weight || 0) * 100) + '%</span>';
+          return '<span class="as-pill info" style="font-size:11.5px">' + escapeHtml(m.zh) + ' ' + Math.round(Number(it.weight || 0) * 100) + '%</span>';
         }).join('');
         return '<div class="aoi-pool-card">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
@@ -2041,8 +2041,8 @@ function renderAlwaysOnIntent(d) {
             '</div>' +
             '<div style="display:flex;gap:6px">' +
               (rp.source !== 'profile_default'
-                ? '<button class="as-btn as-btn-ghost act-pool-lock" data-rid="' + escapeHtml(rp.ruleId) + '" data-lock="' + (!rp.locked ? '1' : '0') + '" type="button" style="padding:3px 9px;font-size:11px">' + (rp.locked ? '解锁' : '锁定') + '</button>' +
-                  '<button class="as-btn as-btn-ghost act-pool-reset" data-rid="' + escapeHtml(rp.ruleId) + '" type="button" style="padding:3px 9px;font-size:11px">恢复默认</button>'
+                ? '<button class="as-btn as-btn-ghost act-pool-lock" data-rid="' + escapeHtml(rp.ruleId) + '" data-lock="' + (!rp.locked ? '1' : '0') + '" type="button" style="padding:3px 9px;font-size:11.5px">' + (rp.locked ? '解锁' : '锁定') + '</button>' +
+                  '<button class="as-btn as-btn-ghost act-pool-reset" data-rid="' + escapeHtml(rp.ruleId) + '" type="button" style="padding:3px 9px;font-size:11.5px">恢复默认</button>'
                 : '') +
             '</div>' +
           '</div>' +
@@ -2085,11 +2085,11 @@ function renderAlwaysOnIntent(d) {
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">' +
             '<strong style="font-size:13px">' + escapeHtml(s.label || s.sensorKey) + '</strong>' +
             '<div style="display:flex;gap:4px">' +
-              '<span class="as-pill ' + (isDropIn ? 'violet' : '') + '" style="font-size:11px">' + (isDropIn ? '外挂' : '内置') + '</span>' +
-              '<span class="as-pill ' + (s.available ? 'ok' : 'warn') + '" style="font-size:11px">' + (s.available ? '已就绪' : '不可用') + '</span>' +
+              '<span class="as-pill ' + (isDropIn ? 'violet' : '') + '" style="font-size:11.5px">' + (isDropIn ? '外挂' : '内置') + '</span>' +
+              '<span class="as-pill ' + (s.available ? 'ok' : 'warn') + '" style="font-size:11.5px">' + (s.available ? '已就绪' : '不可用') + '</span>' +
             '</div>' +
           '</div>' +
-          '<div style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono)">key: ' + escapeHtml(s.sensorKey || '') + (s.liveSample ? (' · ' + escapeHtml(s.liveSample)) : '') + '</div>' +
+          '<div style="font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono)">key: ' + escapeHtml(s.sensorKey || '') + (s.liveSample ? (' · ' + escapeHtml(s.liveSample)) : '') + '</div>' +
           '<div style="font-size:11.5px;color:var(--text-secondary)">触发类型：<code>' + escapeHtml((s.supportedTriggerKinds || []).join(', ') || '—') + '</code></div>' +
         '</div>';
       }).join('')
@@ -2125,10 +2125,10 @@ function renderAlwaysOnIntent(d) {
         '<div class="aoi-history-row">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
             '<div style="display:flex;align-items:center;gap:6px">' +
-              '<span class="as-pill ' + (it.kind === 'event' ? 'info' : 'violet') + '" style="font-size:11px">' + escapeHtml(it.badge) + '</span>' +
+              '<span class="as-pill ' + (it.kind === 'event' ? 'info' : 'violet') + '" style="font-size:11.5px">' + escapeHtml(it.badge) + '</span>' +
               '<strong>' + escapeHtml(it.title) + '</strong>' +
             '</div>' +
-            '<span style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono)">' + fmtTime(it.at) + '</span>' +
+            '<span style="font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono)">' + fmtTime(it.at) + '</span>' +
           '</div>' +
           '<div style="color:var(--text-secondary);line-height:1.5;word-break:break-word">' + escapeHtml(it.detail) + '</div>' +
         '</div>'

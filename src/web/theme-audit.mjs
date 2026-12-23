@@ -66,6 +66,7 @@ export const ALLOWED_SURFACE_STYLES = Object.freeze(new Set([
   'bookmark',
   'double-rim',
   'solid',
+  'tactical-hud',
 ]));
 export const ALLOWED_BACKDROP_MODES = Object.freeze(new Set(['image', 'ambient', 'minimal', 'none']));
 export const ALLOWED_MOTION_MODES = Object.freeze(new Set(['full', 'reduced', 'off']));

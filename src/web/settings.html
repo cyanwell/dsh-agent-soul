@@ -29,7 +29,7 @@
     gap: 4px;
   }
   .set-nav-title {
-    font-size: 11px;
+    font-size: 11.5px;
     letter-spacing: .14em;
     color: var(--text-muted, #8693ad);
     padding: 4px 10px 8px;
@@ -134,7 +134,7 @@
     align-items: center;
     gap: 5px;
     flex-wrap: wrap;
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted, #8693ad);
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
   }
@@ -142,7 +142,7 @@
     display: inline-block;
     padding: 1px 6px;
     border-radius: 999px;
-    font-size: 11px;
+    font-size: 11.5px;
     background: rgba(94, 234, 212, 0.15);
     color: var(--status-ok, #5eead4);
     border: 1px solid rgba(94, 234, 212, 0.34);
@@ -167,7 +167,7 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    font-size: 11px;
+    font-size: 11.5px;
     padding: 2px 8px;
     border-radius: 999px;
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
@@ -249,7 +249,7 @@
   }
   .field-key {
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted, #8693ad);
     margin-top: 3px;
     word-break: break-all;
@@ -527,12 +527,12 @@
             </div>
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
               <input class="as-input" id="ctxWindowQuickInput" type="number" min="2048" max="10000000" step="1024" placeholder="留空=自动识别" style="width:140px;padding:4px 8px;font-size:12px" />
-              <button type="button" class="as-btn as-btn-ghost ctx-win-preset" data-win="32768" style="padding:3px 8px;font-size:11px">32K</button>
-              <button type="button" class="as-btn as-btn-ghost ctx-win-preset" data-win="65536" style="padding:3px 8px;font-size:11px">64K</button>
-              <button type="button" class="as-btn as-btn-ghost ctx-win-preset" data-win="131072" style="padding:3px 8px;font-size:11px">128K</button>
-              <button type="button" class="as-btn as-btn-ghost ctx-win-preset" data-win="200000" style="padding:3px 8px;font-size:11px">200K</button>
-              <button type="button" class="as-btn as-btn-ghost ctx-win-preset" data-win="1048576" style="padding:3px 8px;font-size:11px">1M</button>
-              <button type="button" class="as-btn as-btn-ghost ctx-win-preset" data-win="" style="padding:3px 8px;font-size:11px">自动</button>
+              <button type="button" class="as-btn as-btn-ghost ctx-win-preset" data-win="32768" style="padding:3px 8px;font-size:11.5px">32K</button>
+              <button type="button" class="as-btn as-btn-ghost ctx-win-preset" data-win="65536" style="padding:3px 8px;font-size:11.5px">64K</button>
+              <button type="button" class="as-btn as-btn-ghost ctx-win-preset" data-win="131072" style="padding:3px 8px;font-size:11.5px">128K</button>
+              <button type="button" class="as-btn as-btn-ghost ctx-win-preset" data-win="200000" style="padding:3px 8px;font-size:11.5px">200K</button>
+              <button type="button" class="as-btn as-btn-ghost ctx-win-preset" data-win="1048576" style="padding:3px 8px;font-size:11.5px">1M</button>
+              <button type="button" class="as-btn as-btn-ghost ctx-win-preset" data-win="" style="padding:3px 8px;font-size:11.5px">自动</button>
             </div>
           </div>
           <div id="ctxWindowWarn" style="display:none;font-size:11.5px;color:#fbbf24"></div>
@@ -618,19 +618,19 @@
           </div>
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:6px">
             <div style="padding:7px 10px;border-radius:8px;background:var(--bg-elevated);border:1px solid var(--border-subtle)">
-              <div style="font-size:11px;color:var(--text-muted)">有效模型窗口</div>
+              <div style="font-size:11.5px;color:var(--text-muted)">有效模型窗口</div>
               <strong id="baPrevWindow" class="as-mono" style="font-size:14px;color:var(--text-primary)">—</strong>
             </div>
             <div style="padding:7px 10px;border-radius:8px;background:var(--bg-elevated);border:1px solid var(--border-subtle)">
-              <div style="font-size:11px;color:var(--text-muted)">有效上下文预算 (budgetTokens)</div>
+              <div style="font-size:11.5px;color:var(--text-muted)">有效上下文预算 (budgetTokens)</div>
               <strong id="baPrevBudget" class="as-mono" style="font-size:14px;color:var(--accent-ice)">—</strong>
             </div>
             <div style="padding:7px 10px;border-radius:8px;background:var(--bg-elevated);border:1px solid var(--border-subtle)">
-              <div style="font-size:11px;color:var(--text-muted)">自动换气触发点 (Compact)</div>
+              <div style="font-size:11.5px;color:var(--text-muted)">自动换气触发点 (Compact)</div>
               <strong id="baPrevTrigger" class="as-mono" style="font-size:14px;color:var(--status-warn)">—</strong>
             </div>
             <div style="padding:7px 10px;border-radius:8px;background:var(--bg-elevated);border:1px solid var(--border-subtle)">
-              <div style="font-size:11px;color:var(--text-muted)">红线临界点 (Emergency)</div>
+              <div style="font-size:11.5px;color:var(--text-muted)">红线临界点 (Emergency)</div>
               <strong id="baPrevEmergency" class="as-mono" style="font-size:14px;color:var(--status-bad)">—</strong>
             </div>
           </div>
@@ -1013,7 +1013,7 @@ function renderProviders() {
         '<span>' + escapeHtml(p.protocol || 'openai') + '</span>' +
         (isKeyless ? '<span class="keyless-tag">免 API Key 直接可用</span>' : (p.configured ? '<span class="keyless-tag">已配置</span>' : '')) +
       '</div>' +
-      '<div style="font-size:11px;color:var(--text-muted,#8693ad);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' +
+      '<div style="font-size:11.5px;color:var(--text-muted,#8693ad);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' +
         escapeHtml(p.defaultModel || (p.models && p.models[0]) || '自定义模型') +
       '</div>' +
     '</button>';
@@ -1087,7 +1087,7 @@ async function loadHarnesses() {
           '</div>' +
         '</div>' +
         (h.detectedPaths && h.detectedPaths.length
-          ? '<div style="font-family:var(--font-mono,monospace);font-size:11px;color:var(--text-muted,#8693ad)">探测路径：' + escapeHtml(h.detectedPaths.join(' · ')) + '</div>'
+          ? '<div style="font-family:var(--font-mono,monospace);font-size:11.5px;color:var(--text-muted,#8693ad)">探测路径：' + escapeHtml(h.detectedPaths.join(' · ')) + '</div>'
           : '') +
         '<div class="cap-matrix">' + capHtml + '</div>' +
         '<details class="mcp-box">' +
@@ -1345,7 +1345,7 @@ function renderConfigForm(d) {
   for (const g of (d.groups || [])) {
     const a = document.createElement('a');
     a.href = '#sec-grp-' + g.id;
-    a.innerHTML = '<span>' + escapeHtml(g.name) + '</span><span style="font-size:11px;opacity:.65">' + (g.fields || []).length + '</span>';
+    a.innerHTML = '<span>' + escapeHtml(g.name) + '</span><span style="font-size:11.5px;opacity:.65">' + (g.fields || []).length + '</span>';
     navHost.appendChild(a);
 
     const card = document.createElement('section');

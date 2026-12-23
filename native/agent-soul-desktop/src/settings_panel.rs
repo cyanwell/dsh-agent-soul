@@ -47,13 +47,13 @@ mod plugin_marketplace_ui;
 /// 供零豆腐块自检审计的设置与向导工作台固定中文标签（严禁易乱码 Unicode / Emoji）
 #[allow(dead_code)]
 pub(crate) const SETTINGS_PANEL_UI_LABELS: &[&str] = &[
-    "系统设置、八曜主题与灵魂方舟",
+    "系统设置、旗舰主题与灵魂方舟",
     "刷新配置",
     "模型与核心配置",
     "5 大平台宿主接入 & 专属工作区",
     "手机配对与远程通道",
     "灵魂方舟",
-    "八曜旗舰主题中心",
+    "旗舰主题中心",
     "星穹液璃 · Astral",
     "天青宋韵 · Celadon",
     "玄曜棱镜 · Prism",
@@ -145,13 +145,14 @@ pub enum SettingsSubTab {
 }
 
 impl SettingsSubTab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::ModelAndCore,
         Self::ThemeCenter,
         Self::HostsAndWorkspaces,
         Self::MobilePairing,
         Self::SoulArk,
         Self::Notify,
+        Self::DeveloperEcosystem,
     ];
 
     pub fn label_zh(self) -> &'static str {
@@ -170,7 +171,7 @@ impl SettingsSubTab {
     pub fn subtitle_zh(self) -> &'static str {
         match self {
             Self::ModelAndCore => "LLM 供应商、逐模型能力覆写、灵魂换气与自治机制",
-            Self::ThemeCenter => "八曜旗舰画廊 · 实时试穿 · 五维混搭 · 社区工坊",
+            Self::ThemeCenter => "旗舰主题画廊 · 实时试穿 · 五维混搭 · 社区工坊",
             Self::HostsAndWorkspaces => "5 大平台宿主接入配置与联邦专属工作区",
             Self::MobilePairing => "移动端 6 位配对码与远程通道授权管理",
             Self::SoulArk => "零凭据泄露加密导出、校验与离线恢复",
@@ -3216,10 +3217,7 @@ fn render_settings_sidebar(
                     let blade_slot = ui.painter().add(Shape::Noop);
                     let mut active_blade: Option<(Rect, Color32)> = None;
                     let font_px = crate::theme::scaled_px(type_scale::CAPTION);
-                    for tab in SettingsSubTab::ALL
-                        .into_iter()
-                        .chain([SettingsSubTab::DeveloperEcosystem])
-                    {
+                    for tab in SettingsSubTab::ALL {
                         let active = state.sub_tab == tab;
                         let nav_label = match tab {
                             SettingsSubTab::ModelAndCore => "模型与核心配置",
@@ -3404,16 +3402,7 @@ fn render_settings_content(
 
     if !search_query.is_empty() {
         let intent_suggestions = state.settings_intent_suggestions();
-        let all_tabs = [
-            SettingsSubTab::ModelAndCore,
-            SettingsSubTab::ThemeCenter,
-            SettingsSubTab::HostsAndWorkspaces,
-            SettingsSubTab::MobilePairing,
-            SettingsSubTab::SoulArk,
-            SettingsSubTab::Notify,
-            SettingsSubTab::DeveloperEcosystem,
-        ];
-        let matched_tabs: Vec<SettingsSubTab> = all_tabs
+        let matched_tabs: Vec<SettingsSubTab> = SettingsSubTab::ALL
             .into_iter()
             .filter(|tab| state.settings_search_matches(tab.label_zh(), tab.subtitle_zh()))
             .collect();
@@ -4584,7 +4573,6 @@ fn render_settings_header(
     let tp = active_palette();
     let tabs: Vec<_> = SettingsSubTab::ALL
         .into_iter()
-        .chain([SettingsSubTab::DeveloperEcosystem])
         .filter(|_| show_tabs)
         .map(|tab| {
             let short = match tab {
@@ -4640,11 +4628,7 @@ fn render_settings_header(
         },
     );
     if let Some(index) = chosen {
-        if let Some(tab) = SettingsSubTab::ALL
-            .into_iter()
-            .chain([SettingsSubTab::DeveloperEcosystem])
-            .nth(index)
-        {
+        if let Some(tab) = SettingsSubTab::ALL.into_iter().nth(index) {
             select_settings_subtab(api, state, tab);
         }
     }
@@ -9296,7 +9280,7 @@ fn render_compact_theme_summary_bar(ui: &mut Ui, state: &mut SettingsPanelState,
                         elapsed,
                     )
                     .on_hover_text(
-                        "在原生主题中心切换八曜皮肤、实时试穿与五维混搭微调 (Ctrl+Shift+T)",
+                        "在原生主题中心切换旗舰皮肤、实时试穿与五维混搭微调 (Ctrl+Shift+T)",
                     )
                     .clicked()
                     {
@@ -10586,5 +10570,18 @@ mod settings_p0_tests {
         );
         assert_eq!(undo_patch.get("harness.maxSteps"), Some(&json!(120)));
         assert!(!undo_patch.contains_key("llm.apiKey"));
+    }
+
+    #[test]
+    fn settings_subtabs_include_all_seven_and_no_legacy_bayao_labels() {
+        assert_eq!(SettingsSubTab::ALL.len(), 7);
+        assert!(SettingsSubTab::ALL.contains(&SettingsSubTab::DeveloperEcosystem));
+        for label in SETTINGS_PANEL_UI_LABELS {
+            assert!(!label.contains("八曜"), "legacy label remained: {label}");
+        }
+        for tab in SettingsSubTab::ALL {
+            assert!(!tab.label_zh().contains("八曜"));
+            assert!(!tab.subtitle_zh().contains("八曜"));
+        }
     }
 }

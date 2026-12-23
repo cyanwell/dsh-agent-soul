@@ -56,7 +56,7 @@
     gap: 8px;
     flex-wrap: wrap;
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 11.5px;
     letter-spacing: 0.14em;
     text-transform: uppercase;
     color: var(--accent-ice);
@@ -117,7 +117,7 @@
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-secondary);
     cursor: pointer;
     transition: border-color 150ms var(--ease-out), transform 160ms var(--ease-spring), color 150ms var(--ease-out);
@@ -227,7 +227,7 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted);
   }
 
@@ -302,7 +302,7 @@
 
   .tc-chip .cnt {
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted);
   }
 
@@ -378,7 +378,7 @@
     align-items: center;
     gap: 5px;
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted);
     padding: 2px 9px;
     border-radius: 999px;
@@ -492,9 +492,9 @@
   }
   .p3r-roster-item.selected {
     color: var(--text-primary);
-    background: linear-gradient(135deg, color-mix(in srgb, var(--p3r-accent, #49E6FF) 18%, var(--bg-surface-strong)), var(--bg-surface-strong));
+    background: linear-gradient(135deg, color-mix(in srgb, var(--p3r-accent, var(--accent-ice)) 18%, var(--bg-surface-strong)), var(--bg-surface-strong));
     border-color: var(--p3r-accent, var(--accent-ice));
-    box-shadow: 0 4px 16px color-mix(in srgb, var(--p3r-accent, #49E6FF) 20%, transparent);
+    box-shadow: 0 4px 16px color-mix(in srgb, var(--p3r-accent, var(--accent-ice)) 20%, transparent);
   }
   .p3r-roster-item.selected::before {
     opacity: 1;
@@ -503,7 +503,7 @@
   }
   .p3r-roster-num {
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 700;
     color: var(--p3r-accent, var(--accent-ice));
     min-width: 20px;
@@ -525,7 +525,7 @@
   }
   .p3r-roster-en {
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted);
     white-space: nowrap;
   }
@@ -536,7 +536,7 @@
     flex: none;
   }
   .p3r-roster-scheme {
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted);
   }
   .p3r-roster-swatch {
@@ -576,7 +576,7 @@
     align-items: center;
     gap: 7px;
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 650;
     letter-spacing: 0.1em;
     color: var(--accent-ice);
@@ -672,7 +672,7 @@
     padding: 3px 10px;
     border-radius: 999px;
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 600;
     background: rgba(6, 10, 22, 0.86);
     color: #F4F8FF;
@@ -705,7 +705,7 @@
   }
   .p3r-live-char-arcana {
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 11.5px;
     color: rgba(238, 243, 255, 0.86);
     margin-top: 2px;
   }
@@ -817,7 +817,7 @@
 
   .tc-mini-code {
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 600;
     padding: 2px 8px;
     border-radius: 999px;
@@ -831,7 +831,7 @@
 
   .tc-mini-tag {
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 11.5px;
     padding: 2px 7px;
     border-radius: 999px;
   }
@@ -848,6 +848,13 @@
   .tc-mini-ui.craft-chamfer {
     border-radius: 2px !important;
     clip-path: polygon(9px 0%, 100% 0%, 100% calc(100% - 9px), calc(100% - 9px) 100%, 0% 100%, 0% 9px);
+  }
+
+  .tc-mini-ui.craft-tactical-hud {
+    border-radius: 0 !important;
+    background-image: radial-gradient(circle, rgba(255, 255, 255, 0.08) 1px, transparent 1px);
+    background-size: 16px 16px;
+    clip-path: polygon(2px 0%, calc(100% - 10px) 0%, 100% 10px, 100% calc(100% - 2px), calc(100% - 2px) 100%, 10px 100%, 0% calc(100% - 10px), 0% 2px);
   }
 
   .tc-mini-ui.craft-double-rim {
@@ -940,7 +947,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 600;
     color: #FFFFFF;
     letter-spacing: 0.04em;
@@ -1014,7 +1021,7 @@
   }
 
   .tc-card-tag {
-    font-size: 11px;
+    font-size: 11.5px;
     padding: 1px 7px;
     border-radius: 999px;
     background: var(--bg-hover);
@@ -1117,7 +1124,7 @@
     border: 1px solid var(--border-subtle);
     background: var(--bg-surface);
     color: var(--text-secondary);
-    font-size: 11px;
+    font-size: 11.5px;
     cursor: pointer;
     transition: border-color 150ms var(--ease-out), background 150ms var(--ease-out), color 150ms var(--ease-out);
   }
@@ -1138,6 +1145,7 @@
   .tc-craft-glyph.g-paper { border-style: dashed; }
   .tc-craft-glyph.g-bookmark { border-left-width: 4px; border-top-left-radius: 1px; border-bottom-left-radius: 1px; }
   .tc-craft-glyph.g-solid { background: color-mix(in srgb, currentColor 24%, transparent); }
+  .tc-craft-glyph.g-tactical-hud { border-radius: 0; clip-path: polygon(2px 0, calc(100% - 6px) 0, 100% 6px, 100% calc(100% - 2px), calc(100% - 2px) 100%, 6px 100%, 0 calc(100% - 6px), 0 2px); background-image: radial-gradient(circle, currentColor 1px, transparent 1px); background-size: 6px 6px; }
 
   .tc-range { width: 100%; accent-color: var(--accent-ice); cursor: pointer; }
 
@@ -1253,7 +1261,7 @@
     border: 1px solid var(--border-default);
     background: var(--bg-elevated);
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-primary);
   }
 
@@ -1299,7 +1307,7 @@
       <div class="tc-hero-pills" id="heroMetaPills"></div>
 
       <div>
-        <div style="font-size:11px;color:var(--text-muted);margin-bottom:6px">六层星轨光谱标本（点击复制色值）：</div>
+        <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:6px">六层星轨光谱标本（点击复制色值）：</div>
         <div class="tc-spectrum-strip" id="heroSpectrum"></div>
       </div>
 
@@ -1365,6 +1373,7 @@
           <option value="paper">宣纸手作 (paper)</option>
           <option value="bookmark">藏书票签 (bookmark)</option>
           <option value="solid">纯色素面 (solid)</option>
+          <option value="tactical-hud">战术视窗 (tactical-hud)</option>
         </select>
         <input type="search" class="as-input tc-search" id="tcSearch" placeholder="搜索名称、编号、标签、角色…" autocomplete="off">
       </div>
@@ -1502,7 +1511,7 @@
           <div class="tc-save-as-box">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
               <strong style="font-size:13px;color:var(--text-primary)">另存为独立自定义主题（可导出或发起 PR）</strong>
-              <span class="as-pill violet" style="font-size:11px">agentsoul.theme/v1</span>
+              <span class="as-pill violet" style="font-size:11.5px">agentsoul.theme/v1</span>
             </div>
             <input type="text" class="as-input" id="inpCustomName" placeholder="新主题名称，例如：深夜星猫 · 液璃版" maxlength="36">
             <input type="text" class="as-input" id="inpCustomSub" placeholder="一句话描述（可选）" maxlength="80">
@@ -1640,6 +1649,7 @@ const SURFACE_META = {
   paper:          { label: '宣纸手作', short: '宣纸' },
   bookmark:       { label: '藏书票签', short: '书签' },
   solid:          { label: '纯色素面', short: '纯色' },
+  'tactical-hud': { label: '战术视窗', short: '战术' },
 };
 
 const MOTION_META = {
@@ -1666,7 +1676,7 @@ const P3R_ROSTER_SPECS = Object.freeze([
   { id: 'p3r-qwen',     cast: 'qwen',     num: '06', name: '千问',     en: 'QWEN',     arcana: 'ARCANA II · THE PRIESTESS',   accent: '#2B45C7', negBg: '#E5EAFB', scheme: 'light' },
   { id: 'p3r-minimax',  cast: 'minimax',  num: '07', name: '海螺娘',   en: 'MINIMAX',  arcana: 'ARCANA III · THE EMPRESS',    accent: '#FF8F7D', negBg: '#F66D60', scheme: 'dark' },
   { id: 'p3r-grok',     cast: 'grok',     num: '08', name: 'Ani',      en: 'GROK',     arcana: 'ARCANA 0 · THE FOOL',         accent: '#FF5C82', negBg: '#A10B2A', scheme: 'dark' },
-  { id: 'p3r-glm',      cast: 'glm',      num: '09', name: 'Z狐娘',    en: 'GLM',      arcana: 'ARCANA VII · THE CHARIOT',    accent: '#49E6FF', negBg: '#262C34', scheme: 'dark' },
+  { id: 'p3r-glm',      cast: 'glm',      num: '09', name: 'Z狐娘',    en: 'GLM',      arcana: 'ARCANA VII · THE CHARIOT',    accent: '#34E89E', negBg: '#262C34', scheme: 'dark' },
 ]);
 
 const UI = {
@@ -2020,7 +2030,8 @@ function renderP3rDualShowcase() {
   const pa = (theme.palette && theme.palette.accent) || {};
   const ps = (theme.palette && theme.palette.surface) || {};
   const psem = (theme.palette && theme.palette.semantic) || {};
-  const accent = pa.primary || spec.accent || '#49E6FF';
+  const rawPrimary = pa.primary && !(theme.id === 'p3r-glm' && pa.primary.toUpperCase() === '#49E6FF') ? pa.primary : '';
+  const accent = rawPrimary || spec.accent || '#38DCFF';
   const negBg = P3R_NEGATIVE_SPACE_BG_MAP[theme.id] || spec.negBg || ps.void || '#0A3EB8';
   const wcag = themeEngine.getWcag(theme);
   const swatchColors = [
@@ -2050,7 +2061,8 @@ function renderP3rDualShowcase() {
     const sel = sp.id === spec.id;
     const isActItem = th.id === savedId;
     const isPrevItem = act.previewing && th.id === act.activeThemeId;
-    const itemAcc = (th.palette && th.palette.accent && th.palette.accent.primary) || sp.accent;
+    const rawItemAcc = th.palette && th.palette.accent && th.palette.accent.primary;
+    const itemAcc = (rawItemAcc && !(sp.id === 'p3r-glm' && rawItemAcc.toUpperCase() === '#49E6FF')) ? rawItemAcc : sp.accent;
     const dotHtml = isPrevItem
       ? '<span class="p3r-roster-dot" style="background:var(--status-warn)" title="试穿中"></span>'
       : isActItem
@@ -2100,11 +2112,11 @@ function renderP3rDualShowcase() {
             <div class="p3r-live-kicker">
               <span class="as-dot ok pulse"></span>
               <span>LIVE STAGE PREVIEW</span>
-              <span class="as-pill info" style="font-size:11px">${isPortrait ? '2:3 负空间纯色铺底 · CONTAIN' : '16:9 ALL-OUT ATTACK'}</span>
+              <span class="as-pill info" style="font-size:11.5px">${isPortrait ? '2:3 负空间纯色铺底 · CONTAIN' : '16:9 ALL-OUT ATTACK'}</span>
             </div>
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
               ${statusPill}
-              <span class="as-pill" style="font-family:var(--font-mono);font-size:11px">${escapeHtml(ovSlug)}</span>
+              <span class="as-pill" style="font-family:var(--font-mono);font-size:11.5px">${escapeHtml(ovSlug)}</span>
             </div>
           </div>
 
@@ -2135,7 +2147,7 @@ function renderP3rDualShowcase() {
 
           <div class="p3r-live-foot">
             <div class="p3r-live-meta">
-              <span class="as-pill ok" style="font-size:11px">WCAG ${escapeHtml(wcag.grade)} · ${wcag.ratio}:1</span>
+              <span class="as-pill ok" style="font-size:11.5px">WCAG ${escapeHtml(wcag.grade)} · ${wcag.ratio}:1</span>
               <span style="font-size:12px;color:var(--text-secondary)">${escapeHtml((theme.meta && theme.meta.subtitle) || spec.arcana)}</span>
             </div>
             <div class="p3r-live-actions">
@@ -2212,11 +2224,11 @@ function renderGrid() {
     const isLight = (t.meta && t.meta.colorScheme) === 'light';
     const grp = classifyThemeGroup(t);
     const grpBadge = isAuditBlocked
-      ? '<span class="as-pill bad" style="font-size:11px;padding:1px 6px">审核未通过 · 已禁用</span>'
+      ? '<span class="as-pill bad" style="font-size:11.5px;padding:1px 6px">审核未通过 · 已禁用</span>'
       : grp === 'p3r-character'
-        ? '<span class="as-pill violet" style="font-size:11px;padding:1px 6px">P3R 角色</span>'
+        ? '<span class="as-pill violet" style="font-size:11.5px;padding:1px 6px">P3R 角色</span>'
         : grp === 'community'
-          ? '<span class="as-pill info" style="font-size:11px;padding:1px 6px">社区导入</span>'
+          ? '<span class="as-pill info" style="font-size:11.5px;padding:1px 6px">社区导入</span>'
           : '';
 
     return `
@@ -2228,7 +2240,7 @@ function renderGrid() {
               <span>${escapeHtml((t.meta && t.meta.name) || t.id)}</span>
               ${grpBadge}
             </h2>
-            <span class="as-pill" style="font-size:11px;padding:1px 7px">${isLight ? '☀ 浅色' : '☾ 暗夜'}</span>
+            <span class="as-pill" style="font-size:11.5px;padding:1px 7px">${isLight ? '☀ 浅色' : '☾ 暗夜'}</span>
           </div>
           <p class="tc-card-sub">${escapeHtml((t.meta && t.meta.subtitle) || 'AgentSoul 声明式视觉主题')}</p>
           <div class="tc-card-meta-row">
@@ -2329,18 +2341,18 @@ function renderStoreGrid() {
       <article class="as-card tc-card">
         <div style="height:86px;padding:12px 14px;display:flex;flex-direction:column;justify-content:space-between;background:radial-gradient(circle at 15% 20%, ${escapeHtml(sw[1] || '#76A9FA')}44, transparent 62%),radial-gradient(circle at 88% 25%, ${escapeHtml(sw[2] || '#A78BFA')}3d, transparent 58%),linear-gradient(135deg, ${escapeHtml(sw[0] || '#0B101D')}, #0F172A);border-bottom:1px solid var(--border-subtle)">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
-            <span class="as-mono" style="font-size:11px;color:#EEF3FF;background:rgba(7,10,18,0.56);padding:2px 8px;border-radius:999px">${escapeHtml(it.id)}</span>
+            <span class="as-mono" style="font-size:11.5px;color:#EEF3FF;background:rgba(7,10,18,0.56);padding:2px 8px;border-radius:999px">${escapeHtml(it.id)}</span>
             ${statusPill}
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
             <div class="tc-palette-dots">${sw.slice(0, 5).map((c) => `<i style="background:${escapeHtml(c)}"></i>`).join('')}</div>
-            <span class="as-mono" style="font-size:11px;color:#EEF3FF;opacity:0.86">${escapeHtml(sizeTxt)}</span>
+            <span class="as-mono" style="font-size:11.5px;color:#EEF3FF;opacity:0.86">${escapeHtml(sizeTxt)}</span>
           </div>
         </div>
         <div class="tc-card-body">
           <div class="tc-card-head">
             <h2 class="tc-card-name">${escapeHtml(it.name || it.id)}</h2>
-            <span class="as-pill" style="font-size:11px">${escapeHtml(it.colorScheme === 'light' ? '浅色' : '暗夜')}</span>
+            <span class="as-pill" style="font-size:11.5px">${escapeHtml(it.colorScheme === 'light' ? '浅色' : '暗夜')}</span>
           </div>
           <p class="tc-card-sub">${escapeHtml(it.description || it.subtitle || '社区贡献主题包')}</p>
           <div class="tc-card-meta-row">
@@ -2355,7 +2367,7 @@ function renderStoreGrid() {
               ? `<button type="button" class="as-btn as-btn-sm as-btn-danger" data-store-uninstall="${escapeHtml(it.id)}">卸载</button>`
               : ''}
             <span class="spacer"></span>
-            ${it.wcagGrade ? `<span class="as-pill ok" style="font-size:11px">WCAG ${escapeHtml(it.wcagGrade)}</span>` : ''}
+            ${it.wcagGrade ? `<span class="as-pill ok" style="font-size:11.5px">WCAG ${escapeHtml(it.wcagGrade)}</span>` : ''}
           </div>
         </div>
       </article>

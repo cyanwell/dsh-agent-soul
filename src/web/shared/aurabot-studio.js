@@ -73,7 +73,7 @@ const STUDIO_CSS = `
   color: var(--text-primary); background: var(--bg-active);
   border-color: var(--border-glow); font-weight: 600;
 }
-.ab-nav-sub { font-size: 11px; color: var(--text-muted); font-weight: 400; display: block; margin-top: 2px; }
+.ab-nav-sub { font-size: 11.5px; color: var(--text-muted); font-weight: 400; display: block; margin-top: 2px; }
 
 .ab-content { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .ab-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 10px; }
@@ -113,7 +113,7 @@ const STUDIO_CSS = `
   box-shadow: var(--shadow-elevated);
 }
 .ab-nav-section-title {
-  padding: 4px 10px 2px; font-size: 11px; font-weight: 600;
+  padding: 4px 10px 2px; font-size: 11.5px; font-weight: 600;
   color: var(--text-muted); letter-spacing: 0.04em; text-transform: uppercase;
 }
 .ab-nav-divider { height: 1px; background: var(--border-subtle); margin: 6px 4px; }
@@ -1910,7 +1910,7 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
           </div>
           <div class="ab-cfg-path-bar">
             <span>权威配置文件路径 (<code>configPath</code>)：<code>${escapeHtml(state.configPath || '（等待 Rust 控制面返回）')}</code></span>
-            <span style="font-size:11px;color:var(--text-muted)">单一真相通道：<code>/api/aurabot/rust/api/*</code> · 零明文凭据</span>
+            <span style="font-size:11.5px;color:var(--text-muted)">单一真相通道：<code>/api/aurabot/rust/api/*</code> · 零明文凭据</span>
           </div>
         </div>
 
