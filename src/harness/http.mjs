@@ -22,9 +22,12 @@
 //   POST   /api/harness/mcp-servers/:id/disconnect   断开指定外部 MCP Server
 //   DELETE /api/harness/mcp-servers/:id              移除外部 MCP Server 并彻底回收其命名空间工具
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
 import { isValidSessionId } from '../memory/huanqi/focus-state.mjs';
 import { inspectWorkspace, checkCoreRestartReadiness } from './heavy-dev-tools.mjs';
+import { ProjectLedger, inspectProjectMap } from './project-ledger.mjs';
 
 const MAX_BODY_BYTES = 1 * 1024 * 1024;
 
@@ -111,7 +114,7 @@ function ownerContextFromBody(body) {
   };
 }
 
-export async function handleHarnessApi(req, res, pathname, { harnessRuntime = null, mcpHub = null, pluginHost = null, workspace = null, computerUse = null, cuaApprovalQueue = null, auth = null } = {}) {
+export async function handleHarnessApi(req, res, pathname, { harnessRuntime = null, mcpHub = null, pluginHost = null, workspace = null, dataDir = null, projectLedgerDbPath = null, computerUse = null, cuaApprovalQueue = null, auth = null } = {}) {
   const p = String(pathname || '');
   if (!isHarnessPath(p)) return false;
 
@@ -280,6 +283,105 @@ export async function handleHarnessApi(req, res, pathname, { harnessRuntime = nu
       const info = inspectWorkspace(targetWs);
       sendJson(res, info.ok ? 200 : 400, info);
       return true;
+    }
+
+    if (p === '/api/harness/projects') {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' });
+        return true;
+      }
+      if (!isLoopbackRequest(req)) {
+        sendJson(res, 403, { ok: false, code: 'LOOPBACK_ONLY', error: '项目执行账本查询仅允许本机回环访问' });
+        return true;
+      }
+      const projectIdParam = String(requestUrl.searchParams.get('projectId') || '').trim() || null;
+      const includeEvents = ['1', 'true', 'yes'].includes(String(requestUrl.searchParams.get('events') || '').trim().toLowerCase());
+      const includeMap = ['1', 'true', 'yes'].includes(String(requestUrl.searchParams.get('inspect') || '').trim().toLowerCase());
+      const targetWs = String(requestUrl.searchParams.get('cwd') || '').trim() || workspace || null;
+
+      if (harnessRuntime && harnessRuntime.projectLedger && typeof harnessRuntime.projectLedger.listProjects === 'function') {
+        const ledger = harnessRuntime.projectLedger;
+        if (projectIdParam) {
+          const project = ledger.getProject(projectIdParam);
+          if (!project) {
+            sendJson(res, 404, { ok: false, code: 'PROJECT_NOT_FOUND', error: `未找到项目: ${projectIdParam}` });
+            return true;
+          }
+          const events = includeEvents && typeof ledger.listEvents === 'function' ? ledger.listEvents(projectIdParam, 50) : undefined;
+          sendJson(res, 200, { ok: true, available: true, readOnly: true, project, ...(events ? { events } : {}) });
+          return true;
+        }
+        const projects = ledger.listProjects();
+        sendJson(res, 200, {
+          ok: true,
+          available: true,
+          readOnly: true,
+          count: projects.length,
+          projects,
+          ...(includeMap && targetWs ? { workspaceMap: inspectProjectMap(targetWs) } : {}),
+        });
+        return true;
+      }
+
+      const resolvedDataDir = dataDir || harnessRuntime?.dataDir || process.env.AGENT_SOUL_DATA || null;
+      const candidatePaths = [];
+      if (projectLedgerDbPath) candidatePaths.push(path.resolve(String(projectLedgerDbPath)));
+      if (resolvedDataDir) {
+        const absData = path.resolve(String(resolvedDataDir));
+        candidatePaths.push(path.join(absData, 'project-ledger.sqlite'));
+        candidatePaths.push(path.join(absData, 'harness', 'project-ledger.sqlite'));
+      }
+      const existingDbPath = candidatePaths.find((c) => c && fs.existsSync(c)) || null;
+      if (!existingDbPath) {
+        sendJson(res, 200, {
+          ok: true,
+          available: false,
+          readOnly: true,
+          count: 0,
+          projects: [],
+          ...(includeMap && targetWs ? { workspaceMap: inspectProjectMap(targetWs) } : {}),
+        });
+        return true;
+      }
+
+      let ledger = null;
+      try {
+        ledger = new ProjectLedger(existingDbPath, { readOnly: true });
+        const hasTable = Boolean(ledger.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='projects'").get());
+        if (!hasTable) {
+          sendJson(res, 200, {
+            ok: true,
+            available: false,
+            readOnly: true,
+            count: 0,
+            projects: [],
+            ...(includeMap && targetWs ? { workspaceMap: inspectProjectMap(targetWs) } : {}),
+          });
+          return true;
+        }
+        if (projectIdParam) {
+          const project = ledger.getProject(projectIdParam);
+          if (!project) {
+            sendJson(res, 404, { ok: false, code: 'PROJECT_NOT_FOUND', error: `未找到项目: ${projectIdParam}` });
+            return true;
+          }
+          const events = includeEvents ? ledger.listEvents(projectIdParam, 50) : undefined;
+          sendJson(res, 200, { ok: true, available: true, readOnly: true, project, ...(events ? { events } : {}) });
+          return true;
+        }
+        const projects = ledger.listProjects();
+        sendJson(res, 200, {
+          ok: true,
+          available: true,
+          readOnly: true,
+          count: projects.length,
+          projects,
+          ...(includeMap && targetWs ? { workspaceMap: inspectProjectMap(targetWs) } : {}),
+        });
+        return true;
+      } finally {
+        if (ledger) { try { ledger.close(); } catch {} }
+      }
     }
 
     if (p === '/api/harness/status' || p === '/api/harness') {

@@ -2031,6 +2031,7 @@ server.on('request', (req, res) => {
         mcpHub: mcpClientHub,
         pluginHost,
         workspace: (config && (config.workspace || config.repoRoot)) || appRoot(),
+        dataDir: (config && config.dataDir) || null,
         computerUse,
         cuaApprovalQueue,
         auth: outerAuth,

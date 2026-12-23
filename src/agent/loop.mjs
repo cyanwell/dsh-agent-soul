@@ -53,7 +53,12 @@ import { createRunContextV1 } from '../harness/run-context.mjs';
 import { DEFAULT_POLICY, evaluateToolPolicy } from '../harness/tool-policy.mjs';
 import { createTaskWatchdog, computeCallSignature } from '../harness/watchdog.mjs';
 import { resolveEffectiveToolDef } from '../tools/registry.mjs';
-import { formatReflexTailSection } from '../memory/echo-kernel.mjs';
+import {
+  formatReflexTailSection,
+  selectNaturalAside,
+  isMemoryCitedInReply,
+  recordLastTurnEchoReceipt,
+} from '../memory/echo-kernel.mjs';
 import {
   computeWorkingSetBreakdown,
   shouldTriggerEpochCompaction,
@@ -1925,6 +1930,12 @@ export class AgentLoop {
     let turnRejectedPages = [];
     let turnEchoTraceId = null;
     let turnEchoTrace = null;
+    let turnEchoRecallResult = null;
+    let turnEchoQuery = '';
+    let turnEchoEventDiagnostics = null;
+    let turnEchoStage = null;
+    let turnEchoMs = 0;
+    let turnEchoAsideSelected = false;
     let turnBudgetSnapshot = null;
     let turnStagedPageIns = [];
     let turnPageInsCommitted = false;
@@ -2497,6 +2508,11 @@ export class AgentLoop {
             if (kRes && kRes.ok) {
               turnEchoTraceId = kRes.traceId || null;
               turnEchoTrace = kRes.trace || null;
+              turnEchoRecallResult = kRes;
+              turnEchoQuery = latestUserText;
+              turnEchoEventDiagnostics = kRes.eventDiagnostics || null;
+              turnEchoStage = kRes.stage || null;
+              turnEchoMs = Number(kRes.ms || 0);
               turnStagedPageIns = Array.isArray(kRes.stagedPageIns) ? kRes.stagedPageIns.slice() : [];
               turnEchoAcceptedCount = Array.isArray(kRes.results) ? kRes.results.length : 0;
               turnEchoAtomicGroups = Array.isArray(kRes.atomicGroups) ? kRes.atomicGroups : null;
@@ -2508,13 +2524,29 @@ export class AgentLoop {
                   sessionId,
                   step: steps,
                   trace: kRes.trace,
+                  ...(kRes.eventDiagnostics ? { eventDiagnostics: kRes.eventDiagnostics } : {}),
                 });
               }
               // P0-05: 冷回页只走 stagedPageIns 统一预算结算通道，绝不通过固定 frozenEchoKernelSection 重复注入！
               turnRejectedPages = Array.isArray(kRes.rejectedColdPageIns) ? kRes.rejectedColdPageIns : [];
-              const sec = formatReflexTailSection(kRes, {
-                excludeStagedColdPageIns: true, evidenceOut: turnPresentedEvidence, allowRecheck:Boolean(this.__echoKernel?.turnRecheck),
-              });
+              const useNaturalAsideGate = turnOpts?.naturalAside === true
+                || kRes.naturalAside === true
+                || kRes.stage === 'ASIDE';
+              const sec = useNaturalAsideGate
+                ? selectNaturalAside(kRes, {
+                    query: latestUserText,
+                    excludeStagedColdPageIns: true,
+                    evidenceOut: turnPresentedEvidence,
+                    allowRecheck: Boolean(this.__echoKernel?.turnRecheck),
+                  })
+                : formatReflexTailSection(kRes, {
+                    excludeStagedColdPageIns: true,
+                    evidenceOut: turnPresentedEvidence,
+                    allowRecheck: Boolean(this.__echoKernel?.turnRecheck),
+                  });
+              turnEchoAsideSelected = useNaturalAsideGate
+                ? Boolean(sec)
+                : Boolean(selectNaturalAside(kRes, { query: latestUserText, excludeStagedColdPageIns: true }));
               if (sec) frozenEchoKernelSection = sec;
             }
           }
@@ -4010,6 +4042,7 @@ export class AgentLoop {
 
       // 没有工具调用、器官也没否决、也没有迟到的纠偏 → 这一回合真的结束了
       // Only exposed evidence enters the diagnostic receipt. Ranking changes require human approval.
+      let turnEchoOutcome = null;
       if (turnEchoTraceId && this.__echoKernel && typeof this.__echoKernel.observeOutcome === 'function') {
         try {
           const outcome = this.__echoKernel.observeOutcome({
@@ -4019,6 +4052,7 @@ export class AgentLoop {
             sessionId,
             replyText: lastText || '',
           });
+          turnEchoOutcome = outcome || null;
           if (outcome && Array.isArray(outcome.shifts) && outcome.shifts.length > 0) {
             emit({
               kind: 'echo_fitness_shift',
@@ -4028,6 +4062,53 @@ export class AgentLoop {
             });
           }
         } catch { /* 反馈闭环异常绝不影响主回复返回 */ }
+      }
+      if (turnEchoRecallResult) {
+        try {
+          const retrievedItems = Array.isArray(turnEchoRecallResult.results) ? turnEchoRecallResult.results : [];
+          const injectedItems = turnDeliveredEvidence.size > 0
+            ? Array.from(turnDeliveredEvidence.values())
+            : turnPresentedEvidence;
+          const citedIdsFromOutcome = new Set(
+            Array.isArray(turnEchoOutcome?.observations)
+              ? turnEchoOutcome.observations
+                  .filter((o) => o && o.source === 'cited' && o.id)
+                  .map((o) => String(o.id))
+              : [],
+          );
+          const injectedPtrSet = new Set(
+            injectedItems.map((it) => String(it?.ptr || it?.key || '').trim()).filter(Boolean),
+          );
+          const citedItems = [];
+          for (const item of retrievedItems) {
+            if (!item || item.allowed === false) continue;
+            const itemPtr = String(item.ptr || item.key || '').trim();
+            if (!itemPtr) continue;
+            if (injectedPtrSet.size > 0 && !injectedPtrSet.has(itemPtr) && !turnDeliveredIds.has(itemPtr)) continue;
+            const cited = citedIdsFromOutcome.size > 0
+              ? citedIdsFromOutcome.has(itemPtr)
+              : isMemoryCitedInReply(item, lastText || '', null, turnEchoQuery);
+            if (cited) citedItems.push(item);
+          }
+          const receiptPayload = {
+            turnId: currentTurnId,
+            ts: new Date().toISOString(),
+            sessionId,
+            query: turnEchoQuery,
+            retrieved: retrievedItems,
+            injected: injectedItems,
+            cited: citedItems,
+            eventDiagnostics: turnEchoEventDiagnostics,
+            recallStage: turnEchoStage,
+            ms: turnEchoMs,
+            asideSelected: turnEchoAsideSelected,
+          };
+          if (typeof this.__echoKernel?.recordLastTurnReceipt === 'function') {
+            this.__echoKernel.recordLastTurnReceipt(receiptPayload);
+          } else {
+            recordLastTurnEchoReceipt(receiptPayload);
+          }
+        } catch { /* 三段回执记录异常绝不影响主回复返回 */ }
       }
       // ★ v3.2.0：真实对话回合完成后向事件总线广播 conversation:turn_completed（驱动情绪引擎连续演化，异常隔离绝不阻塞主对话）
       try {

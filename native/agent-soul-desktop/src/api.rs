@@ -38,8 +38,8 @@ use crate::models::{
     SessionPresetResponse, SessionsListResponse, SetSessionModelRequest, SetSessionModelResponse,
     SetupCompleteResponse, SetupSaveResponse, SetupStatusResponse, SoulArkResponse,
     SoulTeamSpawnResponse, StatusResponse,
-    StorageMaintainResponse, SwarmActionResponse, SwarmBoardPostResponse, SwarmBoardResponse,
-    SwarmChannelsResponse, SwarmCreateFromTemplateResponse, SwarmDetailResponse,
+    StorageMaintainResponse, SwarmBoardPostResponse, SwarmBoardResponse,
+    SwarmChannelsResponse, SwarmCreateFromTemplateResponse,
     SwarmKnockResponse, SwarmMemberModelSwitchResponse, SwarmMemberSeatResponse,
     SwarmOverviewResponse, SwarmPlanResponse, SwarmStallCheckResponse, SwarmTemplatesResponse,
     TeamActionResponse, TeamInstanceDetailResponse, TeamInstancesResponse, TeamOverviewResponse,
@@ -601,17 +601,11 @@ pub enum ApiExtEvent {
         artifact_id: String,
         result: Result<ArtifactReviewResponse, String>,
     },
-    SwarmsList(Result<SwarmOverviewResponse, String>),
-    SwarmDetail {
-        swarm_id: String,
-        result: Result<SwarmDetailResponse, String>,
-    },
-    SwarmAction {
-        swarm_id: String,
-        action: String,
-        result: Result<SwarmActionResponse, String>,
-    },
     CoreRestarted(Result<CoreRestartResponse, String>),
+    /// ECHO 4.5 最近真实回合三段回执（检索命中 → 进入上下文 → 回复引用 + eventDiagnostics）
+    EchoLastTurnReceipt(Result<serde_json::Value, String>),
+    /// ECHO 4.5 话题卡只读投影（active / proposed / withdrawn / unresolved）
+    EchoTopicCard(Result<serde_json::Value, String>),
 
     // ── 10. v2.2 原生融合智能体团队 (/api/team/*) 与原生认知哨兵 (/api/cognitive/*) ──
     TeamOverview(Result<TeamOverviewResponse, String>),
@@ -5438,181 +5432,6 @@ impl ApiHub {
         });
     }
 
-    /// 列出全部 Swarm 军团（优先插件真实路由 `GET /api/p/soul-swarm/overview`，仅 404 回退旧 `/api/swarms`）。
-    #[allow(dead_code)]
-    pub fn list_swarms(&self) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let res = match http_request(
-                &cfg,
-                Method::GET,
-                "/api/p/soul-swarm/overview",
-                None,
-                Duration::from_secs(6),
-            )
-            .await
-            {
-                Ok((status, body)) if status != StatusCode::NOT_FOUND => {
-                    parse_lenient_response::<SwarmOverviewResponse>(
-                        status,
-                        &body,
-                        "/api/p/soul-swarm/overview",
-                    )
-                }
-                _ => {
-                    request_json_lenient::<SwarmOverviewResponse>(
-                        &cfg,
-                        Method::GET,
-                        "/api/swarms",
-                        None,
-                        Duration::from_secs(6),
-                    )
-                    .await
-                }
-            };
-            send_ext(&tx_ext, &repaint, ApiExtEvent::SwarmsList(res));
-        });
-    }
-
-    /// 读取指定 Swarm 军团明细、成员与公告板（优先 `GET /api/p/soul-swarm/swarms/:id`，404 回退 `/api/team/instances/swarm/:id`）。
-    #[allow(dead_code)]
-    pub fn get_swarm(&self, swarm_id: String) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let seg = encode_segment(&swarm_id);
-            let primary = format!("/api/p/soul-swarm/swarms/{seg}");
-            let fallback = format!("/api/team/instances/swarm/{seg}");
-            let res = match http_request(&cfg, Method::GET, &primary, None, Duration::from_secs(6))
-                .await
-            {
-                Ok((status, body)) if status != StatusCode::NOT_FOUND => {
-                    parse_lenient_response::<SwarmDetailResponse>(status, &body, &primary)
-                }
-                _ => {
-                    request_json_lenient::<SwarmDetailResponse>(
-                        &cfg,
-                        Method::GET,
-                        &fallback,
-                        None,
-                        Duration::from_secs(6),
-                    )
-                    .await
-                }
-            };
-            send_ext(
-                &tx_ext,
-                &repaint,
-                ApiExtEvent::SwarmDetail {
-                    swarm_id,
-                    result: res,
-                },
-            );
-        });
-    }
-
-    /// 向 Swarm 军团或特定成员注入 Steer 纠偏指令（优先 `POST /api/p/soul-swarm/swarms/:id/steer`，404 回退 `/api/team/instances/swarm/:id/steer`）。
-    #[allow(dead_code)]
-    pub fn steer_swarm(&self, swarm_id: String, target_member: Option<String>, text: String) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let seg = encode_segment(&swarm_id);
-            let primary = format!("/api/p/soul-swarm/swarms/{seg}/steer");
-            let fallback = format!("/api/team/instances/swarm/{seg}/steer");
-            let body = serde_json::to_vec(&json!({
-                "target": target_member,
-                "text": text,
-            }))
-            .unwrap_or_else(|_| b"{}".to_vec());
-            let res = match http_request(
-                &cfg,
-                Method::POST,
-                &primary,
-                Some(body.clone()),
-                Duration::from_secs(8),
-            )
-            .await
-            {
-                Ok((status, resp_body)) if status != StatusCode::NOT_FOUND => {
-                    parse_lenient_response::<SwarmActionResponse>(status, &resp_body, &primary)
-                }
-                _ => {
-                    request_json_lenient::<SwarmActionResponse>(
-                        &cfg,
-                        Method::POST,
-                        &fallback,
-                        Some(body),
-                        Duration::from_secs(8),
-                    )
-                    .await
-                }
-            };
-            send_ext(
-                &tx_ext,
-                &repaint,
-                ApiExtEvent::SwarmAction {
-                    swarm_id,
-                    action: "steer".to_string(),
-                    result: res,
-                },
-            );
-        });
-    }
-
-    /// 终止指定 Swarm 军团或子成员（优先 `POST /api/p/soul-swarm/swarms/:id/kill`，404 回退 `/api/team/instances/swarm/:id/kill`）。
-    #[allow(dead_code)]
-    pub fn kill_swarm(&self, swarm_id: String, target_member: Option<String>) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let seg = encode_segment(&swarm_id);
-            let primary = format!("/api/p/soul-swarm/swarms/{seg}/kill");
-            let fallback = format!("/api/team/instances/swarm/{seg}/kill");
-            let body = serde_json::to_vec(&json!({
-                "target": target_member,
-            }))
-            .unwrap_or_else(|_| b"{}".to_vec());
-            let res = match http_request(
-                &cfg,
-                Method::POST,
-                &primary,
-                Some(body.clone()),
-                Duration::from_secs(8),
-            )
-            .await
-            {
-                Ok((status, resp_body)) if status != StatusCode::NOT_FOUND => {
-                    parse_lenient_response::<SwarmActionResponse>(status, &resp_body, &primary)
-                }
-                _ => {
-                    request_json_lenient::<SwarmActionResponse>(
-                        &cfg,
-                        Method::POST,
-                        &fallback,
-                        Some(body),
-                        Duration::from_secs(8),
-                    )
-                    .await
-                }
-            };
-            send_ext(
-                &tx_ext,
-                &repaint,
-                ApiExtEvent::SwarmAction {
-                    swarm_id,
-                    action: "kill".to_string(),
-                    result: res,
-                },
-            );
-        });
-    }
-
     /// 一键平滑重启 AgentSoul Core（优先 `POST /api/system/restart-core`，仅 404 时优雅回退旧路径 `/api/core/restart` 与 `/api/restart`）。
     pub fn restart_core(&self) {
         let cfg = Arc::clone(&self.cfg);
@@ -7769,6 +7588,46 @@ impl ApiHub {
             };
             let _ = tx.send(ApiEvent::EchoV4Governance(res));
             notify_repaint(&repaint);
+        });
+    }
+
+    /// 拉取 ECHO 4.5 最近真实回合三段回执（`GET /api/echo/last-turn-receipt`）。
+    pub fn fetch_echo_last_turn_receipt(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::GET,
+                "/api/echo/last-turn-receipt",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::EchoLastTurnReceipt(res));
+        });
+    }
+
+    /// 拉取 ECHO 4.5 话题卡只读投影（`GET /api/echo/topic-card`）。
+    pub fn fetch_echo_topic_card(&self, topic: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let path = match topic.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(q) => format!("/api/echo/topic-card?topic={}", encode_segment(q)),
+                None => "/api/echo/topic-card".to_string(),
+            };
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::GET,
+                &path,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::EchoTopicCard(res));
         });
     }
 

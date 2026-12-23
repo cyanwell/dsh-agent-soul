@@ -66,14 +66,15 @@ use github_feedback_ui::{render_github_feedback_modal, GithubFeedbackAction, Git
 use lifecycle::{
     has_saved_desktop_prefs, load_close_window_behavior, load_desktop_custom_theme_snapshot,
     load_core_theme_revision, load_pending_core_theme_intent,
-    load_desktop_explicit_theme_overrides_in_dir, load_desktop_shell_mode_pref,
-    load_desktop_ui_preset_pref,
+    load_desktop_explicit_theme_overrides_in_dir, load_desktop_role_quick_prefs,
+    load_desktop_shell_mode_pref, load_desktop_ui_preset_pref,
     load_desktop_ui_preset_layout_pref,
     load_desktop_theme_key_pref, load_desktop_theme_overrides_in_dir, load_desktop_theme_pref,
     load_low_power_lite_prefs, load_setup_wizard_completed, load_skipped_update_version,
     load_spotlight_tour_completed, load_theater_centered_pref, load_tide_arc_restore_pref,
     load_workspace_layout_pref, resolve_desktop_prefs_dir, save_close_window_behavior,
-    save_desktop_explicit_theme_overrides_in_dir, save_desktop_shell_mode_pref,
+    save_desktop_explicit_theme_overrides_in_dir, save_desktop_ion_window_mode_pref,
+    save_desktop_role_quick_prefs, save_desktop_shell_mode_pref,
     save_desktop_ui_preset_pref, save_desktop_ui_preset_layout_pref,
     save_desktop_theme_key_pref, save_desktop_theme_overrides_in_dir, save_desktop_theme_pref,
     save_core_theme_revision, save_pending_core_theme_intent,
@@ -81,8 +82,8 @@ use lifecycle::{
     save_spotlight_tour_completed, save_theater_centered_pref, save_tide_arc_restore_pref,
     save_workspace_layout_pref,
     spawn_relaunch_self, CloseWindowBehavior, CoreLifecycle, CoreOwnership, GlobalHotkeyService,
-    LowPowerLitePrefs, PendingCoreThemeIntent, SingleInstanceGuard, SingleInstanceOutcome,
-    SystemTrayIcon, TrayAction, WorkspaceLayoutPrefs,
+    LowPowerLitePrefs, PendingCoreThemeIntent, RoleQuickPrefs, SingleInstanceGuard,
+    SingleInstanceOutcome, SystemTrayIcon, TrayAction, WorkspaceLayoutPrefs,
 };
 use live2d::{
     render_live2d_stage_full, render_live2d_stage_v24, Live2DAction, Live2DState,
@@ -93,6 +94,7 @@ use models::{
     TurnStreamEvent,
 };
 use panels::{
+    governance_panel::{render_governance_panel, GovernancePanelState},
     render_cognitive_panel_with_actions, render_committee_panel, render_dejavu_panel,
     render_dualcore_panel, render_echo_panel, render_federation_panel, render_plugins_panel,
     render_team_panel, render_vital_panel_with_state, AlwaysOnIntentAction, CognitiveSubTab,
@@ -129,11 +131,10 @@ use updater_ui::{
 use ui_assets::P3rWallpaperCatalog;
 use ui_kit::{
     action_pill_button, layer_dock_pill, measure_action_pill_width, measure_nav_pill_in_tray_width,
-    measure_status_beacon_width, nav_pill_button_in_tray, paint_fading_hairline,
-    paint_glass_panel_into_slot, paint_icon, paint_metric_ring, paint_pill_tray_into_slot,
-    paint_radial_glow, paint_sparkline, paint_spring_nav_capsule_into_slot,
-    paint_themed_control_surface, status_beacon, status_beacon_button, toggle_pill_switch,
-    ControlRole, IconKind,
+    nav_pill_button_in_tray, paint_fading_hairline, paint_glass_panel_into_slot, paint_icon,
+    paint_metric_ring, paint_pill_tray_into_slot, paint_radial_glow, paint_sparkline,
+    paint_spring_nav_capsule_into_slot, paint_themed_control_surface, status_beacon,
+    toggle_pill_switch, ControlRole, IconKind,
 };
 use ui_recovery::{
     reconnect_toast_text, CoreLinkState, CoreRecoveryTracker, HealthProbeOutcome, HealthTransition,
@@ -357,7 +358,112 @@ pub(crate) const CHROME_UI_LABELS: &[&str] = &[
     "贴角",
     "主窗",
     "更多动作",
+    "工作台",
+    "记忆",
+    "工具",
+    "自动化",
+    "协作",
+    "扩展",
+    "治理",
+    "回家",
+    "陪伴",
+    "专注",
+    "角色快调",
+    "进入全屏灵境舞台",
+    "系统体征",
 ];
+
+/// 激进方案 B 中央灵动岛 3 大直觉主域（工作台 / 记忆 / 工具）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrimaryNavDomain {
+    Workspace,
+    Memory,
+    Tools,
+}
+
+impl PrimaryNavDomain {
+    pub(crate) const ALL: [Self; 3] = [Self::Workspace, Self::Memory, Self::Tools];
+
+    pub(crate) fn label_zh(self) -> &'static str {
+        match self {
+            Self::Workspace => "工作台",
+            Self::Memory => "记忆",
+            Self::Tools => "工具",
+        }
+    }
+
+    pub(crate) fn icon(self) -> IconKind {
+        match self {
+            Self::Workspace => IconKind::Sparkles,
+            Self::Memory => IconKind::SearchEcho,
+            Self::Tools => IconKind::PluginCube,
+        }
+    }
+
+    pub(crate) fn accent(self) -> Color32 {
+        let tp = active_palette();
+        match self {
+            Self::Workspace => tp.accent_primary,
+            Self::Memory => tp.accent_secondary,
+            Self::Tools => tp.accent_highlight,
+        }
+    }
+}
+
+/// 方案 B「工具」统一聚合容器左侧 180px 紧凑导航轨 4 个直觉子区。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolsSubSection {
+    Automation,    // 自动化（原 Events / AuraBot / QQ）
+    Collaboration, // 协作（原 Team / Swarm v2 / 委员会 / 聊天室）
+    Extensions,    // 扩展（原 PluginsHub / 插件工坊 / MCP / 联邦）
+    Governance,    // 治理（JOUSKA 四大运维台账）
+}
+
+impl ToolsSubSection {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Automation,
+        Self::Collaboration,
+        Self::Extensions,
+        Self::Governance,
+    ];
+
+    pub(crate) fn label_zh(self) -> &'static str {
+        match self {
+            Self::Automation => "自动化",
+            Self::Collaboration => "协作",
+            Self::Extensions => "扩展",
+            Self::Governance => "治理",
+        }
+    }
+
+    pub(crate) fn subtitle_zh(self) -> &'static str {
+        match self {
+            Self::Automation => "AuraBot · QQ · 唤醒",
+            Self::Collaboration => "Swarm · 委员会 · 群聊",
+            Self::Extensions => "插件 · MCP · 联邦",
+            Self::Governance => "观察 · 维护 · 规则 · 验收",
+        }
+    }
+
+    pub(crate) fn icon(self) -> IconKind {
+        match self {
+            Self::Automation => IconKind::VoiceWave,
+            Self::Collaboration => IconKind::FederationMesh,
+            Self::Extensions => IconKind::PluginCube,
+            Self::Governance => IconKind::DualCoreShield,
+        }
+    }
+
+    pub(crate) fn accent(self) -> Color32 {
+        let tp = active_palette();
+        match self {
+            Self::Automation => tp.semantic_warn,
+            Self::Collaboration => tp.seal_red,
+            Self::Extensions => tp.accent_secondary,
+            Self::Governance => tp.accent_primary,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkspaceTab {
@@ -429,14 +535,6 @@ impl WorkspaceTab {
             Self::Cognitive => "认知与情绪",
             Self::DejaVu => "既视感认识卡",
             Self::Committee => "委员会审议详情",
-        }
-    }
-
-    /// 顶栏面向用户的导航显示标签（v4.0.0 平滑演进为「灵犀」，同时保留 `label_zh()` 契约兼容）。
-    pub(crate) fn topbar_display_label_zh(self) -> &'static str {
-        match self {
-            Self::Events => "灵犀",
-            other => other.label_zh(),
         }
     }
 
@@ -1196,6 +1294,17 @@ struct AgentSoulApp {
     stage_sub_tab: StageSubTab,
     memory_view_tab: MemoryViewTab,
     team_view_tab: TeamViewTab,
+    /// 激进方案 B：工具聚合容器当前子区（自动化 / 协作 / 扩展 / 治理）
+    tools_sub_section: ToolsSubSection,
+    /// 当工具子区切到「治理」台账时置 true（保持 WorkspaceTab 100% 兼容）
+    tools_governance_active: bool,
+    /// JOUSKA 四大运维治理台账状态
+    governance_panel: GovernancePanelState,
+    /// 顶栏左侧角色头像快调轻弹层显隐与偏好（仅作用于当前角色，不改项目与权限）
+    role_quick_popover_open: bool,
+    role_quick_prefs: RoleQuickPrefs,
+    /// 最近一帧顶栏左侧角色头像按钮屏幕坐标（供角色快调轻弹层精准锚定）
+    last_avatar_anchor_rect: Option<Rect>,
 
     // 六层聚焦与详情弹窗动画状态
     focused_dim: Option<GalaxyDimension>,
@@ -1603,6 +1712,8 @@ impl AgentSoulApp {
         let floating_stage_ctrl = Arc::new(Mutex::new(stage::StageController::new(has_gl)));
         let mut chat = ChatPanelState::default();
         chat.configure_assets(cfg.app_root.as_deref(), None);
+        theme::set_active_ion_window_mode(chat.active_ion_mode());
+        let role_quick_prefs = load_desktop_role_quick_prefs(&prefs_dir);
         chat.apply_layout_prefs(saved_layout_prefs);
         if saved_shell_mode == DesktopShellMode::TideArc {
             chat.left_rail_open = false;
@@ -1711,6 +1822,12 @@ impl AgentSoulApp {
             stage_sub_tab: StageSubTab::Live2D,
             memory_view_tab: MemoryViewTab::Echo,
             team_view_tab: TeamViewTab::Unified,
+            tools_sub_section: ToolsSubSection::Automation,
+            tools_governance_active: false,
+            governance_panel: GovernancePanelState::default(),
+            role_quick_popover_open: false,
+            role_quick_prefs,
+            last_avatar_anchor_rect: None,
             focused_dim: None,
             last_drawer_dim: None,
             companion_mode: false,
@@ -2140,20 +2257,7 @@ impl AgentSoulApp {
             return;
         };
         if !self.core_mismatch_open {
-            let tp = active_palette();
-            let tint = match rel {
-                CoreVersionRelation::CoreOlder(_) => tp.semantic_warn,
-                CoreVersionRelation::CoreNewer(_) => tp.semantic_info,
-            };
-            egui::Area::new(egui::Id::new("core_version_mismatch_badge"))
-                .order(egui::Order::Foreground)
-                .anchor(egui::Align2::RIGHT_TOP, vec2(-16.0, 54.0))
-                .show(ctx, |ui| {
-                    if ui_kit::interactive_chip(ui, &tp, "Core 版本", false, tint).clicked() {
-                        self.core_mismatch_open = true;
-                        ctx.request_repaint();
-                    }
-                });
+            // G-059：版本不匹配微角标已收敛至顶栏 Core 状态呼吸点旁，点击展开本前景浮层（零整屏下压）
             return;
         }
         let tp = active_palette();
@@ -3230,8 +3334,14 @@ impl AgentSoulApp {
             .sync_external_committed(ThemeId::P3rReload, clean.clone());
         self.committed_custom_snapshot = None;
         self.apply_theme_live(ctx, ThemeId::P3rReload, &clean);
+        self.explicit_theme_overrides.p3r_cast_id = clean.p3r_cast_id.clone();
+        self.explicit_theme_overrides.p3r_wallpaper_slug = clean.p3r_wallpaper_slug.clone();
         let _ = save_desktop_theme_pref(&self.prefs_dir, ThemeId::P3rReload);
         let _ = save_desktop_theme_overrides_in_dir(&self.prefs_dir, &clean);
+        let _ = save_desktop_explicit_theme_overrides_in_dir(
+            &self.prefs_dir,
+            &self.explicit_theme_overrides,
+        );
         let remote_ov = self
             .explicit_theme_overrides
             .to_remote_dto(clean.sync_avatar_on_theme_change);
@@ -3310,8 +3420,14 @@ impl AgentSoulApp {
         self.theme_center.active_remote_theme_id = Some(theme_id.to_string());
         self.committed_custom_snapshot = None;
         self.apply_theme_live(ctx, ThemeId::P3rReload, &clean);
+        self.explicit_theme_overrides.p3r_cast_id = clean.p3r_cast_id.clone();
+        self.explicit_theme_overrides.p3r_wallpaper_slug = clean.p3r_wallpaper_slug.clone();
         let _ = save_desktop_theme_pref(&self.prefs_dir, ThemeId::P3rReload);
         let _ = save_desktop_theme_overrides_in_dir(&self.prefs_dir, &clean);
+        let _ = save_desktop_explicit_theme_overrides_in_dir(
+            &self.prefs_dir,
+            &self.explicit_theme_overrides,
+        );
         let remote_ov = self
             .explicit_theme_overrides
             .to_remote_dto(clean.sync_avatar_on_theme_change);
@@ -3368,6 +3484,12 @@ impl AgentSoulApp {
                 theme,
                 mut overrides,
             } => {
+                if self.low_power_lite_mode {
+                    self.preview_explicit_overrides_snapshot = None;
+                    self.theme_center.revert_preview_key();
+                    self.show_toast("请先退出纯白极简模式再试穿", false);
+                    return;
+                }
                 let preview_shell = if theme == ThemeId::TideLetterR2 {
                     DesktopShellMode::TideArc
                 } else {
@@ -3492,7 +3614,7 @@ impl AgentSoulApp {
                 if self.low_power_lite_mode {
                     self.preview_explicit_overrides_snapshot = None;
                     self.theme_center.revert_preview_key();
-                    self.show_toast("请先退出低功耗模式，再试穿商店主题", false);
+                    self.show_toast("请先退出纯白极简模式再试穿", false);
                     return;
                 }
                 let baseline_shell = if theme == ThemeId::TideLetterR2 {
@@ -4979,6 +5101,20 @@ impl AgentSoulApp {
                 ctx.request_repaint();
                 return;
             }
+            // ION 04 全局 Alt+F 一键秒切「专注 / 陪伴」（跨全站页签即时生效并原子落盘）
+            if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::F)) {
+                let next = self.chat.active_ion_mode().toggle_together_focus();
+                self.set_ion_window_mode_and_persist(ctx, next);
+                let msg = match next {
+                    ion::IonWindowMode::Focus => {
+                        "ION 工作窗：已切入「专注」（纯色实底 · 0ms 零动画，Alt+F 恢复）"
+                    }
+                    ion::IonWindowMode::Together => "ION 工作窗：已切回「陪伴」",
+                    ion::IonWindowMode::Home => "ION 工作窗：已切回「回家」",
+                };
+                self.show_toast(msg, true);
+                return;
+            }
         }
 
         if ctx.wants_keyboard_input()
@@ -5109,6 +5245,8 @@ impl AgentSoulApp {
             MemoryViewTab::Echo => {
                 self.api.fetch_ledger_stats();
                 self.api.fetch_hmm_state(None);
+                self.api.fetch_echo_last_turn_receipt();
+                self.api.fetch_echo_topic_card(None);
                 match self.panels.echo_sub_tab {
                     EchoSubTab::Search => {}
                     EchoSubTab::Ledger => {
@@ -5263,11 +5401,106 @@ impl AgentSoulApp {
         }
     }
 
+    /// 当前实际生效的 ION 04 三态（工作台三稿评选/Diff 审阅中自动切入 `Focus` 实底）。
+    fn effective_ion_window_mode(&self) -> ion::IonWindowMode {
+        if self.chat.review_mode_active {
+            ion::IonWindowMode::Focus
+        } else {
+            self.chat.active_ion_mode()
+        }
+    }
+
+    /// 切换 ION 04 三态并立即同步全局渲染管线 + 原子落盘至 `desktop-prefs.json`。
+    fn set_ion_window_mode_and_persist(&mut self, ctx: &egui::Context, mode: ion::IonWindowMode) {
+        self.chat.set_ion_window_mode(mode);
+        theme::set_active_ion_window_mode(mode);
+        let _ = save_desktop_ion_window_mode_pref(&self.prefs_dir, mode);
+        ctx.request_repaint();
+    }
+
+    /// 当前所处的激进方案 B 中央灵动岛 3 大主域（灵境/设置返回 `None`）。
+    fn active_primary_domain(&self) -> Option<PrimaryNavDomain> {
+        if self.tools_governance_active {
+            return Some(PrimaryNavDomain::Tools);
+        }
+        match self.tab {
+            WorkspaceTab::Chat => Some(PrimaryNavDomain::Workspace),
+            WorkspaceTab::Echo | WorkspaceTab::Cognitive | WorkspaceTab::DejaVu => {
+                Some(PrimaryNavDomain::Memory)
+            }
+            WorkspaceTab::Events
+            | WorkspaceTab::Team
+            | WorkspaceTab::Committee
+            | WorkspaceTab::PluginsHub => Some(PrimaryNavDomain::Tools),
+            WorkspaceTab::Stage | WorkspaceTab::Vital | WorkspaceTab::Settings => None,
+        }
+    }
+
+    /// 点击方案 B 中央灵动岛 3 大主域时的无损路由。
+    fn select_primary_domain(&mut self, domain: PrimaryNavDomain) {
+        match domain {
+            PrimaryNavDomain::Workspace => {
+                self.tools_governance_active = false;
+                self.switch_to_tab(WorkspaceTab::Chat);
+            }
+            PrimaryNavDomain::Memory => {
+                self.tools_governance_active = false;
+                self.switch_to_tab(WorkspaceTab::Echo);
+            }
+            PrimaryNavDomain::Tools => {
+                self.select_tools_sub_section(self.tools_sub_section);
+            }
+        }
+    }
+
+    /// 切换方案 B「工具」容器内部 4 个直觉子区（自动化 / 协作 / 扩展 / 治理）。
+    fn select_tools_sub_section(&mut self, section: ToolsSubSection) {
+        self.tools_sub_section = section;
+        match section {
+            ToolsSubSection::Automation => {
+                self.tools_governance_active = false;
+                self.switch_to_tab(WorkspaceTab::Events);
+            }
+            ToolsSubSection::Collaboration => {
+                self.tools_governance_active = false;
+                self.switch_to_tab(WorkspaceTab::Team);
+            }
+            ToolsSubSection::Extensions => {
+                self.tools_governance_active = false;
+                self.switch_to_tab(WorkspaceTab::PluginsHub);
+            }
+            ToolsSubSection::Governance => {
+                self.tools_governance_active = true;
+                self.api.fetch_health();
+            }
+        }
+    }
+
+    /// 当前角色显示名称（优先读活体角色名，缺省回落精简默认名）。
+    fn current_role_display_name(&self) -> String {
+        let active_id = self.live2d_state.active_avatar_id.trim();
+        if !active_id.is_empty() {
+            if let Some(av) = self
+                .live2d_state
+                .available_avatars
+                .iter()
+                .find(|a| a.id == active_id)
+            {
+                let name = av.name.trim();
+                if !name.is_empty() {
+                    return name.chars().take(10).collect();
+                }
+            }
+        }
+        "灵伴".to_string()
+    }
+
     fn switch_to_tab(&mut self, raw_tab: WorkspaceTab) {
+        self.tools_governance_active = false;
         if self.shell_mode == DesktopShellMode::TideArc {
             self.tide_r2.set_view(tide_r2::TideR2View::Workspace);
         }
-        // 旧扩展变体（Vital / Cognitive / DejaVu / Committee）无损路由到新 7 主域与对应子页
+        // 旧扩展变体（Vital / Cognitive / DejaVu / Committee）无损路由到主域与方案 B 工具子区
         let tab = match raw_tab {
             WorkspaceTab::Vital => {
                 self.stage_sub_tab = StageSubTab::Vital;
@@ -5283,7 +5516,20 @@ impl AgentSoulApp {
             }
             WorkspaceTab::Committee => {
                 self.team_view_tab = TeamViewTab::Committee;
+                self.tools_sub_section = ToolsSubSection::Collaboration;
                 WorkspaceTab::Team
+            }
+            WorkspaceTab::Events => {
+                self.tools_sub_section = ToolsSubSection::Automation;
+                WorkspaceTab::Events
+            }
+            WorkspaceTab::Team => {
+                self.tools_sub_section = ToolsSubSection::Collaboration;
+                WorkspaceTab::Team
+            }
+            WorkspaceTab::PluginsHub => {
+                self.tools_sub_section = ToolsSubSection::Extensions;
+                WorkspaceTab::PluginsHub
             }
             other => other,
         };
@@ -5645,11 +5891,11 @@ impl AgentSoulApp {
                             .wrap(),
                         );
                         ui.add_space(10.0);
-                        ui.checkbox(
+                        toggle_pill_switch(
+                            ui,
                             &mut self.close_prompt_remember,
-                            RichText::new("记住此选择（下次点 X 直接执行）")
-                                .size(11.5)
-                                .color(tp.text_muted),
+                            "记住此选择（下次点 X 直接执行）",
+                            tp.accent_primary,
                         );
                         ui.add_space(14.0);
                         ui.horizontal_wrapped(|ui| {
@@ -7073,6 +7319,10 @@ impl AgentSoulApp {
                         | ApiExtEvent::CognitiveOverview(Ok(_))
                         | ApiExtEvent::CognitiveQuery(Ok(_))
                         | ApiExtEvent::ThemesCatalog(Ok(_))
+                        | ApiExtEvent::EchoLastTurnReceipt(Ok(_))
+                        | ApiExtEvent::EchoTopicCard(Ok(_))
+                        | ApiExtEvent::ChatRoomsList(Ok(_))
+                        | ApiExtEvent::ChatRoomDetail(Ok(_))
                         | ApiExtEvent::ThemeSynced {
                             result: Ok(_), ..
                         }
@@ -7138,6 +7388,13 @@ impl AgentSoulApp {
                         }
                         self.live2d_state.set_action(Live2DAction::Happy);
                     }
+                }
+                ApiExtEvent::TurnStream(TurnStreamEvent::End { .. })
+                | ApiExtEvent::TurnStreamSession {
+                    event: TurnStreamEvent::End { .. },
+                    ..
+                } => {
+                    self.api.fetch_echo_last_turn_receipt();
                 }
                 ApiExtEvent::TurnStream(TurnStreamEvent::HmmPush { ptr, snippet, .. })
                 | ApiExtEvent::TurnStreamSession {
@@ -7959,6 +8216,24 @@ impl AgentSoulApp {
                         }
                     }
                 }
+                ApiExtEvent::ChatRoomDiscoveredAgents(res) => {
+                    self.panels.chat_room.on_discovered_agents(res);
+                }
+                ApiExtEvent::ChatRoomsList(res) => {
+                    self.panels.chat_room.on_rooms_list(res, &self.api);
+                }
+                ApiExtEvent::ChatRoomDetail(res) => {
+                    self.panels.chat_room.on_room_detail(res);
+                }
+                ApiExtEvent::ChatRoomAction(label, res) => {
+                    self.panels.chat_room.on_room_action(label, res, &self.api);
+                }
+                ApiExtEvent::EchoLastTurnReceipt(res) => {
+                    self.panels.echo_last_turn_receipt = res.ok();
+                }
+                ApiExtEvent::EchoTopicCard(res) => {
+                    self.panels.echo_topic_card = res.ok();
+                }
                 _ => {}
             }
         }
@@ -8155,31 +8430,50 @@ impl AgentSoulApp {
         }
     }
 
-    /// 渲染顶部七曜「一母多相」变形导航栏：
-    /// - `02 SpatialAstralStudy`：完全透明无横条背景 + 正中央一枚 L1 Dual-Kawase 真毛玻璃大圆角悬浮灵动岛；
-    /// - `01 ObsidianPrism`：碳黑终末战术顶栏 + 矢量翡翠棱镜标 + `AGENTSOUL // V4` + 无胖胶囊锐利底光条；
-    /// - `03 NeoCeladonEditorial` & `08 SunlitConservatory`：暖宣纸/奶油纸顶栏 + `0.65px` 乌丝栏细线 + 衬线品牌字；
-    /// - `09 AstrolabeLattice`：皇家深靛天文台 + 页签间 3px 纯矢量香槟菱形 + 6px 对称菱形香槟描边；
-    /// - 全主题 Core 状态灯均可点击唤起 L2 Cinema Rack Focus 双光轨内核诊断总览弹窗！
+    /// 渲染激进方案 B 极简 3 域无框光刃灵动岛顶栏：
+    /// - 最左侧：角色圆角微头像与名称（点击弹出角色快调轻弹层，直达换角色/称呼/回应偏好/桌宠/全屏灵境舞台与系统体征）；
+    /// - 正中央：44px HORIZON 无框光刃灵动岛，收敛为 3 大直觉主域（`工作台 / 记忆 / 工具`）+ Core 状态呼吸点与 G-059 版本角标；
+    /// - 最右侧：精简 4 锚（`ION 三态胶囊` / `主题胶囊` / `设置入口` / `··· 更多菜单`）；
+    /// - 全程响应 ION 04 三态（Home 100% / Together 72% / Focus 纯色 0ms）。
     fn render_top_chrome(&mut self, ctx: &egui::Context, _dt: f32) {
         let tp = active_palette();
         let cur_theme = active_theme();
-        let active_accent = self.tab.accent();
+        let effective_ion_mode = self.effective_ion_window_mode();
+        let ion_focus_solid = ion::is_focus_solid_canvas(effective_ion_mode);
+        let ion_backdrop_scale = ion::backdrop_opacity_for_mode(effective_ion_mode);
+        let ion_surface_alpha = ion::panel_surface_alpha_for_mode(effective_ion_mode, !tp.is_light);
+        let active_domain = self.active_primary_domain();
+        let active_accent = active_domain
+            .map(PrimaryNavDomain::accent)
+            .unwrap_or_else(|| self.tab.accent());
+
         let mut switch_theme_to: Option<ThemeId> = None;
         let mut open_theme_center = false;
+        let mut open_settings = false;
         let mut toggle_floating = false;
         let mut toggle_lite_mode: Option<bool> = None;
         let mut toggle_theater_centered = false;
         let mut unlock_passthrough = false;
         let mut open_kernel_diag = false;
+        let mut toggle_role_popover = false;
+        let mut set_ion_mode: Option<ion::IonWindowMode> = None;
+        let mut pick_domain: Option<PrimaryNavDomain> = None;
+        let mut toggle_core_mismatch = false;
+
         let lite_mode_on = self.low_power_lite_mode;
         let theater_centered_on = self.theater_centered;
         let floating_open = self.floating_companion_open;
         let floating_passthrough = self.is_floating_passthrough();
+        let role_name = self.current_role_display_name();
+        let mismatch_rel = if self.core_mismatch_dismissed {
+            None
+        } else {
+            self.core_version_relation()
+        };
+        let has_core_mismatch = mismatch_rel.is_some();
 
         let is_horizon = matches!(cur_theme, ThemeId::HorizonVoid | ThemeId::HorizonPorcelain);
         let is_p3r = cur_theme == ThemeId::P3rReload;
-        // v3.2.0 JOUSKA HORIZON 无框光刃灵动岛：P3R / HORIZON / 星穹液璃系（非极简低功耗模式）统一采用悬空液璃灵动岛 + 底部光刃
         let is_astral_island = !lite_mode_on
             && (cur_theme == ThemeId::SpatialAstralStudy
                 || tp.floating_island_chrome
@@ -8193,13 +8487,15 @@ impl AgentSoulApp {
         let is_astrolabe = cur_theme == ThemeId::AstrolabeLattice;
 
         let fscale = theme::font_scale();
-        let base_top_h = if is_astral_island { 46.0 } else { 38.0 };
+        let base_top_h = if is_astral_island { 44.0 } else { 40.0 };
         let top_h = if fscale > 1.15 {
             (base_top_h + (fscale - 1.0) * 14.0).ceil()
         } else {
             base_top_h
         };
-        let top_fill = if is_astral_island {
+        let top_fill = if ion_focus_solid {
+            ion::focus_solid_canvas_color(!tp.is_light)
+        } else if is_astral_island {
             Color32::TRANSPARENT
         } else if is_obsidian || is_paper_editorial {
             tp.surface_0
@@ -8222,12 +8518,12 @@ impl AgentSoulApp {
             CoreLinkState::Offline => tp.semantic_err,
         };
 
-        // 02 星穹液璃 / P3R Reload：尊重 5 轴 BackdropMode 与 backdrop_opacity，取同源 2K/4K 背景供透明顶条衔接
-        // HORIZON 双视界严禁贴旧照片底图（必须无缝衔接径向渐变主画布）
         let top_overrides = active_theme_overrides();
-        let top_bg_opacity = top_overrides.backdrop_opacity.clamp(0.0, 1.0);
+        let top_bg_opacity = (top_overrides.backdrop_opacity.clamp(0.0, 1.0) * ion_backdrop_scale)
+            .clamp(0.0, 1.0);
         let is_ion = cur_theme == ThemeId::IonTide;
         let (astral_bg_src, top_p3r_visual) = if is_astral_island
+            && !ion_focus_solid
             && !is_horizon
             && !is_ion
             && top_overrides.backdrop_mode == BackdropMode::Image
@@ -8285,17 +8581,28 @@ impl AgentSoulApp {
             .frame(
                 Frame::NONE
                     .fill(top_fill)
-                    .inner_margin(Margin::symmetric(12, if is_astral_island { 6 } else { 3 })),
+                    .inner_margin(Margin::symmetric(12, if is_astral_island { 5 } else { 4 })),
             )
             .show(ctx, |ui| {
                 let bar_rect = ui
                     .max_rect()
-                    .expand2(vec2(12.0, if is_astral_island { 6.0 } else { 3.0 }));
+                    .expand2(vec2(12.0, if is_astral_island { 5.0 } else { 4.0 }));
                 let screen_rect = ctx.screen_rect();
 
-
-                // 02 星穹液璃 / HORIZON 悬浮灵动岛：顶栏无缝透出同源背景
-                if is_astral_island {
+                // 背景铺底：ION Focus 100% 纯色实底；非 Focus 遵循主题与 ION 背景通透度
+                if ion_focus_solid {
+                    let p = ui.painter().with_clip_rect(bar_rect);
+                    p.rect_filled(
+                        bar_rect,
+                        CornerRadius::ZERO,
+                        ion::focus_solid_canvas_color(!tp.is_light),
+                    );
+                    let y_bot = bar_rect.bottom() - 0.5;
+                    p.line_segment(
+                        [pos2(bar_rect.left(), y_bot), pos2(bar_rect.right(), y_bot)],
+                        Stroke::new(0.75_f32, palette::with_alpha(tp.hairline, 110)),
+                    );
+                } else if is_astral_island {
                     let p = ui.painter().with_clip_rect(bar_rect);
                     if is_horizon {
                         soul_gfx::aesthetics::paint_horizon_radial_backdrop_gradient(
@@ -8349,31 +8656,12 @@ impl AgentSoulApp {
                 } else {
                     let p = ui.painter();
                     let y_bot = bar_rect.bottom() - 0.5;
-                    if is_p3r {
-                        // P3R Reload：2.5px 冰电青/角色强调色锐利底切线 + 左侧绯红战术斜切段
-                        p.line_segment(
-                            [
-                                pos2(bar_rect.left(), bar_rect.bottom() - 1.25),
-                                pos2(bar_rect.right(), bar_rect.bottom() - 1.25),
-                            ],
-                            Stroke::new(2.5_f32, tp.accent_primary),
-                        );
-                        let slash_w = (bar_rect.width() * 0.14).clamp(96.0, 168.0);
-                        let slash_pts = vec![
-                            pos2(bar_rect.left(), bar_rect.bottom() - 3.5),
-                            pos2(bar_rect.left() + slash_w + 10.0, bar_rect.bottom() - 3.5),
-                            pos2(bar_rect.left() + slash_w, bar_rect.bottom()),
-                            pos2(bar_rect.left(), bar_rect.bottom()),
-                        ];
-                        p.add(Shape::convex_polygon(slash_pts, tp.decor_seal, Stroke::NONE));
-                    } else if is_paper_editorial {
-                        // 03 / 08：纯净 0.65px 乌丝栏细墨线，零霓虹发光横条
+                    if is_paper_editorial {
                         p.line_segment(
                             [pos2(bar_rect.left(), y_bot), pos2(bar_rect.right(), y_bot)],
                             Stroke::new(0.65_f32, tp.hairline),
                         );
                     } else if is_astrolabe {
-                        // 09 星象仪轨：0.75px 香槟金天文台细线
                         p.line_segment(
                             [pos2(bar_rect.left(), y_bot), pos2(bar_rect.right(), y_bot)],
                             Stroke::new(0.75_f32, palette::with_alpha(tp.accent_primary, 138)),
@@ -8386,23 +8674,13 @@ impl AgentSoulApp {
                                 palette::with_alpha(tp.border_glass, 135),
                             ),
                         );
-                        let glow_span = (bar_rect.width() * 0.52).clamp(200.0, 660.0);
-                        paint_fading_hairline(
-                            p,
-                            bar_rect.center().x - glow_span * 0.5,
-                            bar_rect.center().x + glow_span * 0.5,
-                            y_bot,
-                            1.15,
-                            palette::mix_color(tp.accent_primary, active_accent, 0.45, 135),
-                        );
                     }
                 }
 
-                let visible_tabs = self.visible_workspace_tabs();
                 let full_content_rect = ui.max_rect();
                 let dashboard_open = self.powertools.dashboard_open();
 
-                // 无框窗口顶部空白区拖拽与双击最大化/还原（严格后绘子控件优先截获，空白区才生效）
+                // 无框窗口顶部空白区拖拽与双击最大化/还原
                 let bar_drag_resp = ui.interact(
                     bar_rect,
                     ui.id().with("classic_top_nav_window_drag"),
@@ -8415,7 +8693,7 @@ impl AgentSoulApp {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
 
-                // 右侧预留独立无框窗口控制槽（- □ ×，遵循 G-056 零键盘焦点，绝不与工具区重叠）
+                // 右侧预留独立无框窗口控制槽（- □ ×，遵循 G-056 零键盘焦点）
                 const WIN_CTRL_W: f32 = 90.0;
                 const WIN_CTRL_GAP: f32 = 6.0;
                 let content_rect = Rect::from_min_max(
@@ -8434,208 +8712,268 @@ impl AgentSoulApp {
                     full_content_rect.max,
                 );
 
-                // ── 02 星穹液璃 / HORIZON / P3R 专属：全透明顶条 + 正中央真毛玻璃大圆角灵动岛 + 右侧极简微钮 ──
-                if is_astral_island {
-                    let choice = select_topbar_density(content_rect, TOPBAR_MIN_GAP, |density| {
-                        measure_astral_topbar_zones(
-                            ui,
-                            density,
-                            cur_theme,
-                            &visible_tabs,
-                            self.tab,
-                            self.online,
-                            self.cfg.port,
-                            self.last_latency_ms,
-                            theater_centered_on,
-                            lite_mode_on,
-                            floating_passthrough,
-                        )
-                    });
-                    let density = choice.density;
-                    let slots = choice.slots;
-                    let nav_compact = density.nav_compact();
-                    let ultra_compact = density.is_ultra_compact();
-                    let astral_labels = build_astral_topbar_labels(
+                // 统一按方案 B 测量左（头像角色）/ 中（3 域灵动岛 + Core）/ 右（4 锚）几何槽位
+                let choice = select_topbar_density(content_rect, TOPBAR_MIN_GAP, |density| {
+                    measure_astral_topbar_zones(
+                        ui,
                         density,
+                        cur_theme,
+                        &role_name,
+                        active_domain,
                         self.online,
                         self.cfg.port,
                         self.last_latency_ms,
-                        theater_centered_on,
-                        lite_mode_on,
-                    );
+                        has_core_mismatch,
+                        effective_ion_mode,
+                        self.tab == WorkspaceTab::Settings,
+                    )
+                });
+                let density = choice.density;
+                let slots = choice.slots;
+                let nav_compact = density.nav_compact();
+                let ultra_compact = density.is_ultra_compact();
+                let astral_labels = build_astral_topbar_labels(
+                    density,
+                    self.online,
+                    self.cfg.port,
+                    self.last_latency_ms,
+                    effective_ion_mode,
+                );
 
-                    // 中央独立槽位：正中央一枚 L1 Dual-Kawase 真毛玻璃大圆角灵动岛（含星标 + 完整 7 页签 + Core 延迟点）
-                    ui.allocate_new_ui(
-                        egui::UiBuilder::new()
-                            .max_rect(slots.center)
-                            .layout(Layout::left_to_right(Align::Center)),
-                        |ui| {
-                            ui.set_clip_rect(slots.center);
-                            let island_slot = ui.painter().add(Shape::Noop);
-                            let capsule_slot = ui.painter().add(Shape::Noop);
-                            let mut active_tab_rect: Option<Rect> = None;
+                // ── 1. 左侧槽位：角色头像快调入口（直达角色快调轻弹层 / 全屏灵境舞台 / 系统体征） ──
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(slots.left)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        ui.set_clip_rect(slots.left);
+                        let avatar_active =
+                            self.role_quick_popover_open || self.tab == WorkspaceTab::Stage;
+                        let show_name = !ultra_compact;
+                        let name_galley = if show_name {
+                            Some(ui.painter().layout_no_wrap(
+                                role_name.clone(),
+                                FontId::new(
+                                    theme::scaled_px(12.5),
+                                    if avatar_active {
+                                        theme::bold_family_for(ctx)
+                                    } else {
+                                        egui::FontFamily::Proportional
+                                    },
+                                ),
+                                if avatar_active {
+                                    tp.text_primary
+                                } else {
+                                    tp.text_secondary
+                                },
+                            ))
+                        } else {
+                            None
+                        };
+                        let btn_w = measure_role_avatar_entry_width(ui, &role_name, ultra_compact);
+                        let (av_btn_r, av_resp) =
+                            ui.allocate_exact_size(vec2(btn_w, 30.0), Sense::click());
+                        if av_resp.hovered() {
+                            ctx.set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if ui.is_rect_visible(av_btn_r) {
+                            let bg_a = if avatar_active {
+                                if tp.is_light { 34 } else { 44 }
+                            } else if av_resp.hovered() {
+                                if tp.is_light { 22 } else { 28 }
+                            } else {
+                                0
+                            };
+                            if bg_a > 0 {
+                                ui.painter().rect_filled(
+                                    av_btn_r,
+                                    CornerRadius::same(15),
+                                    palette::with_alpha(tp.accent_primary, bg_a),
+                                );
+                            }
+                            if avatar_active || av_resp.hovered() {
+                                ui.painter().rect_stroke(
+                                    av_btn_r,
+                                    CornerRadius::same(15),
+                                    Stroke::new(
+                                        0.85_f32,
+                                        palette::with_alpha(
+                                            tp.accent_primary,
+                                            if avatar_active { 145 } else { 78 },
+                                        ),
+                                    ),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            let icon_r = Rect::from_min_size(
+                                pos2(av_btn_r.left() + 3.0, av_btn_r.center().y - 12.0),
+                                vec2(24.0, 24.0),
+                            );
+                            if let Some(tex) = self
+                                .live2d_bank
+                                .texture_for_action(Live2DAction::Idle)
+                                .map(|h| h.id())
+                                .or_else(|| self.v22_tex_cache.load_brand_icon_64(ctx, &self.v22_assets))
+                            {
+                                ui_assets::paint_rounded_image(
+                                    ui.painter(),
+                                    icon_r,
+                                    tex,
+                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                    8.0,
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                ui.painter().circle_filled(
+                                    icon_r.center(),
+                                    11.0,
+                                    palette::with_alpha(tp.accent_primary, 48),
+                                );
+                                paint_icon(
+                                    ui.painter(),
+                                    icon_r.center(),
+                                    13.0,
+                                    IconKind::Galaxy,
+                                    tp.accent_primary,
+                                    self.elapsed,
+                                );
+                            }
+                            ui.painter().rect_stroke(
+                                icon_r,
+                                CornerRadius::same(8),
+                                Stroke::new(
+                                    1.0_f32,
+                                    palette::with_alpha(
+                                        tp.accent_primary,
+                                        if avatar_active { 210 } else { 115 },
+                                    ),
+                                ),
+                                StrokeKind::Inside,
+                            );
+                            if let Some(g) = name_galley {
+                                let text_x = icon_r.right() + 6.0;
+                                ui.painter().galley(
+                                    pos2(text_x, av_btn_r.center().y - g.size().y * 0.5),
+                                    g,
+                                    if avatar_active || av_resp.hovered() {
+                                        tp.text_primary
+                                    } else {
+                                        tp.text_secondary
+                                    },
+                                );
+                            }
+                        }
+                        self.last_avatar_anchor_rect = Some(av_btn_r);
+                        self.spotlight_tour.anchors.avatar_btn = Some(av_btn_r);
+                        self.spotlight_tour.anchors.tab_stage = Some(av_btn_r);
+                        if av_resp
+                            .on_hover_text("角色快调：换人设、称呼、回应偏好、桌宠与全屏灵境舞台")
+                            .clicked()
+                        {
+                            toggle_role_popover = true;
+                        }
+                    },
+                );
 
-                            let island_inner = Frame::NONE
-                                .inner_margin(Margin::symmetric(if nav_compact { 8 } else { 12 }, 3))
-                                .show(ui, |ui| {
-                                    ui.horizontal_centered(|ui| {
-                                        ui.spacing_mut().item_spacing.x =
-                                            if nav_compact { 3.0 } else { 5.0 };
+                // ── 2. 中央槽位：方案 B 极简 3 域无框光刃灵动岛（工作台 / 记忆 / 工具 + Core 状态点与版本微角标） ──
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(slots.center)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        ui.set_clip_rect(slots.center);
+                        let island_slot = ui.painter().add(Shape::Noop);
+                        let capsule_slot = ui.painter().add(Shape::Noop);
+                        let mut active_tab_rect: Option<Rect> = None;
 
-                                        // 岛内左端：全新液璃星鲸品牌 Logo + AGENTSOUL（点击回灵境舞台）
-                                        let (star_r, star_resp) =
-                                            ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
-                                        if star_resp.hovered() {
-                                            ctx.set_cursor_icon(CursorIcon::PointingHand);
-                                        }
-                                        if let Some(brand_tex) = self
-                                            .v22_tex_cache
-                                            .load_brand_icon_64(ctx, &self.v22_assets)
-                                        {
-                                            ui_assets::paint_rounded_image(
-                                                ui.painter(),
-                                                Rect::from_center_size(
-                                                    star_r.center(),
-                                                    vec2(19.0, 19.0),
-                                                ),
-                                                brand_tex,
-                                                Rect::from_min_max(
-                                                    pos2(0.0, 0.0),
-                                                    pos2(1.0, 1.0),
-                                                ),
-                                                5.0,
-                                                Color32::WHITE,
-                                            );
-                                        } else {
-                                            paint_four_star_vec(
-                                                ui.painter(),
-                                                star_r.center(),
-                                                6.5,
-                                                tp.accent_highlight,
-                                            );
-                                        }
-                                        if star_resp
-                                            .on_hover_text(format!(
-                                                "AgentSoul v{APP_VERSION} · 返回灵境舞台"
-                                            ))
-                                            .clicked()
-                                        {
-                                            self.switch_to_tab(WorkspaceTab::Stage);
-                                            self.set_focused_dim(None);
-                                        }
-                                        if astral_labels.show_brand_text {
-                                            let brand_resp = ui.add(
-                                                egui::Label::new(
-                                                    ui_kit::bold_text(
-                                                        "AGENTSOUL",
-                                                        12.0,
-                                                        tp.text_primary,
-                                                    )
-                                                    .extra_letter_spacing(0.7),
-                                                )
-                                                .wrap_mode(egui::TextWrapMode::Extend)
-                                                .sense(Sense::click()),
-                                            );
-                                            if brand_resp.hovered() {
-                                                ctx.set_cursor_icon(CursorIcon::PointingHand);
+                        let island_inner = Frame::NONE
+                            .inner_margin(Margin::symmetric(if nav_compact { 8 } else { 12 }, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal_centered(|ui| {
+                                    ui.spacing_mut().item_spacing.x =
+                                        if nav_compact { 4.0 } else { 6.0 };
+
+                                    // 3 大直觉主域：工作台 / 记忆 / 工具
+                                    for domain in PrimaryNavDomain::ALL {
+                                        let active = active_domain == Some(domain);
+                                        let shortcut_hint = match domain {
+                                            PrimaryNavDomain::Workspace => "工作台 (Ctrl+1)",
+                                            PrimaryNavDomain::Memory => "记忆中枢 (Ctrl+3)",
+                                            PrimaryNavDomain::Tools => {
+                                                "工具聚合：自动化 / 协作 / 扩展 / 治理"
                                             }
-                                            if brand_resp.clicked() {
-                                                self.switch_to_tab(WorkspaceTab::Stage);
-                                                self.set_focused_dim(None);
-                                            }
-                                        }
-                                        paint_thin_vertical_sep(
+                                        };
+                                        let resp = nav_pill_button_in_tray(
                                             ui,
-                                            16.0,
-                                            palette::with_alpha(tp.border_glass, 115),
+                                            domain.icon(),
+                                            domain.label_zh(),
+                                            active,
+                                            domain.accent(),
+                                            nav_compact,
+                                            self.elapsed,
+                                        )
+                                        .on_hover_text(shortcut_hint);
+                                        if active {
+                                            active_tab_rect = Some(resp.rect);
+                                        }
+                                        spotlight_tour::TourAnchors::merge_rect(
+                                            &mut self.spotlight_tour.anchors.top_nav,
+                                            resp.rect,
                                         );
-
-                                        // 岛内中间：完整 7 个导航页签（永不被遮挡）
-                                        for (idx, &tab) in visible_tabs.iter().enumerate() {
-                                            let active = self.tab == tab;
-                                            let resp = nav_pill_button_in_tray(
-                                                ui,
-                                                tab.icon(),
-                                                tab.topbar_display_label_zh(),
-                                                active,
-                                                tab.accent(),
-                                                nav_compact,
-                                                self.elapsed,
-                                            )
-                                            .on_hover_text(format!(
-                                                "{} (Ctrl+{})",
-                                                tab.topbar_display_label_zh(),
-                                                idx + 1
-                                            ));
-                                            if active {
-                                                active_tab_rect = Some(resp.rect);
+                                        match domain {
+                                            PrimaryNavDomain::Workspace => {
+                                                self.spotlight_tour.anchors.tab_chat =
+                                                    Some(resp.rect);
                                             }
-                                            spotlight_tour::TourAnchors::merge_rect(
-                                                &mut self.spotlight_tour.anchors.top_nav,
-                                                resp.rect,
-                                            );
-                                            match tab {
-                                                WorkspaceTab::Chat => {
-                                                    self.spotlight_tour.anchors.tab_chat =
-                                                        Some(resp.rect);
-                                                }
-                                                WorkspaceTab::Stage | WorkspaceTab::Vital => {
-                                                    self.spotlight_tour.anchors.tab_stage =
-                                                        Some(resp.rect);
-                                                }
-                                                WorkspaceTab::Echo
-                                                | WorkspaceTab::Cognitive
-                                                | WorkspaceTab::DejaVu => {
-                                                    self.spotlight_tour.anchors.tab_echo =
-                                                        Some(resp.rect);
-                                                }
-                                                WorkspaceTab::Team | WorkspaceTab::Committee => {
-                                                    self.spotlight_tour.anchors.tab_team =
-                                                        Some(resp.rect);
-                                                }
-                                                WorkspaceTab::Events => {
-                                                    self.spotlight_tour.anchors.tab_events =
-                                                        Some(resp.rect);
-                                                }
-                                                WorkspaceTab::PluginsHub => {
-                                                    self.spotlight_tour.anchors.tab_plugins =
-                                                        Some(resp.rect);
-                                                }
-                                                WorkspaceTab::Settings => {
-                                                    self.spotlight_tour.anchors.tab_settings =
-                                                        Some(resp.rect);
-                                                }
+                                            PrimaryNavDomain::Memory => {
+                                                self.spotlight_tour.anchors.tab_echo =
+                                                    Some(resp.rect);
                                             }
-                                            if resp.clicked() {
-                                                self.switch_to_tab(tab);
+                                            PrimaryNavDomain::Tools => {
+                                                self.spotlight_tour.anchors.tab_tools =
+                                                    Some(resp.rect);
                                             }
                                         }
-
-                                        paint_thin_vertical_sep(
-                                            ui,
-                                            16.0,
-                                            palette::with_alpha(tp.border_glass, 115),
-                                        );
-
-                                        // 岛内右端：可点击 Core 延迟呼吸点（点击开启 L2 双光轨诊断窗！）
-                                        let c_galley = ui.painter().layout_no_wrap(
-                                            astral_labels.core_text.clone(),
-                                            FontId::monospace(11.0),
-                                            tp.text_primary,
-                                        );
-                                        let cw = island_core_width(ui,cur_theme,nav_compact,c_galley.size().x);
-                                        let (cr, cresp) =
-                                            ui.allocate_exact_size(vec2(cw, 24.0), Sense::click());
-                                        if cresp.hovered() {
-                                            ctx.set_cursor_icon(CursorIcon::PointingHand);
-                                            ui.painter().rect_filled(
-                                                cr,
-                                                CornerRadius::same(12),
-                                                palette::with_alpha(core_dot_col, 32),
-                                            );
+                                        if resp.clicked() {
+                                            pick_domain = Some(domain);
                                         }
-                                        let dc = pos2(cr.left() + 8.0, cr.center().y);
-                                        let pulse = if is_ion {0.32} else {0.5 + 0.5 * (self.elapsed * 2.8).sin()};
+                                    }
+
+                                    paint_thin_vertical_sep(
+                                        ui,
+                                        16.0,
+                                        palette::with_alpha(tp.border_glass, 115),
+                                    );
+
+                                    // Core 延迟呼吸点（点击开启 L2 双光轨内核诊断窗）
+                                    let c_galley = ui.painter().layout_no_wrap(
+                                        astral_labels.core_text.clone(),
+                                        FontId::monospace(11.0),
+                                        tp.text_primary,
+                                    );
+                                    let cw = island_core_width(
+                                        ui,
+                                        cur_theme,
+                                        nav_compact,
+                                        c_galley.size().x,
+                                    );
+                                    let (cr, cresp) =
+                                        ui.allocate_exact_size(vec2(cw, 24.0), Sense::click());
+                                    if cresp.hovered() {
+                                        ctx.set_cursor_icon(CursorIcon::PointingHand);
+                                        ui.painter().rect_filled(
+                                            cr,
+                                            CornerRadius::same(12),
+                                            palette::with_alpha(core_dot_col, 32),
+                                        );
+                                    }
+                                    let dc = pos2(cr.left() + 8.0, cr.center().y);
+                                    let pulse = if is_ion || ion_focus_solid {
+                                        0.32
+                                    } else {
+                                        0.5 + 0.5 * (self.elapsed * 2.8).sin()
+                                    };
+                                    if !ion_focus_solid {
                                         paint_radial_glow(
                                             ui.painter(),
                                             dc,
@@ -8643,67 +8981,108 @@ impl AgentSoulApp {
                                             core_dot_col,
                                             84,
                                         );
-                                        ui.painter().circle_filled(dc, 3.0, core_dot_col);
-                                        ui.painter().galley(
-                                            pos2(
-                                                cr.left() + 16.0,
-                                                cr.center().y - c_galley.size().y * 0.5,
-                                            ),
-                                            c_galley,
-                                            if cresp.hovered() {
-                                                tp.text_primary
-                                            } else {
-                                                tp.text_secondary
-                                            },
-                                        );
-                                        if cresp
-                                            .on_hover_text(format!(
-                                                "{core_badge_full}
-点击开启 L2 内核诊断总览"
-                                            ))
-                                            .clicked()
-                                        {
-                                            open_kernel_diag = true;
-                                        }
-                                    });
-                                });
+                                    }
+                                    ui.painter().circle_filled(dc, 3.0, core_dot_col);
+                                    ui.painter().galley(
+                                        pos2(
+                                            cr.left() + 16.0,
+                                            cr.center().y - c_galley.size().y * 0.5,
+                                        ),
+                                        c_galley,
+                                        if cresp.hovered() {
+                                            tp.text_primary
+                                        } else {
+                                            tp.text_secondary
+                                        },
+                                    );
+                                    if cresp
+                                        .on_hover_text(format!(
+                                            "{core_badge_full}\n点击开启 L2 内核诊断总览"
+                                        ))
+                                        .clicked()
+                                    {
+                                        open_kernel_diag = true;
+                                    }
 
-                            let island_rect = island_inner.response.rect;
-                            let island_hover = ctx
-                                .input(|i| i.pointer.hover_pos())
-                                .filter(|&m| island_rect.expand(44.0).contains(m));
+                                    // G-059：Core 版本不一致微角标（收敛在 Core 点旁，点击展开浮层，绝不压下整屏）
+                                    if let Some(ref rel) = mismatch_rel {
+                                        let (badge_txt, badge_col) = match rel {
+                                            CoreVersionRelation::CoreOlder(_) => {
+                                                ("v升级", tp.semantic_warn)
+                                            }
+                                            CoreVersionRelation::CoreNewer(_) => {
+                                                ("新版本", tp.semantic_info)
+                                            }
+                                        };
+                                        if ui_kit::interactive_chip(
+                                            ui,
+                                            &tp,
+                                            badge_txt,
+                                            self.core_mismatch_open,
+                                            badge_col,
+                                        )
+                                        .on_hover_text("后台 Core 与桌面端版本不一致，点击查看详情")
+                                        .clicked()
+                                        {
+                                            toggle_core_mismatch = true;
+                                        }
+                                    }
+                                });
+                            });
+
+                        let island_rect = island_inner.response.rect;
+                        if is_astral_island || ion_focus_solid {
+                            let island_hover = if ion_focus_solid {
+                                None
+                            } else {
+                                ctx.input(|i| i.pointer.hover_pos())
+                                    .filter(|&m| island_rect.expand(44.0).contains(m))
+                            };
+                            let fill_alpha = if ion_focus_solid {
+                                255
+                            } else if is_p3r {
+                                ion_surface_alpha.saturating_sub(32).max(166)
+                            } else {
+                                ion_surface_alpha.saturating_sub(24).max(174)
+                            };
+                            let fill_base = if ion_focus_solid {
+                                tp.surface_1
+                            } else {
+                                tp.bg_glass_strong
+                            };
                             let mut island_style = soul_gfx::SdfSurfaceStyle::from_theme(
                                 &tp,
                                 Some((island_rect.height() * 0.5).clamp(14.0, 18.0)),
-                                Some(palette::with_alpha(
-                                    tp.bg_glass_strong,
-                                    if is_p3r { 166 } else { 174 },
-                                )),
+                                Some(palette::with_alpha(fill_base, fill_alpha)),
                                 Some(if is_p3r {
                                     tp.accent_primary
                                 } else {
                                     active_accent
                                 }),
                                 None,
-                                true,
+                                !ion_focus_solid,
                                 island_hover,
                             );
                             island_style.shape = soul_gfx::ClipShape::RoundedRect {
                                 radius: (island_rect.height() * 0.5).clamp(14.0, 18.0),
                             };
-                            island_style.blur_layer = soul_gfx::BlurSourceLayer::L1StageBackdrop;
-                            if is_ion {
-                                island_style = island_style.with_outer_l1_glass(&tp);
+                            if ion_focus_solid {
+                                island_style.blur_layer = soul_gfx::BlurSourceLayer::None;
+                                island_style.refraction_strength = 0.0;
+                                island_style.shadow_blur = 0.0;
+                                island_style.border_width = 0.85;
+                                island_style.border_color = palette::with_alpha(tp.hairline, 110);
                             } else {
-                                island_style.refraction_strength = tp.glass_refraction.min(0.06);
-                            }
-                            island_style.shadow_blur = if is_ion { 6.0 } else { 14.0 };
-                            if is_ion {
-                                island_style.border_color = palette::with_alpha(tp.accent_secondary, 75);
-                                island_style.border_color_alt = palette::with_alpha(tp.accent_primary, 87);
-                                island_style.noise_amount = 0.002;
-                            }
-                            if is_horizon || is_p3r {
+                                island_style.blur_layer =
+                                    soul_gfx::BlurSourceLayer::L1StageBackdrop;
+                                if is_ion {
+                                    island_style = island_style.with_outer_l1_glass(&tp);
+                                } else {
+                                    island_style.refraction_strength =
+                                        tp.glass_refraction.min(0.06);
+                                }
+                                island_style.shadow_blur = if is_ion { 6.0 } else { 14.0 };
+                                // HORIZON 纯无框玻璃去粗描边
                                 island_style.border_width = 0.0;
                             }
                             soul_gfx::paint_sdf_surface_into_slot(
@@ -8712,8 +9091,8 @@ impl AgentSoulApp {
                                 island_rect,
                                 &island_style,
                             );
-                            // HORIZON 无框光刃灵动岛：胶囊底部绘制冰电青 / 角色主色微光刃高光线
-                            if !is_ion {
+                            // HORIZON 无框光刃灵动岛底部流动光刃芯（Focus/Off 零动画）
+                            if !is_ion && !ion_focus_solid {
                                 let blade_motion = theme::active_motion_mode();
                                 liquid_glass::paint_horizon_island_lightblade(
                                     ui.painter(),
@@ -8725,1004 +9104,382 @@ impl AgentSoulApp {
                                     blade_motion,
                                 );
                             }
+                        } else if !is_obsidian && !is_paper_editorial && !is_astrolabe {
+                            paint_pill_tray_into_slot(
+                                ui.painter(),
+                                island_slot,
+                                island_rect,
+                                (island_rect.height() * 0.5).clamp(12.0, 16.0),
+                                active_accent,
+                            );
+                        }
 
-                            if let Some(target) = active_tab_rect {
-                                let nav_x = self.spring_pool.animate(
-                                    "top_nav_island_capsule_x",
-                                    target.left(),
-                                    target.left(),
-                                    ui_motion::SpringConfig::SNAPPY,
-                                );
-                                let nav_w = self
-                                    .spring_pool
-                                    .animate(
-                                        "top_nav_island_capsule_w",
-                                        target.width(),
-                                        target.width(),
+                        if let Some(target) = active_tab_rect {
+                            let (nav_x, nav_w) = if ion_focus_solid {
+                                (target.left(), target.width().max(28.0))
+                            } else {
+                                (
+                                    self.spring_pool.animate(
+                                        "top_nav_island_capsule_x",
+                                        target.left(),
+                                        target.left(),
                                         ui_motion::SpringConfig::SNAPPY,
-                                    )
-                                    .max(28.0);
-                                let cap_rect = Rect::from_min_size(
-                                    pos2(nav_x, target.top()),
-                                    vec2(nav_w, target.height()),
-                                );
-                                paint_spring_nav_capsule_into_slot(
-                                    ui.painter(),
-                                    capsule_slot,
-                                    cap_rect,
-                                    active_accent,
-                                );
-                                let prism_y = cap_rect.bottom() - 1.5;
-                                let prism = Rect::from_min_max(
-                                    pos2(cap_rect.left() + 8.0, prism_y),
-                                    pos2(cap_rect.right() - 8.0, prism_y + 1.0),
-                                );
-                                ui.painter().rect_filled(
-                                    prism,
-                                    CornerRadius::same(1),
-                                    palette::with_alpha(tp.accent_secondary, 235),
-                                );
-                                ui.painter().line_segment(
-                                    [prism.left_top(), prism.right_top()],
-                                    Stroke::new(0.7_f32, palette::with_alpha(tp.accent_primary, 245)),
-                                );
-                            }
-                        },
-                    );
-
-                    // 右侧独立槽位：极简工具区（严格限制在 slots.right，主题胶囊永远归位最左位，绝不穿透导航区）
-                    self.spotlight_tour.anchors.top_right_tools = Some(slots.right);
-                    ui.allocate_new_ui(
-                        egui::UiBuilder::new()
-                            .max_rect(slots.right)
-                            .layout(Layout::right_to_left(Align::Center)),
-                        |ui| {
-                            ui.set_clip_rect(slots.right);
-                            ui.spacing_mut().item_spacing.x = density.astral_right_spacing();
-
-                            // 5. 「···」更多菜单（收纳刷新当前页面 + 关窗偏好）
-                            {
-                                let cur_b = self.close_behavior;
-                                let mut new_b: Option<CloseWindowBehavior> = None;
-                                let mut refresh_clicked = false;
-
-                                let more_btn = action_pill_button(
-                                    ui,
-                                    None,
-                                    "···",
-                                    tp.accent_secondary,
-                                    false,
-                                    self.elapsed,
-                                )
-                                .on_hover_text("更多动作：刷新当前页面 · 关窗行为偏好");
-
-                                let popup_id = ui.make_persistent_id("top_more_menu_popup");
-                                if more_btn.clicked() {
-                                    ui.memory_mut(|m| m.toggle_popup(popup_id));
-                                    ctx.request_repaint();
-                                }
-
-                                egui::popup::popup_below_widget(
-                                    ui,
-                                    popup_id,
-                                    &more_btn,
-                                    egui::popup::PopupCloseBehavior::CloseOnClickOutside,
-                                    |ui| {
-                                        ui.set_min_width(196.0);
-                                        if action_pill_button(
-                                            ui,
-                                            Some(IconKind::RefreshSync),
-                                            "刷新当前页面 (F5)",
-                                            tp.accent_secondary,
-                                            false,
-                                            self.elapsed,
+                                    ),
+                                    self.spring_pool
+                                        .animate(
+                                            "top_nav_island_capsule_w",
+                                            target.width(),
+                                            target.width(),
+                                            ui_motion::SpringConfig::SNAPPY,
                                         )
-                                        .clicked()
-                                        {
-                                            refresh_clicked = true;
-                                            ui.memory_mut(|m| m.close_popup());
-                                        }
-                                        ui.add_space(6.0);
-                                        ui.separator();
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new("点关闭按钮（X）时")
-                                                .size(11.0)
-                                                .color(tp.text_muted),
-                                        );
-                                        ui.add_space(4.0);
-                                        if ui
-                                            .radio(
-                                                cur_b == CloseWindowBehavior::HideToTray,
-                                                "隐藏到托盘（最小化）",
-                                            )
-                                            .clicked()
-                                        {
-                                            new_b = Some(CloseWindowBehavior::HideToTray);
-                                            ui.memory_mut(|m| m.close_popup());
-                                        }
-                                        if ui
-                                            .radio(
-                                                cur_b == CloseWindowBehavior::Exit,
-                                                "直接关闭（退出）",
-                                            )
-                                            .clicked()
-                                        {
-                                            new_b = Some(CloseWindowBehavior::Exit);
-                                            ui.memory_mut(|m| m.close_popup());
-                                        }
-                                        if ui
-                                            .radio(
-                                                cur_b == CloseWindowBehavior::Ask,
-                                                "每次都询问",
-                                            )
-                                            .clicked()
-                                        {
-                                            new_b = Some(CloseWindowBehavior::Ask);
-                                            ui.memory_mut(|m| m.close_popup());
-                                        }
-                                    },
-                                );
-
-                                if refresh_clicked {
-                                    self.refresh_active_page(true);
-                                    self.show_toast("已刷新当前页面", true);
-                                }
-                                if let Some(b) = new_b {
-                                    self.close_behavior = b;
-                                    let _ = save_close_window_behavior(&self.prefs_dir, b);
-                                    let label = match b {
-                                        CloseWindowBehavior::HideToTray => "已记住：隐藏到托盘",
-                                        CloseWindowBehavior::Exit => "已记住：直接关闭",
-                                        CloseWindowBehavior::Ask => "已改为：每次都询问",
-                                    };
-                                    self.show_toast(label, true);
-                                }
-                            }
-
-                            // 4. 仪表盘
-                            if render_astral_micro_icon_btn(
-                                ui,
-                                IconKind::VitalPulse,
-                                "",
-                                tp.accent_secondary,
-                                dashboard_open,
-                                self.elapsed,
-                            )
-                            .on_hover_text(
-                                "Powertools 仪表盘：请求遥测、用量热力图、模型健康与价格",
-                            )
-                            .clicked()
-                            {
-                                self.powertools.toggle_dashboard();
-                            }
-
-                            // 应急解穿透（仅在穿透态出现）
-                            if floating_passthrough {
-                                if render_astral_micro_icon_btn(
-                                    ui,
-                                    IconKind::Lock,
-                                    astral_labels.unlock_label,
-                                    tp.semantic_warn,
-                                    true,
-                                    self.elapsed,
+                                        .max(28.0),
                                 )
-                                .on_hover_text("解除悬浮桌宠鼠标点击穿透")
-                                .clicked()
-                                {
-                                    unlock_passthrough = true;
-                                }
-                            }
+                            };
+                            let cap_rect = Rect::from_min_size(
+                                pos2(nav_x, target.top()),
+                                vec2(nav_w, target.height()),
+                            );
+                            paint_spring_nav_capsule_into_slot(
+                                ui.painter(),
+                                capsule_slot,
+                                cap_rect,
+                                active_accent,
+                            );
+                            let prism_y = cap_rect.bottom() - 1.5;
+                            let prism = Rect::from_min_max(
+                                pos2(cap_rect.left() + 8.0, prism_y),
+                                pos2(cap_rect.right() - 8.0, prism_y + 1.0),
+                            );
+                            ui.painter().rect_filled(
+                                prism,
+                                CornerRadius::same(1),
+                                palette::with_alpha(tp.accent_secondary, 235),
+                            );
+                            ui.painter().line_segment(
+                                [prism.left_top(), prism.right_top()],
+                                Stroke::new(0.7_f32, palette::with_alpha(tp.accent_primary, 245)),
+                            );
+                        }
+                    },
+                );
 
-                            // 2. 悬浮桌宠
-                            if render_astral_micro_icon_btn(
+                // ── 3. 右侧槽位：精简 4 锚（ION 三态胶囊 / 主题胶囊 / 设置入口 / ··· 更多菜单） ──
+                self.spotlight_tour.anchors.top_right_tools = Some(slots.right);
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(slots.right)
+                        .layout(Layout::right_to_left(Align::Center)),
+                    |ui| {
+                        ui.set_clip_rect(slots.right);
+                        ui.spacing_mut().item_spacing.x = density.astral_right_spacing();
+
+                        // 锚 4：「···」更多菜单（居中↔全宽 1180px、悬浮桌宠、纯白极简低功耗、Powertools、F5 刷新、关窗偏好）
+                        {
+                            let cur_b = self.close_behavior;
+                            let mut new_b: Option<CloseWindowBehavior> = None;
+                            let mut refresh_clicked = false;
+                            let mut toggle_dashboard_clicked = false;
+
+                            let more_btn = action_pill_button(
                                 ui,
-                                IconKind::FloatingPet,
-                                "",
-                                if floating_open {
-                                    tp.accent_highlight
-                                } else {
-                                    tp.accent_secondary
-                                },
-                                floating_open,
-                                self.elapsed,
-                            )
-                            .on_hover_text("唤出/收起无边框透明置顶悬浮桌宠 (Ctrl+Shift+C)")
-                            .clicked()
-                            {
-                                toggle_floating = true;
-                            }
-
-                            // 1c. 全站对称悬空液璃剧场：「居中平衡 ↔ 铺满全宽」一键切换
-                            if render_astral_micro_icon_btn(
-                                ui,
-                                IconKind::Layers,
-                                astral_labels.theater_label,
-                                if theater_centered_on {
-                                    tp.accent_primary
-                                } else {
-                                    tp.accent_secondary
-                                },
-                                theater_centered_on,
-                                self.elapsed,
-                            )
-                            .on_hover_text(if theater_centered_on {
-                                "当前：居中平衡液璃剧场（最大 1180px，两侧透视壁纸）
-点击切换为「铺满全宽」"
-                            } else {
-                                "当前：铺满全宽工作区
-点击切换为「居中平衡」对称悬空液璃剧场（两侧留出壁纸呼吸感）"
-                            })
-                            .clicked()
-                            {
-                                toggle_theater_centered = true;
-                            }
-
-                            // 1b. 纯白极简低功耗模式一键开关
-                            if render_astral_micro_icon_btn(
-                                ui,
-                                IconKind::CeladonLeaf,
-                                astral_labels.lite_label,
-                                if lite_mode_on {
-                                    tp.semantic_ok
-                                } else {
-                                    tp.accent_secondary
-                                },
-                                lite_mode_on,
-                                self.elapsed,
-                            )
-                            .on_hover_text(if lite_mode_on {
-                                "纯白极简低功耗模式已开启（零活体/零壁纸/零模糊）
-点击一键切回华丽活体主题"
-                            } else {
-                                "开启纯白极简低功耗模式：立即释放活体模型与壁纸显存，关闭模糊与动效（核显/轻薄本推荐）"
-                            })
-                            .clicked()
-                            {
-                                toggle_lite_mode = Some(!lite_mode_on);
-                            }
-
-                            // 1. 当前主题胶囊（永远归位 right 槽最左位；左键开主题中心，右键快切肤）
-                            let theme_center_active = self.tab == WorkspaceTab::Settings
-                                && self.settings.sub_tab == SettingsSubTab::ThemeCenter;
-                            let theme_resp = render_theme_capsule_btn(
-                                ui,
-                                cur_theme,
-                                theme_center_active,
-                                ultra_compact,
-                                true,
-                            )
-                            .on_hover_text(format!(
-                                "当前主题：{}
-点击打开主题中心 · 右键快切主题 (Ctrl+Shift+T)",
-                                cur_theme.display_name(),
-                            ));
-                            if theme_resp.secondary_clicked() {
-                                switch_theme_to = Some(cur_theme.next());
-                            } else if theme_resp.clicked() {
-                                open_theme_center = true;
-                            }
-                        },
-                    );
-                } else {
-                    // ── 标准顶栏分支（01 玄曜 / 03 天青 / 08 温室 / 09 星象 / 04 鲸歌 / 10 暖暮 / 星语猫娘 / 极简纯白）──
-                    let choice = select_topbar_density(content_rect, TOPBAR_MIN_GAP, |density| {
-                        measure_standard_topbar_zones(
-                            ui,
-                            density,
-                            cur_theme,
-                            is_obsidian,
-                            is_paper_editorial,
-                            is_astrolabe,
-                            &visible_tabs,
-                            self.tab,
-                            self.online,
-                            self.last_latency_ms,
-                            &core_badge_full,
-                            theater_centered_on,
-                            lite_mode_on,
-                            floating_open,
-                            dashboard_open,
-                            floating_passthrough,
-                        )
-                    });
-                    let density = choice.density;
-                    let slots = choice.slots;
-                    let nav_compact = density.nav_compact();
-                    let ultra_compact = density.is_ultra_compact();
-                    let sp = density.standard_spacing();
-                    let std_labels = build_standard_topbar_labels(
-                        density,
-                        is_obsidian,
-                        self.online,
-                        self.last_latency_ms,
-                        &core_badge_full,
-                        theater_centered_on,
-                        lite_mode_on,
-                    );
-
-                    // ── 左侧独立槽位：七曜差异化品牌区 ──
-                    ui.allocate_new_ui(
-                        egui::UiBuilder::new()
-                            .max_rect(slots.left)
-                            .layout(Layout::left_to_right(Align::Center)),
-                        |ui| {
-                            ui.set_clip_rect(slots.left);
-                            ui.spacing_mut().item_spacing.x = sp;
-
-                            if is_obsidian {
-                                // 01 玄曜棱镜：精致矢量翡翠棱镜标 + 等宽 AGENTSOUL // V4
-                                let (pr, presp) =
-                                    ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
-                                if presp.hovered() {
-                                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                paint_emerald_prism_logo(
-                                    ui.painter(),
-                                    pr.center(),
-                                    9.0,
-                                    tp.accent_primary,
-                                );
-                                if presp
-                                    .on_hover_text(format!("AgentSoul v{APP_VERSION} · 返回灵境舞台"))
-                                    .clicked()
-                                {
-                                    self.switch_to_tab(WorkspaceTab::Stage);
-                                    self.set_focused_dim(None);
-                                }
-                                let lbl_txt = if nav_compact {
-                                    "AGENTSOUL"
-                                } else {
-                                    "AGENTSOUL // V4"
-                                };
-                                let lresp = ui.add(
-                                    egui::Label::new(
-                                        RichText::new(lbl_txt)
-                                            .font(FontId::monospace(if nav_compact {
-                                                12.0
-                                            } else {
-                                                13.0
-                                            }))
-                                            .color(tp.text_primary),
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Extend)
-                                    .sense(Sense::click()),
-                                );
-                                if lresp.hovered() {
-                                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                if lresp.clicked() {
-                                    self.switch_to_tab(WorkspaceTab::Stage);
-                                    self.set_focused_dim(None);
-                                }
-                            } else if cur_theme == ThemeId::NeoCeladonEditorial {
-                                // 03 天青宋韵：迷你朱砂篆印标 + 衬线 AGENTSOUL · CELADON
-                                let (sr, sresp) =
-                                    ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-                                if sresp.hovered() {
-                                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                soul_gfx::stage_widgets::paint_cinnabar_seal_stamp(
-                                    ui.painter(),
-                                    sr.center(),
-                                    15.0,
-                                    tp.decor_seal,
-                                );
-                                if sresp
-                                    .on_hover_text(format!("AgentSoul v{APP_VERSION} · 返回灵境舞台"))
-                                    .clicked()
-                                {
-                                    self.switch_to_tab(WorkspaceTab::Stage);
-                                    self.set_focused_dim(None);
-                                }
-                                let title = if nav_compact {
-                                    "AGENTSOUL"
-                                } else {
-                                    "AGENTSOUL · CELADON"
-                                };
-                                let fsz = match density {
-                                    TopBarDensity::Wide => 14.5,
-                                    TopBarDensity::Medium => 13.5,
-                                    TopBarDensity::Compact | TopBarDensity::UltraCompact => 13.0,
-                                };
-                                let lresp = ui.add(
-                                    egui::Label::new(
-                                        RichText::new(title)
-                                            .font(FontId::new(fsz, theme::serif_family_for(ctx)))
-                                            .color(tp.text_primary),
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Extend)
-                                    .sense(Sense::click()),
-                                );
-                                if lresp.hovered() {
-                                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                if lresp.clicked() {
-                                    self.switch_to_tab(WorkspaceTab::Stage);
-                                    self.set_focused_dim(None);
-                                }
-                            } else if cur_theme == ThemeId::SunlitConservatory {
-                                // 08 白昼温室：鼠尾草清风标 + 衬线 AgentSoul · Conservatory
-                                let (lr, lresp) =
-                                    ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
-                                if lresp.hovered() {
-                                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                paint_icon(
-                                    ui.painter(),
-                                    lr.center(),
-                                    15.0,
-                                    IconKind::CeladonLeaf,
-                                    tp.accent_primary,
-                                    self.elapsed,
-                                );
-                                if lresp.clicked() {
-                                    self.switch_to_tab(WorkspaceTab::Stage);
-                                    self.set_focused_dim(None);
-                                }
-                                let title = if nav_compact {
-                                    "AgentSoul"
-                                } else {
-                                    "AgentSoul · Conservatory"
-                                };
-                                let fsz = match density {
-                                    TopBarDensity::Wide => 14.5,
-                                    TopBarDensity::Medium => 13.5,
-                                    TopBarDensity::Compact | TopBarDensity::UltraCompact => 13.0,
-                                };
-                                let tresp = ui.add(
-                                    egui::Label::new(
-                                        RichText::new(title)
-                                            .font(FontId::new(fsz, theme::serif_family_for(ctx)))
-                                            .color(tp.text_primary),
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Extend)
-                                    .sense(Sense::click()),
-                                );
-                                if tresp.hovered() {
-                                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                if tresp.clicked() {
-                                    self.switch_to_tab(WorkspaceTab::Stage);
-                                    self.set_focused_dim(None);
-                                }
-                            } else if is_astrolabe {
-                                // 09 星象仪轨：香槟菱形星标 + 天文台标题
-                                let (ar, aresp) =
-                                    ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
-                                if aresp.hovered() {
-                                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                paint_diamond_outline_vec(
-                                    ui.painter(),
-                                    ar.center(),
-                                    6.8,
-                                    tp.accent_primary,
-                                    1.2,
-                                );
-                                ui.painter().circle_filled(ar.center(), 2.0, tp.accent_primary);
-                                if aresp.clicked() {
-                                    self.switch_to_tab(WorkspaceTab::Stage);
-                                    self.set_focused_dim(None);
-                                }
-                                let title = if density == TopBarDensity::Wide {
-                                    "AGENTSOUL OBSERVATORY"
-                                } else {
-                                    "AGENTSOUL"
-                                };
-                                let tresp = ui.add(
-                                    egui::Label::new(
-                                        RichText::new(title)
-                                            .font(FontId::monospace(
-                                                if density == TopBarDensity::Wide { 12.0 } else { 11.5 },
-                                            ))
-                                            .color(tp.accent_primary),
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Extend)
-                                    .sense(Sense::click()),
-                                );
-                                if tresp.hovered() {
-                                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                if tresp.clicked() {
-                                    self.switch_to_tab(WorkspaceTab::Stage);
-                                    self.set_focused_dim(None);
-                                }
-                            } else {
-                                // 04 深海鲸歌 / 10 暖暮书斋 / 星语猫娘：高定品牌图标 + AgentSoul + 版本微标
-                                let (orb_rect, orb_resp) =
-                                    ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-                                if orb_resp.hovered() {
-                                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                let orb_hov = ui_motion::animate_bool(
-                                    ctx,
-                                    orb_resp.id.with("brand_orb_hov"),
-                                    orb_resp.hovered(),
-                                    0.15,
-                                );
-                                let orb_breath = ui_motion::motion_pulse(self.elapsed as f64, 1.9);
-                                let brand_col = tp.accent_highlight;
-                                paint_radial_glow(
-                                    ui.painter(),
-                                    orb_rect.center(),
-                                    13.5 + orb_breath * 3.5 + orb_hov * 3.0,
-                                    brand_col,
-                                    (28.0 + 16.0 * orb_breath + 22.0 * orb_hov) as u8,
-                                );
-                                let brand_icon_rect =
-                                    Rect::from_center_size(orb_rect.center(), vec2(22.0, 22.0));
-                                if let Some(brand_tex) =
-                                    self.v22_tex_cache.load_brand_icon_64(ctx, &self.v22_assets)
-                                {
-                                    ui_assets::paint_rounded_image(
-                                        ui.painter(),
-                                        brand_icon_rect,
-                                        brand_tex,
-                                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                        5.0,
-                                        Color32::WHITE,
-                                    );
-                                } else {
-                                    paint_icon(
-                                        ui.painter(),
-                                        orb_rect.center(),
-                                        18.0,
-                                        theme_icon_for(cur_theme),
-                                        brand_col,
-                                        self.elapsed,
-                                    );
-                                }
-                                if orb_resp
-                                    .on_hover_text(format!("AgentSoul v{APP_VERSION} · 返回灵境舞台"))
-                                    .clicked()
-                                {
-                                    self.switch_to_tab(WorkspaceTab::Stage);
-                                    self.set_focused_dim(None);
-                                }
-                                ui.add(
-                                    egui::Label::new(
-                                        ui_kit::bold_text(
-                                            "AgentSoul",
-                                            if ultra_compact { 13.0 } else { 14.5 },
-                                            tp.text_primary,
-                                        )
-                                        .extra_letter_spacing(if ultra_compact { 0.1 } else { 0.4 }),
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                );
-                                if density == TopBarDensity::Wide {
-                                    render_version_chip(ui, APP_VERSION);
-                                }
-                            }
-                        },
-                    );
-
-                    // ── 中间独立槽位：完整 7 项主工作台导航区（永不被右侧工具栏遮挡） ──
-                    ui.allocate_new_ui(
-                        egui::UiBuilder::new()
-                            .max_rect(slots.center)
-                            .layout(Layout::left_to_right(Align::Center)),
-                        |ui| {
-                            ui.set_clip_rect(slots.center);
-                            let use_tray_shell =
-                                !is_obsidian && !is_paper_editorial && !is_astrolabe;
-                            let tray_slot = ui.painter().add(Shape::Noop);
-                            let capsule_slot = ui.painter().add(Shape::Noop);
-                            let mut active_tab_rect: Option<Rect> = None;
-
-                            let tray_inner = Frame::NONE
-                                .inner_margin(Margin::symmetric(
-                                    if use_tray_shell {
-                                        if nav_compact { 3 } else { 4 }
-                                    } else {
-                                        0
-                                    },
-                                    if use_tray_shell { 2 } else { 0 },
-                                ))
-                                .show(ui, |ui| {
-                                    ui.horizontal_centered(|ui| {
-                                        ui.spacing_mut().item_spacing.x =
-                                            if nav_compact { 2.0 } else { 3.5 };
-                                        for (idx, &tab) in visible_tabs.iter().enumerate() {
-                                            if idx > 0 && is_astrolabe && !ultra_compact {
-                                                // 09 星象仪轨：页签间手绘 3px 纯矢量香槟金菱形（零豆腐块！）
-                                                let (dr, _) = ui.allocate_exact_size(
-                                                    vec2(8.0, 18.0),
-                                                    Sense::hover(),
-                                                );
-                                                paint_diamond_outline_vec(
-                                                    ui.painter(),
-                                                    dr.center(),
-                                                    3.0,
-                                                    palette::with_alpha(tp.accent_primary, 168),
-                                                    0.85,
-                                                );
-                                            } else if idx > 0 && is_obsidian && !nav_compact {
-                                                paint_thin_vertical_sep(
-                                                    ui,
-                                                    12.0,
-                                                    palette::with_alpha(tp.hairline, 120),
-                                                );
-                                            }
-
-                                            let active = self.tab == tab;
-                                            let resp = nav_pill_button_in_tray(
-                                                ui,
-                                                tab.icon(),
-                                                tab.topbar_display_label_zh(),
-                                                active,
-                                                tab.accent(),
-                                                nav_compact,
-                                                self.elapsed,
-                                            )
-                                            .on_hover_text(format!(
-                                                "{} (Ctrl+{})",
-                                                tab.topbar_display_label_zh(),
-                                                idx + 1
-                                            ));
-                                            if active {
-                                                active_tab_rect = Some(resp.rect);
-                                            }
-                                            spotlight_tour::TourAnchors::merge_rect(
-                                                &mut self.spotlight_tour.anchors.top_nav,
-                                                resp.rect,
-                                            );
-                                            match tab {
-                                                WorkspaceTab::Chat => {
-                                                    self.spotlight_tour.anchors.tab_chat =
-                                                        Some(resp.rect);
-                                                }
-                                                WorkspaceTab::Stage | WorkspaceTab::Vital => {
-                                                    self.spotlight_tour.anchors.tab_stage =
-                                                        Some(resp.rect);
-                                                }
-                                                WorkspaceTab::Echo
-                                                | WorkspaceTab::Cognitive
-                                                | WorkspaceTab::DejaVu => {
-                                                    self.spotlight_tour.anchors.tab_echo =
-                                                        Some(resp.rect);
-                                                }
-                                                WorkspaceTab::Team | WorkspaceTab::Committee => {
-                                                    self.spotlight_tour.anchors.tab_team =
-                                                        Some(resp.rect);
-                                                }
-                                                WorkspaceTab::Events => {
-                                                    self.spotlight_tour.anchors.tab_events =
-                                                        Some(resp.rect);
-                                                }
-                                                WorkspaceTab::PluginsHub => {
-                                                    self.spotlight_tour.anchors.tab_plugins =
-                                                        Some(resp.rect);
-                                                }
-                                                WorkspaceTab::Settings => {
-                                                    self.spotlight_tour.anchors.tab_settings =
-                                                        Some(resp.rect);
-                                                }
-                                            }
-                                            if resp.clicked() {
-                                                self.switch_to_tab(tab);
-                                            }
-                                        }
-                                    });
-                                });
-
-                            if use_tray_shell {
-                                paint_pill_tray_into_slot(
-                                    ui.painter(),
-                                    tray_slot,
-                                    tray_inner.response.rect,
-                                    12.0,
-                                    active_accent,
-                                );
-                            }
-
-                            if let Some(target) = active_tab_rect {
-                                let nav_x = self.spring_pool.animate(
-                                    "top_nav_island_capsule_x",
-                                    target.left(),
-                                    target.left(),
-                                    ui_motion::SpringConfig::SNAPPY,
-                                );
-                                let nav_w = self
-                                    .spring_pool
-                                    .animate(
-                                        "top_nav_island_capsule_w",
-                                        target.width(),
-                                        target.width(),
-                                        ui_motion::SpringConfig::SNAPPY,
-                                    )
-                                    .max(28.0);
-                                let cap_rect = Rect::from_min_size(
-                                    pos2(nav_x, target.top()),
-                                    vec2(nav_w, target.height()),
-                                );
-                                paint_spring_nav_capsule_into_slot(
-                                    ui.painter(),
-                                    capsule_slot,
-                                    cap_rect,
-                                    active_accent,
-                                );
-                                let prism_y = cap_rect.bottom() - 1.5;
-                                let prism = Rect::from_min_max(
-                                    pos2(cap_rect.left() + 8.0, prism_y),
-                                    pos2(cap_rect.right() - 8.0, prism_y + 1.0),
-                                );
-                                ui.painter().rect_filled(
-                                    prism,
-                                    CornerRadius::same(1),
-                                    palette::with_alpha(tp.accent_secondary, 235),
-                                );
-                                ui.painter().line_segment(
-                                    [prism.left_top(), prism.right_top()],
-                                    Stroke::new(0.7_f32, palette::with_alpha(tp.accent_primary, 245)),
-                                );
-                            }
-                        },
-                    );
-
-                    // ── 右侧独立槽位：工具组（严格右对齐 + 独立裁剪，主题胶囊永远归位最左位） ──
-                    self.spotlight_tour.anchors.top_right_tools = Some(slots.right);
-                    ui.allocate_new_ui(
-                        egui::UiBuilder::new()
-                            .max_rect(slots.right)
-                            .layout(Layout::right_to_left(Align::Center)),
-                        |ui| {
-                            ui.set_clip_rect(slots.right);
-                            ui.spacing_mut().item_spacing.x = sp;
-
-                            // 5. 「···」更多菜单（统一收纳刷新当前页面 + 关窗偏好）
-                            {
-                                let cur_b = self.close_behavior;
-                                let mut new_b: Option<CloseWindowBehavior> = None;
-                                let mut refresh_clicked = false;
-
-                                let more_btn = action_pill_button(
-                                    ui,
-                                    None,
-                                    "···",
-                                    tp.accent_secondary,
-                                    false,
-                                    self.elapsed,
-                                )
-                                .on_hover_text("更多动作：刷新当前页面 · 关窗行为偏好");
-
-                                let popup_id = ui.make_persistent_id("top_more_menu_popup");
-                                if more_btn.clicked() {
-                                    ui.memory_mut(|m| m.toggle_popup(popup_id));
-                                    ctx.request_repaint();
-                                }
-
-                                egui::popup::popup_below_widget(
-                                    ui,
-                                    popup_id,
-                                    &more_btn,
-                                    egui::popup::PopupCloseBehavior::CloseOnClickOutside,
-                                    |ui| {
-                                        ui.set_min_width(196.0);
-                                        if action_pill_button(
-                                            ui,
-                                            Some(IconKind::RefreshSync),
-                                            "刷新当前页面 (F5)",
-                                            tp.accent_secondary,
-                                            false,
-                                            self.elapsed,
-                                        )
-                                        .clicked()
-                                        {
-                                            refresh_clicked = true;
-                                            ui.memory_mut(|m| m.close_popup());
-                                        }
-                                        ui.add_space(6.0);
-                                        ui.separator();
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new("点关闭按钮（X）时")
-                                                .size(11.0)
-                                                .color(tp.text_muted),
-                                        );
-                                        ui.add_space(4.0);
-                                        if ui
-                                            .radio(
-                                                cur_b == CloseWindowBehavior::HideToTray,
-                                                "隐藏到托盘（最小化）",
-                                            )
-                                            .clicked()
-                                        {
-                                            new_b = Some(CloseWindowBehavior::HideToTray);
-                                            ui.memory_mut(|m| m.close_popup());
-                                        }
-                                        if ui
-                                            .radio(
-                                                cur_b == CloseWindowBehavior::Exit,
-                                                "直接关闭（退出）",
-                                            )
-                                            .clicked()
-                                        {
-                                            new_b = Some(CloseWindowBehavior::Exit);
-                                            ui.memory_mut(|m| m.close_popup());
-                                        }
-                                        if ui
-                                            .radio(
-                                                cur_b == CloseWindowBehavior::Ask,
-                                                "每次都询问",
-                                            )
-                                            .clicked()
-                                        {
-                                            new_b = Some(CloseWindowBehavior::Ask);
-                                            ui.memory_mut(|m| m.close_popup());
-                                        }
-                                    },
-                                );
-
-                                if refresh_clicked {
-                                    self.refresh_active_page(true);
-                                    self.show_toast("已刷新当前页面", true);
-                                }
-                                if let Some(b) = new_b {
-                                    self.close_behavior = b;
-                                    let _ = save_close_window_behavior(&self.prefs_dir, b);
-                                    let label = match b {
-                                        CloseWindowBehavior::HideToTray => "已记住：隐藏到托盘",
-                                        CloseWindowBehavior::Exit => "已记住：直接关闭",
-                                        CloseWindowBehavior::Ask => "已改为：每次都询问",
-                                    };
-                                    self.show_toast(label, true);
-                                }
-                            }
-
-                            // 4. 仪表盘
-                            if action_pill_button(
-                                ui,
-                                Some(IconKind::VitalPulse),
-                                std_labels.dashboard_label,
-                                tp.accent_secondary,
-                                dashboard_open,
-                                self.elapsed,
-                            )
-                            .on_hover_text(
-                                "Powertools 仪表盘：请求遥测、用量热力图、模型健康与价格",
-                            )
-                            .clicked()
-                            {
-                                self.powertools.toggle_dashboard();
-                            }
-
-                            // 3. Core 状态灯
-                            if status_beacon_button(
-                                ui,
-                                &std_labels.core_badge,
-                                core_dot_col,
-                                self.online,
-                                self.elapsed,
-                            )
-                            .on_hover_text(format!(
-                                "{core_badge_full}
-点击打开 L2 Cinema Rack Focus 内核诊断总览"
-                            ))
-                            .clicked()
-                            {
-                                open_kernel_diag = true;
-                            }
-
-                            // 应急解穿透（仅在穿透态出现）
-                            if floating_passthrough {
-                                if action_pill_button(
-                                    ui,
-                                    Some(IconKind::Lock),
-                                    std_labels.unlock_label,
-                                    tp.semantic_warn,
-                                    true,
-                                    self.elapsed,
-                                )
-                                .on_hover_text(
-                                    "悬浮桌宠当前为点击穿透态，点击立即恢复拖拽与触控交互",
-                                )
-                                .clicked()
-                                {
-                                    unlock_passthrough = true;
-                                }
-                            }
-
-                            // 2. 悬浮桌宠
-                            if action_pill_button(
-                                ui,
-                                Some(IconKind::FloatingPet),
-                                std_labels.float_label,
-                                if floating_open {
-                                    tp.accent_highlight
-                                } else {
-                                    tp.accent_secondary
-                                },
-                                floating_open,
-                                self.elapsed,
-                            )
-                            .on_hover_text(format!(
-                                "唤出/收起无边框透明置顶悬浮桌宠 (Ctrl+Shift+C)
-与主工作台并存 · 拖曳人物即可移动位置
-{core_badge_full}"
-                            ))
-                            .clicked()
-                            {
-                                toggle_floating = true;
-                            }
-
-                            // 1c. 全站对称悬空液璃剧场：「居中平衡 ↔ 铺满全宽」一键切换（纯白极简模式隐藏以保极简）
-                            if !lite_mode_on {
-                                if action_pill_button(
-                                    ui,
-                                    Some(IconKind::Layers),
-                                    std_labels.theater_label,
-                                    if theater_centered_on {
-                                        tp.accent_primary
-                                    } else {
-                                        tp.accent_secondary
-                                    },
-                                    theater_centered_on,
-                                    self.elapsed,
-                                )
-                                .on_hover_text(if theater_centered_on {
-                                    "当前：居中平衡液璃剧场（最大 1180px，两侧透视壁纸）
-点击切换为「铺满全宽」"
-                                } else {
-                                    "当前：铺满全宽工作区
-点击切换为「居中平衡」对称悬空液璃剧场"
-                                })
-                                .clicked()
-                                {
-                                    toggle_theater_centered = true;
-                                }
-                            }
-
-                            // 1b. 纯白极简低功耗模式一键开关
-                            if action_pill_button(
-                                ui,
-                                Some(IconKind::CeladonLeaf),
-                                std_labels.lite_label,
-                                if lite_mode_on {
-                                    tp.semantic_ok
-                                } else if self.hardware_rec.recommend_lite_mode {
+                                None,
+                                "···",
+                                if floating_passthrough || lite_mode_on {
                                     tp.semantic_warn
                                 } else {
                                     tp.accent_secondary
                                 },
-                                lite_mode_on,
+                                floating_passthrough || dashboard_open,
                                 self.elapsed,
                             )
-                            .on_hover_text(if lite_mode_on {
-                                "纯白极简低功耗模式已开启（已释放壁纸与活体模型显存）
-点击一键切回华丽活体主题"
-                            } else {
-                                "开启纯白极简低功耗模式：纯白高对比零模糊界面、禁载活体与大壁纸并立即释放显存（预计省 > 800 MB 显存）"
-                            })
-                            .clicked()
-                            {
-                                toggle_lite_mode = Some(!lite_mode_on);
+                            .on_hover_text(
+                                "更多菜单：居中/全宽 (1180px) · 悬浮桌宠 · 纯白极简低功耗 · Powertools · F5 刷新",
+                            );
+
+                            let popup_id = ui.make_persistent_id("top_more_menu_popup");
+                            if more_btn.clicked() {
+                                ui.memory_mut(|m| m.toggle_popup(popup_id));
+                                ctx.request_repaint();
                             }
 
-                            // 1. 当前主题胶囊（永远归位 right 槽最左位；左键开主题中心，右键快切肤）
-                            let theme_center_active = self.tab == WorkspaceTab::Settings
-                                && self.settings.sub_tab == SettingsSubTab::ThemeCenter;
-                            let theme_resp = render_theme_capsule_btn(
+                            egui::popup::popup_below_widget(
                                 ui,
-                                cur_theme,
-                                theme_center_active,
-                                ultra_compact,
-                                false,
+                                popup_id,
+                                &more_btn,
+                                egui::popup::PopupCloseBehavior::CloseOnClickOutside,
+                                |ui| {
+                                    ui.set_min_width(232.0);
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+
+                                    if !lite_mode_on {
+                                        let theater_txt = if theater_centered_on {
+                                            "居中平衡 (1180px) -> 切全宽"
+                                        } else {
+                                            "铺满全宽 -> 切居中平衡 (1180px)"
+                                        };
+                                        if action_pill_button(
+                                            ui,
+                                            Some(IconKind::Layers),
+                                            theater_txt,
+                                            tp.accent_primary,
+                                            theater_centered_on,
+                                            self.elapsed,
+                                        )
+                                        .clicked()
+                                        {
+                                            toggle_theater_centered = true;
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                    }
+
+                                    if action_pill_button(
+                                        ui,
+                                        Some(IconKind::FloatingPet),
+                                        if floating_open {
+                                            "收起悬浮桌宠 (Ctrl+Shift+C)"
+                                        } else {
+                                            "唤出悬浮桌宠 (Ctrl+Shift+C)"
+                                        },
+                                        tp.accent_highlight,
+                                        floating_open,
+                                        self.elapsed,
+                                    )
+                                    .clicked()
+                                    {
+                                        toggle_floating = true;
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+
+                                    if floating_passthrough {
+                                        if action_pill_button(
+                                            ui,
+                                            Some(IconKind::Lock),
+                                            "解除悬浮桌宠点击穿透",
+                                            tp.semantic_warn,
+                                            true,
+                                            self.elapsed,
+                                        )
+                                        .clicked()
+                                        {
+                                            unlock_passthrough = true;
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                    }
+
+                                    if action_pill_button(
+                                        ui,
+                                        Some(IconKind::CeladonLeaf),
+                                        if lite_mode_on {
+                                            "退出纯白极简低功耗模式"
+                                        } else {
+                                            "开启纯白极简低功耗模式"
+                                        },
+                                        if lite_mode_on {
+                                            tp.semantic_ok
+                                        } else {
+                                            tp.accent_secondary
+                                        },
+                                        lite_mode_on,
+                                        self.elapsed,
+                                    )
+                                    .clicked()
+                                    {
+                                        toggle_lite_mode = Some(!lite_mode_on);
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+
+                                    if action_pill_button(
+                                        ui,
+                                        Some(IconKind::VitalPulse),
+                                        if dashboard_open {
+                                            "关闭 Powertools 仪表盘"
+                                        } else {
+                                            "打开 Powertools 仪表盘"
+                                        },
+                                        tp.accent_secondary,
+                                        dashboard_open,
+                                        self.elapsed,
+                                    )
+                                    .clicked()
+                                    {
+                                        toggle_dashboard_clicked = true;
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+
+                                    if action_pill_button(
+                                        ui,
+                                        Some(IconKind::RefreshSync),
+                                        "刷新当前页面 (F5)",
+                                        tp.accent_secondary,
+                                        false,
+                                        self.elapsed,
+                                    )
+                                    .clicked()
+                                    {
+                                        refresh_clicked = true;
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+
+                                    ui.add_space(4.0);
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new("点关闭按钮（X）时")
+                                            .size(11.5)
+                                            .color(tp.text_muted),
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                                        for (beh, lbl) in [
+                                            (CloseWindowBehavior::HideToTray, "隐藏托盘"),
+                                            (CloseWindowBehavior::Exit, "直接退出"),
+                                            (CloseWindowBehavior::Ask, "每次询问"),
+                                        ] {
+                                            if ui_kit::interactive_chip(
+                                                ui,
+                                                &tp,
+                                                lbl,
+                                                cur_b == beh,
+                                                tp.accent_primary,
+                                            )
+                                            .clicked()
+                                            {
+                                                new_b = Some(beh);
+                                                ui.memory_mut(|m| m.close_popup());
+                                            }
+                                        }
+                                    });
+                                },
+                            );
+
+                            if toggle_dashboard_clicked {
+                                self.powertools.toggle_dashboard();
+                            }
+                            if refresh_clicked {
+                                self.refresh_active_page(true);
+                                self.show_toast("已刷新当前页面", true);
+                            }
+                            if let Some(b) = new_b {
+                                self.close_behavior = b;
+                                let _ = save_close_window_behavior(&self.prefs_dir, b);
+                                let label = match b {
+                                    CloseWindowBehavior::HideToTray => "已记住：隐藏到托盘",
+                                    CloseWindowBehavior::Exit => "已记住：直接关闭",
+                                    CloseWindowBehavior::Ask => "已改为：每次都询问",
+                                };
+                                self.show_toast(label, true);
+                            }
+                        }
+
+                        // 锚 3：设置入口（直达 WorkspaceTab::Settings）
+                        let settings_active =
+                            self.tab == WorkspaceTab::Settings && !self.tools_governance_active;
+                        let settings_resp = render_astral_micro_icon_btn(
+                            ui,
+                            IconKind::ArkShield,
+                            astral_labels.settings_label,
+                            if settings_active {
+                                tp.accent_primary
+                            } else {
+                                tp.accent_secondary
+                            },
+                            settings_active,
+                            self.elapsed,
+                        )
+                        .on_hover_text("系统设置（模型与核心 / 主题中心 / 灵魂方舟 · Ctrl+7）");
+                        self.spotlight_tour.anchors.tab_settings = Some(settings_resp.rect);
+                        if settings_resp.clicked() {
+                            open_settings = true;
+                        }
+
+                        // 锚 2：主题胶囊（左键开设置→主题中心 / 右键快切肤）
+                        let theme_center_active = self.tab == WorkspaceTab::Settings
+                            && self.settings.sub_tab == SettingsSubTab::ThemeCenter;
+                        let theme_resp = render_theme_capsule_btn(
+                            ui,
+                            cur_theme,
+                            theme_center_active,
+                            ultra_compact,
+                            is_astral_island,
+                        )
+                        .on_hover_text(format!(
+                            "当前主题：{}\n左键打开主题中心 · 右键快切主题 (Ctrl+Shift+T)",
+                            cur_theme.display_name(),
+                        ));
+                        if theme_resp.secondary_clicked() {
+                            switch_theme_to = Some(cur_theme.next());
+                        } else if theme_resp.clicked() {
+                            open_theme_center = true;
+                        }
+
+                        // 锚 1：ION 三态一键胶囊（回家 / 陪伴 / 专注，单击循环 / 右键直选 / Alt+F 秒切专注）
+                        {
+                            let ion_accent = match effective_ion_mode {
+                                ion::IonWindowMode::Home => tp.accent_highlight,
+                                ion::IonWindowMode::Together => tp.accent_primary,
+                                ion::IonWindowMode::Focus => tp.accent_secondary,
+                            };
+                            let ion_icon = match effective_ion_mode {
+                                ion::IonWindowMode::Home => IconKind::Galaxy,
+                                ion::IonWindowMode::Together => IconKind::Sparkles,
+                                ion::IonWindowMode::Focus => IconKind::EyeDejaVu,
+                            };
+                            let ion_resp = render_astral_micro_icon_btn(
+                                ui,
+                                ion_icon,
+                                astral_labels.ion_label,
+                                ion_accent,
+                                effective_ion_mode == ion::IonWindowMode::Focus,
+                                self.elapsed,
                             )
                             .on_hover_text(format!(
-                                "当前主题：{}
-点击打开主题中心 · 右键快切主题 (Ctrl+Shift+T)",
-                                cur_theme.display_name(),
+                                "ION 04 三态工作窗：当前「{}」\n左键循环切换（回家 / 陪伴 / 专注）· 右键直选 · 全局 Alt+F 秒切专注",
+                                effective_ion_mode.label()
                             ));
-                            if theme_resp.secondary_clicked() {
-                                switch_theme_to = Some(cur_theme.next());
-                            } else if theme_resp.clicked() {
-                                open_theme_center = true;
+                            self.spotlight_tour.anchors.ion_mode_btn = Some(ion_resp.rect);
+                            let ion_popup_id = ui.make_persistent_id("top_ion_mode_popup");
+                            if ion_resp.secondary_clicked() {
+                                ui.memory_mut(|m| m.toggle_popup(ion_popup_id));
+                                ctx.request_repaint();
+                            } else if ion_resp.clicked() {
+                                set_ion_mode = Some(effective_ion_mode.cycle_next());
                             }
-                        },
-                    );
-                }
+                            egui::popup::popup_below_widget(
+                                ui,
+                                ion_popup_id,
+                                &ion_resp,
+                                egui::popup::PopupCloseBehavior::CloseOnClickOutside,
+                                |ui| {
+                                    ui.set_min_width(176.0);
+                                    ui.spacing_mut().item_spacing.y = 5.0;
+                                    ui.label(
+                                        RichText::new("ION 04 三态工作窗 (Alt+F)")
+                                            .size(11.5)
+                                            .color(tp.text_muted),
+                                    );
+                                    for mode in ion::IonWindowMode::ALL {
+                                        let desc = match mode {
+                                            ion::IonWindowMode::Home => "回家 · 完整壁纸与高通透",
+                                            ion::IonWindowMode::Together => "陪伴 · 72% 柔化背景",
+                                            ion::IonWindowMode::Focus => "专注 · 纯色实底 0ms",
+                                        };
+                                        if ui_kit::interactive_chip(
+                                            ui,
+                                            &tp,
+                                            desc,
+                                            effective_ion_mode == mode,
+                                            tp.accent_primary,
+                                        )
+                                        .clicked()
+                                        {
+                                            set_ion_mode = Some(mode);
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                    }
+                                },
+                            );
+                        }
+                    },
+                );
 
                 // 无框窗口右上角 `- □ ×` 控制按钮（G-056：绝不获取键盘焦点，仅主鼠标点击触发）
                 ui.allocate_new_ui(
@@ -9738,8 +9495,34 @@ impl AgentSoulApp {
                 ui.advance_cursor_after_rect(full_content_rect);
             });
 
+        if toggle_role_popover {
+            self.role_quick_popover_open = !self.role_quick_popover_open;
+            if self.role_quick_popover_open && self.live2d_state.available_avatars.is_empty() {
+                self.api.fetch_avatars();
+            }
+            ctx.request_repaint();
+        }
+        if let Some(domain) = pick_domain {
+            self.select_primary_domain(domain);
+        }
+        if toggle_core_mismatch {
+            self.core_mismatch_open = !self.core_mismatch_open;
+            ctx.request_repaint();
+        }
+        if let Some(mode) = set_ion_mode {
+            self.set_ion_window_mode_and_persist(ctx, mode);
+            let msg = match mode {
+                ion::IonWindowMode::Home => "ION 工作窗：已切至「回家」（完整壁纸与高通透）",
+                ion::IonWindowMode::Together => "ION 工作窗：已切至「陪伴」（72% 柔化背景）",
+                ion::IonWindowMode::Focus => "ION 工作窗：已切至「专注」（纯色实底 · 0ms 零动画）",
+            };
+            self.show_toast(msg, true);
+        }
         if open_kernel_diag {
             self.open_kernel_diagnostics();
+        }
+        if open_settings {
+            self.switch_to_tab(WorkspaceTab::Settings);
         }
         if open_theme_center {
             self.open_theme_center();
@@ -9760,7 +9543,7 @@ impl AgentSoulApp {
             self.theater_centered = !self.theater_centered;
             let _ = save_theater_centered_pref(&self.prefs_dir, self.theater_centered);
             let msg = if self.theater_centered {
-                "已切换为「居中平衡」对称悬空液璃剧场"
+                "已切换为「居中平衡」对称悬空液璃剧场 (1180px)"
             } else {
                 "已切换为「铺满全宽」工作区"
             };
@@ -9769,12 +9552,570 @@ impl AgentSoulApp {
         }
     }
 
+    /// 渲染方案 B 顶栏左侧「角色快调轻弹层」：
+    /// 换角色/人设、调整称呼、回应方式偏好、声音/桌宠开关（仅作用于当前角色不改项目与权限），
+    /// 并附醒目「进入全屏灵境舞台」与「系统体征」直达入口。
+    fn render_role_quick_popover(&mut self, ctx: &egui::Context) {
+        if !self.role_quick_popover_open {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.role_quick_popover_open = false;
+            return;
+        }
+        let tp = active_palette();
+        let screen = ctx.screen_rect();
+        let anchor_rect = self
+            .last_avatar_anchor_rect
+            .unwrap_or_else(|| Rect::from_min_size(pos2(12.0, 4.0), vec2(96.0, 34.0)));
+        let pop_w = 324.0_f32.min((screen.width() - 24.0).max(260.0));
+        let pop_x = anchor_rect
+            .left()
+            .clamp(screen.left() + 10.0, (screen.right() - pop_w - 10.0).max(screen.left() + 10.0));
+        let pop_y = (anchor_rect.bottom() + 6.0).clamp(44.0, (screen.bottom() - 260.0).max(44.0));
+
+        let mut close_popover = false;
+        let mut pick_avatar: Option<String> = None;
+        let mut enter_stage = false;
+        let mut enter_vital = false;
+        let mut toggle_floating = false;
+        let mut trigger_voice_test = false;
+        let mut prefs_dirty = false;
+
+        let ion_mode = self.effective_ion_window_mode();
+        let card_alpha = ion::panel_surface_alpha_for_mode(ion_mode, !tp.is_light).max(238);
+        let card_bg = palette::with_alpha(tp.surface_1, card_alpha);
+        let border_col = palette::with_alpha(tp.border_glass, if tp.is_light { 165 } else { 140 });
+
+        let area_resp = egui::Area::new(Id::new("plan_b_role_quick_popover"))
+            .order(Order::Foreground)
+            .fixed_pos(pos2(pop_x, pop_y))
+            .interactable(true)
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(card_bg)
+                    .stroke(Stroke::new(1.0_f32, border_col))
+                    .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 14 }))
+                    .inner_margin(Margin::same(14))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 8],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, if tp.is_light { 42 } else { 96 }),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w - 28.0);
+
+                        // 头部：当前角色头像 + 名称 + 作用范围声明 + 关闭按钮
+                        ui.horizontal(|ui| {
+                            let (av_r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+                            if let Some(tex) = self
+                                .live2d_bank
+                                .texture_for_action(Live2DAction::Idle)
+                                .map(|h| h.id())
+                                .or_else(|| self.v22_tex_cache.load_brand_icon_64(ctx, &self.v22_assets))
+                            {
+                                ui_assets::paint_rounded_image(
+                                    ui.painter(),
+                                    av_r,
+                                    tex,
+                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                    10.0,
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                ui.painter().circle_filled(
+                                    av_r.center(),
+                                    14.0,
+                                    palette::with_alpha(tp.accent_primary, 48),
+                                );
+                                paint_icon(
+                                    ui.painter(),
+                                    av_r.center(),
+                                    15.0,
+                                    IconKind::Galaxy,
+                                    tp.accent_primary,
+                                    self.elapsed,
+                                );
+                            }
+                            ui.painter().rect_stroke(
+                                av_r,
+                                CornerRadius::same(10),
+                                Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 155)),
+                                StrokeKind::Inside,
+                            );
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(ui_kit::bold_text(
+                                    self.current_role_display_name(),
+                                    14.0,
+                                    tp.text_primary,
+                                ));
+                                ui.label(
+                                    RichText::new("仅作用于当前角色 · 不改项目与权限")
+                                        .size(theme::scaled_px(11.5))
+                                        .color(tp.text_muted),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui_kit::interactive_chip(ui, &tp, "收起", false, tp.text_secondary)
+                                    .clicked()
+                                {
+                                    close_popover = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(10.0);
+                        paint_fading_hairline(
+                            ui.painter(),
+                            ui.max_rect().left(),
+                            ui.max_rect().right(),
+                            ui.cursor().top(),
+                            0.8,
+                            palette::with_alpha(tp.hairline, 140),
+                        );
+                        ui.add_space(8.0);
+
+                        // 1. 换角色 / 人设
+                        ui.label(ui_kit::bold_text("角色与人设", 12.5, tp.text_primary));
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+                            if self.live2d_state.available_avatars.is_empty() {
+                                ui.label(
+                                    RichText::new("当前使用默认守护形象（可进灵境舞台管理全部形象）")
+                                        .size(theme::scaled_px(12.0))
+                                        .color(tp.text_secondary),
+                                );
+                            } else {
+                                let active_id = self.live2d_state.active_avatar_id.clone();
+                                for av in self.live2d_state.available_avatars.iter().take(6) {
+                                    let is_cur = av.id == active_id;
+                                    let lbl = if av.name.trim().is_empty() {
+                                        av.id.as_str()
+                                    } else {
+                                        av.name.as_str()
+                                    };
+                                    if ui_kit::interactive_chip(
+                                        ui,
+                                        &tp,
+                                        lbl,
+                                        is_cur,
+                                        tp.accent_primary,
+                                    )
+                                    .clicked()
+                                    {
+                                        pick_avatar = Some(av.id.clone());
+                                    }
+                                }
+                            }
+                        });
+
+                        ui.add_space(10.0);
+
+                        // 2. 调整称呼
+                        ui.label(ui_kit::bold_text("怎么称呼你", 12.5, tp.text_primary));
+                        ui.add_space(4.0);
+                        let call_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.role_quick_prefs.call_me)
+                                .hint_text("例如：叫我船长 / 老师 / 老板")
+                                .desired_width(ui.available_width()),
+                        );
+                        if call_resp.changed() {
+                            prefs_dirty = true;
+                        }
+
+                        ui.add_space(10.0);
+
+                        // 3. 回应方式偏好
+                        ui.label(ui_kit::bold_text("回应方式偏好", 12.5, tp.text_primary));
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                            for (key, label) in [
+                                ("concise", "简洁直接"),
+                                ("warm", "温暖陪伴"),
+                                ("thorough", "细致严谨"),
+                            ] {
+                                let selected = self.role_quick_prefs.response_style == key;
+                                if ui_kit::interactive_chip(
+                                    ui,
+                                    &tp,
+                                    label,
+                                    selected,
+                                    tp.accent_secondary,
+                                )
+                                .clicked()
+                                {
+                                    self.role_quick_prefs.response_style = key.to_string();
+                                    prefs_dirty = true;
+                                }
+                            }
+                        });
+
+                        ui.add_space(10.0);
+
+                        // 4. 声音 / 桌宠开关
+                        ui.horizontal(|ui| {
+                            let mut sound_on = self.role_quick_prefs.sound_enabled;
+                            if ui_kit::toggle_pill_switch(
+                                ui,
+                                &mut sound_on,
+                                "声音与播报",
+                                tp.accent_primary,
+                            )
+                            .changed()
+                            {
+                                self.role_quick_prefs.sound_enabled = sound_on;
+                                prefs_dirty = true;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui_kit::interactive_chip(
+                                    ui,
+                                    &tp,
+                                    "试声",
+                                    false,
+                                    tp.accent_secondary,
+                                )
+                                .on_hover_text("试听当前角色语音播报")
+                                .clicked()
+                                {
+                                    trigger_voice_test = true;
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let mut pet_on = self.floating_companion_open;
+                            if ui_kit::toggle_pill_switch(
+                                ui,
+                                &mut pet_on,
+                                "桌面悬浮桌宠",
+                                tp.accent_highlight,
+                            )
+                            .changed()
+                            {
+                                toggle_floating = true;
+                            }
+                        });
+
+                        ui.add_space(12.0);
+                        paint_fading_hairline(
+                            ui.painter(),
+                            ui.max_rect().left(),
+                            ui.max_rect().right(),
+                            ui.cursor().top(),
+                            0.8,
+                            palette::with_alpha(tp.hairline, 140),
+                        );
+                        ui.add_space(10.0);
+
+                        // 5. 醒目直达入口：进入全屏灵境舞台 & 系统体征
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::Galaxy),
+                                "进入全屏灵境舞台",
+                                tp.accent_primary,
+                                true,
+                                self.elapsed,
+                            )
+                            .clicked()
+                            {
+                                enter_stage = true;
+                                close_popover = true;
+                            }
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::VitalPulse),
+                                "系统体征",
+                                tp.accent_secondary,
+                                false,
+                                self.elapsed,
+                            )
+                            .clicked()
+                            {
+                                enter_vital = true;
+                                close_popover = true;
+                            }
+                        });
+                    });
+            });
+
+        // 点击弹层与头像触发区之外自动收起
+        let clicked_outside = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer.interact_pos().is_some_and(|p| {
+                    !area_resp.response.rect.expand(2.0).contains(p)
+                        && !anchor_rect.expand(4.0).contains(p)
+                })
+        });
+        if clicked_outside || close_popover {
+            self.role_quick_popover_open = false;
+        }
+        if let Some(av_id) = pick_avatar {
+            self.live2d_state.active_avatar_id = av_id.clone();
+            self.api.select_avatar(av_id, None);
+            self.show_toast("已切换当前角色形象", true);
+        }
+        if prefs_dirty {
+            let _ = save_desktop_role_quick_prefs(&self.prefs_dir, &self.role_quick_prefs);
+        }
+        if trigger_voice_test {
+            if let Err(err) = self.soulrig.start_voice_test(None) {
+                self.show_toast(format!("试声暂不可用：{err}"), false);
+            }
+        }
+        if toggle_floating {
+            self.toggle_floating_companion(ctx);
+        }
+        if enter_stage {
+            self.stage_sub_tab = StageSubTab::Live2D;
+            self.switch_to_tab(WorkspaceTab::Stage);
+        } else if enter_vital {
+            self.stage_sub_tab = StageSubTab::Vital;
+            self.switch_to_tab(WorkspaceTab::Stage);
+        }
+    }
+
+    /// 方案 B「工具」统一聚合容器：
+    /// 宽屏左侧 `180px` 紧凑导航轨（窄屏自动降级顶部单行光刃条）承载 4 大直觉子区：
+    /// `自动化`（原 Events/AuraBot/QQ）、`协作`（原 Team/Swarm v2/委员会/聊天室）、
+    /// `扩展`（原 PluginsHub/插件工坊/MCP/联邦）、`治理`（JOUSKA 四大运维台账）。
+    fn render_tools_workspace(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+        let tp = active_palette();
+        let active_sec = if self.tools_governance_active {
+            ToolsSubSection::Governance
+        } else {
+            match self.tab {
+                WorkspaceTab::Events => ToolsSubSection::Automation,
+                WorkspaceTab::Team | WorkspaceTab::Committee => ToolsSubSection::Collaboration,
+                WorkspaceTab::PluginsHub => ToolsSubSection::Extensions,
+                _ => self.tools_sub_section,
+            }
+        };
+        let avail = ui.available_rect_before_wrap();
+        let mut pick_sec: Option<ToolsSubSection> = None;
+
+        if avail.width() >= 780.0 {
+            const RAIL_W: f32 = 180.0;
+            const GAP: f32 = 12.0;
+            let rail_rect =
+                Rect::from_min_size(avail.min, vec2(RAIL_W, avail.height().max(120.0)));
+            let body_rect = Rect::from_min_max(
+                pos2(rail_rect.right() + GAP, avail.top()),
+                avail.max,
+            );
+            spotlight_tour::record_module_subtab_rect(ctx, rail_rect);
+
+            let ion_mode = self.effective_ion_window_mode();
+            let rail_alpha = ion::panel_surface_alpha_for_mode(ion_mode, !tp.is_light);
+            ui.allocate_new_ui(
+                egui::UiBuilder::new()
+                    .max_rect(rail_rect)
+                    .layout(Layout::top_down(Align::Min)),
+                |ui| {
+                    Frame::NONE
+                        .fill(palette::with_alpha(tp.surface_0, rail_alpha))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            palette::with_alpha(tp.hairline, if tp.is_light { 130 } else { 96 }),
+                        ))
+                        .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 12 }))
+                        .inner_margin(Margin::symmetric(10, 12))
+                        .show(ui, |ui| {
+                            ui.set_min_height((rail_rect.height() - 24.0).max(80.0));
+                            ui.label(ui_kit::bold_text("工具", 15.0, tp.text_primary));
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new("自动化 · 协作 · 扩展 · 治理")
+                                    .size(theme::scaled_px(11.5))
+                                    .color(tp.text_muted),
+                            );
+                            ui.add_space(10.0);
+                            for sec in ToolsSubSection::ALL {
+                                let is_cur = active_sec == sec;
+                                let accent = sec.accent();
+                                let row_w = ui.available_width();
+                                let (r, resp) =
+                                    ui.allocate_exact_size(vec2(row_w, 48.0), Sense::click());
+                                if resp.hovered() {
+                                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if ui.is_rect_visible(r) {
+                                    let bg_a = if is_cur {
+                                        if tp.is_light { 26 } else { 36 }
+                                    } else if resp.hovered() {
+                                        if tp.is_light { 14 } else { 20 }
+                                    } else {
+                                        0
+                                    };
+                                    if bg_a > 0 {
+                                        ui.painter().rect_filled(
+                                            r,
+                                            CornerRadius::same(if tp.use_chamfer { 3 } else { 9 }),
+                                            palette::with_alpha(accent, bg_a),
+                                        );
+                                    }
+                                    if is_cur {
+                                        let bar = Rect::from_min_max(
+                                            pos2(r.left() + 2.0, r.top() + 9.0),
+                                            pos2(r.left() + 5.0, r.bottom() - 9.0),
+                                        );
+                                        ui.painter().rect_filled(bar, CornerRadius::same(2), accent);
+                                    }
+                                    let icon_c = pos2(r.left() + 20.0, r.center().y);
+                                    paint_icon(
+                                        ui.painter(),
+                                        icon_c,
+                                        15.5,
+                                        sec.icon(),
+                                        if is_cur { accent } else { tp.text_secondary },
+                                        self.elapsed,
+                                    );
+                                    let tx = r.left() + 34.0;
+                                    ui.painter().text(
+                                        pos2(tx, r.top() + 16.0),
+                                        Align2::LEFT_CENTER,
+                                        sec.label_zh(),
+                                        FontId::new(
+                                            theme::scaled_px(13.5),
+                                            if is_cur {
+                                                theme::bold_family_for(ctx)
+                                            } else {
+                                                egui::FontFamily::Proportional
+                                            },
+                                        ),
+                                        if is_cur { tp.text_primary } else { tp.text_secondary },
+                                    );
+                                    ui.painter().text(
+                                        pos2(tx, r.top() + 33.5),
+                                        Align2::LEFT_CENTER,
+                                        sec.subtitle_zh(),
+                                        FontId::proportional(theme::scaled_px(11.0)),
+                                        tp.text_muted,
+                                    );
+                                }
+                                match sec {
+                                    ToolsSubSection::Automation => {
+                                        self.spotlight_tour.anchors.tab_events = Some(r);
+                                    }
+                                    ToolsSubSection::Collaboration => {
+                                        self.spotlight_tour.anchors.tab_team = Some(r);
+                                    }
+                                    ToolsSubSection::Extensions => {
+                                        self.spotlight_tour.anchors.tab_plugins = Some(r);
+                                    }
+                                    ToolsSubSection::Governance => {}
+                                }
+                                if resp.clicked() && !is_cur {
+                                    pick_sec = Some(sec);
+                                }
+                                ui.add_space(4.0);
+                            }
+                        });
+                },
+            );
+
+            ui.allocate_new_ui(
+                egui::UiBuilder::new()
+                    .max_rect(body_rect)
+                    .layout(Layout::top_down(Align::Min)),
+                |ui| {
+                    self.render_tools_sub_section_body(ctx, ui, active_sec);
+                },
+            );
+            ui.advance_cursor_after_rect(avail);
+        } else {
+            // 窄窗自适应：顶部单行无框光刃 4 子区切换条
+            if let Some(sub) = render_frameless_subtab_bar(
+                ui,
+                &ToolsSubSection::ALL,
+                active_sec,
+                ToolsSubSection::icon,
+                ToolsSubSection::label_zh,
+                ToolsSubSection::accent,
+                self.elapsed,
+            ) {
+                pick_sec = Some(sub);
+            }
+            ui.add_space(8.0);
+            self.render_tools_sub_section_body(ctx, ui, active_sec);
+        }
+
+        if let Some(next_sec) = pick_sec {
+            self.select_tools_sub_section(next_sec);
+        }
+    }
+
+    fn render_tools_sub_section_body(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut Ui,
+        active_sec: ToolsSubSection,
+    ) {
+        let tp = active_palette();
+        match active_sec {
+            ToolsSubSection::Automation => {
+                render_events_panel(ui, &self.api, &mut self.events, self.elapsed);
+            }
+            ToolsSubSection::Collaboration => match self.team_view_tab {
+                TeamViewTab::Unified => {
+                    render_team_panel(ui, &self.api, &mut self.panels, self.elapsed)
+                }
+                TeamViewTab::ChatRoom => panels::render_chat_room_panel(
+                    ui,
+                    &self.api,
+                    &mut self.panels.chat_room,
+                    self.elapsed,
+                ),
+                TeamViewTab::Committee => {
+                    ui.horizontal(|ui| {
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::FederationMesh),
+                            "<- 返回团队群聊",
+                            tp.accent_primary,
+                            true,
+                            self.elapsed,
+                        )
+                        .clicked()
+                        {
+                            self.team_view_tab = TeamViewTab::Unified;
+                            self.fetch_team_view_subtab(TeamViewTab::Unified);
+                        }
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("委员会 14 态矢量状态机与任务 DAG 详图")
+                                .size(theme::scaled_px(theme::type_scale::CAPTION))
+                                .color(tp.text_secondary),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    render_committee_panel(ui, &self.api, &mut self.panels, self.elapsed);
+                }
+            },
+            ToolsSubSection::Extensions => self.render_plugins_hub_workspace(ctx, ui),
+            ToolsSubSection::Governance => {
+                render_governance_panel(
+                    ui,
+                    &mut self.governance_panel,
+                    self.health.as_ref(),
+                    self.elapsed,
+                );
+            }
+        }
+    }
+
     /// 渲染 JOUSKA v3.2 左侧 01–09 旗舰大模型换魂色环 + 攻/立双画风速切 + `✦` 一键纯赏壁纸悬浮液璃竖岛。
-    /// 仅在 P3R Reload 主题且非低功耗/非纯赏/非 Zen 模式下显现，零 GPU 浪费。
+    /// 仅在 P3R Reload 主题且非低功耗/非纯赏/非 Zen/非 ION Focus 模式下显现，零 GPU 浪费。
     fn render_p3r_soul_dock(&mut self, ctx: &egui::Context) {
         if self.low_power_lite_mode
             || self.pure_wallpaper_mode
             || self.wallpaper_mount.is_some()
+            || ion::is_focus_solid_canvas(self.effective_ion_window_mode())
             || active_theme() != ThemeId::P3rReload
         {
             return;
@@ -9893,20 +10234,20 @@ impl AgentSoulApp {
                             }
                             ui.painter().rect_filled(
                                 sr,
-                                CornerRadius::same(7),
+                                CornerRadius::same(8),
                                 palette::with_alpha(
                                     style_col,
-                                    if sresp.hovered() { 48 } else { 24 },
+                                    if sresp.hovered() { 44 } else { 18 },
                                 ),
                             );
                             ui.painter().rect_stroke(
                                 sr,
-                                CornerRadius::same(7),
+                                CornerRadius::same(8),
                                 Stroke::new(
-                                    1.1_f32,
+                                    0.85_f32,
                                     palette::with_alpha(
                                         style_col,
-                                        if sresp.hovered() { 155 } else { 98 },
+                                        if sresp.hovered() { 132 } else { 52 },
                                     ),
                                 ),
                                 StrokeKind::Inside,
@@ -9986,7 +10327,9 @@ impl AgentSoulApp {
                 dst.shape = soul_gfx::ClipShape::RoundedRect { radius: 16.0 };
                 dst.blur_layer = soul_gfx::BlurSourceLayer::L1StageBackdrop;
                 dst.refraction_strength = tp.glass_refraction.min(0.06);
-                dst.shadow_blur = 12.0;
+                dst.border_width = 0.75;
+                dst.border_color = palette::with_alpha(tp.border_glass, 68);
+                dst.shadow_blur = 10.0;
                 soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, dock_rect, &dst);
             });
 
@@ -13271,6 +13614,18 @@ impl eframe::App for AgentSoulApp {
             self.v22_tex_cache.poll_async_uploads(ctx);
         }
         self.drain_api_events(ctx);
+        // 消费工作台触发的角色快调轻弹层联动，并同步本帧 ION 04 三态到全局渲染/动效门控
+        if self.chat.pending_open_role_popover {
+            self.chat.pending_open_role_popover = false;
+            self.role_quick_popover_open = true;
+            if self.live2d_state.available_avatars.is_empty() {
+                self.api.fetch_avatars();
+            }
+        }
+        let effective_ion_mode = self.effective_ion_window_mode();
+        theme::set_active_ion_window_mode(effective_ion_mode);
+        let ion_focus_solid = ion::is_focus_solid_canvas(effective_ion_mode);
+        let ion_backdrop_scale = ion::backdrop_opacity_for_mode(effective_ion_mode);
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F8)) {
             if self.low_power_lite_mode {
                 self.show_toast("请先退出低功耗模式，再按 F8 切换界面", false);
@@ -13804,9 +14159,9 @@ impl eframe::App for AgentSoulApp {
             return;
         }
 
-        // ── 顶部琉璃导航栏（6 核心空间 · Zen / 纯壁纸挂载 / ✦ 纯赏壁纸模式下自动隐去）& 底部极简状态栏 ──
+        // ── 顶部琉璃导航栏（方案 B 3 域灵动岛 · 专注态保留顶栏供随时切回；Zen / 纯壁纸模式下隐去）& 底部极简状态栏 ──
         let wallpaper_zen = self.wallpaper_mount.is_some() || self.pure_wallpaper_mode;
-        let zen_active = self.tab == WorkspaceTab::Chat && self.chat.zen_mode;
+        let zen_active = self.tab == WorkspaceTab::Chat && self.chat.zen_mode && !ion_focus_solid;
         if !zen_active && !wallpaper_zen && self.shell_mode == DesktopShellMode::Classic {
             self.render_top_chrome(ctx, dt);
             self.render_core_version_mismatch_banner(ctx);
@@ -13904,16 +14259,8 @@ impl eframe::App for AgentSoulApp {
         } else {
             match self.tab {
                 WorkspaceTab::Stage if self.stage_sub_tab == StageSubTab::Live2D => Margin::same(0),
-                WorkspaceTab::Chat => Margin::same(12),
-                WorkspaceTab::Settings | WorkspaceTab::PluginsHub | WorkspaceTab::Events => {
-                    Margin {
-                        left: crate::theme::LEFT_SAFE_PX as i8,
-                        right: 16,
-                        top: 16,
-                        bottom: 16,
-                    }
-                }
-                _ => Margin::same(16),
+                WorkspaceTab::Chat => Margin::symmetric(12, 10),
+                _ => Margin::symmetric(14, 10),
             }
         };
         let mut stage_bounds: Option<Rect> = None;
@@ -13989,8 +14336,13 @@ impl eframe::App for AgentSoulApp {
                 });
         }
 
+        let central_canvas_fill = if ion_focus_solid {
+            ion::focus_solid_canvas_color(!tp.is_light)
+        } else {
+            tp.bg_void
+        };
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(tp.bg_void).inner_margin(inner_margin))
+            .frame(Frame::NONE.fill(central_canvas_fill).inner_margin(inner_margin))
             .show(ctx, |ui| {
                 // 在主视口共享 GL 上下文中及时销毁已关闭悬浮桌宠、已卸载 `.microrig` 活体与离屏模糊金字塔的 GPU 显存
                 self.floating_gl
@@ -14044,8 +14396,8 @@ impl eframe::App for AgentSoulApp {
                 let screen_rect = ctx.screen_rect();
                 let cur_theme = active_theme();
                 let overrides = active_theme_overrides();
-                let (theme_bg_src, p3r_bg_visual) = if self.low_power_lite_mode {
-                    // 纯白极简低功耗模式：物理禁止加载/绘制任何 2K/4K 背景壁纸与 P3R 壁纸
+                let (theme_bg_src, p3r_bg_visual) = if self.low_power_lite_mode || ion_focus_solid {
+                    // 纯白极简低功耗模式 / ION Focus 纯色实底态：物理隐藏一切壁纸与环境动效
                     (None, None)
                 } else if let Some((_, ref custom_tex, custom_sz)) = self.custom_scene_home_tex {
                     // Wave 9 P1-21：优先渲染当前主题受控目录中声明的 `sceneSlots.home.asset` 真实插画纹理
@@ -14149,8 +14501,11 @@ impl eframe::App for AgentSoulApp {
                 let is_reading_surface = !(self.tab == WorkspaceTab::Settings
                     || (self.tab == WorkspaceTab::Stage
                         && self.stage_sub_tab == StageSubTab::Live2D));
-                let bg_opacity = overrides.effective_backdrop_opacity(is_reading_surface);
-                let use_bg_image = overrides.backdrop_mode == BackdropMode::Image && bg_opacity > 0.01;
+                let bg_opacity = (overrides.effective_backdrop_opacity(is_reading_surface)
+                    * ion_backdrop_scale)
+                    .clamp(0.0, 1.0);
+                let use_bg_image =
+                    !ion_focus_solid && overrides.backdrop_mode == BackdropMode::Image && bg_opacity > 0.01;
                 // Only the right-hand live stage owns the moonlit photograph.
                 // Quiet reflected light keeps the conversation and its orbit legible.
                 let ion_reading = cur_theme == ThemeId::IonTide && self.tab == WorkspaceTab::Chat
@@ -14159,8 +14514,8 @@ impl eframe::App for AgentSoulApp {
                     && !self.chat.zen_mode && !wallpaper_zen && !self.hero_morph.active;
                 let effective_bg_src = if use_bg_image && !ion_reading { theme_bg_src } else { None };
 
-                // L1 脏区缓存 Dual-Kawase 舞台背景预模糊（低功耗模式物理跳过；240ms 换肤过渡期防抖不重算，收敛帧刷新一次）
-                if !self.low_power_lite_mode && tp.glass_refraction > 0.02
+                // L1 脏区缓存 Dual-Kawase 舞台背景预模糊（低功耗模式与 ION Focus 实底态物理跳过）
+                if !self.low_power_lite_mode && !ion_focus_solid && tp.glass_refraction > 0.02
                     && overrides.glass_blur_px != Some(0) && !self.theme_xfade.active {
                     let veil = palette::with_alpha(tp.bg_void, if tp.is_light { 44 } else { 56 });
                     let blur_radius = overrides
@@ -14303,10 +14658,16 @@ impl eframe::App for AgentSoulApp {
                     return;
                 }
 
-                // 非纯灵境舞台页全站铺设主题差异化柔化 2K 背景层（低功耗模式直接单矩形纯白填充，零壁纸零噪点零着色器）
+                // 非纯灵境舞台页全站铺设主题差异化柔化 2K 背景层（ION Focus 100% 纯色实底 / 低功耗纯白单矩形）
                 if !(self.tab == WorkspaceTab::Stage && self.stage_sub_tab == StageSubTab::Live2D) {
                     let bg_painter = ui.painter().with_clip_rect(panel_full_rect);
-                    if self.low_power_lite_mode {
+                    if ion_focus_solid {
+                        bg_painter.rect_filled(
+                            panel_full_rect,
+                            CornerRadius::ZERO,
+                            ion::focus_solid_canvas_color(!tp.is_light),
+                        );
+                    } else if self.low_power_lite_mode {
                         bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.surface_0);
                     } else {
                     let micro_tex_id = self
@@ -14375,13 +14736,13 @@ impl eframe::App for AgentSoulApp {
                                     "fatigued" => -0.28,
                                     _ => 0.0,
                                 };
-                                let horizon_intensity = if is_reading_surface
+                                let horizon_intensity = (if is_reading_surface
                                     && overrides.reading_dim_backdrop
                                 {
                                     0.48_f32
                                 } else {
                                     1.0_f32
-                                };
+                                }) * ion_backdrop_scale;
                                 soul_gfx::aesthetics::paint_horizon_event_horizon_backdrop_scaled(
                                     &bg_painter,
                                     panel_full_rect,
@@ -14399,13 +14760,13 @@ impl eframe::App for AgentSoulApp {
                                     panel_full_rect,
                                     true,
                                 );
-                                let horizon_intensity = if is_reading_surface
+                                let horizon_intensity = (if is_reading_surface
                                     && overrides.reading_dim_backdrop
                                 {
                                     0.56_f32
                                 } else {
                                     1.0_f32
-                                };
+                                }) * ion_backdrop_scale;
                                 soul_gfx::aesthetics::paint_horizon_event_horizon_backdrop_scaled(
                                     &bg_painter,
                                     panel_full_rect,
@@ -14704,25 +15065,25 @@ impl eframe::App for AgentSoulApp {
                     && !wallpaper_zen
                     && !(self.tab == WorkspaceTab::Stage
                         && self.stage_sub_tab == StageSubTab::Live2D);
-                let mut base_content_rect = ui.max_rect();
-                if !self.low_power_lite_mode
+                let base_content_rect = ui.max_rect();
+                let reserve_p3r_dock = !self.low_power_lite_mode
+                    && !ion_focus_solid
                     && !wallpaper_zen
                     && !zen_active
                     && cur_theme == ThemeId::P3rReload
                     && !(self.tab == WorkspaceTab::Stage
                         && self.stage_sub_tab == StageSubTab::Live2D)
-                    && base_content_rect.width() > 640.0
-                {
-                    // LG-003：左侧竖岛预留 68px；居中剧场使用对称安全区，保持视口中心不偏移。
-                    base_content_rect.min.x += 68.0;
-                    if use_theater_centered {
-                        base_content_rect.max.x -= 68.0;
-                    }
-                }
-                let theater_rect =
-                    compute_theater_content_rect(base_content_rect, use_theater_centered);
+                    && base_content_rect.width() > 640.0;
+                let theater_rect = compute_p3r_safe_theater_rect(
+                    base_content_rect,
+                    use_theater_centered,
+                    reserve_p3r_dock,
+                );
                 let content_rect = theater_rect.translate(vec2(slide_dx, slide_dy));
-                if use_theater_centered && theater_rect.width() + 8.0 < base_content_rect.width() {
+                if use_theater_centered
+                    && !ion_focus_solid
+                    && theater_rect.width() + 8.0 < base_content_rect.width()
+                {
                     // 全站统一对称悬空液璃剧场轻轮廓（圆角严格跟随 tp.use_chamfer，不与内部切角冲突）
                     let frame_rect = content_rect.expand(4.0);
                     ui.painter().rect_stroke(
@@ -14752,6 +15113,9 @@ impl eframe::App for AgentSoulApp {
                 }
                 let ui = &mut content_ui;
 
+                if self.tools_governance_active {
+                    self.render_tools_workspace(ctx, ui);
+                } else {
                 match self.tab {
                     WorkspaceTab::Stage if self.stage_sub_tab == StageSubTab::Vital => {
                         if let Some(sub) = render_frameless_subtab_bar(
@@ -15033,44 +15397,7 @@ impl eframe::App for AgentSoulApp {
                             }
                         }
                     }
-                    WorkspaceTab::Team => match self.team_view_tab {
-                        TeamViewTab::Unified => {
-                            render_team_panel(ui, &self.api, &mut self.panels, self.elapsed)
-                        }
-                        TeamViewTab::ChatRoom => {
-                            panels::render_chat_room_panel(
-                                ui,
-                                &self.api,
-                                &mut self.panels.chat_room,
-                                self.elapsed,
-                            )
-                        }
-                        TeamViewTab::Committee => {
-                            ui.horizontal(|ui| {
-                                if action_pill_button(
-                                    ui,
-                                    Some(IconKind::FederationMesh),
-                                    "<- 返回团队群聊",
-                                    tp.accent_primary,
-                                    true,
-                                    self.elapsed,
-                                )
-                                .clicked()
-                                {
-                                    self.team_view_tab = TeamViewTab::Unified;
-                                    self.fetch_team_view_subtab(TeamViewTab::Unified);
-                                }
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new("委员会 14 态矢量状态机与任务 DAG 详图")
-                                        .size(theme::scaled_px(theme::type_scale::CAPTION))
-                                        .color(tp.text_secondary),
-                                );
-                            });
-                            ui.add_space(8.0);
-                            render_committee_panel(ui, &self.api, &mut self.panels, self.elapsed);
-                        }
-                    },
+                    WorkspaceTab::Team => self.render_tools_workspace(ctx, ui),
                     WorkspaceTab::Echo => {
                         let is_tide_arc = self.shell_mode == DesktopShellMode::TideArc;
                         ctx.data_mut(|d| {
@@ -15285,10 +15612,9 @@ impl eframe::App for AgentSoulApp {
                             }
                         }
                     }
-                    WorkspaceTab::Events => {
-                        render_events_panel(ui, &self.api, &mut self.events, self.elapsed);
+                    WorkspaceTab::Events | WorkspaceTab::PluginsHub => {
+                        self.render_tools_workspace(ctx, ui);
                     }
-                    WorkspaceTab::PluginsHub => self.render_plugins_hub_workspace(ctx, ui),
                     WorkspaceTab::Cognitive => {
                         pending_always_on_action = render_cognitive_panel_with_actions(
                             ui,
@@ -15350,6 +15676,7 @@ impl eframe::App for AgentSoulApp {
                         pending_theme_center_action = tc_act;
                         pending_dual_updater_actions.extend(du_acts);
                     }
+                }
                 }
             });
 
@@ -15711,8 +16038,11 @@ impl eframe::App for AgentSoulApp {
             self.render_focused_layer_modal(ctx, rect);
         }
 
-        // ── 压轴 L2 Cinema Rack Focus 双光轨内核诊断总览弹窗（内部 ModalPop 自控进退场） ──
+        // ── 压轴 L2 Cinema Rack Focus 双光轨内核诊断总览弹窗 & 方案 B 角色快调轻弹层 ──
         self.render_kernel_diagnostics_modal(ctx);
+        if !zen_active && !wallpaper_zen && self.shell_mode == DesktopShellMode::Classic {
+            self.render_role_quick_popover(ctx);
+        }
 
         if let Some(ao_act) = pending_always_on_action {
             self.handle_always_on_intent_action(ao_act);
@@ -15726,7 +16056,7 @@ impl eframe::App for AgentSoulApp {
         }
 
         // ── v2.6.0 / v3.2.0 实时情绪流光边框（MoodBorderBeam）& 320ms 棱镜虹光斜扫换魂转场 ──
-        if !wallpaper_zen && !self.low_power_lite_mode {
+        if !wallpaper_zen && !self.low_power_lite_mode && !ion_focus_solid {
             let ov = active_theme_overrides();
             let cur_theme_fg = active_theme();
             let any_modal_open = self.kernel_diag_open
@@ -16229,6 +16559,7 @@ fn floating_hud_chip(
 
 // ── Chrome 与抽屉精致视觉小件 ──────────────────────────────────────────────
 
+#[allow(dead_code)]
 fn render_version_chip(ui: &mut Ui, version: &str) {
     let tp = active_palette();
     let txt = format!("v{version}");
@@ -16493,16 +16824,6 @@ impl TopBarDensity {
     }
 
     #[inline]
-    fn standard_spacing(self) -> f32 {
-        match self {
-            TopBarDensity::Wide => 6.0,
-            TopBarDensity::Medium => 4.5,
-            TopBarDensity::Compact => 3.5,
-            TopBarDensity::UltraCompact => 3.0,
-        }
-    }
-
-    #[inline]
     fn astral_right_spacing(self) -> f32 {
         if self.is_ultra_compact() {
             3.5
@@ -16610,11 +16931,9 @@ fn select_topbar_density(
 }
 
 struct AstralTopBarLabels {
-    show_brand_text: bool,
     core_text: String,
-    theater_label: &'static str,
-    lite_label: &'static str,
-    unlock_label: &'static str,
+    ion_label: &'static str,
+    settings_label: &'static str,
 }
 
 fn build_astral_topbar_labels(
@@ -16622,8 +16941,7 @@ fn build_astral_topbar_labels(
     online: bool,
     port: u16,
     last_latency_ms: Option<u64>,
-    theater_centered_on: bool,
-    lite_mode_on: bool,
+    ion_mode: ion::IonWindowMode,
 ) -> AstralTopBarLabels {
     let nav_compact = density.nav_compact();
     let core_text = if online {
@@ -16638,141 +16956,35 @@ fn build_astral_topbar_labels(
     } else {
         "离线".to_string()
     };
-    let theater_label = match density {
-        TopBarDensity::Wide => {
-            if theater_centered_on {
-                "居中平衡"
-            } else {
-                "铺满全宽"
-            }
-        }
-        TopBarDensity::Medium => {
-            if theater_centered_on {
-                "居中"
-            } else {
-                "全宽"
-            }
-        }
-        TopBarDensity::Compact | TopBarDensity::UltraCompact => "",
+    let ion_label = if density.is_ultra_compact() {
+        ""
+    } else {
+        ion_mode.label()
     };
-    let lite_label = match density {
-        TopBarDensity::Wide | TopBarDensity::Medium => {
-            if lite_mode_on {
-                "极简开"
-            } else {
-                "极简"
-            }
-        }
-        TopBarDensity::Compact | TopBarDensity::UltraCompact => "",
-    };
-    let unlock_label = match density {
-        TopBarDensity::Wide | TopBarDensity::Medium => "解穿透",
+    let settings_label = match density {
+        TopBarDensity::Wide | TopBarDensity::Medium => "设置",
         TopBarDensity::Compact | TopBarDensity::UltraCompact => "",
     };
     AstralTopBarLabels {
-        show_brand_text: !density.is_ultra_compact(),
         core_text,
-        theater_label,
-        lite_label,
-        unlock_label,
+        ion_label,
+        settings_label,
     }
 }
 
-struct StandardTopBarLabels {
-    dashboard_label: &'static str,
-    core_badge: String,
-    unlock_label: &'static str,
-    float_label: &'static str,
-    theater_label: &'static str,
-    lite_label: &'static str,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_standard_topbar_labels(
-    density: TopBarDensity,
-    is_obsidian: bool,
-    online: bool,
-    last_latency_ms: Option<u64>,
-    core_badge_full: &str,
-    theater_centered_on: bool,
-    lite_mode_on: bool,
-) -> StandardTopBarLabels {
-    let dashboard_label = match density {
-        TopBarDensity::Wide | TopBarDensity::Medium => "仪表盘",
-        TopBarDensity::Compact | TopBarDensity::UltraCompact => "",
-    };
-    let core_badge = if is_obsidian && density == TopBarDensity::Wide {
-        if online {
-            match last_latency_ms {
-                Some(ms) => format!("ACTIVE · {ms}MS"),
-                None => "ACTIVE".to_string(),
-            }
-        } else {
-            "OFFLINE".to_string()
-        }
-    } else if density == TopBarDensity::Wide {
-        core_badge_full.to_string()
-    } else if online {
-        match last_latency_ms {
-            Some(ms) => format!("{ms}ms"),
-            None => "在线".to_string(),
-        }
-    } else {
-        "离线".to_string()
-    };
-    let unlock_label = match density {
-        TopBarDensity::Wide | TopBarDensity::Medium => "解穿透",
-        TopBarDensity::Compact | TopBarDensity::UltraCompact => "",
-    };
-    let float_label = match density {
-        TopBarDensity::Wide => "悬浮桌宠",
-        TopBarDensity::Medium => "桌宠",
-        TopBarDensity::Compact | TopBarDensity::UltraCompact => "",
-    };
-    let theater_label = match density {
-        TopBarDensity::Wide => {
-            if theater_centered_on {
-                "居中平衡"
-            } else {
-                "铺满全宽"
-            }
-        }
-        TopBarDensity::Medium => {
-            if theater_centered_on {
-                "居中"
-            } else {
-                "全宽"
-            }
-        }
-        TopBarDensity::Compact | TopBarDensity::UltraCompact => "",
-    };
-    let lite_label = match density {
-        TopBarDensity::Wide => {
-            if lite_mode_on {
-                "极简省电"
-            } else {
-                "极简模式"
-            }
-        }
-        TopBarDensity::Medium => {
-            if lite_mode_on {
-                "极简开"
-            } else {
-                "极简"
-            }
-        }
-        TopBarDensity::Compact | TopBarDensity::UltraCompact => "",
-    };
-    StandardTopBarLabels {
-        dashboard_label,
-        core_badge,
-        unlock_label,
-        float_label,
-        theater_label,
-        lite_label,
+fn measure_role_avatar_entry_width(ui: &Ui, role_name: &str, ultra_compact: bool) -> f32 {
+    if ultra_compact || role_name.trim().is_empty() {
+        return 30.0_f32;
     }
+    let g = ui.painter().layout_no_wrap(
+        role_name.to_string(),
+        FontId::new(theme::scaled_px(12.5), theme::font_family_bold()),
+        Color32::WHITE,
+    );
+    (3.0 + 24.0 + 6.0 + g.size().x + 10.0).ceil().min(138.0)
 }
 
+#[allow(dead_code)]
 fn measure_version_chip_width(ui: &Ui, version: &str) -> f32 {
     let txt = format!("v{version}");
     let galley = ui.painter().layout_no_wrap(
@@ -16811,63 +17023,38 @@ fn island_core_width(ui: &Ui, theme: ThemeId, compact: bool, actual: f32) -> f32
     (24. + width).ceil()
 }
 
-/// 实测灵动岛顶栏三区真实宽度 `(left_w=0, island_center_w, right_w)`。
+/// 实测方案 B 极简 3 域灵动岛顶栏三区真实宽度 `(left_avatar_w, island_center_w, right_4_anchors_w)`。
 #[allow(clippy::too_many_arguments)]
 fn measure_astral_topbar_zones(
     ui: &Ui,
     density: TopBarDensity,
     cur_theme: ThemeId,
-    visible_tabs: &[WorkspaceTab],
-    active_tab: WorkspaceTab,
+    role_name: &str,
+    active_domain: Option<PrimaryNavDomain>,
     online: bool,
     port: u16,
     last_latency_ms: Option<u64>,
-    theater_centered_on: bool,
-    lite_mode_on: bool,
-    floating_passthrough: bool,
+    has_core_mismatch: bool,
+    ion_mode: ion::IonWindowMode,
+    _settings_active: bool,
 ) -> (f32, f32, f32) {
     let nav_compact = density.nav_compact();
     let ultra_compact = density.is_ultra_compact();
-    let labels = build_astral_topbar_labels(
-        density,
-        online,
-        port,
-        last_latency_ms,
-        theater_centered_on,
-        lite_mode_on,
-    );
+    let labels = build_astral_topbar_labels(density, online, port, last_latency_ms, ion_mode);
+
+    let left_w = measure_role_avatar_entry_width(ui, role_name, ultra_compact);
 
     let pad_x = if nav_compact { 8.0_f32 } else { 12.0_f32 };
-    let gap = if nav_compact { 3.0_f32 } else { 5.0_f32 };
+    let gap = if nav_compact { 4.0_f32 } else { 6.0_f32 };
     let mut item_count = 0usize;
     let mut inner_w = 0.0_f32;
 
-    // 品牌图标
-    inner_w += 20.0;
-    item_count += 1;
-
-    // 品牌字
-    if labels.show_brand_text {
-        let brand_g = ui.painter().layout_no_wrap(
-            "AGENTSOUL".to_string(),
-            FontId::new(theme::scaled_px(12.0), theme::font_family_bold()),
-            Color32::WHITE,
-        );
-        // 含 extra_letter_spacing(0.7) * 9 字符补偿
-        inner_w += (brand_g.size().x + 9.0 * 0.7).ceil();
-        item_count += 1;
-    }
-
-    // 左侧分隔线
-    inner_w += 1.0;
-    item_count += 1;
-
-    // 完整 7 项导航
-    for &tab in visible_tabs {
+    // 3 大直觉主域：工作台 / 记忆 / 工具
+    for domain in PrimaryNavDomain::ALL {
         inner_w += measure_nav_pill_in_tray_width(
             ui,
-            tab.topbar_display_label_zh(),
-            active_tab == tab,
+            domain.label_zh(),
+            active_domain == Some(domain),
             nav_compact,
         );
         item_count += 1;
@@ -16884,220 +17071,28 @@ fn measure_astral_topbar_zones(
     inner_w += island_core_width(ui, cur_theme, nav_compact, core_g.size().x);
     item_count += 1;
 
-    let center_w = (pad_x * 2.0 + inner_w + gap * item_count.saturating_sub(1) as f32 + 4.0).ceil();
-
-    // 右侧微钮区：··· / 仪表盘 / [解穿透] / 悬浮桌宠 / 剧场切换 / 极简开关 / 主题胶囊
-    let right_gap = density.astral_right_spacing();
-    let mut right_items: Vec<f32> = Vec::with_capacity(7);
-    right_items.push(measure_action_pill_width(ui, false, "···", false));
-    right_items.push(measure_astral_micro_icon_btn_width(ui, ""));
-    if floating_passthrough {
-        right_items.push(measure_astral_micro_icon_btn_width(ui, labels.unlock_label));
+    // G-059：版本不一致微角标
+    if has_core_mismatch {
+        inner_w += 54.0;
+        item_count += 1;
     }
-    right_items.push(measure_astral_micro_icon_btn_width(ui, ""));
-    right_items.push(measure_astral_micro_icon_btn_width(
-        ui,
-        labels.theater_label,
-    ));
-    right_items.push(measure_astral_micro_icon_btn_width(ui, labels.lite_label));
-    right_items.push(measure_theme_capsule_width(ui, cur_theme, ultra_compact));
+
+    let center_w =
+        (pad_x * 2.0 + inner_w + gap * item_count.saturating_sub(1) as f32 + 4.0).ceil();
+
+    // 右侧 4 锚：··· / 设置 / 主题胶囊 / ION 三态胶囊
+    let right_gap = density.astral_right_spacing();
+    let right_items = [
+        measure_action_pill_width(ui, false, "···", false),
+        measure_astral_micro_icon_btn_width(ui, labels.settings_label),
+        measure_theme_capsule_width(ui, cur_theme, ultra_compact),
+        measure_astral_micro_icon_btn_width(ui, labels.ion_label),
+    ];
 
     let right_w = (right_items.iter().sum::<f32>()
         + right_gap * right_items.len().saturating_sub(1) as f32
         + 2.0)
         .ceil();
-
-    (0.0, center_w, right_w)
-}
-
-/// 实测标准顶栏三区真实宽度 `(left_brand_w, center_nav_w, right_tools_w)`。
-#[allow(clippy::too_many_arguments)]
-fn measure_standard_topbar_zones(
-    ui: &Ui,
-    density: TopBarDensity,
-    cur_theme: ThemeId,
-    is_obsidian: bool,
-    is_paper_editorial: bool,
-    is_astrolabe: bool,
-    visible_tabs: &[WorkspaceTab],
-    active_tab: WorkspaceTab,
-    online: bool,
-    last_latency_ms: Option<u64>,
-    core_badge_full: &str,
-    theater_centered_on: bool,
-    lite_mode_on: bool,
-    floating_open: bool,
-    dashboard_open: bool,
-    floating_passthrough: bool,
-) -> (f32, f32, f32) {
-    let nav_compact = density.nav_compact();
-    let ultra_compact = density.is_ultra_compact();
-    let sp = density.standard_spacing();
-
-    // 1. 左侧品牌区实测宽
-    let left_w = if is_obsidian {
-        let lbl_txt = if nav_compact {
-            "AGENTSOUL"
-        } else {
-            "AGENTSOUL // V4"
-        };
-        let fsz = if nav_compact { 12.0 } else { 13.0 };
-        let g = ui.painter().layout_no_wrap(
-            lbl_txt.to_string(),
-            FontId::monospace(fsz),
-            Color32::WHITE,
-        );
-        (22.0 + sp + g.size().x + 4.0).ceil()
-    } else if cur_theme == ThemeId::NeoCeladonEditorial {
-        let title = if nav_compact {
-            "AGENTSOUL"
-        } else {
-            "AGENTSOUL · CELADON"
-        };
-        let fsz = match density {
-            TopBarDensity::Wide => 14.5,
-            TopBarDensity::Medium => 13.5,
-            TopBarDensity::Compact | TopBarDensity::UltraCompact => 13.0,
-        };
-        let g = ui.painter().layout_no_wrap(
-            title.to_string(),
-            FontId::new(fsz, theme::serif_family_for(ui.ctx())),
-            Color32::WHITE,
-        );
-        (18.0 + sp + g.size().x + 4.0).ceil()
-    } else if cur_theme == ThemeId::SunlitConservatory {
-        let title = if nav_compact {
-            "AgentSoul"
-        } else {
-            "AgentSoul · Conservatory"
-        };
-        let fsz = match density {
-            TopBarDensity::Wide => 14.5,
-            TopBarDensity::Medium => 13.5,
-            TopBarDensity::Compact | TopBarDensity::UltraCompact => 13.0,
-        };
-        let g = ui.painter().layout_no_wrap(
-            title.to_string(),
-            FontId::new(fsz, theme::serif_family_for(ui.ctx())),
-            Color32::WHITE,
-        );
-        (20.0 + sp + g.size().x + 4.0).ceil()
-    } else if is_astrolabe {
-        let title = if density == TopBarDensity::Wide {
-            "AGENTSOUL OBSERVATORY"
-        } else {
-            "AGENTSOUL"
-        };
-        let fsz = if density == TopBarDensity::Wide {
-            12.0
-        } else {
-            11.5
-        };
-        let g =
-            ui.painter()
-                .layout_no_wrap(title.to_string(), FontId::monospace(fsz), Color32::WHITE);
-        (20.0 + sp + g.size().x + 4.0).ceil()
-    } else {
-        let fsz = if ultra_compact { 13.0 } else { 14.5 };
-        let extra = if ultra_compact { 0.1 } else { 0.4 };
-        let g = ui.painter().layout_no_wrap(
-            "AgentSoul".to_string(),
-            FontId::new(theme::scaled_px(fsz), theme::font_family_bold()),
-            Color32::WHITE,
-        );
-        let mut w = 24.0 + sp + g.size().x + 9.0 * extra + 4.0;
-        if density == TopBarDensity::Wide {
-            w += sp + measure_version_chip_width(ui, APP_VERSION);
-        }
-        w.ceil()
-    };
-
-    // 2. 中间 7 项导航区实测宽
-    let use_tray_shell = !is_obsidian && !is_paper_editorial && !is_astrolabe;
-    let tray_pad_x = if use_tray_shell {
-        if nav_compact {
-            3.0_f32
-        } else {
-            4.0_f32
-        }
-    } else {
-        0.0_f32
-    };
-    let tab_gap = if nav_compact { 2.0_f32 } else { 3.5_f32 };
-    let mut nav_items = 0usize;
-    let mut nav_inner_w = 0.0_f32;
-    for (idx, &tab) in visible_tabs.iter().enumerate() {
-        if idx > 0 && is_astrolabe && !ultra_compact {
-            nav_inner_w += 8.0;
-            nav_items += 1;
-        } else if idx > 0 && is_obsidian && !nav_compact {
-            nav_inner_w += 1.0;
-            nav_items += 1;
-        }
-        nav_inner_w += measure_nav_pill_in_tray_width(
-            ui,
-            tab.topbar_display_label_zh(),
-            active_tab == tab,
-            nav_compact,
-        );
-        nav_items += 1;
-    }
-    let center_w =
-        (tray_pad_x * 2.0 + nav_inner_w + tab_gap * nav_items.saturating_sub(1) as f32 + 4.0)
-            .ceil();
-
-    // 3. 右侧工具栏实测宽
-    let labels = build_standard_topbar_labels(
-        density,
-        is_obsidian,
-        online,
-        last_latency_ms,
-        core_badge_full,
-        theater_centered_on,
-        lite_mode_on,
-    );
-    let mut right_items: Vec<f32> = Vec::with_capacity(8);
-    right_items.push(measure_action_pill_width(ui, false, "···", false));
-    right_items.push(measure_action_pill_width(
-        ui,
-        true,
-        labels.dashboard_label,
-        dashboard_open,
-    ));
-    right_items.push(measure_status_beacon_width(ui, &labels.core_badge));
-    if floating_passthrough {
-        right_items.push(measure_action_pill_width(
-            ui,
-            true,
-            labels.unlock_label,
-            true,
-        ));
-    }
-    right_items.push(measure_action_pill_width(
-        ui,
-        true,
-        labels.float_label,
-        floating_open,
-    ));
-    if !lite_mode_on {
-        right_items.push(measure_action_pill_width(
-            ui,
-            true,
-            labels.theater_label,
-            theater_centered_on,
-        ));
-    }
-    right_items.push(measure_action_pill_width(
-        ui,
-        true,
-        labels.lite_label,
-        lite_mode_on,
-    ));
-    right_items.push(measure_theme_capsule_width(ui, cur_theme, ultra_compact));
-
-    let right_w =
-        (right_items.iter().sum::<f32>() + sp * right_items.len().saturating_sub(1) as f32 + 2.0)
-            .ceil();
 
     (left_w, center_w, right_w)
 }
@@ -19045,6 +19040,22 @@ mod v25_modal_guard_tests {
         // 窄窗口不越界
         let narrow = Rect::from_min_max(pos2(10.0, 60.0), pos2(960.0, 800.0));
         assert_eq!(compute_theater_content_rect(narrow, true), narrow);
+
+        // P3R 左侧 68px 安全区：居中剧场无论宽屏还是中屏都必须零偏移居中且避让左侧 68px
+        let mid = Rect::from_min_max(pos2(0.0, 44.0), pos2(1280.0, 720.0));
+        let p3r_mid = compute_p3r_safe_theater_rect(mid, true, true);
+        assert!(p3r_mid.left() >= 68.0 - 0.01);
+        assert!(
+            ((p3r_mid.left() - mid.left()) - (mid.right() - p3r_mid.right())).abs() < 0.01,
+            "P3R mid theater must stay symmetric (no 34px right shift): {p3r_mid:?}"
+        );
+        let p3r_wide = compute_p3r_safe_theater_rect(
+            Rect::from_min_max(pos2(0.0, 44.0), pos2(1440.0, 900.0)),
+            true,
+            true,
+        );
+        assert!((p3r_wide.width() - 1180.0).abs() < 0.01);
+        assert!((p3r_wide.left() - 130.0).abs() < 0.01);
     }
 
     #[test]
@@ -19134,6 +19145,36 @@ fn compute_theater_content_rect(avail: Rect, centered: bool) -> Rect {
         pos2(avail.left() + pad_x, avail.top()),
         pos2(avail.right() - pad_x, avail.bottom()),
     )
+}
+
+/// P3R 左侧 `68px` 换魂色环安全区与全站 `1180px` 居中剧场对称计算：
+/// - 居中模式且视口足够宽：直接以真视口中心居中，左右自然避让 `68px`，中心零偏移；
+/// - 居中模式但中等视口：左右对称扣除 `68px` 安全区后再居中，彻底消除旧版单边扣除导致的向右偏 34px；
+/// - 铺满全宽模式：仅左侧预留 `68px` 避让色环。
+fn compute_p3r_safe_theater_rect(avail: Rect, centered: bool, reserve_left_dock: bool) -> Rect {
+    const LEFT_DOCK_SAFE_PX: f32 = 68.0;
+    if !reserve_left_dock {
+        return compute_theater_content_rect(avail, centered);
+    }
+    if centered {
+        let ideal = compute_theater_content_rect(avail, true);
+        if ideal.left() >= avail.left() + LEFT_DOCK_SAFE_PX {
+            return ideal;
+        }
+        let sym = Rect::from_min_max(
+            pos2(avail.left() + LEFT_DOCK_SAFE_PX, avail.top()),
+            pos2(
+                (avail.right() - LEFT_DOCK_SAFE_PX).max(avail.left() + LEFT_DOCK_SAFE_PX + 120.0),
+                avail.bottom(),
+            ),
+        );
+        compute_theater_content_rect(sym, true)
+    } else {
+        Rect::from_min_max(
+            pos2(avail.left() + LEFT_DOCK_SAFE_PX, avail.top()),
+            avail.max,
+        )
+    }
 }
 
 /// 纯赏壁纸模式按 `Esc` 恢复辅助函数（返回 `true` 表示本次消费了 Esc 并已退出纯赏模式）。
@@ -19470,122 +19511,58 @@ mod topbar_layout_tests {
                             }
 
                             for &cur_theme in &themes {
-                                let is_obsidian = cur_theme == ThemeId::ObsidianPrism;
-                                let is_paper_editorial = matches!(
-                                    cur_theme,
-            ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory | ThemeId::TideLetterR2
-                                );
-                                let is_astrolabe = cur_theme == ThemeId::AstrolabeLattice;
-
-                                for &passthrough in &[false, true] {
-                                    // A. 灵动岛模式
-                                    let astral_choice = select_topbar_density(
-                                        bar,
-                                        TOPBAR_MIN_GAP,
-                                        |density| {
-                                            measure_astral_topbar_zones(
-                                                ui,
-                                                density,
-                                                cur_theme,
-                                                &all_tabs,
-                                                WorkspaceTab::Stage,
-                                                true,
-                                                7310,
-                                                Some(18),
-                                                true,
-                                                false,
-                                                passthrough,
-                                            )
-                                        },
-                                    );
-                                    let s = astral_choice.slots;
-                                    assert!(
-                                        s.left.width() >= 0.0
-                                            && s.center.width() >= 0.0
-                                            && s.right.width() >= 0.0,
-                                        "灵动岛出现负宽: win_w={win_w} scale={scale} theme={cur_theme:?} slots={s:?}"
-                                    );
-                                    assert!(
-                                        s.left.left() >= bar.left() - 0.1
-                                            && s.right.right() <= bar.right() + 0.1,
-                                        "灵动岛溢出边界: win_w={win_w} scale={scale} theme={cur_theme:?}"
-                                    );
-                                    assert!(
-                                        s.left.right() <= s.center.left() + 1e-3,
-                                        "灵动岛左中重叠: win_w={win_w} scale={scale} theme={cur_theme:?}"
-                                    );
-                                    assert!(
-                                        s.center.right() + TOPBAR_MIN_GAP <= s.right.left() + 1e-3,
-                                        "灵动岛中右穿透: win_w={win_w} scale={scale} theme={cur_theme:?} density={:?} center_r={} right_l={}",
-                                        astral_choice.density,
-                                        s.center.right(),
-                                        s.right.left()
-                                    );
-                                    assert!(
-                                        s.center.width() + 0.5 >= astral_choice.center_w,
-                                        "灵动岛 7 项导航被裁切: win_w={win_w} scale={scale} theme={cur_theme:?} density={:?} slot_w={} need_w={}",
-                                        astral_choice.density,
-                                        s.center.width(),
-                                        astral_choice.center_w
-                                    );
-
-                                    // B. 标准顶栏模式
-                                    let std_choice = select_topbar_density(
-                                        bar,
-                                        TOPBAR_MIN_GAP,
-                                        |density| {
-                                            measure_standard_topbar_zones(
-                                                ui,
-                                                density,
-                                                cur_theme,
-                                                is_obsidian,
-                                                is_paper_editorial,
-                                                is_astrolabe,
-                                                &all_tabs,
-                                                WorkspaceTab::Stage,
-                                                true,
-                                                Some(18),
-                                                "Core :7310 · 18ms",
-                                                true,
-                                                false,
-                                                false,
-                                                false,
-                                                passthrough,
-                                            )
-                                        },
-                                    );
-                                    let s = std_choice.slots;
-                                    assert!(
-                                        s.left.width() >= 0.0
-                                            && s.center.width() >= 0.0
-                                            && s.right.width() >= 0.0,
-                                        "标准顶栏出现负宽: win_w={win_w} scale={scale} theme={cur_theme:?} slots={s:?}"
-                                    );
-                                    assert!(
-                                        s.left.left() >= bar.left() - 0.1
-                                            && s.right.right() <= bar.right() + 0.1,
-                                        "标准顶栏溢出边界: win_w={win_w} scale={scale} theme={cur_theme:?}"
-                                    );
-                                    assert!(
-                                        s.left.right() <= s.center.left() + 1e-3,
-                                        "标准顶栏左中重叠: win_w={win_w} scale={scale} theme={cur_theme:?} left_r={} center_l={}",
-                                        s.left.right(),
-                                        s.center.left()
-                                    );
-                                    assert!(
-                                        s.center.right() + TOPBAR_MIN_GAP <= s.right.left() + 1e-3,
-                                        "标准顶栏中右穿透: win_w={win_w} scale={scale} theme={cur_theme:?} density={:?} center_r={} right_l={}",
-                                        std_choice.density,
-                                        s.center.right(),
-                                        s.right.left()
-                                    );
-                                    assert!(
-                                        s.center.width() + 0.5 >= std_choice.center_w,
-                                        "标准顶栏 7 项导航被裁切: win_w={win_w} scale={scale} theme={cur_theme:?} density={:?} slot_w={} need_w={}",
-                                        std_choice.density,
-                                        s.center.width(),
-                                        std_choice.center_w
-                                    );
+                                for &has_mismatch in &[false, true] {
+                                    for ion_mode in ion::IonWindowMode::ALL {
+                                        let astral_choice = select_topbar_density(
+                                            bar,
+                                            TOPBAR_MIN_GAP,
+                                            |density| {
+                                                measure_astral_topbar_zones(
+                                                    ui,
+                                                    density,
+                                                    cur_theme,
+                                                    "灵伴",
+                                                    Some(PrimaryNavDomain::Workspace),
+                                                    true,
+                                                    7310,
+                                                    Some(18),
+                                                    has_mismatch,
+                                                    ion_mode,
+                                                    false,
+                                                )
+                                            },
+                                        );
+                                        let s = astral_choice.slots;
+                                        assert!(
+                                            s.left.width() >= 0.0
+                                                && s.center.width() >= 0.0
+                                                && s.right.width() >= 0.0,
+                                            "方案 B 顶栏出现负宽: win_w={win_w} scale={scale} theme={cur_theme:?} slots={s:?}"
+                                        );
+                                        assert!(
+                                            s.left.left() >= bar.left() - 0.1
+                                                && s.right.right() <= bar.right() + 0.1,
+                                            "方案 B 顶栏溢出边界: win_w={win_w} scale={scale} theme={cur_theme:?}"
+                                        );
+                                        assert!(
+                                            s.left.right() <= s.center.left() + 1e-3,
+                                            "方案 B 顶栏左中重叠: win_w={win_w} scale={scale} theme={cur_theme:?}"
+                                        );
+                                        assert!(
+                                            s.center.right() + TOPBAR_MIN_GAP <= s.right.left() + 1e-3,
+                                            "方案 B 顶栏中右穿透: win_w={win_w} scale={scale} theme={cur_theme:?} density={:?} center_r={} right_l={}",
+                                            astral_choice.density,
+                                            s.center.right(),
+                                            s.right.left()
+                                        );
+                                        assert!(
+                                            s.center.width() + 0.5 >= astral_choice.center_w,
+                                            "方案 B 3 域灵动岛被裁切: win_w={win_w} scale={scale} theme={cur_theme:?} density={:?} slot_w={} need_w={}",
+                                            astral_choice.density,
+                                            s.center.width(),
+                                            astral_choice.center_w
+                                        );
+                                    }
                                 }
                             }
                         });

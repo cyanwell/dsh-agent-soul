@@ -41,7 +41,10 @@ use crate::ui_kit::{
     paint_icon, paint_metric_ring, paint_sparkline, semantic_badge, serif_heading, status_beacon,
     toggle_pill_switch, workspace_header, IconKind,
 };
-use crate::{PluginsHubSubTab, WorkspaceTab, CHROME_UI_LABELS};
+use crate::panels::governance_panel::{
+    render_governance_panel, GovernancePanelState, GOVERNANCE_UI_LABELS,
+};
+use crate::{PluginsHubSubTab, PrimaryNavDomain, ToolsSubSection, WorkspaceTab, CHROME_UI_LABELS};
 use egui::{pos2, vec2, Color32, RawInput, Rect};
 use serde::Serialize;
 
@@ -271,9 +274,17 @@ fn verify_headless_primary_panels_render(base_url: &str) -> bool {
             render_setup_wizard_overlay(ctx, &api, &mut settings_state, None, 1.0);
         });
 
+        let mut gov_state = GovernancePanelState::default();
+        let out_gov = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_governance_panel(ui, &mut gov_state, None, 1.0);
+            });
+        });
+
         if out_vital.shapes.is_empty()
             || out_chat.shapes.is_empty()
             || out_events.shapes.is_empty()
+            || out_gov.shapes.is_empty()
             || !settings_ok
             || out_wizard.shapes.is_empty()
         {
@@ -596,7 +607,16 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
             .all(|s| check_text_no_tofu_symbols(s))
         && SOULRIG_STAGE_UI_LABELS
             .iter()
-            .all(|s| check_text_no_tofu_symbols(s));
+            .all(|s| check_text_no_tofu_symbols(s))
+        && GOVERNANCE_UI_LABELS
+            .iter()
+            .all(|s| check_text_no_tofu_symbols(s))
+        && PrimaryNavDomain::ALL
+            .iter()
+            .all(|d| check_text_no_tofu_symbols(d.label_zh()))
+        && ToolsSubSection::ALL
+            .iter()
+            .all(|s| check_text_no_tofu_symbols(s.label_zh()) && check_text_no_tofu_symbols(s.subtitle_zh()));
     let headless_panels_ok = verify_headless_primary_panels_render(&cfg.base_url);
     checks.push(CheckEntry {
         name: "primary_app_icon_and_full_parity",
@@ -675,6 +695,45 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
             manifest.regions.len(),
             manifest_hits_ok,
             manifest_roundtrip_ok
+        ),
+    });
+
+    // 11. 激进方案 B 3 域灵动岛 + 工具 4 子区 + ION 04 三态渲染契约校验
+    let plan_b_ok = PrimaryNavDomain::ALL
+        .iter()
+        .map(|d| d.label_zh())
+        .collect::<Vec<_>>()
+        == vec!["工作台", "记忆", "工具"]
+        && ToolsSubSection::ALL
+            .iter()
+            .map(|s| s.label_zh())
+            .collect::<Vec<_>>()
+            == vec!["自动化", "协作", "扩展", "治理"];
+    let ion_contract_ok = !crate::ion::is_focus_solid_canvas(crate::ion::IonWindowMode::Home)
+        && !crate::ion::is_focus_solid_canvas(crate::ion::IonWindowMode::Together)
+        && crate::ion::is_focus_solid_canvas(crate::ion::IonWindowMode::Focus)
+        && (crate::ion::backdrop_opacity_for_mode(crate::ion::IonWindowMode::Home) - 1.0).abs()
+            < 1e-6
+        && (crate::ion::backdrop_opacity_for_mode(crate::ion::IonWindowMode::Together) - 0.72).abs()
+            < 1e-6
+        && (crate::ion::backdrop_opacity_for_mode(crate::ion::IonWindowMode::Focus) - 0.0).abs()
+            < 1e-6
+        && crate::ion::panel_surface_alpha_for_mode(crate::ion::IonWindowMode::Home, true) == 198
+        && crate::ion::panel_surface_alpha_for_mode(crate::ion::IonWindowMode::Home, false) == 224
+        && crate::ion::panel_surface_alpha_for_mode(crate::ion::IonWindowMode::Together, true)
+            == 222
+        && crate::ion::panel_surface_alpha_for_mode(crate::ion::IonWindowMode::Together, false)
+            == 240
+        && crate::ion::panel_surface_alpha_for_mode(crate::ion::IonWindowMode::Focus, true) == 255
+        && crate::ion::panel_surface_alpha_for_mode(crate::ion::IonWindowMode::Focus, false) == 255;
+    checks.push(CheckEntry {
+        name: "plan_b_shell_and_ion_three_state_contract",
+        ok: plan_b_ok && ion_contract_ok,
+        detail: format!(
+            "plan_b_domains={} tools_sections={} ion_contract_ok={}",
+            PrimaryNavDomain::ALL.len(),
+            ToolsSubSection::ALL.len(),
+            ion_contract_ok
         ),
     });
 
@@ -1467,8 +1526,8 @@ mod tests {
         let args = vec!["AgentSoulNative.exe".into(), "--self-check".into()];
         let cfg = LaunchConfig::parse_from(&args, |_| None).unwrap();
         let report = run_self_check(&cfg);
-        assert!(report.ok, "11 项自检应全部通过: {:?}", report.checks);
-        assert_eq!(report.checks.len(), 11, "应包含完整 11 项旗舰主程序自检");
+        assert!(report.ok, "12 项自检应全部通过: {:?}", report.checks);
+        assert_eq!(report.checks.len(), 12, "应包含完整 12 项旗舰主程序自检");
         assert!(report
             .checks
             .iter()
@@ -1481,6 +1540,10 @@ mod tests {
             .checks
             .iter()
             .any(|c| c.name == "skin_manifest_and_13_motions" && c.ok));
+        assert!(report
+            .checks
+            .iter()
+            .any(|c| c.name == "plan_b_shell_and_ion_three_state_contract" && c.ok));
 
         // 3. 无头 egui::Context 真实渲染 chat_panel / events_panel / settings_panel / setup_wizard / vital 3子页
         let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
@@ -2222,9 +2285,43 @@ mod tests {
         let pet_source = std::fs::read_to_string(src_root.join("pet_app.rs")).unwrap();
         assert!(!pet_source.contains("egui::ComboBox::") && !pet_source.contains("ComboBox::from"));
 
-        // 行为校验 4: 版本号与 Cargo.toml 同步及悬浮桌宠 144Hz / 静止零定时帧门禁
+        // 行为校验 4: 版本号与 Cargo.toml 同步（严格锁定 4.5.0）、方案 B 顶栏 + ION 三态 + governance_panel 红线验收
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(APP_VERSION, "4.4.0");
+        assert_eq!(APP_VERSION, "4.5.0");
+        assert!(
+            src_root.join("panels").join("governance_panel.rs").exists(),
+            "panels/governance_panel.rs must exist and pass redline static audit"
+        );
+        assert_eq!(
+            PrimaryNavDomain::ALL
+                .iter()
+                .map(|d| d.label_zh())
+                .collect::<Vec<_>>(),
+            vec!["工作台", "记忆", "工具"]
+        );
+        assert_eq!(
+            ToolsSubSection::ALL
+                .iter()
+                .map(|s| s.label_zh())
+                .collect::<Vec<_>>(),
+            vec!["自动化", "协作", "扩展", "治理"]
+        );
+        assert!(crate::ion::is_focus_solid_canvas(
+            crate::ion::IonWindowMode::Focus
+        ));
+        assert!((crate::ion::backdrop_opacity_for_mode(crate::ion::IonWindowMode::Together) - 0.72).abs() < 1e-6);
+        assert_eq!(
+            crate::ion::panel_surface_alpha_for_mode(crate::ion::IonWindowMode::Focus, true),
+            255
+        );
+        assert_eq!(
+            crate::ion::focus_solid_canvas_color(true),
+            Color32::from_rgb(0x04, 0x0D, 0x22)
+        );
+        assert_eq!(
+            crate::ion::focus_solid_canvas_color(false),
+            Color32::from_rgb(0xFA, 0xF6, 0xEE)
+        );
         assert_eq!(
             crate::compute_floating_repaint_interval_us(
                 false, false, false, false, false, 0.0, false, false

@@ -63,6 +63,9 @@ import { createEchoEmbedder } from '../../tools/echo-embed.mjs';
 import { createHmmActiveDispatcher } from '../organs/hmm-active-dispatcher.mjs';
 import { createLedgerService, SYSTEM_SEED_SESSION_ID } from '../organs/ledger-service.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
+import { diagnoseEventSidecar } from '../memory/echo-event-sidecar.mjs';
+import { buildTopicCardFromLedger } from '../memory/echo-topic-card.mjs';
+import { getLastTurnEchoReceipt } from '../memory/echo-kernel.mjs';
 
 const MAX_BODY_BYTES = 256 * 1024;
 const DEFAULT_SNIPPET_CHARS = 280;
@@ -104,6 +107,8 @@ export const ECHO_QUERY_READ_ROUTES = Object.freeze([
   '/api/echo/v31/conditions',
   '/api/echo/v31/blindspots',
   '/api/echo/embedder/status',
+  '/api/echo/last-turn-receipt',
+  '/api/echo/topic-card',
 ]);
 
 export const ECHO_QUERY_WRITE_ROUTES = Object.freeze({
@@ -128,6 +133,7 @@ export const ECHO_QUERY_WRITE_ROUTES = Object.freeze({
   'POST /api/echo/embedder/install': '从白名单源按需下载旗舰向量底座（Qwen3-Embedding-0.6B ONNX INT8）',
   'POST /api/echo/embedder/activate': '激活指定向量底座偏好并按需启动后台句窗构建（绝不覆盖旧模型向量）',
   'POST /api/echo/embedder/build-windows': '后台非阻塞启动指定向量底座的增量句窗构建任务',
+  'POST /api/echo/event-diagnose': 'ECHO 4.5 只读事件世界与因果边界诊断（纯内存零落盘，不影响召回排序）',
 });
 
 export const ECHO_QUERY_ROUTES = Object.freeze([
@@ -2258,6 +2264,141 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
       sendJson(res, statusCode, { ok: false, started: false, code: (e && e.code) || 'EMBEDDER_BUILD_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
     }
     return true;
+  }
+
+  // ── 15. ECHO 4.5 最近真实回合三段回执 / 事件世界诊断 / 主题现状卡只读接口 ──
+  if (p === '/api/echo/last-turn-receipt') {
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
+    if (!checkAuth(req, res, url, deps)) return true;
+    const sessionId = String(url.searchParams.get('sessionId') || '').trim() || undefined;
+    const receipt = (echoKernel && typeof echoKernel.getLastTurnReceipt === 'function')
+      ? echoKernel.getLastTurnReceipt({ sessionId })
+      : getLastTurnEchoReceipt({ sessionId });
+    if (!receipt || receipt.available !== true) {
+      sendJson(res, 200, {
+        ok: true,
+        available: false,
+        reason: (receipt && receipt.reason) || 'no_turn_recorded',
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    }
+    sendJson(res, 200, Object.assign({ ok: true }, receipt, { ms: Date.now() - t0 }), isHead);
+    return true;
+  }
+
+  if (p === '/api/echo/event-diagnose') {
+    const body = await guardPost(req, res, url, deps, { method });
+    if (!body) return true;
+    const mentions = Array.isArray(body.mentions) ? body.mentions : [];
+    const requests = Array.isArray(body.requests) ? body.requests : [];
+    const diagOpts = {};
+    if (typeof body.question === 'string') diagOpts.question = body.question;
+    if (body.causalCounts && typeof body.causalCounts === 'object' && !Array.isArray(body.causalCounts)) {
+      diagOpts.causalCounts = body.causalCounts;
+    }
+    if (body.worldOptions && typeof body.worldOptions === 'object' && !Array.isArray(body.worldOptions)) {
+      diagOpts.worldOptions = body.worldOptions;
+    }
+    try {
+      const diag = diagnoseEventSidecar(mentions, requests, diagOpts);
+      sendJson(res, 200, Object.assign({ ok: true }, diag, { ms: Date.now() - t0 }));
+    } catch (e) {
+      sendJson(res, 400, { ok: false, code: 'EVENT_DIAGNOSE_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+    }
+    return true;
+  }
+
+  if (p === '/api/echo/topic-card') {
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
+    if (!checkAuth(req, res, url, deps)) return true;
+    if (deps && deps.authorized === false) {
+      const denied = buildTopicCardFromLedger([], { authorized: false });
+      sendJson(res, 401, Object.assign({}, denied, { ms: Date.now() - t0 }), isHead);
+      return true;
+    }
+    const topic = String(url.searchParams.get('topic') || '').trim() || null;
+    const limit = clampInt(url.searchParams.get('limit'), 500, 1, 1000);
+    // 严格由服务端上下文决定 viewer，绝不信任调用方 query 提权。
+    const hasServerViewer = Boolean(deps && Object.prototype.hasOwnProperty.call(deps, 'viewer'));
+    const viewer = hasServerViewer
+      ? resolveViewerOrDefault(deps.viewer)
+      : (deps && deps.auth && typeof deps.auth.ok === 'function'
+        ? { role: 'owner', scene: 'direct' }
+        : resolveViewerOrDefault(null));
+
+    const opened = openReadonlyMeta(deps, metaDbPath);
+    if (!opened.store) {
+      sendJson(res, 200, {
+        ok: true,
+        available: false,
+        source: 'mo_ledger',
+        readOnly: true,
+        topic,
+        code: opened.code || 'ECHO_INDEX_MISSING',
+        counts: { active: 0, proposed: 0, withdrawn: 0, unresolved: 0, conflict: 0 },
+        items: [],
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    }
+    try {
+      const db = opened.store.db;
+      const hasLedger = Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='mo_ledger'").get());
+      if (!hasLedger) {
+        sendJson(res, 200, {
+          ok: true,
+          available: false,
+          source: 'mo_ledger',
+          readOnly: true,
+          topic,
+          counts: { active: 0, proposed: 0, withdrawn: 0, unresolved: 0, conflict: 0 },
+          items: [],
+          ms: Date.now() - t0,
+        }, isHead);
+        return true;
+      }
+      const hasVis = Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='mo_ledger_visibility'").get());
+      const sql = hasVis
+        ? 'SELECT m.row_id, m.t, m.type, m.text, m.by, m.ref, m.feel, v.audience, v.scene FROM mo_ledger m LEFT JOIN mo_ledger_visibility v ON v.row_id = m.row_id ORDER BY m.row_id DESC LIMIT ?'
+        : 'SELECT m.row_id, m.t, m.type, m.text, m.by, m.ref, m.feel FROM mo_ledger m ORDER BY m.row_id DESC LIMIT ?';
+      const rawRows = db.prepare(sql).all(limit).reverse();
+      const nonOwner = !isPrivilegedViewer(viewer);
+      const authorizedRows = [];
+      for (const r of rawRows) {
+        const policyRow = { audience: r.audience || 'self', scene: r.scene || 'direct' };
+        if (!allowed(policyRow, viewer)) continue;
+        authorizedRows.push({
+          rowId: Number(r.row_id),
+          t: r.t,
+          type: r.type,
+          text: nonOwner ? redactForViewer(r.text, viewer) : r.text,
+          ref: nonOwner && typeof r.ref === 'string' && r.ref.startsWith('file:') ? redactForViewer(r.ref, viewer) : r.ref,
+          feel: nonOwner && r.feel != null ? redactForViewer(r.feel, viewer) : r.feel,
+        });
+      }
+      const supersededMap = new Set();
+      try {
+        const hasSup = Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='mo_ledger_supersede'").get());
+        if (hasSup) {
+          for (const sr of db.prepare('SELECT old_row_id FROM mo_ledger_supersede').all()) {
+            if (sr && sr.old_row_id != null) supersededMap.add(Number(sr.old_row_id));
+          }
+        }
+      } catch { /* ignore */ }
+      const card = buildTopicCardFromLedger(authorizedRows, {
+        authorized: true,
+        topic,
+        supersededMap,
+      });
+      sendJson(res, 200, Object.assign({}, card, { available: true, ms: Date.now() - t0 }), isHead);
+      return true;
+    } catch (e) {
+      sendJson(res, 500, { ok: false, code: 'TOPIC_CARD_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 }, isHead);
+      return true;
+    } finally {
+      if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
+    }
   }
 
   return false;

@@ -13,9 +13,10 @@ use crate::models::SessionMeta;
 use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
 use crate::theme::{active_palette, active_theme, palette, type_scale, ThemeId};
 use crate::ui_kit::{
-    action_pill_button, interactive_chip, mono_meta, paint_themed_control_surface, semantic_badge,
-    ControlRole, IconKind,
+    action_pill_button, bold_text, interactive_chip, micro_pill_button, mono_meta,
+    paint_themed_control_surface, semantic_badge, ControlRole, IconKind,
 };
+use super::project_index::{GroupRefSpec, GroupStatus, WorkspaceProjectIndex};
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout,
     Margin, Order, Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, TextEdit, Ui,
@@ -105,6 +106,32 @@ pub enum LeftRailAction {
         id: String,
         action: SessionRowAction,
     },
+    CreateProject {
+        name: String,
+        shared_refs: Vec<String>,
+    },
+    CreateRound {
+        project_id: String,
+        title: String,
+        goal: String,
+        shared_refs: Vec<String>,
+        group_specs: [GroupRefSpec; 3],
+    },
+    FocusProjectGroup {
+        project_id: String,
+        round_id: String,
+        group_id: String,
+        open_review: bool,
+    },
+    OpenRoundReview {
+        project_id: String,
+        round_id: String,
+    },
+    RetryGroup {
+        project_id: String,
+        round_id: String,
+        group_id: String,
+    },
     #[allow(dead_code)]
     OpenHubTarget(String),
 }
@@ -128,7 +155,6 @@ pub struct LeftRailUiState {
     pub active_workspace_id: Option<String>,
     pub active_temp_workspace: bool,
     pub temp_expanded: bool,
-    pub show_search_bar: bool,
     pub show_sort_bar: bool,
     pub draft_workspace_choice: Option<Option<String>>,
     pub pending_draft_ws: Option<Option<String>>,
@@ -139,6 +165,17 @@ pub struct LeftRailUiState {
     pub external_drawer_open: bool,
     /// 外部平台会话超过 10 条时是否展开全部（默认 false 折叠）。
     pub external_expanded: bool,
+    /// 项目与轮次结构树折叠与新建表单状态
+    pub collapsed_project_ids: HashSet<String>,
+    pub show_new_project_form: bool,
+    pub new_project_name: String,
+    pub new_project_shared_refs: String,
+    pub new_round_for_project: Option<String>,
+    pub new_round_title: String,
+    pub new_round_goal: String,
+    pub new_round_shared_ref: String,
+    pub new_round_group_use_shared: [bool; 3],
+    pub new_round_group_own_refs: [String; 3],
     /// 聚光灯新手指引细粒度锚点（每帧由 render_left_rail 刷新）
     pub last_new_session_rect: Option<Rect>,
     pub last_workspace_toolbar_rect: Option<Rect>,
@@ -420,7 +457,7 @@ fn truncate_to_width(painter: &egui::Painter, text: &str, font: &FontId, max_wid
     }
 }
 
-/// 渲染左栏会话树（默认仅原生会话 + 折叠更多 + 外部平台会话单击抽屉）。
+/// 渲染左栏会话树（顶部 +新对话/搜索 + 等我处理汇聚区 + 项目与轮次树 + 最近会话 + 外部平台抽屉）。
 #[allow(clippy::too_many_arguments)]
 pub fn render_left_rail(
     ui: &mut Ui,
@@ -436,6 +473,8 @@ pub fn render_left_rail(
     sessions_loading: bool,
     sessions_error: Option<&str>,
     create_busy: bool,
+    project_index: &WorkspaceProjectIndex,
+    active_group_id: Option<&str>,
     rail_state: &mut LeftRailUiState,
     elapsed: f32,
 ) -> Vec<LeftRailAction> {
@@ -476,7 +515,7 @@ pub fn render_left_rail(
         let new_lbl = if create_busy {
             "创建中..."
         } else {
-            "+ 新会话"
+            "+ 新对话"
         };
         let new_font = FontId::new(type_scale::CAPTION, crate::theme::font_family_bold());
         let new_fg = if crate::ion::active(&tp) && !create_busy {
@@ -571,54 +610,8 @@ pub fn render_left_rail(
     });
     ui.add_space(6.0);
 
-    // 2. 工作区控制条，搜索与排序按需展开
-    let ws_bar_resp = ui.horizontal(|ui| {
-        let small = crate::ion::active(&tp) && ui.available_width() < 214.0;
-        if !small || ui.available_width() >= 180.0 {
-            ui.label(
-                RichText::new("工作区")
-                    .size(type_scale::CAPTION)
-                    .color(tp.text_muted),
-            );
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if action_pill_button(ui, None, "添加", tp.accent_primary, false, elapsed)
-                .on_hover_text("添加本地文件夹作为工作区")
-                .clicked()
-            {
-                rail_state.trigger_folder_picker();
-            }
-            if action_pill_button(
-                ui,
-                None,
-                "排序",
-                tp.text_secondary,
-                rail_state.show_sort_bar,
-                elapsed,
-            )
-            .on_hover_text("排序")
-            .clicked()
-            {
-                rail_state.show_sort_bar = !rail_state.show_sort_bar;
-            }
-            if action_pill_button(
-                ui,
-                Some(IconKind::SearchEcho),
-                if small { "" } else { "搜索" },
-                tp.text_secondary,
-                rail_state.show_search_bar,
-                elapsed,
-            )
-            .on_hover_text("搜索")
-            .clicked()
-            {
-                rail_state.show_search_bar = !rail_state.show_search_bar;
-            }
-        });
-    });
-    rail_state.last_workspace_toolbar_rect = Some(ws_bar_resp.response.rect);
-    if rail_state.show_search_bar || !session_filter.is_empty() {
+    // 2. 紧凑搜索条常驻 + 排序与工作区文件夹管理
+    {
         let search_slot = ui.painter().add(Shape::Noop);
         let search_inner = Frame::NONE
             .inner_margin(Margin::symmetric(8, 4))
@@ -626,7 +619,7 @@ pub fn render_left_rail(
                 ui.add_sized(
                     vec2((ui.available_width() - 2.0).max(100.0), 20.0),
                     TextEdit::singleline(session_filter)
-                        .hint_text("搜索对话标题或 ID...")
+                        .hint_text("搜索项目、轮次或会话...")
                         .frame(false),
                 );
             });
@@ -657,8 +650,42 @@ pub fn render_left_rail(
             search_inner.response.rect,
             &search_st,
         );
-        ui.add_space(4.0);
+        ui.add_space(5.0);
     }
+
+    let ws_bar_resp = ui.horizontal(|ui| {
+        let small = crate::ion::active(&tp) && ui.available_width() < 214.0;
+        if !small || ui.available_width() >= 180.0 {
+            ui.label(
+                RichText::new("工作台")
+                    .size(type_scale::CAPTION)
+                    .color(tp.text_muted),
+            );
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if action_pill_button(ui, None, "文件夹", tp.accent_primary, false, elapsed)
+                .on_hover_text("添加本地文件夹作为工作区")
+                .clicked()
+            {
+                rail_state.trigger_folder_picker();
+            }
+            if action_pill_button(
+                ui,
+                None,
+                "排序",
+                tp.text_secondary,
+                rail_state.show_sort_bar,
+                elapsed,
+            )
+            .on_hover_text("排序")
+            .clicked()
+            {
+                rail_state.show_sort_bar = !rail_state.show_sort_bar;
+            }
+        });
+    });
+    rail_state.last_workspace_toolbar_rect = Some(ws_bar_resp.response.rect);
 
     // 3. 精简排序条（默认原生视图无需冗余「仅 v4」按钮）
     if !show_archived && rail_state.show_sort_bar {
@@ -819,6 +846,481 @@ pub fn render_left_rail(
                 );
                 return;
             }
+
+            // ── 0a. 「等我处理」跨组汇聚区（NeedsDecision / Failed / Ready 未看稿）──
+            let attention_items = project_index.pending_attention_items();
+            if !attention_items.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(bold_text(
+                        "等我处理",
+                        type_scale::CAPTION,
+                        tp.semantic_warn,
+                    ));
+                    semantic_badge(
+                        ui,
+                        &tp,
+                        &format!("{}", attention_items.len()),
+                        tp.semantic_warn,
+                    );
+                });
+                ui.add_space(4.0);
+                for item in &attention_items {
+                    let st_col = match item.status {
+                        GroupStatus::NeedsDecision => tp.semantic_warn,
+                        GroupStatus::Failed => tp.semantic_err,
+                        GroupStatus::Ready => tp.semantic_ok,
+                        _ => tp.accent_secondary,
+                    };
+                    Frame::NONE
+                        .fill(palette::mix_color(tp.surface_1, st_col, 0.09, 224))
+                        .stroke(Stroke::new(0.9_f32, palette::with_alpha(st_col, 145)))
+                        .corner_radius(CornerRadius::same(if tp.use_chamfer { 2 } else { 8 }))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            let row_resp = ui
+                                .horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let (dot_r, _) =
+                                        ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
+                                    ui.painter().circle_filled(dot_r.center(), 3.2, st_col);
+                                    ui.label(bold_text(
+                                        format!("{} · {}组", item.project_name, item.group_label),
+                                        type_scale::MICRO,
+                                        tp.text_primary,
+                                    ));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(mono_meta(
+                                            item.status.label_zh(),
+                                            type_scale::MICRO,
+                                            st_col,
+                                        ));
+                                    });
+                                })
+                                .response
+                                .interact(Sense::click());
+                            if row_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if row_resp.clicked() {
+                                actions.push(LeftRailAction::FocusProjectGroup {
+                                    project_id: item.project_id.clone(),
+                                    round_id: item.round_id.clone(),
+                                    group_id: item.group_id.clone(),
+                                    open_review: item.status == GroupStatus::Ready,
+                                });
+                            }
+                            ui.label(
+                                RichText::new(&item.summary)
+                                    .size(type_scale::MICRO)
+                                    .color(tp.text_secondary),
+                            );
+                            if item.status == GroupStatus::Failed {
+                                ui.add_space(3.0);
+                                ui.horizontal(|ui| {
+                                    if micro_pill_button(ui, "只重试该组", tp.semantic_err, true)
+                                        .on_hover_text("仅重试当前失败组别，保留其余已完成稿件")
+                                        .clicked()
+                                    {
+                                        actions.push(LeftRailAction::RetryGroup {
+                                            project_id: item.project_id.clone(),
+                                            round_id: item.round_id.clone(),
+                                            group_id: item.group_id.clone(),
+                                        });
+                                    }
+                                });
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+                ui.add_space(4.0);
+            }
+
+            // ── 0b. 「项目与轮次」结构树（新建项目 / 新建一轮 甲乙丙 / 进度与参考来源）──
+            ui.horizontal(|ui| {
+                ui.label(bold_text(
+                    "项目与轮次",
+                    type_scale::CAPTION,
+                    tp.text_primary,
+                ));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if micro_pill_button(
+                        ui,
+                        if rail_state.show_new_project_form {
+                            "收起"
+                        } else {
+                            "+ 新建项目"
+                        },
+                        tp.accent_primary,
+                        rail_state.show_new_project_form,
+                    )
+                    .clicked()
+                    {
+                        rail_state.show_new_project_form = !rail_state.show_new_project_form;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+
+            if rail_state.show_new_project_form {
+                Frame::NONE
+                    .fill(tp.surface_1)
+                    .stroke(Stroke::new(
+                        0.9_f32,
+                        palette::with_alpha(tp.accent_primary, 150),
+                    ))
+                    .corner_radius(CornerRadius::same(if tp.use_chamfer { 2 } else { 8 }))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.add_sized(
+                            vec2(ui.available_width().max(120.0), 22.0),
+                            TextEdit::singleline(&mut rail_state.new_project_name)
+                                .hint_text("项目名称，如 明天有现货"),
+                        );
+                        ui.add_space(4.0);
+                        ui.add_sized(
+                            vec2(ui.available_width().max(120.0), 22.0),
+                            TextEdit::singleline(&mut rail_state.new_project_shared_refs)
+                                .hint_text("共享参考（逗号分隔，可选）"),
+                        );
+                        ui.add_space(5.0);
+                        ui.horizontal(|ui| {
+                            if micro_pill_button(ui, "创建项目", tp.accent_primary, true).clicked()
+                                && !rail_state.new_project_name.trim().is_empty()
+                            {
+                                let refs: Vec<String> = rail_state
+                                    .new_project_shared_refs
+                                    .split([',', '，', ';', '；'])
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .collect();
+                                actions.push(LeftRailAction::CreateProject {
+                                    name: rail_state.new_project_name.trim().to_string(),
+                                    shared_refs: refs,
+                                });
+                                rail_state.new_project_name.clear();
+                                rail_state.new_project_shared_refs.clear();
+                                rail_state.show_new_project_form = false;
+                            }
+                            if micro_pill_button(ui, "取消", tp.text_secondary, false).clicked() {
+                                rail_state.show_new_project_form = false;
+                            }
+                        });
+                    });
+                ui.add_space(5.0);
+            }
+
+            if project_index.projects.is_empty() {
+                ui.label(
+                    RichText::new("尚未建立项目。直接聊天即可开始，需要三稿对照时点「+ 新建项目」。")
+                        .size(type_scale::MICRO)
+                        .color(tp.text_muted),
+                );
+                ui.add_space(6.0);
+            } else {
+                for proj in &project_index.projects {
+                    if !q.is_empty() {
+                        let proj_hit = proj.name.to_lowercase().contains(&q)
+                            || proj
+                                .rounds
+                                .iter()
+                                .any(|r| r.title.to_lowercase().contains(&q));
+                        if !proj_hit {
+                            continue;
+                        }
+                    }
+                    let expanded = !rail_state.collapsed_project_ids.contains(&proj.id);
+                    ui.horizontal(|ui| {
+                        let arrow = if expanded { "v" } else { ">" };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("{arrow} {}", proj.name))
+                                        .size(type_scale::CAPTION)
+                                        .color(tp.text_primary),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            if expanded {
+                                rail_state.collapsed_project_ids.insert(proj.id.clone());
+                            } else {
+                                rail_state.collapsed_project_ids.remove(&proj.id);
+                            }
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let creating_here =
+                                rail_state.new_round_for_project.as_deref() == Some(proj.id.as_str());
+                            if micro_pill_button(
+                                ui,
+                                if creating_here { "取消" } else { "+ 新一轮" },
+                                tp.accent_secondary,
+                                creating_here,
+                            )
+                            .clicked()
+                            {
+                                if creating_here {
+                                    rail_state.new_round_for_project = None;
+                                } else {
+                                    rail_state.new_round_for_project = Some(proj.id.clone());
+                                    rail_state.new_round_title =
+                                        format!("第 {} 轮", proj.rounds.len() + 1);
+                                    rail_state.new_round_goal.clear();
+                                    rail_state.new_round_shared_ref.clear();
+                                    rail_state.new_round_group_use_shared = [true, true, false];
+                                    rail_state.new_round_group_own_refs =
+                                        [String::new(), String::new(), String::new()];
+                                }
+                            }
+                        });
+                    });
+
+                    // 新建一轮（甲/乙/丙分组 + 共享参考 vs 各组独立参考）内联表单
+                    if rail_state.new_round_for_project.as_deref() == Some(proj.id.as_str()) {
+                        Frame::NONE
+                            .fill(tp.surface_1)
+                            .stroke(Stroke::new(
+                                0.9_f32,
+                                palette::with_alpha(tp.accent_secondary, 155),
+                            ))
+                            .corner_radius(CornerRadius::same(if tp.use_chamfer { 2 } else { 8 }))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.add_sized(
+                                    vec2(ui.available_width().max(120.0), 22.0),
+                                    TextEdit::singleline(&mut rail_state.new_round_title)
+                                        .hint_text("轮次名，如 人物实验"),
+                                );
+                                ui.add_space(3.0);
+                                ui.add_sized(
+                                    vec2(ui.available_width().max(120.0), 22.0),
+                                    TextEdit::singleline(&mut rail_state.new_round_goal)
+                                        .hint_text("本轮共同目标"),
+                                );
+                                ui.add_space(3.0);
+                                ui.add_sized(
+                                    vec2(ui.available_width().max(120.0), 22.0),
+                                    TextEdit::singleline(&mut rail_state.new_round_shared_ref)
+                                        .hint_text("共享参考路径/说明（可选）"),
+                                );
+                                ui.add_space(4.0);
+                                for (gi, glbl) in ["甲", "乙", "丙"].into_iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(bold_text(
+                                            format!("{glbl}组"),
+                                            type_scale::MICRO,
+                                            tp.text_primary,
+                                        ));
+                                        let shared = rail_state.new_round_group_use_shared[gi];
+                                        if micro_pill_button(
+                                            ui,
+                                            if shared { "共享参考" } else { "独立参考" },
+                                            if shared {
+                                                tp.accent_secondary
+                                            } else {
+                                                tp.accent_highlight
+                                            },
+                                            !shared,
+                                        )
+                                        .clicked()
+                                        {
+                                            rail_state.new_round_group_use_shared[gi] = !shared;
+                                        }
+                                    });
+                                    if !rail_state.new_round_group_use_shared[gi] {
+                                        ui.add_sized(
+                                            vec2(ui.available_width().max(110.0), 20.0),
+                                            TextEdit::singleline(
+                                                &mut rail_state.new_round_group_own_refs[gi],
+                                            )
+                                            .hint_text(format!("{glbl}组独立参考（留空则自行找图）")),
+                                        );
+                                    }
+                                }
+                                ui.add_space(5.0);
+                                ui.horizontal(|ui| {
+                                    if micro_pill_button(
+                                        ui,
+                                        "建立甲/乙/丙",
+                                        tp.accent_primary,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        let shared_refs: Vec<String> = rail_state
+                                            .new_round_shared_ref
+                                            .split([',', '，', ';', '；'])
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string)
+                                            .collect();
+                                        let make_spec = |idx: usize, lbl: &str| {
+                                            let own: Vec<String> = rail_state
+                                                .new_round_group_own_refs[idx]
+                                                .split([',', '，', ';', '；'])
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string)
+                                                .collect();
+                                            GroupRefSpec {
+                                                label: lbl.to_string(),
+                                                use_shared_refs: rail_state
+                                                    .new_round_group_use_shared[idx],
+                                                own_refs: own,
+                                            }
+                                        };
+                                        actions.push(LeftRailAction::CreateRound {
+                                            project_id: proj.id.clone(),
+                                            title: rail_state.new_round_title.trim().to_string(),
+                                            goal: rail_state.new_round_goal.trim().to_string(),
+                                            shared_refs,
+                                            group_specs: [
+                                                make_spec(0, "甲"),
+                                                make_spec(1, "乙"),
+                                                make_spec(2, "丙"),
+                                            ],
+                                        });
+                                        rail_state.new_round_for_project = None;
+                                    }
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+
+                    if expanded {
+                        if !proj.shared_refs.is_empty() {
+                            ui.label(mono_meta(
+                                format!("共享参考: {}", proj.shared_refs.join(" / ")),
+                                type_scale::MICRO,
+                                tp.text_muted,
+                            ));
+                        }
+                        for round in &proj.rounds {
+                            Frame::NONE
+                                .fill(palette::with_alpha(tp.surface_1, 165))
+                                .corner_radius(CornerRadius::same(if tp.use_chamfer { 2 } else { 7 }))
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(bold_text(
+                                            &round.title,
+                                            type_scale::MICRO,
+                                            tp.text_primary,
+                                        ));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if micro_pill_button(
+                                                ui,
+                                                "看三稿",
+                                                tp.accent_primary,
+                                                round.ready_group_count() >= 2,
+                                            )
+                                            .clicked()
+                                            {
+                                                actions.push(LeftRailAction::OpenRoundReview {
+                                                    project_id: proj.id.clone(),
+                                                    round_id: round.id.clone(),
+                                                });
+                                            }
+                                            ui.label(mono_meta(
+                                                round.progress_label(),
+                                                type_scale::MICRO,
+                                                tp.text_muted,
+                                            ));
+                                        });
+                                    });
+                                    ui.add_space(3.0);
+                                    for group in &round.groups {
+                                        let g_col = match group.status {
+                                            GroupStatus::Ready => tp.semantic_ok,
+                                            GroupStatus::Running => tp.accent_primary,
+                                            GroupStatus::Failed => tp.semantic_err,
+                                            GroupStatus::NeedsDecision => tp.semantic_warn,
+                                            GroupStatus::Idle => tp.text_muted,
+                                        };
+                                        let is_cur = active_group_id == Some(group.id.as_str())
+                                            || (!group.session_id.is_empty()
+                                                && selected_session_id
+                                                    == Some(group.session_id.as_str()));
+                                        let ver_tag = group
+                                            .latest_version_num()
+                                            .map(|v| format!("v{v}"))
+                                            .unwrap_or_else(|| group.status.label_zh().to_string());
+                                        let ref_src = group.ref_source_summary(&proj.shared_refs);
+                                        let gresp = ui
+                                            .horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                let (dr, _) = ui.allocate_exact_size(
+                                                    vec2(8.0, 14.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().circle_filled(dr.center(), 3.0, g_col);
+                                                ui.label(bold_text(
+                                                    format!("{}组", group.label),
+                                                    type_scale::MICRO,
+                                                    if is_cur {
+                                                        tp.accent_primary
+                                                    } else {
+                                                        tp.text_primary
+                                                    },
+                                                ));
+                                                ui.label(mono_meta(
+                                                    &ver_tag,
+                                                    type_scale::MICRO,
+                                                    g_col,
+                                                ));
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.label(mono_meta(
+                                                            &ref_src,
+                                                            type_scale::MICRO,
+                                                            tp.text_muted,
+                                                        ));
+                                                    },
+                                                );
+                                            })
+                                            .response
+                                            .interact(Sense::click())
+                                            .on_hover_text(format!(
+                                                "{} / {} · {}组 ({})\n参考来源: {}",
+                                                proj.name,
+                                                round.title,
+                                                group.label,
+                                                ver_tag,
+                                                ref_src
+                                            ));
+                                        if gresp.hovered() {
+                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                        }
+                                        if gresp.clicked() {
+                                            actions.push(LeftRailAction::FocusProjectGroup {
+                                                project_id: proj.id.clone(),
+                                                round_id: round.id.clone(),
+                                                group_id: group.id.clone(),
+                                                open_review: false,
+                                            });
+                                        }
+                                    }
+                                });
+                            ui.add_space(3.0);
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
+            }
+
+            let sep_p = ui.available_rect_before_wrap();
+            ui.painter().line_segment(
+                [
+                    pos2(sep_p.left() + 4.0, sep_p.top()),
+                    pos2(sep_p.right() - 4.0, sep_p.top()),
+                ],
+                Stroke::new(0.8_f32, palette::with_alpha(tp.hairline, 145)),
+            );
+            ui.add_space(6.0);
+            ui.label(bold_text("最近会话", type_scale::CAPTION, tp.text_secondary));
+            ui.add_space(3.0);
 
             // ── A. 工作区会话树。外部平台区仍由下方原有抽屉管理。 ──
             let live_workspace_ids: HashSet<String> =

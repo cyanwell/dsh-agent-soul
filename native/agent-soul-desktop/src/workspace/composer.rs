@@ -44,12 +44,109 @@ impl MentionChip {
     }
 }
 
+/// 实时补充（现在告诉它）真实投递回执状态机。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SteeringState {
+    #[default]
+    Idle,
+    Pending {
+        target: String,
+        text: String,
+        sent_at: String,
+    },
+    Acked {
+        target: String,
+        acked_at: String,
+    },
+    Failed {
+        target: String,
+        draft: String,
+        reason: String,
+    },
+}
+
+impl SteeringState {
+    pub fn mark_pending(
+        &mut self,
+        target: impl Into<String>,
+        text: impl Into<String>,
+        sent_at: impl Into<String>,
+    ) {
+        *self = Self::Pending {
+            target: target.into(),
+            text: text.into(),
+            sent_at: sent_at.into(),
+        };
+    }
+
+    pub fn mark_acked(&mut self, acked_at: impl Into<String>) {
+        let target = match self {
+            Self::Pending { target, .. } | Self::Failed { target, .. } => target.clone(),
+            Self::Acked { target, .. } => target.clone(),
+            Self::Idle => "当前会话".to_string(),
+        };
+        *self = Self::Acked {
+            target,
+            acked_at: acked_at.into(),
+        };
+    }
+
+    pub fn mark_failed(&mut self, reason: impl Into<String>) {
+        let (target, draft) = match self {
+            Self::Pending { target, text, .. } => (target.clone(), text.clone()),
+            Self::Failed { target, draft, .. } => (target.clone(), draft.clone()),
+            Self::Acked { target, .. } => (target.clone(), String::new()),
+            Self::Idle => ("当前会话".to_string(), String::new()),
+        };
+        *self = Self::Failed {
+            target,
+            draft,
+            reason: reason.into(),
+        };
+    }
+
+    pub fn take_retry_payload(&mut self) -> Option<(String, String)> {
+        if let Self::Failed { target, draft, .. } = self {
+            if draft.trim().is_empty() {
+                return None;
+            }
+            let payload = (target.clone(), draft.clone());
+            *self = Self::Idle;
+            Some(payload)
+        } else {
+            None
+        }
+    }
+
+    pub fn display_status(&self) -> Option<String> {
+        match self {
+            Self::Idle => None,
+            Self::Pending { target, .. } => {
+                Some(format!("已发给 {target}，正在等它接收…"))
+            }
+            Self::Acked { target, .. } => Some(format!("{target} 已收到")),
+            Self::Failed { target, reason, .. } => {
+                Some(format!("发给 {target} 失败：{reason}"))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+}
+
 /// 超级输入舱动作回传。
 #[derive(Debug, Clone)]
 pub enum ComposerAction {
     SendNow(String),
     QueueMessage(String),
     SteerNow(String),
+    RetrySteer,
+    RestoreFailedSteerToInput,
+    DismissSteeringStatus,
+    OpenConnectModel,
     AbortTurn,
     ExecuteSlash(String),
     TriggerPasteImage,
@@ -61,6 +158,7 @@ pub enum ComposerAction {
     CycleStepBudget,
     TriggerCompact,
     OpenPromptPreview,
+    EditQueued(usize),
     RemoveQueued(usize),
     ClearQueue,
     DroppedImageBytes { media_type: String, bytes: Vec<u8> },
@@ -73,6 +171,7 @@ pub struct ComposerUiState {
     pub mentions: Vec<MentionChip>,
     pub drag_hover_active: bool,
     pub vision_gate_warning: Option<String>,
+    pub steering_state: SteeringState,
     pub ime_composing: bool,
     pub ime_suppress_enter_until: Option<std::time::Instant>,
     pub ctrl_v_was_down: bool,
@@ -157,6 +256,8 @@ pub fn render_composer(
     context_vitals: Option<&ContextVitalsResponse>,
     huanqi_busy: bool,
     step_budget: StepBudget,
+    target_label: &str,
+    disconnected_reason: Option<&str>,
     elapsed: f32,
 ) -> Vec<ComposerAction> {
     let tp = active_palette();
@@ -223,7 +324,104 @@ pub fn render_composer(
         }
     }
 
-    // 1. 排队等待消息队列预览条
+    // 0b. 服务断连提示条（保留草稿并提供直达「连接模型」入口）
+    if let Some(reason) = disconnected_reason.filter(|r| !r.trim().is_empty()) {
+        Frame::NONE
+            .fill(palette::mix_color(
+                tp.surface_2,
+                tp.semantic_warn,
+                0.12,
+                236,
+            ))
+            .stroke(Stroke::new(
+                1.0_f32,
+                palette::with_alpha(tp.semantic_warn, 165),
+            ))
+            .corner_radius(tp.chip_radius())
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    semantic_badge(ui, &tp, "服务未连接", tp.semantic_warn);
+                    ui.label(
+                        RichText::new(format!("{reason}（草稿已保留）"))
+                            .size(type_scale::CAPTION)
+                            .color(tp.text_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if interactive_chip(ui, &tp, "连接模型", true, tp.accent_primary).clicked()
+                        {
+                            actions.push(ComposerAction::OpenConnectModel);
+                        }
+                    });
+                });
+            });
+        ui.add_space(5.0);
+    }
+
+    // 0c. 「现在告诉它」真实未达回执状态条（Pending / Acked / Failed 一键重试）
+    if let Some(status_text) = composer_state.steering_state.display_status() {
+        let (st_col, is_failed, is_acked) = match &composer_state.steering_state {
+            SteeringState::Pending { .. } => (tp.semantic_info, false, false),
+            SteeringState::Acked { .. } => (tp.semantic_ok, false, true),
+            SteeringState::Failed { .. } => (tp.semantic_err, true, false),
+            SteeringState::Idle => (tp.text_muted, false, false),
+        };
+        Frame::NONE
+            .fill(palette::mix_color(tp.surface_2, st_col, 0.12, 234))
+            .stroke(Stroke::new(1.0_f32, palette::with_alpha(st_col, 165)))
+            .corner_radius(tp.chip_radius())
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    semantic_badge(
+                        ui,
+                        &tp,
+                        if is_failed {
+                            "补充未送达"
+                        } else if is_acked {
+                            "已收到"
+                        } else {
+                            "等待接收"
+                        },
+                        st_col,
+                    );
+                    ui.label(
+                        RichText::new(status_text)
+                            .size(type_scale::CAPTION)
+                            .color(tp.text_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if crate::ui_kit::micro_pill_button(ui, "关闭", tp.text_secondary, false)
+                            .clicked()
+                        {
+                            actions.push(ComposerAction::DismissSteeringStatus);
+                        }
+                        if is_failed {
+                            if crate::ui_kit::micro_pill_button(
+                                ui,
+                                "放回输入框",
+                                tp.accent_secondary,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                actions.push(ComposerAction::RestoreFailedSteerToInput);
+                            }
+                            if interactive_chip(ui, &tp, "一键重试", true, tp.accent_primary)
+                                .clicked()
+                            {
+                                actions.push(ComposerAction::RetrySteer);
+                            }
+                        }
+                    });
+                });
+            });
+        ui.add_space(5.0);
+    }
+
+    // 1. 排队等待消息队列预览条（本轮后发送 · 可改可撤）
     if !queued.is_empty() {
         let q_slot = ui.painter().add(Shape::Noop);
         let q_inner = Frame::NONE
@@ -231,12 +429,12 @@ pub fn render_composer(
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(bold_text(
-                        format!("待发送队列 ({} 条 · 本轮结束后自动发送)", queued.len()),
+                        format!("本轮后发送队列 ({} 条 · 结束后自动发往 {target_label})", queued.len()),
                         type_scale::MICRO,
                         tp.accent_highlight,
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if crate::ui_kit::micro_pill_button(ui, "清空队列", tp.semantic_warn, false)
+                        if crate::ui_kit::micro_pill_button(ui, "全部撤回", tp.semantic_warn, false)
                             .clicked()
                         {
                             actions.push(ComposerAction::ClearQueue);
@@ -244,6 +442,7 @@ pub fn render_composer(
                     });
                 });
                 ui.add_space(3.0);
+                let mut edit_idx = None;
                 let mut remove_idx = None;
                 for (qi, qm) in queued.iter().enumerate() {
                     ui.horizontal(|ui| {
@@ -251,7 +450,7 @@ pub fn render_composer(
                             format!(
                                 "{}. {}{}",
                                 qi + 1,
-                                qm.text.chars().take(54).collect::<String>(),
+                                qm.text.chars().take(50).collect::<String>(),
                                 if qm.images.is_empty() {
                                     String::new()
                                 } else {
@@ -261,14 +460,33 @@ pub fn render_composer(
                             type_scale::MICRO,
                             tp.text_secondary,
                         ));
-                        if crate::ui_kit::micro_pill_button(ui, "移除", tp.text_secondary, false)
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if crate::ui_kit::micro_pill_button(
+                                ui,
+                                "撤回",
+                                tp.semantic_warn,
+                                false,
+                            )
                             .clicked()
-                        {
-                            remove_idx = Some(qi);
-                        }
+                            {
+                                remove_idx = Some(qi);
+                            }
+                            if crate::ui_kit::micro_pill_button(
+                                ui,
+                                "修改",
+                                tp.accent_secondary,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                edit_idx = Some(qi);
+                            }
+                        });
                     });
                 }
-                if let Some(ri) = remove_idx {
+                if let Some(ei) = edit_idx {
+                    actions.push(ComposerAction::EditQueued(ei));
+                } else if let Some(ri) = remove_idx {
                     actions.push(ComposerAction::RemoveQueued(ri));
                 }
             });
@@ -744,13 +962,15 @@ pub fn render_composer(
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let hint = if streaming {
-                            "回合生成中：Enter 排队等待发送，或点击「立即插话」实时纠偏..."
+                            format!(
+                                "正在运行：Enter 排入「本轮后发送」(发往 {target_label})，或点「现在告诉它」立即补充…"
+                            )
+                        } else if cur_theme == ThemeId::IonTide {
+                            format!("发往 {target_label}…   @ 引用上下文    / 查看命令")
                         } else {
-                            if cur_theme == ThemeId::IonTide {
-                                "说点什么…   @ 引用上下文    / 查看命令"
-                            } else {
-                                "输入消息 (Enter 发送 · Shift+Enter 换行 · 输入 / 调命令 · @ 提上下文 · 支持拖拽图片/文件)..."
-                            }
+                            format!(
+                                "发往 {target_label} (Enter 发送 · Shift+Enter 换行 · / 命令 · @ 上下文 · 支持拖拽图片/文件)..."
+                            )
                         };
                         ui.add_sized(
                             vec2(ui.available_width().max(180.0), target_h - 4.0),
@@ -765,144 +985,155 @@ pub fn render_composer(
 
             ui.add_space(6.0);
 
-            // 4e. 底部工具条（左：模型/步数/贴图/换气/Prompt；右：停止/排队/插话/发送）
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            // 4e. 底部工具条（收敛在 30px 同一基线：左 工具/附件/换气/步数；右 停止/现在告诉它/本轮后发送）
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width().max(220.0), 30.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
 
-                if interactive_chip(ui, &tp, model_label, false, tp.accent_secondary)
-                    .on_hover_text("切换会话模型与 5 档思考强度")
-                    .clicked()
-                {
-                    actions.push(ComposerAction::ToggleModelPicker);
-                }
-
-                if interactive_chip(ui, &tp, step_budget.label_zh(), false, tp.accent_primary)
-                    .on_hover_text("点击循环切换单轮步数预算 (120 步 / 300 步 / 无限续航)")
-                    .clicked()
-                {
-                    actions.push(ComposerAction::CycleStepBudget);
-                }
-
-                if !read_only_archived {
-                    if interactive_chip(ui, &tp, "贴图", false, tp.accent_highlight)
-                        .on_hover_text(if model_supports_vision == Some(false) {
-                            "当前模型尚未开启图片识别，点击可前往模型设置开启"
-                        } else {
-                            "从剪贴板粘贴图片 (Ctrl+V)，或直接拖拽图片/文件进入输入框"
-                        })
+                    if interactive_chip(ui, &tp, model_label, false, tp.accent_secondary)
+                        .on_hover_text("切换会话模型与 5 档思考强度")
                         .clicked()
                     {
-                        if model_supports_vision == Some(false) {
-                            composer_state.vision_gate_warning = Some(format!(
-                                "当前模型「{model_label}」尚未开启多模态图片识别，请先在模型设置中打开图片识别开关。"
-                            ));
-                        } else {
-                            actions.push(ComposerAction::TriggerPasteImage);
+                        actions.push(ComposerAction::ToggleModelPicker);
+                    }
+
+                    if interactive_chip(ui, &tp, step_budget.label_zh(), false, tp.accent_primary)
+                        .on_hover_text("点击循环切换单轮步数预算 (120 步 / 300 步 / 无限续航)")
+                        .clicked()
+                    {
+                        actions.push(ComposerAction::CycleStepBudget);
+                    }
+
+                    if !read_only_archived {
+                        if interactive_chip(ui, &tp, "附件/贴图", false, tp.accent_highlight)
+                            .on_hover_text(if model_supports_vision == Some(false) {
+                                "当前模型尚未开启图片识别，点击可前往模型设置开启"
+                            } else {
+                                "从剪贴板粘贴图片 (Ctrl+V)，或直接拖拽图片/文件进入输入框"
+                            })
+                            .clicked()
+                        {
+                            if model_supports_vision == Some(false) {
+                                composer_state.vision_gate_warning = Some(format!(
+                                    "当前模型「{model_label}」尚未开启多模态图片识别，请先在模型设置中打开图片识别开关。"
+                                ));
+                            } else {
+                                actions.push(ComposerAction::TriggerPasteImage);
+                            }
+                        }
+                        if interactive_chip(
+                            ui,
+                            &tp,
+                            if compact_busy { "整理中..." } else { "换气" },
+                            false,
+                            tp.semantic_ok,
+                        )
+                        .on_hover_text("压缩历史上下文以释放窗口")
+                        .clicked()
+                            && !compact_busy
+                        {
+                            actions.push(ComposerAction::TriggerCompact);
                         }
                     }
-                    if interactive_chip(
-                        ui,
-                        &tp,
-                        if compact_busy { "整理中..." } else { "换气整理" },
-                        false,
-                        tp.semantic_ok,
-                    )
-                    .on_hover_text("压缩历史上下文以释放窗口")
-                    .clicked()
-                        && !compact_busy
-                    {
-                        actions.push(ComposerAction::TriggerCompact);
-                    }
-                }
 
-                if interactive_chip(ui, &tp, "Prompt 预览", false, tp.text_secondary)
-                    .on_hover_text("查看系统提示词与六槽位结构")
-                    .clicked()
-                {
-                    actions.push(ComposerAction::OpenPromptPreview);
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if read_only_archived {
-                        kbd_chip(ui, &tp, "只读");
-                        return;
+                    if ui.available_width() > 300.0 {
+                        if interactive_chip(ui, &tp, "Prompt", false, tp.text_secondary)
+                            .on_hover_text("查看系统提示词与六槽位结构")
+                            .clicked()
+                        {
+                            actions.push(ComposerAction::OpenPromptPreview);
+                        }
                     }
 
-                    let can_send = !input_text.trim().is_empty()
-                        || !pending_images.is_empty()
-                        || !composer_state.mentions.is_empty();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if read_only_archived {
+                            kbd_chip(ui, &tp, "只读");
+                            return;
+                        }
 
-                    if streaming {
-                        if render_themed_cta_button(
+                        let can_send = !input_text.trim().is_empty()
+                            || !pending_images.is_empty()
+                            || !composer_state.mentions.is_empty();
+
+                        if streaming {
+                            if render_themed_cta_button(
+                                ui,
+                                &tp,
+                                cur_theme,
+                                ControlRole::PrimaryCta,
+                                "本轮后发送",
+                                tp.accent_primary,
+                                can_send,
+                            )
+                            .on_hover_text(format!(
+                                "Enter 排入待发队列（可改可撤），本轮结束后自动发往 {target_label}"
+                            ))
+                            .clicked()
+                                && can_send
+                            {
+                                let body = composer_state.compose_with_mentions(input_text);
+                                input_text.clear();
+                                if !body.is_empty() || !pending_images.is_empty() {
+                                    actions.push(ComposerAction::QueueMessage(body));
+                                }
+                            }
+
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::Sparkles),
+                                if steer_busy { "发送中..." } else { "现在告诉它" },
+                                tp.semantic_warn,
+                                can_send && !steer_busy,
+                                elapsed,
+                            )
+                            .on_hover_text(format!(
+                                "立即向正在运行的 {target_label} 补充这条要求，等待收到回执"
+                            ))
+                            .clicked()
+                                && can_send
+                                && !steer_busy
+                            {
+                                let body = composer_state.compose_with_mentions(input_text);
+                                input_text.clear();
+                                if !body.is_empty() {
+                                    actions.push(ComposerAction::SteerNow(body));
+                                }
+                            }
+
+                            if render_themed_cta_button(
+                                ui,
+                                &tp,
+                                cur_theme,
+                                ControlRole::DangerCta,
+                                if abort_busy { "停止中..." } else { "停止" },
+                                tp.semantic_err,
+                                !abort_busy,
+                            )
+                            .clicked()
+                                && !abort_busy
+                            {
+                                actions.push(ComposerAction::AbortTurn);
+                            }
+                        } else if render_themed_cta_button(
                             ui,
                             &tp,
                             cur_theme,
-                            ControlRole::DangerCta,
-                            if abort_busy { "停止中..." } else { "停止" },
-                            tp.semantic_err,
-                            !abort_busy,
-                        )
-                        .clicked()
-                            && !abort_busy
-                        {
-                            actions.push(ComposerAction::AbortTurn);
-                        }
-
-                        if action_pill_button(
-                            ui,
-                            Some(IconKind::Sparkles),
-                            if steer_busy { "纠偏中..." } else { "立即插话" },
-                            tp.semantic_warn,
-                            can_send && !steer_busy,
-                            elapsed,
-                        )
-                        .on_hover_text("立即向正在运行的回合注入 Steer 纠偏指令")
-                        .clicked()
-                            && can_send
-                            && !steer_busy
-                        {
-                            let body = composer_state.compose_with_mentions(input_text);
-                            input_text.clear();
-                            if !body.is_empty() {
-                                actions.push(ComposerAction::SteerNow(body));
-                            }
-                        }
-
-                        if action_pill_button(
-                            ui,
-                            Some(IconKind::Layers),
-                            "加入排队",
-                            tp.accent_secondary,
+                            ControlRole::PrimaryCta,
+                            "发送",
+                            tp.accent_primary,
                             can_send,
-                            elapsed,
                         )
-                        .on_hover_text("排入待发队列，当前回合结束后自动接续发送")
                         .clicked()
                             && can_send
                         {
-                            let body = composer_state.compose_with_mentions(input_text);
-                            input_text.clear();
-                            if !body.is_empty() || !pending_images.is_empty() {
-                                actions.push(ComposerAction::QueueMessage(body));
-                            }
+                            enter_submit = true;
                         }
-                    } else if render_themed_cta_button(
-                        ui,
-                        &tp,
-                        cur_theme,
-                        ControlRole::PrimaryCta,
-                        "发送",
-                        tp.accent_primary,
-                        can_send,
-                    )
-                    .clicked()
-                        && can_send
-                    {
-                        enter_submit = true;
-                    }
-                });
-            });
+                    });
+                },
+            );
 
             // 处理 Enter 提交或点击发送
             if enter_submit && !read_only_archived {
@@ -956,7 +1187,7 @@ pub fn render_composer(
         comp_st.border_color_alt =
             palette::with_alpha(tp.accent_primary, (102. + 106. * focus) as u8);
         comp_st.dual_rail_glow = 0.12 * focus;
-        comp_st.shimmer_strength = 0.23 + 0.38 * focus;
+        comp_st.shimmer_strength = if composer_focused || streaming || composer_state.drag_hover_active { 0.38 * focus.max(0.35) } else { 0.0 };
         comp_st.fill_bottom = palette::with_alpha(tp.bg_input, 236);
     }
     if composer_state.drag_hover_active {
@@ -987,14 +1218,7 @@ pub fn render_composer(
             active_beam,
             0.18,
         );
-        let is_p3r_or_horizon = matches!(
-            cur_theme,
-            ThemeId::P3rReload
-                | ThemeId::HorizonVoid
-                | ThemeId::HorizonPorcelain
-                | ThemeId::SpatialAstralStudy
-        );
-        let eff_strength = if is_p3r_or_horizon && !active_beam {
+        let eff_strength = if !active_beam {
             0.0
         } else {
             focus_t.clamp(0.0, 1.0)
@@ -1028,7 +1252,7 @@ pub fn render_composer(
 
 #[cfg(test)]
 mod ime_backspace_tests {
-    use super::should_consume_ime_backspace;
+    use super::{should_consume_ime_backspace, SteeringState};
 
     #[test]
     fn backspace_is_blocked_only_while_focused_composer_has_preedit() {
@@ -1036,6 +1260,34 @@ mod ime_backspace_tests {
         assert!(!should_consume_ime_backspace(true, false));
         assert!(!should_consume_ime_backspace(false, true));
         assert!(!should_consume_ime_backspace(false, false));
+    }
+
+    #[test]
+    fn steering_state_machine_tracks_pending_acked_and_failed_retry() {
+        let mut st = SteeringState::Idle;
+        assert!(st.display_status().is_none());
+
+        st.mark_pending("丙组", "让人物看向对方", "ts-100");
+        assert_eq!(
+            st.display_status().as_deref(),
+            Some("已发给 丙组，正在等它接收…")
+        );
+
+        st.mark_acked("ts-102");
+        assert_eq!(st.display_status().as_deref(), Some("丙组 已收到"));
+
+        st.mark_pending("丙组", "微调眼神", "ts-200");
+        st.mark_failed("网络中断");
+        assert_eq!(
+            st.display_status().as_deref(),
+            Some("发给 丙组 失败：网络中断")
+        );
+        let (target, draft) = st
+            .take_retry_payload()
+            .expect("failed steer must preserve draft for one-click retry");
+        assert_eq!(target, "丙组");
+        assert_eq!(draft, "微调眼神");
+        assert!(st.is_idle());
     }
 }
 

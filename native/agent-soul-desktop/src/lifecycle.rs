@@ -1111,6 +1111,8 @@ pub fn load_core_theme_revision(data_dir: &Path) -> Option<u64> {
     let prefs = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
     prefs
         .get("coreThemeRevision")
+        .or_else(|| prefs.get("lastSyncedThemeRev"))
+        .or_else(|| prefs.get("last_synced_theme_rev"))
         .and_then(serde_json::Value::as_u64)
 }
 
@@ -1118,9 +1120,58 @@ pub fn save_core_theme_revision(data_dir: &Path, revision: Option<u64>) -> Resul
     mutate_desktop_prefs(data_dir, |obj| {
         if let Some(value) = revision {
             obj.insert("coreThemeRevision".to_string(), serde_json::json!(value));
+            obj.insert("lastSyncedThemeRev".to_string(), serde_json::json!(value));
         } else {
             obj.remove("coreThemeRevision");
+            obj.remove("lastSyncedThemeRev");
+            obj.remove("last_synced_theme_rev");
         }
+    })
+}
+
+/// 顶栏左侧角色头像快调弹层的轻量角色偏好（仅作用于当前角色，不改项目与权限）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RoleQuickPrefs {
+    /// 用户偏好的称呼（如「船长」「老师」）。
+    pub call_me: String,
+    /// 回应方式偏好（`concise` 简洁直接 / `warm` 温暖陪伴 / `thorough` 细致严谨）。
+    pub response_style: String,
+    /// 角色声音 / 提示音开关。
+    pub sound_enabled: bool,
+}
+
+impl Default for RoleQuickPrefs {
+    fn default() -> Self {
+        Self {
+            call_me: String::new(),
+            response_style: "warm".to_string(),
+            sound_enabled: true,
+        }
+    }
+}
+
+pub fn load_desktop_role_quick_prefs(data_dir: &Path) -> RoleQuickPrefs {
+    let Ok(raw) = fs::read_to_string(data_dir.join(DESKTOP_PREFS_FILENAME)) else {
+        return RoleQuickPrefs::default();
+    };
+    let Ok(prefs) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return RoleQuickPrefs::default();
+    };
+    prefs
+        .get("roleQuickPrefs")
+        .and_then(|v| serde_json::from_value::<RoleQuickPrefs>(v.clone()).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_desktop_role_quick_prefs(
+    data_dir: &Path,
+    prefs: &RoleQuickPrefs,
+) -> Result<(), String> {
+    let serialized =
+        serde_json::to_value(prefs).map_err(|e| format!("序列化角色快调偏好失败: {e}"))?;
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert("roleQuickPrefs".to_string(), serialized);
     })
 }
 

@@ -599,6 +599,115 @@ export function selectNaturalAside(recallResult, opts = {}) {
   );
 }
 
+// ── v4.5.0：最近真实回合三段回执（retrieved / injected / cited + eventDiagnostics）进程内只读缓冲 ──
+const MAX_SESSION_RECEIPTS = 32;
+const MAX_RECEIPT_ITEMS = 20;
+const RECEIPT_TEXT_MAX_CHARS = 180;
+let _lastTurnEchoReceipt = null;
+const _lastTurnEchoReceiptBySession = new Map();
+
+function sanitizeReceiptText(raw, maxChars = RECEIPT_TEXT_MAX_CHARS) {
+  if (raw === null || raw === undefined) return '';
+  let s = String(raw).replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  s = s
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, 'Bearer <REDACTED>')
+    .replace(/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}\b/g, '<REDACTED_KEY>')
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, '<REDACTED_TOKEN>')
+    .replace(/[A-Za-z]:\\(?:Users|Documents)\\[^\s"',;)]+/gi, '<local-path>')
+    .replace(/\/(?:Users|home)\/[^\s"',;)]+/g, '<local-path>');
+  return s.length > maxChars ? s.slice(0, maxChars) + '…' : s;
+}
+
+function sanitizeReceiptEntry(entry, { includeSnippet = true } = {}) {
+  if (!entry || typeof entry !== 'object') return null;
+  if (entry.allowed === false) return null;
+  const ptr = String(entry.ptr || entry.key || entry.id || '').trim();
+  if (!ptr) return null;
+  const out = {
+    ptr,
+    sourceId: entry.echoSourceId || entry.sourceId || null,
+  };
+  if (Number.isFinite(Number(entry.score))) out.score = Number(entry.score);
+  if (typeof entry.surface === 'string' && entry.surface.trim()) out.surface = entry.surface.trim();
+  if (entry.ts != null || entry.t != null) out.ts = entry.ts ?? entry.t;
+  if (typeof entry.body === 'boolean') out.body = entry.body;
+  if (includeSnippet && !entry.hintOnly) {
+    const rawSnip = entry.snippet ?? entry.excerpt ?? entry.text ?? '';
+    const cleaned = sanitizeReceiptText(stripPromptWrappers(String(rawSnip || '')) || rawSnip);
+    if (cleaned) out.snippet = cleaned;
+  }
+  return out;
+}
+
+function sanitizeEventDiagnosticsSnapshot(diag) {
+  if (!diag || typeof diag !== 'object' || Array.isArray(diag)) return null;
+  try {
+    const cloned = structuredClone(diag);
+    return {
+      scope: typeof cloned.scope === 'string' ? cloned.scope : 'unresolved',
+      annotations: Array.isArray(cloned.annotations) ? cloned.annotations.slice(0, 64) : [],
+      demand: cloned.demand && typeof cloned.demand === 'object' ? cloned.demand : null,
+      causalBounds: cloned.causalBounds && typeof cloned.causalBounds === 'object' ? cloned.causalBounds : null,
+      readOnly: true,
+      affectsRecall: false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function recordLastTurnEchoReceipt(receipt = {}) {
+  if (!receipt || typeof receipt !== 'object') return null;
+  const retrieved = Array.isArray(receipt.retrieved)
+    ? receipt.retrieved.map((e) => sanitizeReceiptEntry(e, { includeSnippet: true })).filter(Boolean).slice(0, MAX_RECEIPT_ITEMS)
+    : [];
+  const injected = Array.isArray(receipt.injected)
+    ? receipt.injected.map((e) => sanitizeReceiptEntry(e, { includeSnippet: false })).filter(Boolean).slice(0, MAX_RECEIPT_ITEMS)
+    : [];
+  const cited = Array.isArray(receipt.cited)
+    ? receipt.cited.map((e) => sanitizeReceiptEntry(e, { includeSnippet: true })).filter(Boolean).slice(0, MAX_RECEIPT_ITEMS)
+    : [];
+  const normalized = {
+    available: true,
+    turnId: receipt.turnId ? String(receipt.turnId) : null,
+    ts: receipt.ts ? String(receipt.ts) : nowIso(),
+    sessionId: receipt.sessionId ? String(receipt.sessionId) : null,
+    query: sanitizeReceiptText(receipt.query || '', 180),
+    retrieved,
+    injected,
+    cited,
+    eventDiagnostics: sanitizeEventDiagnosticsSnapshot(receipt.eventDiagnostics),
+    recallStage: receipt.recallStage ? String(receipt.recallStage) : null,
+    ms: Number.isFinite(Number(receipt.ms)) ? Math.max(0, Number(receipt.ms)) : 0,
+    ...(typeof receipt.asideSelected === 'boolean' ? { asideSelected: receipt.asideSelected } : {}),
+  };
+  _lastTurnEchoReceipt = normalized;
+  if (normalized.sessionId) {
+    _lastTurnEchoReceiptBySession.delete(normalized.sessionId);
+    _lastTurnEchoReceiptBySession.set(normalized.sessionId, normalized);
+    if (_lastTurnEchoReceiptBySession.size > MAX_SESSION_RECEIPTS) {
+      const oldest = _lastTurnEchoReceiptBySession.keys().next().value;
+      if (oldest !== undefined) _lastTurnEchoReceiptBySession.delete(oldest);
+    }
+  }
+  return structuredClone(normalized);
+}
+
+export function getLastTurnEchoReceipt(opts = {}) {
+  const sid = opts && typeof opts.sessionId === 'string' ? opts.sessionId.trim() : '';
+  const hit = sid ? _lastTurnEchoReceiptBySession.get(sid) : _lastTurnEchoReceipt;
+  if (!hit) {
+    return { available: false, reason: 'no_turn_recorded' };
+  }
+  return structuredClone(hit);
+}
+
+export function clearLastTurnEchoReceipt() {
+  _lastTurnEchoReceipt = null;
+  _lastTurnEchoReceiptBySession.clear();
+}
+
 /**
  * 创建统一记忆神经总线实例（EchoMemoryKernel）。
  */
@@ -2363,7 +2472,7 @@ export function createEchoMemoryKernel(options = {}) {
         reranker: resolvedReranker,
         recallSnapshot: trace.recallSnapshot,
         results: abstained ? [] : filtered,
-        ...eventDiagnosticsForRecall({ results: abstained ? [] : filtered }),
+        ...eventDiagnosticsForRecall({ results: abstained ? [] : filtered }, [], { question: q }),
         trace,
         ms,
       };
@@ -3409,6 +3518,8 @@ export function createEchoMemoryKernel(options = {}) {
     pulseReview,
     turnRecheck,
     getRecentTraces,
+    recordLastTurnReceipt: recordLastTurnEchoReceipt,
+    getLastTurnReceipt: getLastTurnEchoReceipt,
     getV31Overview,
     getGeneVault: () => geneVault,
     acquireRecallSnapshot,
@@ -3438,6 +3549,9 @@ export default {
   createEchoMemoryKernel,
   formatReflexTailSection,
   selectNaturalAside,
+  recordLastTurnEchoReceipt,
+  getLastTurnEchoReceipt,
+  clearLastTurnEchoReceipt,
   ECHO_ASIDE_MARKER,
   isEchoAsideText,
   isMemoryCitedInReply,

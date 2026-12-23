@@ -206,6 +206,151 @@ impl SettingsSubTab {
     }
 }
 
+/// 设置页口语模糊搜索与旧名直达建议项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsSearchSuggestion {
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub target_tab: SettingsSubTab,
+    pub model_core_section: Option<u8>,
+    pub highlight_key: &'static str,
+}
+
+/// 按设置页搜索词匹配口语意图与旧名直达建议：
+/// - 搜「别念出来 / 别自己说话 / 声音与播报」列出 3 条意图建议并直达通知页高亮对应开关；
+/// - 搜「系统体征 / 运行状态」直达灵魂机制与系统体征参数；
+/// - 搜「单次任务步数 / 最大步数」直达 `harness_max_steps`。
+pub fn match_settings_intent_suggestions(query: &str) -> Vec<SettingsSearchSuggestion> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let has_any = |keys: &[&str]| keys.iter().any(|k| q.contains(k));
+    let mut out: Vec<SettingsSearchSuggestion> = Vec::new();
+
+    if has_any(&[
+        "别念出来",
+        "别自己说话",
+        "声音与播报",
+        "别念",
+        "别说话",
+        "闭嘴",
+        "静音",
+        "提示音",
+        "语音播报",
+        "朗读",
+        "声音",
+        "通知",
+        "tts",
+    ]) {
+        out.push(SettingsSearchSuggestion {
+            title: "关闭语音播报与智能体提示音（总开关）",
+            subtitle: "直达通知页并高亮「启用智能体提示音」，关闭后保留原配置且不再出声",
+            target_tab: SettingsSubTab::Notify,
+            model_core_section: None,
+            highlight_key: "notify_master",
+        });
+        out.push(SettingsSearchSuggestion {
+            title: "任务完成时改为「不响」或「只响一声」",
+            subtitle: "直达通知页高亮「任务完成时」，三选一关闭读出文字",
+            target_tab: SettingsSubTab::Notify,
+            model_core_section: None,
+            highlight_key: "notify_done",
+        });
+        out.push(SettingsSearchSuggestion {
+            title: "需要处理时改为「不响」或「只响一声」",
+            subtitle: "直达通知页高亮「需要你处理时」，三选一控制提醒方式",
+            target_tab: SettingsSubTab::Notify,
+            model_core_section: None,
+            highlight_key: "notify_attention",
+        });
+    }
+
+    if has_any(&[
+        "系统体征",
+        "运行状态",
+        "体征",
+        "肺活量",
+        "换气",
+        "水位",
+        "退化守门",
+        "自主思考",
+    ]) {
+        out.push(SettingsSearchSuggestion {
+            title: "系统体征 · 换气水位与运行状态参数",
+            subtitle: "直达「灵魂机制 · 换气与自治」调节肺活量水位、压缩与自主运行守门",
+            target_tab: SettingsSubTab::ModelAndCore,
+            model_core_section: Some(1),
+            highlight_key: "system_vitals",
+        });
+    }
+
+    if has_any(&[
+        "单次任务步数",
+        "最大步数",
+        "步数上限",
+        "步数",
+        "harness_max_steps",
+        "maxsteps",
+        "无限续航",
+    ]) {
+        out.push(SettingsSearchSuggestion {
+            title: "单次任务最大步数 (harness_max_steps)",
+            subtitle: "直达「模型与核心配置」并高亮内置 Harness 默认步数上限（120 / 300 / 无限）",
+            target_tab: SettingsSubTab::ModelAndCore,
+            model_core_section: Some(0),
+            highlight_key: "harness_max_steps",
+        });
+    }
+
+    out
+}
+
+/// 根据保存前快照构造真实写回 Core 的撤销补丁（跳过密钥/脱敏占位字段）。
+pub(crate) fn build_undo_patch_from_snapshot(
+    prev: &ConfigViewResponse,
+    current: Option<&ConfigViewResponse>,
+    changed_keys: &[String],
+) -> Map<String, Value> {
+    let mut prev_map: BTreeMap<&str, &Value> = BTreeMap::new();
+    for g in &prev.groups {
+        for f in &g.fields {
+            if f.key.is_empty() || f.key == "llm.apiKey" || f.field_type == "secret" {
+                continue;
+            }
+            if f.value.as_str().is_some_and(|s| s.contains("***")) {
+                continue;
+            }
+            prev_map.insert(f.key.as_str(), &f.value);
+        }
+    }
+
+    let mut patch = Map::new();
+    if !changed_keys.is_empty() {
+        for key in changed_keys {
+            if let Some(val) = prev_map.get(key.as_str()) {
+                patch.insert(key.clone(), (*val).clone());
+            }
+        }
+        return patch;
+    }
+
+    if let Some(cur) = current {
+        let mut cur_map: BTreeMap<&str, &Value> = BTreeMap::new();
+        for g in &cur.groups {
+            for f in &g.fields {
+                cur_map.insert(f.key.as_str(), &f.value);
+            }
+        }
+        for (k, prev_v) in prev_map {
+            if cur_map.get(k) != Some(&prev_v) {
+                patch.insert(k.to_string(), prev_v.clone());
+            }
+        }
+    }
+    patch
+}
+
 /// 逐模型精细配置草稿（对齐 `POST /api/llm/provider-models` 结构化覆写契约）。
 #[derive(Debug, Clone)]
 pub struct ModelProfileEditorDraft {
@@ -1075,8 +1220,11 @@ pub struct SettingsPanelState {
     pub harness_parallel_ro_baseline: Option<bool>,
     pub harness_bridge_soul_baseline: Option<bool>,
     pub settings_search_query: String,
+    pub settings_highlight_key: Option<String>,
     pub settings_undo_snapshot: Option<serde_json::Value>,
+    pub settings_undo_changed_keys: Vec<String>,
     pub settings_undo_banner_until: Option<Instant>,
+    pub settings_save_failed_error: Option<String>,
     pub echo_sync_enabled: bool,
     pub echo_sync_initial: bool,
     pub mo_ledger_enabled: bool,
@@ -1219,8 +1367,11 @@ impl Default for SettingsPanelState {
             harness_parallel_ro_baseline: None,
             harness_bridge_soul_baseline: None,
             settings_search_query: String::new(),
+            settings_highlight_key: None,
             settings_undo_snapshot: None,
+            settings_undo_changed_keys: Vec::new(),
             settings_undo_banner_until: None,
+            settings_save_failed_error: None,
             echo_sync_enabled: true,
             echo_sync_initial: true,
             mo_ledger_enabled: true,
@@ -1264,7 +1415,31 @@ impl Default for SettingsPanelState {
 impl SettingsPanelState {
     pub fn settings_search_matches(&self, section: &str, item: &str) -> bool {
         let q = self.settings_search_query.trim().to_ascii_lowercase();
-        q.is_empty() || section.to_ascii_lowercase().contains(&q) || item.to_ascii_lowercase().contains(&q)
+        q.is_empty()
+            || section.to_ascii_lowercase().contains(&q)
+            || item.to_ascii_lowercase().contains(&q)
+    }
+
+    /// 返回按当前搜索词匹配到的口语意图与旧名直达建议列表。
+    pub fn settings_intent_suggestions(&self) -> Vec<SettingsSearchSuggestion> {
+        match_settings_intent_suggestions(&self.settings_search_query)
+    }
+
+    /// 应用一条设置搜索直达建议：切换目标子页与分区，并高亮对应开关/参数。
+    pub fn apply_search_suggestion(&mut self, api: &ApiHub, sug: &SettingsSearchSuggestion) {
+        select_settings_subtab(api, self, sug.target_tab);
+        if let Some(sec) = sug.model_core_section {
+            self.model_core_section = sec;
+            if sec == 1 {
+                api.fetch_config();
+            }
+        }
+        self.settings_highlight_key = Some(sug.highlight_key.to_string());
+        if sug.target_tab == SettingsSubTab::Notify {
+            self.notify.highlight_target = Some(sug.highlight_key.to_string());
+        } else {
+            self.notify.highlight_target = None;
+        }
     }
     /// 取出用户在设置页双主题画廊中选中的新主题，供 `main.rs` 统一热切换与持久化落盘。
     pub fn take_pending_theme_change(&mut self) -> Option<ThemeId> {
@@ -1679,6 +1854,12 @@ impl SettingsPanelState {
                             .config_view
                             .as_ref()
                             .and_then(|v| serde_json::to_value(v).ok());
+                        self.settings_undo_changed_keys = save
+                            .changed
+                            .iter()
+                            .map(|c| c.key.clone())
+                            .filter(|k| !k.trim().is_empty())
+                            .collect();
                         self.pending_preselect_provider = None;
                         self.llm_form_dirty = false;
                         if !save.groups.is_empty() {
@@ -1700,6 +1881,7 @@ impl SettingsPanelState {
                             }
                         }
                         self.last_config_save = Some(save.clone());
+                        self.settings_save_failed_error = None;
                         self.settings_undo_banner_until = Some(Instant::now() + Duration::from_secs(8));
                         let toast_msg = if save.restart_required.is_empty() {
                             format!(
@@ -1729,15 +1911,24 @@ impl SettingsPanelState {
                     }
                     Ok(save) => {
                         self.last_config_save = Some(save.clone());
+                        // 失败绝不展示「已保存 · 撤销」，保留表单草稿并提供重试入口
+                        self.settings_undo_banner_until = None;
                         let first_err = save
                             .errors
                             .first()
                             .map(|e| format!("{}: {}", e.field, e.message))
                             .or_else(|| save.note.clone())
                             .unwrap_or_else(|| "配置校验未通过".to_string());
-                        Some((format!("保存配置失败: {first_err}"), false))
+                        let msg = format!("保存配置失败: {first_err}");
+                        self.settings_save_failed_error = Some(msg.clone());
+                        Some((msg, false))
                     }
-                    Err(e) => Some((format!("保存配置失败: {e}"), false)),
+                    Err(e) => {
+                        self.settings_undo_banner_until = None;
+                        let msg = format!("保存配置失败: {e}");
+                        self.settings_save_failed_error = Some(msg.clone());
+                        Some((msg, false))
+                    }
                 }
             }
 
@@ -3123,54 +3314,190 @@ fn render_settings_content(
     let mut action = None;
     let search_query = state.settings_search_query.trim().to_ascii_lowercase();
     let tp_search = active_palette();
+    let cap_px = crate::theme::scaled_px(type_scale::CAPTION);
     ui.horizontal_wrapped(|ui| {
-        ui.label(crate::ui_kit::bold_text("设置搜索", 12.0, tp_search.text_primary));
-        ui.add(egui::TextEdit::singleline(&mut state.settings_search_query).desired_width(260.0).hint_text("按分区或条目实时过滤"));
-        if !search_query.is_empty() {
-            let all_tabs = [
-                SettingsSubTab::ModelAndCore,
-                SettingsSubTab::ThemeCenter,
-                SettingsSubTab::HostsAndWorkspaces,
-                SettingsSubTab::MobilePairing,
-                SettingsSubTab::SoulArk,
-                SettingsSubTab::Notify,
-                SettingsSubTab::DeveloperEcosystem,
-            ];
-            let mut matched = 0usize;
-            for tab in all_tabs {
-                if state.settings_search_matches(tab.label_zh(), tab.subtitle_zh()) {
-                    matched += 1;
-                    let active = state.sub_tab == tab;
-                    if crate::ui_kit::interactive_chip(ui, &tp_search, tab.label_zh(), active, tab.accent()).clicked() {
-                        state.sub_tab = tab;
-                    }
-                }
-            }
-            if matched == 0 {
-                ui.label(crate::ui_kit::mono_meta("无匹配分区", 11.0, tp_search.text_muted));
-            }
+        ui.label(crate::ui_kit::bold_text("设置搜索", cap_px, tp_search.text_primary));
+        ui.add(
+            egui::TextEdit::singleline(&mut state.settings_search_query)
+                .desired_width(290.0)
+                .hint_text("搜口语或旧名：如「别念出来」「系统体征」「单次任务步数」"),
+        );
+        if !search_query.is_empty()
+            && crate::ui_kit::interactive_chip(ui, &tp_search, "清空", false, tp_search.text_secondary)
+                .clicked()
+        {
+            state.settings_search_query.clear();
+            state.settings_highlight_key = None;
+            state.notify.highlight_target = None;
         }
     });
-    if let Some(until) = state.settings_undo_banner_until {
-        if until > Instant::now() {
-            ui.horizontal(|ui| {
-                ui.label(crate::ui_kit::mono_meta("设置已保存", 11.0, tp_search.semantic_ok));
-                if crate::ui_kit::action_pill_button(ui, None, "撤销", tp_search.accent_secondary, true, elapsed).clicked() {
-                    state.settings_undo_banner_until = None;
-                    if let Some(prev) = state
-                        .settings_undo_snapshot
-                        .take()
-                        .and_then(|snap| serde_json::from_value::<ConfigViewResponse>(snap).ok())
-                    {
-                        state.hydrate_from_config_view(&prev);
-                        state.config_view = Some(prev);
-                        state.copied_hint = Some(("已还原保存前表单快照，点击保存即可回写".to_string(), elapsed + 3.0));
-                    } else {
-                        state.last_error = Some("已请求撤销上一次设置变更".to_string());
+
+    if !search_query.is_empty() {
+        let intent_suggestions = state.settings_intent_suggestions();
+        let all_tabs = [
+            SettingsSubTab::ModelAndCore,
+            SettingsSubTab::ThemeCenter,
+            SettingsSubTab::HostsAndWorkspaces,
+            SettingsSubTab::MobilePairing,
+            SettingsSubTab::SoulArk,
+            SettingsSubTab::Notify,
+            SettingsSubTab::DeveloperEcosystem,
+        ];
+        let matched_tabs: Vec<SettingsSubTab> = all_tabs
+            .into_iter()
+            .filter(|tab| state.settings_search_matches(tab.label_zh(), tab.subtitle_zh()))
+            .collect();
+
+        ui.add_space(6.0);
+        Frame::NONE
+            .fill(palette::with_alpha(tp_search.surface_1, 226))
+            .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp_search.hairline, 165)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_min_width((ui.available_width() - 4.0).max(200.0));
+                if !intent_suggestions.is_empty() {
+                    ui.label(crate::ui_kit::bold_text(
+                        format!("直达建议（{} 条）", intent_suggestions.len()),
+                        cap_px,
+                        tp_search.accent_primary,
+                    ));
+                    ui.add_space(4.0);
+                    for sug in &intent_suggestions {
+                        let is_hl = state.settings_highlight_key.as_deref() == Some(sug.highlight_key);
+                        ui.horizontal_wrapped(|ui| {
+                            if crate::ui_kit::interactive_chip(
+                                ui,
+                                &tp_search,
+                                sug.title,
+                                is_hl,
+                                sug.target_tab.accent(),
+                            )
+                            .clicked()
+                            {
+                                state.apply_search_suggestion(api, sug);
+                            }
+                            ui.label(RichText::new(sug.subtitle).size(cap_px).color(tp_search.text_muted));
+                        });
                     }
                 }
+                if !matched_tabs.is_empty() {
+                    if !intent_suggestions.is_empty() {
+                        ui.add_space(4.0);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("匹配分区：").size(cap_px).color(tp_search.text_muted));
+                        for tab in matched_tabs {
+                            let active = state.sub_tab == tab;
+                            if crate::ui_kit::interactive_chip(
+                                ui,
+                                &tp_search,
+                                tab.label_zh(),
+                                active,
+                                tab.accent(),
+                            )
+                            .clicked()
+                            {
+                                select_settings_subtab(api, state, tab);
+                            }
+                        }
+                    });
+                } else if intent_suggestions.is_empty() {
+                    ui.label(crate::ui_kit::mono_meta(
+                        "未找到匹配设置项，可试试「别念出来」「系统体征」「单次任务步数」",
+                        cap_px,
+                        tp_search.text_muted,
+                    ));
+                }
             });
-        } else { state.settings_undo_banner_until = None; }
+        ui.add_space(6.0);
+    }
+
+    if let Some(err_msg) = state.settings_save_failed_error.clone() {
+        Frame::NONE
+            .fill(palette::mix_color(tp_search.surface_1, tp_search.semantic_err, 0.12, 232))
+            .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp_search.semantic_err, 165)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(12, 7))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(crate::ui_kit::bold_text("保存未生效 · 已保留当前草稿", cap_px, tp_search.semantic_err));
+                    ui.label(RichText::new(err_msg.as_str()).size(cap_px).color(tp_search.text_primary));
+                    if crate::ui_kit::action_pill_button(
+                        ui,
+                        Some(IconKind::RefreshSync),
+                        "重试保存",
+                        tp_search.semantic_warn,
+                        true,
+                        elapsed,
+                    )
+                    .clicked()
+                        && !state.saving_config
+                    {
+                        state.submit_core_config(api);
+                    }
+                });
+            });
+        ui.add_space(6.0);
+    } else if let Some(until) = state.settings_undo_banner_until {
+        if until > Instant::now() {
+            Frame::NONE
+                .fill(palette::mix_color(tp_search.surface_1, tp_search.semantic_ok, 0.10, 230))
+                .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp_search.semantic_ok, 150)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(crate::ui_kit::bold_text("已保存 · 撤销", cap_px, tp_search.semantic_ok));
+                        if state.settings_undo_snapshot.is_some()
+                            && crate::ui_kit::action_pill_button(
+                                ui,
+                                None,
+                                if state.saving_config {
+                                    "正在回写撤销..."
+                                } else {
+                                    "撤销本次保存"
+                                },
+                                tp_search.accent_secondary,
+                                true,
+                                elapsed,
+                            )
+                            .clicked()
+                            && !state.saving_config
+                        {
+                            state.settings_undo_banner_until = None;
+                            if let Some(prev) = state
+                                .settings_undo_snapshot
+                                .take()
+                                .and_then(|snap| serde_json::from_value::<ConfigViewResponse>(snap).ok())
+                            {
+                                let changed_keys = std::mem::take(&mut state.settings_undo_changed_keys);
+                                let mut rollback_patch = build_undo_patch_from_snapshot(
+                                    &prev,
+                                    state.config_view.as_ref(),
+                                    &changed_keys,
+                                );
+                                state.hydrate_from_config_view(&prev);
+                                state.config_view = Some(prev);
+                                if rollback_patch.is_empty() {
+                                    rollback_patch = state.build_core_config_patch();
+                                }
+                                if !rollback_patch.is_empty() {
+                                    state.saving_config = true;
+                                    api.save_config(Value::Object(rollback_patch));
+                                    state.copied_hint = Some((
+                                        "已提交撤销变更并写回 Core 配置".to_string(),
+                                        elapsed + 3.0,
+                                    ));
+                                }
+                            }
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        } else {
+            state.settings_undo_banner_until = None;
+        }
     }
     let mut dual_updater_actions = Vec::new();
     match state.sub_tab {
@@ -4760,26 +5087,41 @@ fn render_model_core_tab(ui: &mut Ui, api: &ApiHub, state: &mut SettingsPanelSta
         ));
         ui.add_space(8.0);
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("内置 Harness 默认步数上限:")
-                    .size(12.5)
-                    .color(tp.text_secondary),
-            );
-            for (val, label) in [
-                (120_u32, "120 步"),
-                (300_u32, "300 步"),
-                (0_u32, "无限续航"),
-            ] {
-                let acc = if val == 0 {
-                    crate::theme::active_palette().semantic_ok
-                } else {
-                    tp.accent_secondary
-                };
-                if mini_chip(ui, label, state.harness_max_steps == val, acc).clicked() {
-                    state.harness_max_steps = val;
+        let hl_steps = state.settings_highlight_key.as_deref() == Some("harness_max_steps");
+        let steps_frame = if hl_steps {
+            Frame::NONE
+                .fill(palette::mix_color(tp.surface_1, tp.accent_primary, 0.10, 224))
+                .stroke(Stroke::new(1.5_f32, tp.accent_primary))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(8, 6))
+        } else {
+            Frame::NONE
+        };
+        steps_frame.show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("内置 Harness 默认步数上限 (单次任务步数):")
+                        .size(12.5)
+                        .color(if hl_steps { tp.accent_primary } else { tp.text_secondary }),
+                );
+                for (val, label) in [
+                    (120_u32, "120 步"),
+                    (300_u32, "300 步"),
+                    (0_u32, "无限续航"),
+                ] {
+                    let acc = if val == 0 {
+                        crate::theme::active_palette().semantic_ok
+                    } else {
+                        tp.accent_secondary
+                    };
+                    if mini_chip(ui, label, state.harness_max_steps == val, acc).clicked() {
+                        state.harness_max_steps = val;
+                    }
                 }
-            }
+                if hl_steps {
+                    mini_badge(ui, "搜索定位", tp.accent_primary);
+                }
+            });
         });
 
         ui.add_space(8.0);
@@ -5264,7 +5606,7 @@ fn render_provider_model_profiles_editor(
     ui.add_space(4.0);
     ui.label(
         RichText::new("点击任意模型旁的「配置」可展开编辑多模态视觉、上下文窗口、最大输出与思考强度挡位（仅已编辑模型会落盘覆写）。")
-            .size(crate::theme::scaled_px(type_scale::MICRO))
+            .size(crate::theme::scaled_px(type_scale::CAPTION))
             .color(tp.text_muted),
     );
     ui.add_space(6.0);
@@ -5472,7 +5814,7 @@ fn render_provider_model_profiles_editor(
                                     } else {
                                         "模态: text（发图前将在输入舱提示门禁）"
                                     })
-                                    .size(crate::theme::scaled_px(type_scale::MICRO))
+                                    .size(crate::theme::scaled_px(type_scale::CAPTION))
                                     .color(tp.text_muted),
                                 );
                             });
@@ -5525,7 +5867,7 @@ fn render_provider_model_profiles_editor(
                                 };
                                 ui.label(
                                     RichText::new(src_zh)
-                                        .size(crate::theme::scaled_px(type_scale::MICRO))
+                                        .size(crate::theme::scaled_px(type_scale::CAPTION))
                                         .color(tp.text_muted),
                                 );
                             });
@@ -5614,7 +5956,7 @@ fn render_provider_model_profiles_editor(
                                     ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
                                     ui.label(
                                         RichText::new("可用挡位 (多选):")
-                                            .size(crate::theme::scaled_px(type_scale::MICRO))
+                                            .size(crate::theme::scaled_px(type_scale::CAPTION))
                                             .color(tp.text_secondary),
                                     );
                                     for &eff in ALL_REASONING_EFFORTS {
@@ -5635,7 +5977,7 @@ fn render_provider_model_profiles_editor(
                                     ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
                                     ui.label(
                                         RichText::new("默认挡位:")
-                                            .size(crate::theme::scaled_px(type_scale::MICRO))
+                                            .size(crate::theme::scaled_px(type_scale::CAPTION))
                                             .color(tp.text_secondary),
                                     );
                                     let choices: Vec<String> = if draft.reasoning_efforts.is_empty()
@@ -5733,7 +6075,7 @@ fn render_provider_model_profiles_editor(
                     RichText::new(format!(
                         "当前已展示 {display_limit} / {total_filtered} 个模型，也可使用上方搜索框快速定位"
                     ))
-                    .size(crate::theme::scaled_px(type_scale::MICRO))
+                    .size(crate::theme::scaled_px(type_scale::CAPTION))
                     .color(tp.text_muted),
                 );
             }
@@ -6506,7 +6848,7 @@ fn render_soul_mechanisms_tab(
         ui.add_space(4.0);
         ui.label(
             RichText::new("默认关闭；建议先明确适用会话与每日上限后再按需开启。")
-                .size(crate::theme::scaled_px(type_scale::MICRO))
+                .size(crate::theme::scaled_px(type_scale::CAPTION))
                 .color(tp.text_muted),
         );
         ui.add_space(6.0);
@@ -6814,7 +7156,7 @@ fn render_mech_u32_control(
     }
     ui.label(crate::ui_kit::mono_meta(
         format!("{} {suffix}", *val),
-        type_scale::MICRO,
+        type_scale::CAPTION,
         tp.text_primary,
     ));
     if mini_chip(ui, "+", false, tp.accent_primary).clicked() {
@@ -6846,7 +7188,7 @@ fn render_mech_u64_control(
     }
     ui.label(crate::ui_kit::mono_meta(
         format!("{} {suffix}", format_token_shorthand(*val)),
-        type_scale::MICRO,
+        type_scale::CAPTION,
         tp.text_primary,
     ));
     if mini_chip(ui, "+16K", false, tp.accent_primary).clicked() {
@@ -8735,7 +9077,7 @@ fn render_compact_theme_summary_bar(ui: &mut Ui, state: &mut SettingsPanelState,
                 );
                 ui.label(
                     RichText::new(meta)
-                        .size(crate::theme::scaled_px(type_scale::MICRO))
+                        .size(crate::theme::scaled_px(type_scale::CAPTION))
                         .color(tp.text_muted),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -9972,5 +10314,70 @@ mod settings_p0_tests {
             Some(&json!("dpapi:ssll-relay")),
             "auto-activate patch must include target provider apiKeyRef"
         );
+    }
+
+    #[test]
+    fn settings_fuzzy_intent_search_and_save_failure_behavior() {
+        // 1) 口语搜「别念出来 / 别自己说话 / 声音与播报」返回 3 条通知直达建议
+        for q in ["别念出来", "别自己说话", "声音与播报"] {
+            let sugs = match_settings_intent_suggestions(q);
+            assert_eq!(sugs.len(), 3, "query {q} must return 3 notify intent suggestions");
+            assert!(sugs.iter().all(|s| s.target_tab == SettingsSubTab::Notify));
+        }
+
+        // 2) 搜「系统体征 / 运行状态」直达灵魂机制与系统体征分区
+        for q in ["系统体征", "运行状态"] {
+            let sugs = match_settings_intent_suggestions(q);
+            assert!(sugs
+                .iter()
+                .any(|s| s.target_tab == SettingsSubTab::ModelAndCore && s.model_core_section == Some(1)));
+        }
+
+        // 3) 搜「单次任务步数 / 最大步数」直达 harness_max_steps
+        for q in ["单次任务步数", "最大步数"] {
+            let sugs = match_settings_intent_suggestions(q);
+            assert!(sugs
+                .iter()
+                .any(|s| s.highlight_key == "harness_max_steps" && s.target_tab == SettingsSubTab::ModelAndCore));
+        }
+
+        // 4) 保存失败绝不显示「已保存 · 撤销」，保留表单草稿并给出重试错误
+        let mut st = SettingsPanelState::default();
+        st.harness_max_steps = 300;
+        let res = st.apply_ext_event(&ApiExtEvent::ConfigSaved(Err("network down".into())));
+        assert_eq!(res.map(|(_, ok)| ok), Some(false));
+        assert!(st.settings_undo_banner_until.is_none());
+        assert!(st.settings_save_failed_error.is_some());
+        assert_eq!(st.harness_max_steps, 300, "draft must be preserved on save failure");
+
+        // 5) 撤销补丁真实从保存前快照提取回写键，并跳过密钥/脱敏字段
+        let prev_view = ConfigViewResponse {
+            ok: true,
+            groups: vec![crate::models::ConfigGroup {
+                id: "core".into(),
+                name: "Core".into(),
+                fields: vec![
+                    crate::models::ConfigField {
+                        key: "harness.maxSteps".into(),
+                        value: json!(120),
+                        ..Default::default()
+                    },
+                    crate::models::ConfigField {
+                        key: "llm.apiKey".into(),
+                        value: json!("sk-***masked"),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let undo_patch = build_undo_patch_from_snapshot(
+            &prev_view,
+            None,
+            &["harness.maxSteps".to_string(), "llm.apiKey".to_string()],
+        );
+        assert_eq!(undo_patch.get("harness.maxSteps"), Some(&json!(120)));
+        assert!(!undo_patch.contains_key("llm.apiKey"));
     }
 }

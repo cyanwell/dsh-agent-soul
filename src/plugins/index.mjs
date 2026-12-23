@@ -29,6 +29,7 @@ export const FIRST_CLASS_REPO_PLUGIN_IDS = Object.freeze([
   'agent-committee',
   'dejavu',
   'always-on-intent',
+  'soul-vm-bridge',
 ]);
 
 /**
@@ -303,7 +304,9 @@ export function createFirstClassRepoPluginDescriptors({
     if (!PLUGIN_ID_RE.test(cleanId)) continue;
 
     const pluginDir = path.join(repoPluginsDir, cleanId);
-    const manifestPath = path.join(pluginDir, 'plugin.json');
+    const pluginJsonPath = path.join(pluginDir, 'plugin.json');
+    const altManifestPath = path.join(pluginDir, 'manifest.json');
+    const manifestPath = fs.existsSync(pluginJsonPath) ? pluginJsonPath : altManifestPath;
     if (!fs.existsSync(manifestPath)) continue;
 
     let mf = null;
@@ -317,7 +320,9 @@ export function createFirstClassRepoPluginDescriptors({
     // 若用户目录已有同 id 插件：仅当用户副本未写 version 或 version 严格高于仓库内置版本（>）时主动避让；
     // 同版本号或更低版本的旧用户副本不得遮蔽官方修复的一等内置核心。
     if (userPluginsDir) {
-      const userManifestPath = path.join(userPluginsDir, cleanId, 'plugin.json');
+      const userPluginJson = path.join(userPluginsDir, cleanId, 'plugin.json');
+      const userAltManifest = path.join(userPluginsDir, cleanId, 'manifest.json');
+      const userManifestPath = fs.existsSync(userPluginJson) ? userPluginJson : userAltManifest;
       if (fs.existsSync(userManifestPath)) {
         let userMf = null;
         try {
@@ -340,13 +345,17 @@ export function createFirstClassRepoPluginDescriptors({
       requires.push('soul-swarm');
     }
 
+    // 安全默认：高权虚拟机操控桥接插件（soul-vm-bridge）默认关闭，需用户显式启用后才向对话工具集暴露 VM 工具。
+    const defaultEnabled = cleanId === 'soul-vm-bridge' ? false : true;
+    const enabled = mf.enabled !== undefined ? Boolean(mf.enabled) : defaultEnabled;
+
     const norm = normalizePluginDescriptor({
       id: cleanId,
       name: String(mf.name || cleanId),
       version: String(mf.version || '1.0.0'),
       description: String(mf.description || ''),
       category: String(mf.category || (cleanId === 'dejavu' ? 'cognitive' : 'team')),
-      enabled: mf.enabled !== false,
+      enabled,
       capabilities: Array.isArray(mf.capabilities) ? mf.capabilities.map(String) : ['service', 'route', 'mcp'],
       requires,
       entryPath,

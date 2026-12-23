@@ -12,21 +12,21 @@
 //! - 一键历史情绪校准、手动采样桌面传感器、逐规则情绪池锁定/解锁与重置池操作闭环。
 
 use super::{
-    draw_aurora_progress, emotion_code_label_zh, render_empty_glass_notice, render_kpi_glass_tile,
-    render_semantic_accent_card, truncate_chars, AlwaysOnIntentAction, AlwaysOnRuleRow,
-    CognitiveSubTab, EmotionPoolRow, PanelsState,
+    draw_aurora_progress, emotion_code_label_zh, render_empty_glass_notice,
+    render_frameless_subtab_button, render_kpi_glass_tile, render_semantic_accent_card,
+    truncate_chars, AlwaysOnIntentAction, AlwaysOnRuleRow, CognitiveSubTab, EmotionPoolRow,
+    PanelsState,
 };
 use crate::api::ApiHub;
-use crate::theme::{active_palette, palette, type_scale};
+use crate::theme::{active_palette, palette, scaled_px, type_scale};
 use crate::ui_kit::{
-    action_pill_button, block_card, bold_text, interactive_chip, mono_meta, nav_pill_button,
-    paint_icon, paint_pill_tray_into_slot, semantic_badge, status_beacon, toggle_pill_switch,
-    workspace_header, IconKind,
+    action_pill_button, block_card, bold_text, interactive_chip, mono_meta, paint_icon,
+    semantic_badge, status_beacon, toggle_pill_switch, workspace_header, IconKind,
 };
 use crate::ui_motion::SpringConfig;
 use egui::{
     pos2, vec2, Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, ScrollArea,
-    Sense, Shape, Stroke, TextEdit, Ui,
+    Sense, Stroke, TextEdit, Ui,
 };
 
 const HMM_FIVE_STATES: [(&str, &str); 5] = [
@@ -179,59 +179,38 @@ pub fn render_cognitive_panel_with_actions(
     elapsed: f32,
 ) -> Option<AlwaysOnIntentAction> {
     let mut action: Option<AlwaysOnIntentAction> = None;
-    let tp_governance = active_palette();
-    ui.horizontal_wrapped(|ui| {
-        ui.label(crate::ui_kit::bold_text("治理台账", 12.0, tp_governance.text_primary));
-        for (view, label) in [
-            (super::GovernanceLedgerView::Constraints, "约束规则"),
-            (super::GovernanceLedgerView::Permissions, "权限边界"),
-            (super::GovernanceLedgerView::Receipts, "记忆回执"),
-            (super::GovernanceLedgerView::Audit, "审计流水"),
-        ] {
-            if crate::ui_kit::interactive_chip(ui, &tp_governance, label, state.governance_ledger_view == view, tp_governance.accent_primary).clicked() {
-                state.governance_ledger_view = view;
+    let tp = active_palette();
+
+    // 顶部双子页无框轻底雾 + 2px 底部光刃切换条（默认 Sentinel 保持兼容）
+    let strip_resp = ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+        for sub in CognitiveSubTab::ALL {
+            let active = state.cognitive_sub_tab == sub;
+            if render_frameless_subtab_button(
+                ui,
+                sub.icon(),
+                sub.label_zh(),
+                active,
+                sub.accent(),
+                elapsed,
+            )
+            .clicked()
+            {
+                state.cognitive_sub_tab = sub;
+                if sub == CognitiveSubTab::AlwaysOnIntent
+                    && !state.always_on_intent.loaded
+                    && !state.always_on_intent.busy
+                {
+                    state.always_on_intent.busy = true;
+                    action = Some(AlwaysOnIntentAction::Refresh);
+                }
             }
         }
     });
-
-    // 顶部双子页胶囊切换条（默认 Sentinel 保持兼容）
-    let sub_accent = state.cognitive_sub_tab.accent();
-    let tray_slot = ui.painter().add(Shape::Noop);
-    let tray_inner = Frame::NONE
-        .inner_margin(Margin::symmetric(6, 5))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                for sub in CognitiveSubTab::ALL {
-                    let active = state.cognitive_sub_tab == sub;
-                    if nav_pill_button(
-                        ui,
-                        sub.icon(),
-                        sub.label_zh(),
-                        active,
-                        sub.accent(),
-                        elapsed,
-                    )
-                    .clicked()
-                    {
-                        state.cognitive_sub_tab = sub;
-                        if sub == CognitiveSubTab::AlwaysOnIntent
-                            && !state.always_on_intent.loaded
-                            && !state.always_on_intent.busy
-                        {
-                            state.always_on_intent.busy = true;
-                            action = Some(AlwaysOnIntentAction::Refresh);
-                        }
-                    }
-                }
-            });
-        });
-    paint_pill_tray_into_slot(
-        ui.painter(),
-        tray_slot,
-        tray_inner.response.rect,
-        13.0,
-        sub_accent,
+    let r = strip_resp.response.rect;
+    ui.painter().line_segment(
+        [pos2(r.left(), r.bottom() + 2.0), pos2(r.right(), r.bottom() + 2.0)],
+        Stroke::new(0.8_f32, palette::with_alpha(tp.hairline, 150)),
     );
     ui.add_space(10.0);
 
@@ -452,9 +431,9 @@ fn render_cognitive_sentinel_subtab(
                     let is_cur = cur_state.eq_ignore_ascii_case(key);
                     let txt = format!("{zh} {pct:.0}%");
                     if is_cur {
-                        ui.label(bold_text(txt, type_scale::MICRO, *col));
+                        ui.label(bold_text(txt, scaled_px(type_scale::CAPTION), *col));
                     } else {
-                        ui.label(mono_meta(txt, type_scale::MICRO, tp.text_secondary));
+                        ui.label(mono_meta(txt, scaled_px(type_scale::CAPTION), tp.text_secondary));
                     }
                 });
             }
@@ -466,7 +445,7 @@ fn render_cognitive_sentinel_subtab(
             ui.horizontal_wrapped(|ui| {
                 ui.label(bold_text(
                     "活跃主题词:",
-                    type_scale::MICRO,
+                    scaled_px(type_scale::CAPTION),
                     tp.text_secondary,
                 ));
                 for term in topic_terms.iter().take(12) {
@@ -661,7 +640,7 @@ fn render_cognitive_sentinel_subtab(
                                         ui.add_space(3.0);
                                         ui.label(
                                             RichText::new(format!("风险提示: {}", m.hint))
-                                                .size(type_scale::MICRO)
+                                                .size(scaled_px(type_scale::CAPTION))
                                                 .color(tp.semantic_warn),
                                         );
                                     }
@@ -671,7 +650,7 @@ fn render_cognitive_sentinel_subtab(
                                         if !primary_ptr.is_empty() {
                                             ui.label(mono_meta(
                                                 primary_ptr,
-                                                type_scale::MICRO,
+                                                scaled_px(type_scale::CAPTION),
                                                 tp.text_muted,
                                             ));
                                         }
@@ -842,7 +821,7 @@ fn render_cognitive_sentinel_subtab(
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(mono_meta(
                                         short_iso(ev.at.as_deref().unwrap_or("")),
-                                        type_scale::MICRO,
+                                        scaled_px(type_scale::CAPTION),
                                         tp.text_muted,
                                     ));
                                 });
@@ -851,7 +830,7 @@ fn render_cognitive_sentinel_subtab(
                                 ui.add_space(3.0);
                                 ui.label(
                                     RichText::new(truncate_chars(&ev.summary, 140))
-                                        .size(type_scale::MICRO)
+                                        .size(scaled_px(type_scale::CAPTION))
                                         .color(tp.text_secondary),
                                 );
                             }
@@ -962,7 +941,7 @@ fn render_always_on_intent_subtab(
                 RichText::new(
                     "你可以在「插件工坊」启用 always-on-intent (v2.5)，或点击下方按钮重新探测连接。",
                 )
-                .size(type_scale::MICRO)
+                .size(scaled_px(type_scale::CAPTION))
                 .color(tp.text_muted),
             );
             ui.add_space(10.0);
@@ -1275,7 +1254,7 @@ fn render_always_on_intent_subtab(
             ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
             ui.label(bold_text(
                 "情绪气质预设:",
-                type_scale::MICRO,
+                scaled_px(type_scale::CAPTION),
                 tp.text_secondary,
             ));
             let cur_preset = state.always_on_intent.preset_label.clone();
@@ -1299,7 +1278,7 @@ fn render_always_on_intent_subtab(
             ui.horizontal_wrapped(|ui| {
                 ui.label(bold_text(
                     "近期情绪轨迹:",
-                    type_scale::MICRO,
+                    scaled_px(type_scale::CAPTION),
                     tp.text_secondary,
                 ));
                 for code in state.always_on_intent.recent_emotions.iter().rev().take(8) {
@@ -1374,13 +1353,13 @@ fn render_always_on_intent_subtab(
                         if let Some(reason) = state.always_on_intent.live_last_reason.as_deref() {
                             ui.label(
                                 RichText::new(truncate_chars(reason, 42))
-                                    .size(type_scale::MICRO)
+                                    .size(scaled_px(type_scale::CAPTION))
                                     .color(tp.text_muted),
                             );
                         } else {
                             ui.label(
                                 RichText::new("真实对话、校准与预设变更将实时驱动效价/唤醒度演化")
-                                    .size(type_scale::MICRO)
+                                    .size(scaled_px(type_scale::CAPTION))
                                     .color(tp.text_muted),
                             );
                         }
@@ -1420,7 +1399,7 @@ fn render_always_on_intent_subtab(
                                         pt.mood_arousal,
                                         (pt.intensity * 100.0).clamp(0.0, 100.0)
                                     ),
-                                    type_scale::MICRO,
+                                    scaled_px(type_scale::CAPTION),
                                     tp.text_secondary,
                                 ));
                                 semantic_badge(
@@ -1432,7 +1411,7 @@ fn render_always_on_intent_subtab(
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(mono_meta(
                                         short_iso(&pt.at),
-                                        type_scale::MICRO,
+                                        scaled_px(type_scale::CAPTION),
                                         tp.text_muted,
                                     ));
                                 });
@@ -1441,7 +1420,7 @@ fn render_always_on_intent_subtab(
                                 ui.add_space(3.0);
                                 ui.label(
                                     RichText::new(truncate_chars(&pt.reason, 120))
-                                        .size(type_scale::MICRO)
+                                        .size(scaled_px(type_scale::CAPTION))
                                         .color(tp.text_secondary),
                                 );
                             }
@@ -1476,7 +1455,7 @@ fn render_always_on_intent_subtab(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new("含静默勿扰边界规则 · 行内支持一键启停与安全删除")
-                                .size(type_scale::MICRO)
+                                .size(scaled_px(type_scale::CAPTION))
                                 .color(tp.text_muted),
                         );
                     });
@@ -1518,7 +1497,7 @@ fn render_always_on_intent_subtab(
                                         tp.text_muted
                                     },
                                 ));
-                                ui.label(mono_meta(&rule.id, type_scale::MICRO, tp.text_muted));
+                                ui.label(mono_meta(&rule.id, scaled_px(type_scale::CAPTION), tp.text_muted));
                                 semantic_badge(
                                     ui,
                                     &tp,
@@ -1537,7 +1516,7 @@ fn render_always_on_intent_subtab(
                                 );
                                 ui.label(mono_meta(
                                     format!("P{}", rule.priority),
-                                    type_scale::MICRO,
+                                    scaled_px(type_scale::CAPTION),
                                     tp.text_muted,
                                 ));
                                 if rule.pinned {
@@ -1649,7 +1628,7 @@ fn render_always_on_intent_subtab(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new("5 大正交语用簇去重 · 锁定后免疫 12h 审计覆盖")
-                                .size(type_scale::MICRO)
+                                .size(scaled_px(type_scale::CAPTION))
                                 .color(tp.text_muted),
                         );
                     });
@@ -1714,7 +1693,7 @@ fn render_emotion_pool_card(
                 type_scale::BODY,
                 tp.text_primary,
             ));
-            ui.label(mono_meta(&row.rule_id, type_scale::MICRO, tp.text_muted));
+            ui.label(mono_meta(&row.rule_id, scaled_px(type_scale::CAPTION), tp.text_muted));
             semantic_badge(ui, tp, domain_label_zh(&row.domain), tp.accent_secondary);
             semantic_badge(
                 ui,
@@ -1790,7 +1769,7 @@ fn render_emotion_pool_card(
         if row.candidates.is_empty() {
             ui.label(
                 RichText::new("该规则暂未分配候选情绪项，将按人格档案动态回退。")
-                    .size(type_scale::MICRO)
+                    .size(scaled_px(type_scale::CAPTION))
                     .color(tp.text_muted),
             );
         } else {
@@ -1803,14 +1782,14 @@ fn render_emotion_pool_card(
                         ui.horizontal(|ui| {
                             ui.label(bold_text(
                                 emotion_code_label_zh(&cand.emotion),
-                                type_scale::MICRO,
+                                scaled_px(type_scale::CAPTION),
                                 col,
                             ));
-                            ui.label(mono_meta(&cand.emotion, type_scale::MICRO, tp.text_muted));
+                            ui.label(mono_meta(&cand.emotion, scaled_px(type_scale::CAPTION), tp.text_muted));
                         });
                     });
                     ui.allocate_ui(vec2(52.0, 18.0), |ui| {
-                        ui.label(mono_meta(format!("{pct:.0}%"), type_scale::MICRO, col));
+                        ui.label(mono_meta(format!("{pct:.0}%"), scaled_px(type_scale::CAPTION), col));
                     });
                     draw_aurora_progress(ui, cand.weight, col, 8.0);
                 });

@@ -112,16 +112,18 @@ pub enum TourTarget {
     Composer,
     TabStage,
     TabEcho,
-    TabTeam,
     TabEvents,
     TabPlugins,
     TabSettings,
-    /// 当前模块顶部的真实子页签栏 / 左侧目录栏（灵境/记忆/灵犀/插件/设置）
+    /// 中央灵动岛「工具」聚合域（自动化 / 协作 / 扩展 / 治理）
+    TabTools,
+    /// 顶栏右侧 ION 三态一键胶囊（回家 / 陪伴 / 专注）
+    IonModePill,
+    /// 当前模块顶部的真实子页签栏 / 左侧目录栏（灵境/记忆/工具/设置）
     ModuleSubtabBar,
     TeamLeftCol,
     TeamCenterCol,
     TeamRightCol,
-    TopRightTools,
     BottomStatus,
     BottomTourBtn,
 }
@@ -156,12 +158,15 @@ pub struct TourAnchors {
     pub chat_center_area: Option<Rect>,
     pub composer: Option<Rect>,
     pub tab_chat: Option<Rect>,
+    pub avatar_btn: Option<Rect>,
     pub tab_stage: Option<Rect>,
     pub tab_echo: Option<Rect>,
+    pub tab_tools: Option<Rect>,
     pub tab_team: Option<Rect>,
     pub tab_events: Option<Rect>,
     pub tab_plugins: Option<Rect>,
     pub tab_settings: Option<Rect>,
+    pub ion_mode_btn: Option<Rect>,
     pub module_subtab_bar: Option<Rect>,
     pub team_left_col: Option<Rect>,
     pub team_center_col: Option<Rect>,
@@ -201,17 +206,17 @@ impl TourAnchors {
             TourTarget::ChatHeaderBar => self.chat_header_bar,
             TourTarget::ChatCenterArea => self.chat_center_area,
             TourTarget::Composer => self.composer,
-            TourTarget::TabStage => self.tab_stage.or(self.top_nav),
+            TourTarget::TabStage => self.avatar_btn.or(self.tab_stage).or(self.top_nav),
             TourTarget::TabEcho => self.tab_echo.or(self.top_nav),
-            TourTarget::TabTeam => self.tab_team.or(self.top_nav),
-            TourTarget::TabEvents => self.tab_events.or(self.top_nav),
-            TourTarget::TabPlugins => self.tab_plugins.or(self.top_nav),
-            TourTarget::TabSettings => self.tab_settings.or(self.top_nav),
+            TourTarget::TabTools => self.tab_tools.or(self.top_nav),
+            TourTarget::TabEvents => self.tab_events.or(self.tab_tools).or(self.top_nav),
+            TourTarget::TabPlugins => self.tab_plugins.or(self.tab_tools).or(self.top_nav),
+            TourTarget::TabSettings => self.tab_settings.or(self.top_right_tools).or(self.top_nav),
+            TourTarget::IonModePill => self.ion_mode_btn.or(self.top_right_tools),
             TourTarget::ModuleSubtabBar => self.module_subtab_bar.or(self.top_nav),
             TourTarget::TeamLeftCol => self.team_left_col.or(self.tab_team),
             TourTarget::TeamCenterCol => self.team_center_col.or(self.tab_team),
             TourTarget::TeamRightCol => self.team_right_col.or(self.team_center_col),
-            TourTarget::TopRightTools => self.top_right_tools,
             TourTarget::BottomStatus => self.bottom_status,
             TourTarget::BottomTourBtn => self.bottom_tour_btn.or(self.bottom_status),
         }
@@ -233,8 +238,8 @@ pub const TOUR_STEPS: &[TourStepSpec] = &[
     TourStepSpec {
         target: TourTarget::TopNav,
         gate: StepGate::ManualNext,
-        title: "认识顶部 7 大核心功能区",
-        body: "这里是整个 AgentSoul 的「总导航栏」：\n• 对话：日常和 AI 聊天、写文档、改代码\n• 灵境：AI 形象舞台与电脑/系统体检\n• 记忆：AI 记住你的长期记事本\n• 团队：让多个 AI 组群一起干活\n• 灵犀：连接 QQ 等外部聊天工具\n• 插件：装扩展工具、连其他 AI\n• 设置：填大模型 Key 与换主题外观\n\n接下来我们会带你把这 7 个模块里的每个子功能都彻底摸熟！",
+        title: "认识极简 3 域灵动岛与新顶栏",
+        body: "全新方案 B 顶栏按直觉分为左、中、右三区：\n- 最左侧角色头像：点击弹出角色快调轻弹层，换人设/称呼并直达全屏灵境舞台与系统体征\n- 中央 3 域灵动岛：聚焦「工作台」「记忆」「工具」（自动化/协作/扩展/治理）三大高频主域\n- 最右侧 4 枚精简锚点：ION 三态（回家/陪伴/专注）、主题胶囊、设置入口与「···」更多菜单\n\n接下来我们会带你把全站核心模块逐一摸熟！",
         sync_tab: TourTabId::Chat,
         sync_sub_view: TourSubView::None,
     },
@@ -287,15 +292,15 @@ pub const TOUR_STEPS: &[TourStepSpec] = &[
         sync_sub_view: TourSubView::None,
     },
 
-    // ── 二、灵境模块（步骤 8 ~ 10） ──
+    // ── 二、角色头像快调与灵境模块（步骤 8 ~ 10） ──
     TourStepSpec {
         target: TourTarget::TabStage,
         gate: StepGate::WaitForTab {
             target_tab: TourTabId::Stage,
-            prompt: "👆 请点击顶部高亮的「灵境」页签",
+            prompt: "请点击左上角高亮的「角色头像」并选择「进入全屏灵境舞台」",
         },
-        title: "动手试试：进入「灵境」模块",
-        body: "对话区已经摸透啦！接下来逐个深入顶部其余 6 个核心模块。\n请先点击高亮的「灵境」页签！",
+        title: "动手试试：角色快调与「灵境舞台」",
+        body: "对话工作台已经摸透啦！左上角圆角头像随时可调整当前角色人设、称呼、回应风格与桌宠开关，也可一键进入全屏灵境舞台与系统体征。\n请点击左上角头像并进入「全屏灵境舞台」！",
         sync_tab: TourTabId::Chat,
         sync_sub_view: TourSubView::None,
     },
@@ -321,10 +326,10 @@ pub const TOUR_STEPS: &[TourStepSpec] = &[
         target: TourTarget::TabEcho,
         gate: StepGate::WaitForTab {
             target_tab: TourTabId::Echo,
-            prompt: "👆 请点击顶部高亮的「记忆」页签",
+            prompt: "请点击中央灵动岛高亮的「记忆」页签",
         },
         title: "动手试试：进入「记忆」模块",
-        body: "AgentSoul 最大的特色是「越用越懂你」。\n请点击顶部高亮的「记忆」页签，看看 AI 的长期大脑里都有哪些功能！",
+        body: "AgentSoul 最大的特色是「越用越懂你」。\n请点击中央灵动岛高亮的「记忆」页签，看看 AI 的长期大脑与「本轮想起」证据织线！",
         sync_tab: TourTabId::Stage,
         sync_sub_view: TourSubView::StageVital,
     },
@@ -353,15 +358,12 @@ pub const TOUR_STEPS: &[TourStepSpec] = &[
         sync_sub_view: TourSubView::EchoDejaVu,
     },
 
-    // ── 四、团队模块（步骤 15 ~ 18） ──
+    // ── 四、工具 · 协作模块（步骤 15 ~ 18） ──
     TourStepSpec {
-        target: TourTarget::TabTeam,
-        gate: StepGate::WaitForTab {
-            target_tab: TourTabId::Team,
-            prompt: "👆 请点击顶部高亮的「团队」页签",
-        },
-        title: "动手试试：进入「团队」模块",
-        body: "遇到复杂任务，一个 AI 忙不过来怎么办？\n请点击顶部高亮的「团队」页签，看看多 AI 群聊作战室怎么用！",
+        target: TourTarget::TabTools,
+        gate: StepGate::ManualNext,
+        title: "进入「工具」聚合容器 · 协作 / 自动化 / 扩展 / 治理",
+        body: "所有高级能力都收敛在中央灵动岛的「工具」主域里，内部左侧 180px 导航轨承载 4 大子区：\n- 自动化（AuraBot / QQ / 唤醒审批）\n- 协作（多 AI Swarm 群聊与委员会）\n- 扩展（微内核插件 / 双核 MCP / 联邦）\n- 治理（长期观察 / 例行维护 / 常驻规则 / 工程验收四大台账）\n\n点击「下一步」进入「协作」多 AI 作战室！",
         sync_tab: TourTabId::Echo,
         sync_sub_view: TourSubView::EchoDejaVu,
     },
@@ -390,15 +392,15 @@ pub const TOUR_STEPS: &[TourStepSpec] = &[
         sync_sub_view: TourSubView::None,
     },
 
-    // ── 五、灵犀模块（步骤 19 ~ 22） ──
+    // ── 五、工具 · 自动化（灵犀）模块（步骤 19 ~ 22） ──
     TourStepSpec {
         target: TourTarget::TabEvents,
         gate: StepGate::WaitForTab {
             target_tab: TourTabId::Events,
-            prompt: "👆 请点击顶部高亮的「灵犀」页签",
+            prompt: "请点击工具左轨高亮的「自动化」子区",
         },
-        title: "动手试试：进入「灵犀」模块",
-        body: "出门在外不在电脑旁，也想用手机随时找家里的 AI 干活？\n请点击顶部高亮的「灵犀」页签来看看！",
+        title: "动手试试：切换到工具 · 「自动化」",
+        body: "出门在外不在电脑旁，也想用手机随时找家里的 AI 干活？\n请点击工具左侧导航轨高亮的「自动化」看看 AuraBot 与 QQ 打通！",
         sync_tab: TourTabId::Team,
         sync_sub_view: TourSubView::None,
     },
@@ -427,15 +429,15 @@ pub const TOUR_STEPS: &[TourStepSpec] = &[
         sync_sub_view: TourSubView::EventsQuestions,
     },
 
-    // ── 六、插件模块（步骤 23 ~ 26） ──
+    // ── 六、工具 · 扩展与治理模块（步骤 23 ~ 26） ──
     TourStepSpec {
         target: TourTarget::TabPlugins,
         gate: StepGate::WaitForTab {
             target_tab: TourTabId::PluginsHub,
-            prompt: "👆 请点击顶部高亮的「插件」页签",
+            prompt: "请点击工具左轨高亮的「扩展」子区",
         },
-        title: "动手试试：进入「插件」模块",
-        body: "想给 AI 装上更多新技能，或者把其他 AI 软件也接进来？\n请点击顶部高亮的「插件」页签！",
+        title: "动手试试：切换到工具 · 「扩展」",
+        body: "想给 AI 装上更多新技能，或者把其他 AI 软件也接进来？\n请点击工具左轨高亮的「扩展」（此外左轨底部的「治理」台账可查看系统观察、维护、规则与验收）！",
         sync_tab: TourTabId::Events,
         sync_sub_view: TourSubView::EventsQuestions,
     },
@@ -469,10 +471,10 @@ pub const TOUR_STEPS: &[TourStepSpec] = &[
         target: TourTarget::TabSettings,
         gate: StepGate::WaitForTab {
             target_tab: TourTabId::Settings,
-            prompt: "👆 请点击顶部高亮的「设置」页签",
+            prompt: "请点击右上角高亮的「设置」锚点",
         },
         title: "动手试试：进入「设置」模块",
-        body: "新手安装好软件后最先要用的核心模块来啦！\n请点击顶部高亮的「设置」页签！",
+        body: "新手安装好软件后最先要用的核心模块来啦！\n请点击顶栏右上角高亮的「设置」入口！",
         sync_tab: TourTabId::PluginsHub,
         sync_sub_view: TourSubView::PluginsFederation,
     },
@@ -511,10 +513,10 @@ pub const TOUR_STEPS: &[TourStepSpec] = &[
 
     // ── 八、全局收尾工具（步骤 32 ~ 33） ──
     TourStepSpec {
-        target: TourTarget::TopRightTools,
+        target: TourTarget::IonModePill,
         gate: StepGate::ManualNext,
-        title: "顶栏右侧：换肤、省电、桌宠与状态",
-        body: "右上角这排小胶囊平时非常顺手：\n• 主题胶囊：一键快速切换外观主题；\n• 极简省电：笔记本用电池或电脑配置偏低时点它，立刻关闭华丽特效、大幅省电省内存；\n• 悬浮桌宠：把 AI 变成一个小窗口常驻桌面陪伴你；\n• 在线状态（绿色点）：显示后台核心引擎是否正常，点开可看延迟诊断；\n• 仪表盘：打开实时性能与工具监控小浮窗。",
+        title: "顶栏右侧 4 锚：ION 三态、主题、设置与更多",
+        body: "右上角精简为 4 枚高辨识锚点：\n- ION 三态胶囊（回家 / 陪伴 / 专注）：左键循环、右键直选，全局 Alt+F 一键秒切「专注」（纯色实底 + 0ms 零动画，把视觉带宽全让给阅读与评选）；\n- 主题胶囊：左键打开主题中心，右键快切皮肤；\n- 设置入口：直达模型与系统配置；\n- 「···」更多菜单：居中/全宽（1180px）、悬浮桌宠、纯白极简低功耗、Powertools 仪表盘与 F5 刷新都在这里。",
         sync_tab: TourTabId::Settings,
         sync_sub_view: TourSubView::SettingsSoulArk,
     },
@@ -738,7 +740,7 @@ fn render_ask_prompt(
                     ui.set_width(card_w - 44.0);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("✦ 欢迎来到 AgentSoul")
+                            RichText::new("欢迎来到 AgentSoul")
                                 .size(17.0)
                                 .text_style(egui::TextStyle::Button)
                                 .color(tp.accent_primary),
@@ -747,7 +749,7 @@ fn render_ask_prompt(
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new(
-                            "检测到你是第一次使用 AgentSoul！\n需要带你做一遍「零基础全模块界面指引」吗？\n\n我们会高亮每个核心区域与子页签，把对话、灵境、记忆、团队、灵犀、插件和设置全部讲清楚，随时都可以跳过。",
+                            "检测到你是第一次使用 AgentSoul！\n需要带你做一遍「零基础全模块界面指引」吗？\n\n我们会高亮角色头像、3 域灵动岛（工作台 / 记忆 / 工具）、ION 三态与设置等全部核心入口，随时都可以跳过。",
                         )
                         .size(13.5)
                         .color(tp.text_primary),
@@ -888,7 +890,7 @@ fn render_guiding_overlay(
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if wait_prompt.is_some() {
                                 ui.label(
-                                    RichText::new("● 互动实操")
+                                    RichText::new("互动实操")
                                         .size(11.0)
                                         .text_style(egui::TextStyle::Button)
                                         .color(tp.semantic_warn),
@@ -1063,7 +1065,7 @@ fn render_finish_reminder(
                 .show(ui, |ui| {
                     ui.set_width(card_w - 36.0);
                     ui.label(
-                        RichText::new("✦ 随时可以再次查看指引")
+                        RichText::new("随时可以再次查看指引")
                             .size(15.5)
                             .text_style(egui::TextStyle::Button)
                             .color(tp.accent_primary),

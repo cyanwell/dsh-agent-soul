@@ -3557,7 +3557,7 @@ fn render_store_theme_card(
                 elapsed,
             )
             .on_hover_text(if state.low_power_lite_mode {
-                "请先退出低功耗模式再试穿"
+                "请先退出纯白极简模式再试穿"
             } else {
                 "立即实时试穿 10 秒，到期自动还原或随时按 Esc 还原"
             })
@@ -3623,7 +3623,7 @@ fn render_store_theme_card(
             }
             if state.low_power_lite_mode {
                 ui.label(
-                    RichText::new("请先退出低功耗模式再试穿")
+                    RichText::new("请先退出纯白极简模式再试穿")
                         .size(scaled_px(type_scale::MICRO))
                         .color(tp.semantic_warn),
                 );
@@ -4848,6 +4848,10 @@ fn trigger_p3r_stage_preview(
     elapsed: f32,
     out: &mut ThemeCenterOutput,
 ) {
+    if state.low_power_lite_mode {
+        state.set_feedback("请先退出纯白极简模式再试穿", false, elapsed);
+        return;
+    }
     let clamped = idx.min(P3R_CAST_THEMES.len() - 1);
     state.p3r_selected_idx = clamped;
     state.p3r_style_filter = style;
@@ -4870,6 +4874,10 @@ fn trigger_p3r_stage_apply(
     elapsed: f32,
     out: &mut ThemeCenterOutput,
 ) {
+    if state.low_power_lite_mode {
+        state.set_feedback("请先退出纯白极简模式再试穿", false, elapsed);
+        return;
+    }
     let clamped = idx.min(P3R_CAST_THEMES.len() - 1);
     state.p3r_selected_idx = clamped;
     state.p3r_style_filter = style;
@@ -6338,17 +6346,25 @@ fn render_theme_gallery_card(
             );
         }
         if mock_resp
-            .on_hover_text(format!("点击实时试穿 {}", tid.display_name()))
+            .on_hover_text(if state.low_power_lite_mode {
+                "请先退出纯白极简模式再试穿".to_string()
+            } else {
+                format!("点击实时试穿 {}", tid.display_name())
+            })
             .clicked()
         {
-            state.enter_preview_key(ThemeKey::Builtin(tid), tid, state.draft_overrides.clone());
-            if tid == ThemeId::P3rReload {
-                state.p3r_slash_wipe_until = Some(elapsed + 0.28);
+            if state.low_power_lite_mode {
+                state.set_feedback("请先退出纯白极简模式再试穿", false, elapsed);
+            } else {
+                state.enter_preview_key(ThemeKey::Builtin(tid), tid, state.draft_overrides.clone());
+                if tid == ThemeId::P3rReload {
+                    state.p3r_slash_wipe_until = Some(elapsed + 0.28);
+                }
+                out.action = Some(ThemeCenterAction::Preview {
+                    theme: tid,
+                    overrides: state.draft_overrides.clone(),
+                });
             }
-            out.action = Some(ThemeCenterAction::Preview {
-                theme: tid,
-                overrides: state.draft_overrides.clone(),
-            });
         }
 
         if tid == ThemeId::TideLetterR2 {
@@ -6451,7 +6467,7 @@ fn render_theme_gallery_card(
 
         // 4. 操作按钮：实时试穿 + 立即应用
         ui.horizontal(|ui| {
-            if action_pill_button(
+            if action_pill_button_enabled(
                 ui,
                 Some(IconKind::EyeDejaVu),
                 if is_preview_target {
@@ -6461,8 +6477,14 @@ fn render_theme_gallery_card(
                 },
                 pal.accent_secondary,
                 is_preview_target,
+                !state.low_power_lite_mode,
                 elapsed,
             )
+            .on_hover_text(if state.low_power_lite_mode {
+                "请先退出纯白极简模式再试穿"
+            } else {
+                "实时试穿此主题，按 Esc 可随时还原"
+            })
             .clicked()
             {
                 let mut preview_ov = state.draft_overrides.clone();

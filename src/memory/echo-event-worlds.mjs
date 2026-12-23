@@ -87,8 +87,9 @@ export function compileWorlds(input,{limit=96}={}){
   }
   for(const [i,row]of m.entries()){
     range(i,component[i],[0,0]);
-    // Notes, plans, estimates and ingestion clocks never become event times.
-    if(row.occurred!=null&&row.timeBasis==='certified')range(domains.get(row.clock)??n,i,row.occurred);
+    // Notes, plans, estimates and uncertified reported times never become event times;
+    // certified timestamps and explicitly clocked recorded_ts timestamps enter their own clock domain.
+    if(row.occurred!=null&&(row.timeBasis==='certified'||(row.timeBasis==='recorded_ts'&&row.clock!=null)))range(domains.get(row.clock)??n,i,row.occurred);
   }
   for(const [a,b,lo,hi]of input.lags??[])range(index(a),index(b),[lo,hi]);
   for(let k=0;k<size;k++){

@@ -1,17 +1,15 @@
 use super::{
-    paint_canvas_tech_grid, render_chip_badge, render_empty_glass_notice, render_inline_icon,
-    render_kpi_glass_tile, render_panel_header, render_section_title, themed_glass_card,
-    truncate_chars, CommitteeSubTab, PanelsState,
+    paint_canvas_tech_grid, render_chip_badge, render_empty_glass_notice,
+    render_frameless_subtab_button, render_inline_icon, render_kpi_glass_tile, render_panel_header,
+    render_section_title, themed_glass_card, truncate_chars, CommitteeSubTab, PanelsState,
 };
 use crate::api::ApiHub;
 use crate::models::{CommitteeGraphResponse, CommitteeSummary};
 use crate::theme::{active_palette, palette};
-use crate::ui_kit::{
-    action_pill_button, nav_pill_button, paint_pill_tray_into_slot, status_beacon, IconKind,
-};
+use crate::ui_kit::{action_pill_button, status_beacon, IconKind};
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Rect,
-    RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, ScrollArea,
+    Sense, Stroke, StrokeKind, Ui,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -530,37 +528,30 @@ fn render_committee_summary_list(
 }
 
 fn render_committee_detail_workspace(ui: &mut Ui, state: &mut PanelsState, elapsed: f32) {
-    // 3 子视图分段器
-    let sub_accent = state.committee_sub_tab.accent();
-    let tray_slot = ui.painter().add(Shape::Noop);
-    let tray_inner = Frame::NONE
-        .inner_margin(Margin::symmetric(6, 5))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
-                for sub in CommitteeSubTab::ALL {
-                    let active = state.committee_sub_tab == sub;
-                    if nav_pill_button(
-                        ui,
-                        sub.icon(),
-                        sub.label_zh(),
-                        active,
-                        sub.accent(),
-                        elapsed,
-                    )
-                    .clicked()
-                    {
-                        state.committee_sub_tab = sub;
-                    }
-                }
-            });
-        });
-    paint_pill_tray_into_slot(
-        ui.painter(),
-        tray_slot,
-        tray_inner.response.rect,
-        13.0,
-        sub_accent,
+    let tp = active_palette();
+    // 3 子视图无框轻底雾 + 2px 底部光刃分段器
+    let strip_resp = ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+        for sub in CommitteeSubTab::ALL {
+            let active = state.committee_sub_tab == sub;
+            if render_frameless_subtab_button(
+                ui,
+                sub.icon(),
+                sub.label_zh(),
+                active,
+                sub.accent(),
+                elapsed,
+            )
+            .clicked()
+            {
+                state.committee_sub_tab = sub;
+            }
+        }
+    });
+    let r = strip_resp.response.rect;
+    ui.painter().line_segment(
+        [pos2(r.left(), r.bottom() + 2.0), pos2(r.right(), r.bottom() + 2.0)],
+        Stroke::new(0.8_f32, palette::with_alpha(tp.hairline, 150)),
     );
     ui.add_space(10.0);
 

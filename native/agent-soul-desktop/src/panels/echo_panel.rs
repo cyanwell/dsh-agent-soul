@@ -6,8 +6,8 @@ use super::{
     non_empty_opt, paint_bezier_comet, paint_canvas_tech_grid, paint_starfield_dots,
     quad_bezier_eval, quad_bezier_points, render_chip_badge, render_empty_glass_notice,
     render_icon_disc, render_inline_icon, render_section_title, render_semantic_accent_card,
-    themed_glass_card, truncate_chars, EchoSubTab, PanelsState, StarMapState, StarMapViewMode,
-    StarRelationKind,
+    themed_glass_card, truncate_chars, EchoSubTab, HmmWindowPhase, JouskaMemoryAxis, PanelsState,
+    StarMapState, StarMapViewMode, StarRelationKind,
 };
 use crate::api::{ApiHub, EchoSurface, SearchMode};
 use crate::models::{
@@ -34,97 +34,47 @@ use std::f32::consts::{PI, TAU};
 pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, elapsed: f32) {
     let tp = active_palette();
 
+    // 若外部（例如聊天点击门牌、Tide R2 星轨或 main.rs 快捷路由）直接切换了 echo_sub_tab，
+    // 自动切入对应 ECHO 引擎子视图，保持 100% 路由兼容。
+    if state.echo_sub_tab != state.echo_last_seen_sub_tab {
+        state.echo_jouska_active = None;
+        state.echo_last_seen_sub_tab = state.echo_sub_tab;
+    }
+
+    let (header_icon, header_accent) = match state.echo_jouska_active {
+        Some(axis) => (IconKind::Layers, axis.accent()),
+        None => (state.echo_sub_tab.icon(), state.echo_sub_tab.accent()),
+    };
+
     crate::ui_kit::compact_toolbar_header(
         ui,
         &tp,
-        state.echo_sub_tab.icon(),
+        header_icon,
         "ECHO 记忆",
         &[],
-        state.echo_sub_tab.accent(),
+        header_accent,
         elapsed,
         |ui| {
             if action_pill_button(
                 ui,
                 Some(IconKind::RefreshSync),
                 "同步当前页",
-                state.echo_sub_tab.accent(),
+                header_accent,
                 false,
                 elapsed,
             )
             .clicked()
             {
-                match state.echo_sub_tab {
-                    EchoSubTab::Search => {
-                        if !state.search_query.trim().is_empty() && !state.search_busy {
-                            state.search_busy = true;
-                            api.search_unified(
-                                state.search_query.trim().to_string(),
-                                state.search_mode,
-                                state.echo_surface,
-                                state.search_limit,
-                                non_empty_opt(&state.hmm_session_id),
-                            );
-                        }
-                    }
-                    EchoSubTab::StarMap => {
-                        state.graph_topology_busy = true;
-                        state.graph_topology_loaded = true;
-                        state.graph_topology_error = None;
-                        api.fetch_graph_topology(
-                            non_empty_opt(&state.hmm_session_id),
-                            Some(state.star_map.limit_nodes),
-                        );
-                    }
-                    EchoSubTab::Ledger => {
-                        state.ledger_loading = true;
-                        api.fetch_ledger_stats();
-                        api.fetch_ledger_list(
-                            30,
-                            state.ledger_filter_type.clone(),
-                            non_empty_opt(&state.ledger_filter_query),
-                        );
-                    }
-                    EchoSubTab::Hmm => {
-                        state.hmm_candidates_busy = true;
-                        state.hmm_candidates_loaded = true;
-                        api.fetch_hmm_state(None);
-                        api.fetch_hmm_candidates();
-                    }
-                    EchoSubTab::IndexSync => {
-                        api.fetch_echo_authority();
-                        api.fetch_echo_live();
-                        api.fetch_index_status();
-                    }
-                    EchoSubTab::Doctor => {
-                        state.doctor_busy = true;
-                        state.sentinel_busy = true;
-                        state.storage_health_busy = true;
-                        state.storage_health_loaded = true;
-                        api.fetch_echo_doctor(false);
-                        api.fetch_echo_sentinel(false);
-                        api.fetch_storage_health();
-                    }
-                    EchoSubTab::Observatory => {
-                        state.echo_v3.loading = true;
-                        state.echo_v3.v31_loading = true;
-                        state.echo_v3.embedder_loading = true;
-                        state.echo_v3.v4_gov_loading = true;
-                        api.fetch_echo_v3_observatory();
-                        api.fetch_echo_v31_overview();
-                        api.fetch_echo_embedder_status();
-                        api.fetch_echo_v4_governance();
-                    }
-                    EchoSubTab::Diary => {
-                        state.diary_loading = true;
-                        api.fetch_diary_list();
-                    }
+                if let Some(axis) = state.echo_jouska_active {
+                    refresh_jouska_axis(api, state, axis);
+                } else {
+                    refresh_echo_subtab(api, state, state.echo_sub_tab);
                 }
             }
         },
     );
     super::render_tide_r2_page_marker(ui, "02", "MEMORY ARCHIVE   /   ECHO");
-    render_memory_receipt_and_governance(ui, state, elapsed);
-    ui.add_space(8.0);
+    ui.add_space(6.0);
 
     let in_tide_arc_shell = ui
         .ctx()
@@ -135,105 +85,158 @@ pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
         let avail_h = ui.available_height().max(260.0);
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
-                vec2(172.0, avail_h),
+                vec2(180.0, avail_h),
                 Layout::top_down(Align::Min),
                 |rail| {
                     render_echo_rail(rail, api, state);
                 },
             );
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             let body_width = ui.available_width().max(1.0);
             ui.allocate_ui_with_layout(
                 vec2(body_width, avail_h),
                 Layout::top_down(Align::Min),
-                |body| render_echo_active_subtab(body, api, state, elapsed),
+                |body| render_echo_active_view(body, api, state, elapsed),
             );
         });
     } else {
         render_echo_narrow_navigation(ui, api, state);
         ui.add_space(8.0);
-        render_echo_active_subtab(ui, api, state, elapsed);
+        render_echo_active_view(ui, api, state, elapsed);
     }
-    let _ = tp;
 }
 
-fn render_memory_receipt_and_governance(ui: &mut Ui, state: &mut PanelsState, elapsed: f32) {
-    let tp = active_palette();
-    Frame::NONE.fill(palette::with_alpha(tp.surface_1, 180)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(crate::ui_kit::bold_text("记忆回执", 12.0, tp.text_primary));
-            for (status, label, accent) in [
-                (super::MemoryReceiptStatus::Remembered, "已记住", tp.semantic_ok),
-                (super::MemoryReceiptStatus::Pending, "待确认", tp.semantic_warn),
-                (super::MemoryReceiptStatus::Forgotten, "已遗忘", tp.text_muted),
-            ] {
-                if crate::ui_kit::interactive_chip(ui, &tp, label, state.echo_memory_receipt.status == status, accent).clicked() {
-                    state.echo_memory_receipt.status = status;
-                }
+fn refresh_jouska_axis(api: &ApiHub, state: &mut PanelsState, axis: JouskaMemoryAxis) {
+    match axis {
+        JouskaMemoryAxis::RoundRecall => {
+            api.fetch_echo_last_turn_receipt();
+            state.echo_v3.loaded = true;
+            state.echo_v3.loading = true;
+            api.fetch_echo_v3_observatory();
+            api.fetch_hmm_state(None);
+        }
+        JouskaMemoryAxis::Topics => {
+            api.fetch_echo_topic_card(None);
+            state.ledger_loading = true;
+            api.fetch_ledger_stats();
+            api.fetch_ledger_list(50, None, None);
+        }
+        JouskaMemoryAxis::Handoff => {
+            api.fetch_echo_last_turn_receipt();
+            api.fetch_echo_topic_card(None);
+            api.fetch_ledger_stats();
+            api.fetch_ledger_list(30, None, None);
+            api.fetch_echo_authority();
+            api.fetch_echo_doctor(false);
+        }
+        JouskaMemoryAxis::Health => {
+            api.fetch_ledger_stats();
+            api.fetch_echo_authority();
+            api.fetch_echo_live();
+            api.fetch_index_status();
+            api.fetch_echo_sentinel(false);
+            api.fetch_storage_health();
+            api.fetch_echo_v3_observatory();
+        }
+    }
+}
+
+fn refresh_echo_subtab(api: &ApiHub, state: &mut PanelsState, tab: EchoSubTab) {
+    match tab {
+        EchoSubTab::Search => {
+            if !state.search_query.trim().is_empty() && !state.search_busy {
+                state.search_busy = true;
+                api.search_unified(
+                    state.search_query.trim().to_string(),
+                    state.search_mode,
+                    state.echo_surface,
+                    state.search_limit,
+                    non_empty_opt(&state.hmm_session_id),
+                );
             }
-            ui.label(crate::ui_kit::mono_meta(&format!("范围 · {}", state.echo_memory_receipt.scope), 11.0, tp.text_secondary));
-            if crate::ui_kit::action_pill_button(ui, None, "撤销", tp.accent_secondary, true, elapsed).clicked() {
-                state.echo_memory_receipt.status = super::MemoryReceiptStatus::Pending;
-                state.echo_memory_receipt.last_detail = "已撤销本次记忆动作".into();
-            }
-        });
-        ui.label(crate::ui_kit::mono_meta(&state.echo_memory_receipt.last_detail, 11.0, tp.text_muted));
-        ui.horizontal_wrapped(|ui| {
-            ui.label(crate::ui_kit::bold_text("治理台账", 12.0, tp.text_primary));
-            for (view, label) in [
-                (super::GovernanceLedgerView::Constraints, "约束规则"),
-                (super::GovernanceLedgerView::Permissions, "权限边界"),
-                (super::GovernanceLedgerView::Receipts, "记忆回执"),
-                (super::GovernanceLedgerView::Audit, "审计流水"),
-            ] {
-                if crate::ui_kit::interactive_chip(ui, &tp, label, state.governance_ledger_view == view, tp.accent_primary).clicked() {
-                    state.governance_ledger_view = view;
-                }
-            }
-        });
-    });
+        }
+        EchoSubTab::StarMap => {
+            state.graph_topology_busy = true;
+            state.graph_topology_loaded = true;
+            state.graph_topology_error = None;
+            api.fetch_graph_topology(
+                non_empty_opt(&state.hmm_session_id),
+                Some(state.star_map.limit_nodes),
+            );
+        }
+        EchoSubTab::Ledger => {
+            state.ledger_loading = true;
+            api.fetch_ledger_stats();
+            api.fetch_ledger_list(
+                30,
+                state.ledger_filter_type.clone(),
+                non_empty_opt(&state.ledger_filter_query),
+            );
+        }
+        EchoSubTab::Hmm => {
+            state.hmm_candidates_busy = true;
+            state.hmm_candidates_loaded = true;
+            api.fetch_hmm_state(None);
+            api.fetch_hmm_candidates();
+        }
+        EchoSubTab::IndexSync => {
+            api.fetch_echo_authority();
+            api.fetch_echo_live();
+            api.fetch_index_status();
+        }
+        EchoSubTab::Doctor => {
+            state.doctor_busy = true;
+            state.sentinel_busy = true;
+            state.storage_health_busy = true;
+            state.storage_health_loaded = true;
+            api.fetch_echo_doctor(false);
+            api.fetch_echo_sentinel(false);
+            api.fetch_storage_health();
+        }
+        EchoSubTab::Observatory => {
+            state.echo_v3.loading = true;
+            state.echo_v3.v31_loading = true;
+            state.echo_v3.embedder_loading = true;
+            state.echo_v3.v4_gov_loading = true;
+            api.fetch_echo_v3_observatory();
+            api.fetch_echo_v31_overview();
+            api.fetch_echo_embedder_status();
+            api.fetch_echo_v4_governance();
+        }
+        EchoSubTab::Diary => {
+            state.diary_loading = true;
+            api.fetch_diary_list();
+        }
+    }
 }
 
 fn render_echo_narrow_navigation(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState) {
+    let tp = active_palette();
+    let font_px = crate::theme::scaled_px(crate::theme::type_scale::CAPTION);
     ScrollArea::horizontal()
         .id_salt("echo_subtab_blade_strip")
         .show(ui, |nav| {
             nav.horizontal(|nav| {
+                nav.spacing_mut().item_spacing.x = 4.0;
+                for axis in JouskaMemoryAxis::ALL {
+                    let active = state.echo_jouska_active == Some(axis);
+                    if paint_echo_blade_tab(nav, axis.label_zh(), active, axis.accent(), font_px)
+                        .clicked()
+                    {
+                        state.echo_jouska_active = Some(axis);
+                        refresh_jouska_axis(api, state, axis);
+                    }
+                }
+                let (sep, _) = nav.allocate_exact_size(vec2(10.0, 28.0), Sense::hover());
+                nav.painter().line_segment(
+                    [pos2(sep.center().x, sep.top() + 6.0), pos2(sep.center().x, sep.bottom() - 6.0)],
+                    Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 160)),
+                );
                 for tab in EchoSubTab::ALL {
-                    let active = state.echo_sub_tab == tab;
-                    let width = (tab.label_zh().chars().count() as f32 * 12.0 + 20.0).max(52.0);
-                    let (rect, response) =
-                        nav.allocate_exact_size(vec2(width, 29.0), Sense::click());
-                    let tp = active_palette();
-                    if response.hovered() || active {
-                        nav.painter().rect_filled(
-                            rect,
-                            CornerRadius::same(2),
-                            palette::with_alpha(tab.accent(), if active { 14 } else { 8 }),
-                        );
-                    }
-                    nav.painter().text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        tab.label_zh(),
-                        FontId::proportional(12.0),
-                        if active {
-                            tp.text_primary
-                        } else {
-                            tp.text_secondary
-                        },
-                    );
-                    if active {
-                        nav.painter().rect_filled(
-                            Rect::from_min_size(
-                                pos2(rect.left() + 4.0, rect.bottom() - 2.0),
-                                vec2(rect.width() - 8.0, 2.0),
-                            ),
-                            CornerRadius::ZERO,
-                            tab.accent(),
-                        );
-                    }
-                    if response.clicked() {
+                    let active = state.echo_jouska_active.is_none() && state.echo_sub_tab == tab;
+                    if paint_echo_blade_tab(nav, tab.label_zh(), active, tab.accent(), font_px)
+                        .clicked()
+                    {
                         activate_echo_subtab(api, state, tab);
                     }
                 }
@@ -241,7 +244,72 @@ fn render_echo_narrow_navigation(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSt
         });
 }
 
-fn render_echo_active_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, elapsed: f32) {
+fn paint_echo_blade_tab(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    accent: Color32,
+    font_px: f32,
+) -> Response {
+    let tp = active_palette();
+    let font = FontId::proportional(font_px);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), tp.text_primary);
+    let width = (galley.size().x + 20.0).max(54.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 29.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        if response.hovered() || active {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(3),
+                palette::with_alpha(accent, if active { 20 } else { 10 }),
+            );
+        }
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            font,
+            if active {
+                tp.text_primary
+            } else {
+                tp.text_secondary
+            },
+        );
+        if active {
+            ui.painter().rect_filled(
+                Rect::from_min_size(
+                    pos2(rect.left() + 5.0, rect.bottom() - 2.0),
+                    vec2((rect.width() - 10.0).max(8.0), 2.0),
+                ),
+                CornerRadius::ZERO,
+                accent,
+            );
+        }
+    }
+    response
+}
+
+fn render_echo_active_view(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, elapsed: f32) {
+    if let Some(axis) = state.echo_jouska_active {
+        match axis {
+            JouskaMemoryAxis::RoundRecall => {
+                render_jouska_round_recall_view(ui, api, state, elapsed);
+            }
+            JouskaMemoryAxis::Topics => {
+                render_jouska_topics_view(ui, api, state, elapsed);
+            }
+            JouskaMemoryAxis::Handoff => {
+                render_jouska_handoff_view(ui, api, state, elapsed);
+            }
+            JouskaMemoryAxis::Health => {
+                render_jouska_health_view(ui, api, state, elapsed);
+            }
+        }
+        return;
+    }
+
     match state.echo_sub_tab {
         EchoSubTab::Search => render_echo_search_subtab(ui, api, state, elapsed),
         EchoSubTab::StarMap => render_echo_starmap_subtab(ui, api, state, elapsed),
@@ -255,10 +323,26 @@ fn render_echo_active_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
 }
 
 fn render_echo_rail(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState) {
+    let tp = active_palette();
+    ui.label(crate::ui_kit::bold_text(
+        "织我 · 记忆主轴",
+        crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
+        tp.text_secondary,
+    ));
+    ui.add_space(4.0);
+    for axis in JouskaMemoryAxis::ALL {
+        let active = state.echo_jouska_active == Some(axis);
+        if render_echo_rail_button(ui, axis.label_zh(), active, axis.accent()).clicked() {
+            state.echo_jouska_active = Some(axis);
+            refresh_jouska_axis(api, state, axis);
+        }
+    }
+
+    ui.add_space(10.0);
     ui.label(crate::ui_kit::bold_text(
         "核心检索",
         crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
-        active_palette().text_secondary,
+        tp.text_secondary,
     ));
     ui.add_space(4.0);
     for tab in [
@@ -267,13 +351,17 @@ fn render_echo_rail(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState) {
         EchoSubTab::Ledger,
         EchoSubTab::Hmm,
     ] {
-        render_echo_rail_item(ui, api, state, tab);
+        let active = state.echo_jouska_active.is_none() && state.echo_sub_tab == tab;
+        if render_echo_rail_button(ui, tab.label_zh(), active, tab.accent()).clicked() {
+            activate_echo_subtab(api, state, tab);
+        }
     }
+
     ui.add_space(10.0);
     ui.label(crate::ui_kit::bold_text(
         "引擎治理",
         crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
-        active_palette().text_secondary,
+        tp.text_secondary,
     ));
     ui.add_space(4.0);
     for tab in [
@@ -282,46 +370,50 @@ fn render_echo_rail(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState) {
         EchoSubTab::Observatory,
         EchoSubTab::Diary,
     ] {
-        render_echo_rail_item(ui, api, state, tab);
+        let active = state.echo_jouska_active.is_none() && state.echo_sub_tab == tab;
+        if render_echo_rail_button(ui, tab.label_zh(), active, tab.accent()).clicked() {
+            activate_echo_subtab(api, state, tab);
+        }
     }
 }
 
-fn render_echo_rail_item(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, tab: EchoSubTab) {
-    let active = state.echo_sub_tab == tab;
+fn render_echo_rail_button(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> Response {
     let tp = active_palette();
-    let (rect, response) = ui.allocate_exact_size(vec2(168.0, 30.0), Sense::click());
-    if active {
-        ui.painter().rect_filled(
-            Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
-            CornerRadius::ZERO,
-            tp.accent_primary,
-        );
-    }
-    if response.hovered() || active {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(2),
-            palette::with_alpha(tp.accent_primary, if active { 18 } else { 10 }),
-        );
-    }
-    ui.painter().text(
-        rect.left_center() + vec2(10.0, 0.0),
-        Align2::LEFT_CENTER,
-        tab.label_zh(),
-        FontId::proportional(12.0),
+    let (rect, response) = ui.allocate_exact_size(vec2(176.0, 30.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        if response.hovered() || active {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(3),
+                palette::with_alpha(accent, if active { 22 } else { 10 }),
+            );
+        }
         if active {
-            tp.text_primary
-        } else {
-            tp.text_secondary
-        },
-    );
-    if response.clicked() {
-        activate_echo_subtab(api, state, tab);
+            ui.painter().rect_filled(
+                Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
+                CornerRadius::ZERO,
+                accent,
+            );
+        }
+        ui.painter().text(
+            rect.left_center() + vec2(12.0, 0.0),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
+            if active {
+                tp.text_primary
+            } else {
+                tp.text_secondary
+            },
+        );
     }
+    response
 }
 
 fn activate_echo_subtab(api: &ApiHub, state: &mut PanelsState, tab: EchoSubTab) {
+    state.echo_jouska_active = None;
     state.echo_sub_tab = tab;
+    state.echo_last_seen_sub_tab = tab;
     match tab {
         EchoSubTab::Search => {}
         EchoSubTab::StarMap => {
@@ -371,6 +463,1698 @@ fn activate_echo_subtab(api: &ApiHub, state: &mut PanelsState, tab: EchoSubTab) 
             api.fetch_echo_v4_governance();
         }
         EchoSubTab::Diary => api.fetch_diary_list(),
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// JOUSKA `memory.html` 四大核心主轴视图：本轮想起 / 主题线 / 接班卡 / 索引状态
+// ════════════════════════════════════════════════════════════════════════════
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JouskaHitEntry {
+    ptr: String,
+    source_id: Option<String>,
+    version_tag: String,
+    snippet: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JouskaRoundReceipt {
+    summary_line: String,
+    search_badge: String,
+    search_verified: bool,
+    search_hits: Vec<JouskaHitEntry>,
+    context_badge: String,
+    context_verified: bool,
+    context_detail: String,
+    citation_badge: String,
+    citation_verified: bool,
+    citations: Vec<JouskaHitEntry>,
+}
+
+fn parse_receipt_hit_array(
+    arr: &[serde_json::Value],
+    default_tag: &str,
+) -> Vec<JouskaHitEntry> {
+    let mut out = Vec::new();
+    for item in arr.iter().take(8) {
+        let ptr = item
+            .get("ptr")
+            .or_else(|| item.get("ref"))
+            .or_else(|| item.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let source_id = item
+            .get("echoSourceId")
+            .or_else(|| item.get("sourceId"))
+            .or_else(|| item.get("source"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let tag = item
+            .get("stage")
+            .or_else(|| item.get("surface"))
+            .or_else(|| item.get("version"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(default_tag)
+            .to_string();
+        let snippet = item
+            .get("snippet")
+            .or_else(|| item.get("text"))
+            .or_else(|| item.get("preview"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !ptr.is_empty() || !snippet.is_empty() {
+            out.push(JouskaHitEntry {
+                ptr,
+                source_id,
+                version_tag: tag,
+                snippet: truncate_chars(&snippet, 120),
+            });
+        }
+    }
+    out
+}
+
+/// 严格从 `PanelsState` 真实检索/脉冲/统计态抽取本轮三段回执；优先消费 `echo_last_turn_receipt` 真实回执，无实测数据时绝不伪造成功态。
+fn extract_jouska_round_receipt(state: &PanelsState) -> JouskaRoundReceipt {
+    // ── 优先通道：消费 GET /api/echo/last-turn-receipt 返回的真实回合三段回执 ──
+    if let Some(last_turn) = state.echo_last_turn_receipt.as_ref() {
+        if last_turn
+            .get("available")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            let stage = last_turn
+                .get("recallStage")
+                .or_else(|| last_turn.get("stage"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("echo-4.5");
+            let turn_id = last_turn
+                .get("turnId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("-");
+            let session_id = last_turn
+                .get("sessionId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("-");
+            let ms_str = last_turn
+                .get("ms")
+                .and_then(serde_json::Value::as_u64)
+                .map(|m| format!(" · {m}ms"))
+                .unwrap_or_default();
+
+            let retrieved_arr = last_turn
+                .get("retrieved")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let search_hits = parse_receipt_hit_array(retrieved_arr, stage);
+            let (search_badge, search_verified) = if !search_hits.is_empty() {
+                (format!("命中 {} 条", search_hits.len()), true)
+            } else {
+                ("本轮 0 命中".to_string(), false)
+            };
+
+            let (context_badge, context_verified, context_detail) =
+                if let Some(inj) = last_turn.get("injected") {
+                    if let Some(arr) = inj.as_array() {
+                        if !arr.is_empty() {
+                            let ptrs: Vec<&str> = arr
+                                .iter()
+                                .take(3)
+                                .filter_map(|x| {
+                                    x.get("ptr")
+                                        .or_else(|| x.get("ref"))
+                                        .and_then(serde_json::Value::as_str)
+                                })
+                                .collect();
+                            let ptr_note = if ptrs.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · 门牌 {}", ptrs.join(", "))
+                            };
+                            (
+                                format!("已送入 {} 条", arr.len()),
+                                true,
+                                format!(
+                                    "会话 {session_id} · 回合 {turn_id} · 召回阶段 {stage}{ms_str}{ptr_note}"
+                                ),
+                            )
+                        } else {
+                            (
+                                "本轮未注入（0 条）".to_string(),
+                                false,
+                                format!("会话 {session_id} · 回合 {turn_id} 未向模型上下文注入记忆条目。"),
+                            )
+                        }
+                    } else if let Some(obj) = inj.as_object() {
+                        let cnt = obj
+                            .get("count")
+                            .and_then(serde_json::Value::as_u64)
+                            .or_else(|| {
+                                obj.get("items")
+                                    .and_then(serde_json::Value::as_array)
+                                    .map(|a| a.len() as u64)
+                            })
+                            .unwrap_or(0);
+                        let budget = obj
+                            .get("budgetChars")
+                            .or_else(|| obj.get("budgetTokens"))
+                            .or_else(|| obj.get("budget"))
+                            .and_then(serde_json::Value::as_u64)
+                            .map(|b| format!(" · 预算 {b}"))
+                            .unwrap_or_default();
+                        (
+                            if cnt > 0 {
+                                format!("已送入 {cnt} 条{budget}")
+                            } else {
+                                "本轮未注入（0 条）".to_string()
+                            },
+                            cnt > 0,
+                            format!(
+                                "会话 {session_id} · 回合 {turn_id} · 阶段 {stage}{ms_str}{budget}"
+                            ),
+                        )
+                    } else {
+                        (
+                            "暂无回执 / 未取证".to_string(),
+                            false,
+                            "本轮入模字段格式未识别。".to_string(),
+                        )
+                    }
+                } else {
+                    (
+                        "暂无回执 / 未取证".to_string(),
+                        false,
+                        "本轮回执未附带上下文注入明细。".to_string(),
+                    )
+                };
+
+            let cited_arr = last_turn
+                .get("cited")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let citations = parse_receipt_hit_array(cited_arr, "回复引用");
+            let (citation_badge, citation_verified) = if !citations.is_empty() {
+                (format!("回溯引用 {} 条", citations.len()), true)
+            } else {
+                ("暂无引用 / 未取证".to_string(), false)
+            };
+
+            let query_note = last_turn
+                .get("query")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|q| format!(" · 问题「{}」", truncate_chars(q, 32)))
+                .unwrap_or_default();
+            let summary_line = format!(
+                "已接入最近真实回合回执（会话 {session_id} · 回合 {turn_id} · {stage}{ms_str}{query_note}）。"
+            );
+
+            return JouskaRoundReceipt {
+                summary_line,
+                search_badge,
+                search_verified,
+                search_hits,
+                context_badge,
+                context_verified,
+                context_detail,
+                citation_badge,
+                citation_verified,
+                citations,
+            };
+        }
+    }
+
+    // ── 1. 检索命中（回退消费实时检索 / 观测台透视结果） ──────────────────────
+    let mut search_hits: Vec<JouskaHitEntry> = Vec::new();
+    let mut search_source_desc = String::new();
+
+    if let Some(res) = &state.echo_v3.recall_result {
+        if let Some(items) = res.get("results").and_then(serde_json::Value::as_array) {
+            let stage = res
+                .pointer("/stage")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("echo-v3");
+            for item in items.iter().take(6) {
+                let ptr = item
+                    .get("ptr")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let source_id = item
+                    .get("echoSourceId")
+                    .or_else(|| item.get("sourceId"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                let snippet = item
+                    .get("snippet")
+                    .or_else(|| item.get("text"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !ptr.is_empty() || !snippet.is_empty() {
+                    search_hits.push(JouskaHitEntry {
+                        ptr,
+                        source_id,
+                        version_tag: stage.to_string(),
+                        snippet: truncate_chars(&snippet, 120),
+                    });
+                }
+            }
+            if !search_hits.is_empty() {
+                search_source_desc = format!("来源：ECHO v3 召回透视（{stage}）");
+            }
+        }
+    }
+
+    if search_hits.is_empty() {
+        if let Some(res) = &state.echo_search_result {
+            if res.ok && !res.results.is_empty() {
+                let eng = res.engine.as_deref().unwrap_or("echo-fts");
+                for item in res.results.iter().take(6) {
+                    let ptr = item.ptr.clone().unwrap_or_default();
+                    let surface = item.surface.as_deref().unwrap_or("words");
+                    let snippet = item.snippet.as_deref().unwrap_or("").trim();
+                    search_hits.push(JouskaHitEntry {
+                        ptr,
+                        source_id: item.echo_source_id.clone(),
+                        version_tag: format!("{eng} / {surface}"),
+                        snippet: truncate_chars(snippet, 120),
+                    });
+                }
+                search_source_desc = format!("来源：ECHO 统一检索（{eng}）");
+            }
+        }
+    }
+
+    let (search_badge, search_verified) = if !search_hits.is_empty() {
+        (format!("命中 {} 条", search_hits.len()), true)
+    } else if let Some(arr) = state
+        .echo_v3
+        .snapshot
+        .as_ref()
+        .and_then(|v| v.pointer("/traces/traces"))
+        .and_then(serde_json::Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        let latest = &arr[0];
+        let rc = latest
+            .get("returnedCount")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let stg = latest
+            .get("stage")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("-");
+        if rc > 0 {
+            (format!("反射弧 {stg} 命中 {rc} 条（待展开门牌）"), false)
+        } else {
+            ("暂无回执 / 未取证".to_string(), false)
+        }
+    } else {
+        ("暂无回执 / 未取证".to_string(), false)
+    };
+
+    // ── 2. 进入上下文 ────────────────────────────────────────────────────────
+    let active_loaded_windows: Vec<_> = state
+        .hmm_windows
+        .values()
+        .filter(|w| {
+            matches!(
+                w.phase,
+                HmmWindowPhase::Loaded | HmmWindowPhase::Held | HmmWindowPhase::Updated
+            )
+        })
+        .collect();
+
+    let (context_badge, context_verified, context_detail) = if !active_loaded_windows.is_empty() {
+        let total_nodes: usize = active_loaded_windows
+            .iter()
+            .map(|w| w.active_node_count)
+            .sum();
+        let total_pushes: u32 = active_loaded_windows.iter().map(|w| w.total_pushes).sum();
+        let first = active_loaded_windows[0];
+        (
+            format!("已注入 {} 窗 / {} 节点", active_loaded_windows.len(), total_nodes),
+            true,
+            format!(
+                "活跃会话 {} · 阶段版本 v{} · 累计投递 {} 次 · 状态 {}",
+                first.session_id,
+                first.stage_version,
+                total_pushes,
+                first.phase.label_zh()
+            ),
+        )
+    } else if let Some(counters) = state
+        .echo_v3
+        .snapshot
+        .as_ref()
+        .and_then(|v| v.pointer("/status/counters"))
+    {
+        let total = counters
+            .get("totalRecalls")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let dedup = counters
+            .get("dedupedByActivePtrs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        (
+            "未取证（缺本轮入模回执）".to_string(),
+            false,
+            format!(
+                "观测台累计召回 {total} 次、换气去重 {dedup} 次，但尚无本回合随模型请求送出的条数与预算实证。"
+            ),
+        )
+    } else {
+        (
+            "暂无回执 / 未取证".to_string(),
+            false,
+            "尚未捕获本回合随模型请求送出的记忆条数与预算回执。".to_string(),
+        )
+    };
+
+    // ── 3. 回复引用 ──────────────────────────────────────────────────────────
+    let mut citations: Vec<JouskaHitEntry> = Vec::new();
+    if let Some(open_ptr) = state.open_ptr.as_deref().filter(|s| !s.trim().is_empty()) {
+        if state.open_result.is_some() {
+            citations.push(JouskaHitEntry {
+                ptr: open_ptr.to_string(),
+                source_id: state.open_source_id.clone(),
+                version_tag: "已展开核验原文".to_string(),
+                snippet: "已在原文抽屉核验一手来源，可点击再次定位。".to_string(),
+            });
+        }
+    }
+    if let Some(res) = &state.echo_v3.recall_result {
+        let high_confirmed = res
+            .pointer("/verdict")
+            .and_then(serde_json::Value::as_str)
+            == Some("high")
+            && res
+                .get("abstained")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true);
+        if high_confirmed {
+            if let Some(items) = res.get("results").and_then(serde_json::Value::as_array) {
+                for item in items.iter().take(4) {
+                    let ptr = item
+                        .get("ptr")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if ptr.is_empty() || citations.iter().any(|c| c.ptr == ptr) {
+                        continue;
+                    }
+                    let sid = item
+                        .get("echoSourceId")
+                        .or_else(|| item.get("sourceId"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string);
+                    let snip = item
+                        .get("snippet")
+                        .or_else(|| item.get("text"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    citations.push(JouskaHitEntry {
+                        ptr: ptr.to_string(),
+                        source_id: sid,
+                        version_tag: "高置信可回溯来源".to_string(),
+                        snippet: truncate_chars(snip, 100),
+                    });
+                }
+            }
+        }
+    }
+
+    let (citation_badge, citation_verified) = if !citations.is_empty() {
+        (format!("可回溯引用 {} 条", citations.len()), true)
+    } else {
+        ("暂无回执 / 未取证".to_string(), false)
+    };
+
+    let summary_line = if search_verified && context_verified && citation_verified {
+        format!("三段回执均有实时数据支撑。{search_source_desc}")
+    } else if search_verified || context_verified || citation_verified {
+        format!(
+            "已采集部分环节实证，缺失环节按 JOUSKA 铁律诚实标为「暂无回执 / 未取证」。{search_source_desc}"
+        )
+    } else {
+        "本轮暂无可核验回执：等待真实检索或普通回合自动召回写入观测态（绝不伪造已命中状态）。"
+            .to_string()
+    };
+
+    JouskaRoundReceipt {
+        summary_line,
+        search_badge,
+        search_verified,
+        search_hits,
+        context_badge,
+        context_verified,
+        context_detail,
+        citation_badge,
+        citation_verified,
+        citations,
+    }
+}
+
+/// 在 JOUSKA 纸面容器内绘制标志性「垂直虚线织线 + 空心圆环节点时间线」。
+fn paint_jouska_vertical_weave(
+    painter: &Painter,
+    thread_x: f32,
+    node_ys: &[f32],
+    thread_col: Color32,
+    sheet_bg: Color32,
+) {
+    if node_ys.is_empty() {
+        return;
+    }
+    if node_ys.len() >= 2 {
+        let top_y = node_ys[0];
+        let bot_y = *node_ys.last().unwrap_or(&top_y);
+        let dash = 4.5_f32;
+        let gap = 3.5_f32;
+        let mut y = top_y;
+        while y < bot_y {
+            let y2 = (y + dash).min(bot_y);
+            painter.line_segment(
+                [pos2(thread_x, y), pos2(thread_x, y2)],
+                Stroke::new(1.25_f32, palette::with_alpha(thread_col, 195)),
+            );
+            y += dash + gap;
+        }
+    }
+    for &ny in node_ys {
+        let center = pos2(thread_x, ny);
+        painter.circle_filled(center, 4.8, sheet_bg);
+        painter.circle_stroke(center, 4.8, Stroke::new(2.0_f32, thread_col));
+    }
+}
+
+/// 视图 A：本轮想起（三段虚线织线时间线：检索命中 → 进入上下文 → 回复引用）。
+fn render_jouska_round_recall_view(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut PanelsState,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    let receipt = extract_jouska_round_receipt(state);
+    let mut jump_ptr: Option<(String, Option<String>)> = None;
+
+    ScrollArea::vertical()
+        .id_salt("jouska_round_recall_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(crate::ui_kit::bold_text("本轮想起", 22.0, tp.text_primary));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::SearchEcho),
+                        "前往统一检索",
+                        tp.accent_secondary,
+                        false,
+                        elapsed,
+                    )
+                    .clicked()
+                    {
+                        activate_echo_subtab(api, state, EchoSubTab::Search);
+                    }
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::VitalPulse),
+                        "刷新回执",
+                        tp.seal_red,
+                        false,
+                        elapsed,
+                    )
+                    .clicked()
+                    {
+                        api.fetch_echo_last_turn_receipt();
+                        refresh_jouska_axis(api, state, JouskaMemoryAxis::RoundRecall);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(receipt.summary_line.as_str())
+                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
+                    .color(tp.text_secondary),
+            );
+            ui.add_space(12.0);
+
+            let sheet_bg = palette::with_alpha(tp.surface_1, if tp.is_light { 244 } else { 220 });
+            let thread_col = tp.seal_red;
+            let mut node_ys: Vec<f32> = Vec::with_capacity(3);
+
+            let frame_resp = Frame::NONE
+                .fill(sheet_bg)
+                .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 180)))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin {
+                    left: 34,
+                    right: 20,
+                    top: 16,
+                    bottom: 16,
+                })
+                .show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 4.0).max(220.0));
+
+                    // ── 段 1：检索命中 ──
+                    let s1_top = ui.cursor().min.y;
+                    node_ys.push(s1_top + 11.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(crate::ui_kit::bold_text("检索命中", 15.0, tp.text_primary));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            render_chip_badge(
+                                ui,
+                                &receipt.search_badge,
+                                if receipt.search_verified {
+                                    tp.semantic_ok
+                                } else {
+                                    tp.seal_red
+                                },
+                            );
+                        });
+                    });
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("这一回合找到的记忆条目及来源指针 / 版本。")
+                            .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
+                            .color(tp.text_muted),
+                    );
+                    if !receipt.search_hits.is_empty() {
+                        ui.add_space(6.0);
+                        for hit in &receipt.search_hits {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if !hit.ptr.is_empty() {
+                                    ui.label(crate::ui_kit::mono_meta(
+                                        &hit.ptr,
+                                        crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
+                                        tp.accent_secondary,
+                                    ));
+                                }
+                                render_chip_badge(ui, &hit.version_tag, tp.accent_primary);
+                                if !hit.ptr.is_empty()
+                                    && crate::ui_kit::micro_pill_button(
+                                        ui,
+                                        "查看原文",
+                                        tp.accent_secondary,
+                                        false,
+                                    )
+                                    .clicked()
+                                {
+                                    jump_ptr = Some((hit.ptr.clone(), hit.source_id.clone()));
+                                }
+                            });
+                            if !hit.snippet.is_empty() {
+                                ui.label(
+                                    RichText::new(hit.snippet.as_str())
+                                        .size(crate::theme::scaled_px(
+                                            crate::theme::type_scale::CAPTION,
+                                        ))
+                                        .color(tp.text_secondary),
+                                );
+                            }
+                            ui.add_space(4.0);
+                        }
+                    }
+
+                    ui.add_space(10.0);
+                    paint_subtle_divider(ui, tp.hairline);
+                    ui.add_space(10.0);
+
+                    // ── 段 2：进入上下文 ──
+                    let s2_top = ui.cursor().min.y;
+                    node_ys.push(s2_top + 11.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(crate::ui_kit::bold_text(
+                            "进入上下文",
+                            15.0,
+                            tp.text_primary,
+                        ));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            render_chip_badge(
+                                ui,
+                                &receipt.context_badge,
+                                if receipt.context_verified {
+                                    tp.semantic_ok
+                                } else {
+                                    tp.seal_red
+                                },
+                            );
+                        });
+                    });
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("实际随模型请求送出的记忆条数与预算。")
+                            .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
+                            .color(tp.text_muted),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(receipt.context_detail.as_str())
+                            .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
+                            .color(if receipt.context_verified {
+                                tp.text_primary
+                            } else {
+                                tp.text_secondary
+                            }),
+                    );
+
+                    ui.add_space(10.0);
+                    paint_subtle_divider(ui, tp.hairline);
+                    ui.add_space(10.0);
+
+                    // ── 段 3：回复引用 ──
+                    let s3_top = ui.cursor().min.y;
+                    node_ys.push(s3_top + 11.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(crate::ui_kit::bold_text("回复引用", 15.0, tp.text_primary));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            render_chip_badge(
+                                ui,
+                                &receipt.citation_badge,
+                                if receipt.citation_verified {
+                                    tp.semantic_ok
+                                } else {
+                                    tp.seal_red
+                                },
+                            );
+                        });
+                    });
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("回复中能回溯到来源的引用，点击门牌跳转查看一手原文。")
+                            .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
+                            .color(tp.text_muted),
+                    );
+                    if !receipt.citations.is_empty() {
+                        ui.add_space(6.0);
+                        for cit in &receipt.citations {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(crate::ui_kit::mono_meta(
+                                    &cit.ptr,
+                                    crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
+                                    tp.semantic_ok,
+                                ));
+                                render_chip_badge(ui, &cit.version_tag, tp.semantic_ok);
+                                if crate::ui_kit::micro_pill_button(
+                                    ui,
+                                    "查看原文",
+                                    tp.accent_secondary,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    jump_ptr = Some((cit.ptr.clone(), cit.source_id.clone()));
+                                }
+                            });
+                            if !cit.snippet.is_empty() {
+                                ui.label(
+                                    RichText::new(cit.snippet.as_str())
+                                        .size(crate::theme::scaled_px(
+                                            crate::theme::type_scale::CAPTION,
+                                        ))
+                                        .color(tp.text_secondary),
+                                );
+                            }
+                            ui.add_space(4.0);
+                        }
+                    }
+                });
+
+            // 绘制 JOUSKA 垂直虚线织线 + 空心圆环节点
+            let weave_x = frame_resp.response.rect.left() + 16.0;
+            paint_jouska_vertical_weave(ui.painter(), weave_x, &node_ys, thread_col, sheet_bg);
+        });
+
+    if let Some((ptr, source_id)) = jump_ptr {
+        state.open_echo_evidence(api, ptr, source_id);
+    }
+}
+
+/// 从 `state.echo_topic_card`（`GET /api/echo/topic-card`）抽取真实话题卡条目与状态计数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TopicCardEntryView {
+    topic: String,
+    state: String,
+    values: Vec<String>,
+    pointers: Vec<String>,
+    active_items: Vec<(String, Vec<String>)>,
+    proposed_items: Vec<(String, Vec<String>)>,
+    withdrawn_items: Vec<(String, Vec<String>)>,
+    unresolved_items: Vec<(String, Vec<String>)>,
+}
+
+fn extract_topic_card_views(
+    val: Option<&serde_json::Value>,
+) -> Option<(Vec<TopicCardEntryView>, [u64; 5])> {
+    let root = val?;
+    if root.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        return None;
+    }
+    let items_arr = root.get("items").and_then(serde_json::Value::as_array)?;
+    let counts_obj = root.get("counts");
+    let count_of = |k: &str| -> u64 {
+        counts_obj
+            .and_then(|c| c.get(k))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+    let counts = [
+        count_of("active"),
+        count_of("proposed"),
+        count_of("withdrawn"),
+        count_of("unresolved"),
+        count_of("conflict"),
+    ];
+    let parse_bucket = |by_status: Option<&serde_json::Value>, key: &str| -> Vec<(String, Vec<String>)> {
+        by_status
+            .and_then(|b| b.get(key))
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|row| {
+                        let v = row
+                            .get("value")
+                            .or_else(|| row.get("text"))
+                            .and_then(serde_json::Value::as_str)?
+                            .trim()
+                            .to_string();
+                        if v.is_empty() {
+                            return None;
+                        }
+                        let ptrs: Vec<String> = row
+                            .get("pointers")
+                            .and_then(serde_json::Value::as_array)
+                            .map(|p| {
+                                p.iter()
+                                    .filter_map(serde_json::Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Some((v, ptrs))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut views = Vec::with_capacity(items_arr.len());
+    for item in items_arr {
+        let topic = item
+            .get("topic")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if topic.is_empty() {
+            continue;
+        }
+        let st = item
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unresolved")
+            .to_string();
+        let values: Vec<String> = item
+            .get("values")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pointers: Vec<String> = item
+            .get("pointers")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let by_status = item.get("byStatus");
+        views.push(TopicCardEntryView {
+            topic,
+            state: st,
+            values,
+            pointers,
+            active_items: parse_bucket(by_status, "active"),
+            proposed_items: parse_bucket(by_status, "proposed"),
+            withdrawn_items: parse_bucket(by_status, "withdrawn"),
+            unresolved_items: parse_bucket(by_status, "unresolved"),
+        });
+    }
+    Some((views, counts))
+}
+
+fn topic_card_state_meta(state: &str) -> (&'static str, Color32) {
+    let tp = active_palette();
+    match state {
+        "conflict" => ("冲突并列", tp.seal_red),
+        "active" => ("生效", tp.semantic_ok),
+        "proposed" => ("提议", tp.accent_secondary),
+        "withdrawn" => ("已撤回", tp.text_muted),
+        _ => ("未决", tp.semantic_warn),
+    }
+}
+
+/// 视图 B：主题线（优先消费 `/api/echo/topic-card` 展示 active/proposed/withdrawn/unresolved 冲突并列卡；回退《墨》台账）。
+fn render_jouska_topics_view(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut PanelsState,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    let mut jump_ptr: Option<(String, Option<String>)> = None;
+    let topic_card = extract_topic_card_views(state.echo_topic_card.as_ref());
+
+    ScrollArea::vertical()
+        .id_salt("jouska_topics_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(crate::ui_kit::bold_text("主题线", 22.0, tp.text_primary));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::RefreshSync),
+                        if state.ledger_loading {
+                            "同步中..."
+                        } else {
+                            "刷新话题卡与《墨》"
+                        },
+                        tp.accent_primary,
+                        false,
+                        elapsed,
+                    )
+                    .clicked()
+                    {
+                        api.fetch_echo_topic_card(None);
+                        refresh_jouska_axis(api, state, JouskaMemoryAxis::Topics);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("按主题与状态查看只读话题卡（生效 / 提议 / 已撤回 / 未决与冲突并列）及出处门牌。")
+                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
+                    .color(tp.text_secondary),
+            );
+            ui.add_space(10.0);
+
+            let sheet_bg = palette::with_alpha(tp.surface_1, if tp.is_light { 244 } else { 220 });
+            let font_px = crate::theme::scaled_px(crate::theme::type_scale::CAPTION);
+
+            // ── 优先分支：消费真实 /api/echo/topic-card 投影（支持冲突并列卡）──
+            if let Some((cards, counts)) = topic_card {
+                Frame::NONE
+                    .fill(sheet_bg)
+                    .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 180)))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.set_min_width((ui.available_width() - 4.0).max(220.0));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                            render_chip_badge(ui, "来源 · /api/echo/topic-card", tp.accent_primary);
+                            for (key, lbl, col) in [
+                                ("all", format!("全部 ({})", cards.len()), tp.accent_primary),
+                                ("conflict", format!("冲突并列 ({})", counts[4]), tp.seal_red),
+                                ("active", format!("生效 ({})", counts[0]), tp.semantic_ok),
+                                ("proposed", format!("提议 ({})", counts[1]), tp.accent_secondary),
+                                ("withdrawn", format!("已撤回 ({})", counts[2]), tp.text_muted),
+                                ("unresolved", format!("未决 ({})", counts[3]), tp.semantic_warn),
+                            ] {
+                                let active = state.echo_topic_filter == key;
+                                if paint_echo_blade_tab(ui, &lbl, active, col, font_px).clicked() {
+                                    state.echo_topic_filter = key.to_string();
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("查找主题：").size(font_px).color(tp.text_secondary));
+                            let w = (ui.available_width() - 100.0).clamp(160.0, 360.0);
+                            Frame::NONE
+                                .fill(tp.bg_input)
+                                .stroke(Stroke::new(1.0_f32, tp.hairline))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut state.echo_topic_search)
+                                            .frame(false)
+                                            .desired_width(w)
+                                            .hint_text("输入主题名、主张内容或门牌..."),
+                                    );
+                                });
+                        });
+                        ui.add_space(10.0);
+
+                        let q = state.echo_topic_search.trim().to_ascii_lowercase();
+                        let shown: Vec<&TopicCardEntryView> = cards
+                            .iter()
+                            .filter(|c| {
+                                let st_ok = state.echo_topic_filter == "all"
+                                    || c.state == state.echo_topic_filter
+                                    || (state.echo_topic_filter == "active" && !c.active_items.is_empty())
+                                    || (state.echo_topic_filter == "proposed" && !c.proposed_items.is_empty())
+                                    || (state.echo_topic_filter == "withdrawn" && !c.withdrawn_items.is_empty())
+                                    || (state.echo_topic_filter == "unresolved" && !c.unresolved_items.is_empty());
+                                let q_ok = q.is_empty()
+                                    || c.topic.to_ascii_lowercase().contains(&q)
+                                    || c.values.iter().any(|v| v.to_ascii_lowercase().contains(&q))
+                                    || c.pointers.iter().any(|p| p.to_ascii_lowercase().contains(&q));
+                                st_ok && q_ok
+                            })
+                            .collect();
+
+                        ui.label(crate::ui_kit::mono_meta(
+                            if shown.is_empty() {
+                                "暂无符合条件的话题卡条目。".to_string()
+                            } else {
+                                format!("{} 个主题，显示 {} 个", shown.len(), shown.len().min(20))
+                            },
+                            font_px,
+                            tp.text_muted,
+                        ));
+
+                        if !shown.is_empty() {
+                            ui.add_space(8.0);
+                            let mut node_ys: Vec<f32> = Vec::new();
+                            let list_resp = Frame::NONE
+                                .inner_margin(Margin {
+                                    left: 22,
+                                    right: 4,
+                                    top: 2,
+                                    bottom: 2,
+                                })
+                                .show(ui, |ui| {
+                                    for (idx, card) in shown.iter().take(20).enumerate() {
+                                        if idx > 0 {
+                                            paint_subtle_divider(ui, tp.hairline);
+                                        }
+                                        ui.add_space(6.0);
+                                        node_ys.push(ui.cursor().min.y + 10.0);
+                                        let (st_lbl, st_col) = topic_card_state_meta(&card.state);
+                                        let key = format!("tc-{}", card.topic);
+                                        let is_conflict = card.state == "conflict";
+                                        let open = is_conflict || state.echo_topic_expanded.contains(&key);
+
+                                        ui.horizontal_wrapped(|ui| {
+                                            render_chip_badge(ui, st_lbl, st_col);
+                                            let lbl_resp = ui.add(
+                                                egui::Label::new(crate::ui_kit::bold_text(
+                                                    &card.topic,
+                                                    14.5,
+                                                    tp.text_primary,
+                                                ))
+                                                .sense(Sense::click()),
+                                            );
+                                            if lbl_resp.clicked() && !is_conflict {
+                                                if open {
+                                                    state.echo_topic_expanded.remove(&key);
+                                                } else {
+                                                    state.echo_topic_expanded.insert(key.clone());
+                                                }
+                                            }
+                                            if !is_conflict {
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    if paint_echo_blade_tab(
+                                                        ui,
+                                                        if open { "收起" } else { "展开详情" },
+                                                        open,
+                                                        tp.text_secondary,
+                                                        font_px,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        if open {
+                                                            state.echo_topic_expanded.remove(&key);
+                                                        } else {
+                                                            state.echo_topic_expanded.insert(key.clone());
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        });
+
+                                        if open {
+                                            ui.add_space(5.0);
+                                            for (bucket_lbl, bucket_col, rows) in [
+                                                ("生效 (active)", tp.semantic_ok, &card.active_items),
+                                                ("提议 (proposed)", tp.accent_secondary, &card.proposed_items),
+                                                ("未决 (unresolved)", tp.semantic_warn, &card.unresolved_items),
+                                                ("已撤回 (withdrawn)", tp.text_muted, &card.withdrawn_items),
+                                            ] {
+                                                if rows.is_empty() {
+                                                    continue;
+                                                }
+                                                for (val_txt, ptrs) in rows {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                                        render_chip_badge(ui, bucket_lbl, bucket_col);
+                                                        ui.label(
+                                                            RichText::new(val_txt.as_str())
+                                                                .size(13.5)
+                                                                .color(tp.text_primary),
+                                                        );
+                                                        if let Some(p) = ptrs.first() {
+                                                            if crate::ui_kit::micro_pill_button(
+                                                                ui,
+                                                                "查看原文",
+                                                                tp.accent_secondary,
+                                                                false,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                jump_ptr = Some((p.clone(), None));
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                            if !card.pointers.is_empty() {
+                                                ui.add_space(3.0);
+                                                ui.label(crate::ui_kit::mono_meta(
+                                                    format!("来源门牌：{}", card.pointers.join(" · ")),
+                                                    font_px,
+                                                    tp.text_muted,
+                                                ));
+                                            }
+                                        }
+                                        ui.add_space(6.0);
+                                    }
+                                });
+                            let weave_x = list_resp.response.rect.left() + 6.0;
+                            paint_jouska_vertical_weave(
+                                ui.painter(),
+                                weave_x,
+                                &node_ys,
+                                tp.seal_red,
+                                sheet_bg,
+                            );
+                        }
+                    });
+                return;
+            }
+
+            // ── 回退分支：《墨》台账主题筛选按钮组 + 搜索输入框 ────────────────
+            Frame::NONE
+                .fill(sheet_bg)
+                .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 180)))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 4.0).max(220.0));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                        ui.label(
+                            RichText::new("主题：")
+                                .size(font_px)
+                                .color(tp.text_muted),
+                        );
+                        let all_active = state.echo_topic_filter == "all";
+                        if paint_echo_blade_tab(ui, "全部主题", all_active, tp.accent_primary, font_px)
+                            .clicked()
+                        {
+                            state.echo_topic_filter = "all".to_string();
+                        }
+                        for (ty, label, col) in ledger_types() {
+                            let active = state.echo_topic_filter == ty;
+                            if paint_echo_blade_tab(ui, label, active, col, font_px).clicked() {
+                                state.echo_topic_filter = ty.to_string();
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("查找节点：")
+                                .size(font_px)
+                                .color(tp.text_secondary),
+                        );
+                        let w = (ui.available_width() - 100.0).clamp(160.0, 360.0);
+                        Frame::NONE
+                            .fill(tp.bg_input)
+                            .stroke(Stroke::new(1.0_f32, tp.hairline))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.echo_topic_search)
+                                        .frame(false)
+                                        .desired_width(w)
+                                        .hint_text("输入关键词过滤标题、正文或门牌来源..."),
+                                );
+                            });
+                    });
+                    ui.add_space(10.0);
+
+                    let q = state.echo_topic_search.trim().to_ascii_lowercase();
+                    let filtered: Vec<_> = state
+                        .ledger_items
+                        .iter()
+                        .filter(|item| {
+                            let ty_ok = state.echo_topic_filter == "all"
+                                || item.r#type.eq_ignore_ascii_case(&state.echo_topic_filter);
+                            let q_ok = q.is_empty()
+                                || item.text.to_ascii_lowercase().contains(&q)
+                                || item.r#type.to_ascii_lowercase().contains(&q)
+                                || item
+                                    .r#ref
+                                    .as_deref()
+                                    .is_some_and(|r| r.to_ascii_lowercase().contains(&q))
+                                || item.source_label().to_ascii_lowercase().contains(&q);
+                            ty_ok && q_ok
+                        })
+                        .cloned()
+                        .collect();
+
+                    ui.label(crate::ui_kit::mono_meta(
+                        if filtered.is_empty() {
+                            if state.ledger_items.is_empty() {
+                                "暂无已加载主题节点（可点击右上角「同步《墨》主题节点」拉取真实记录）".to_string()
+                            } else {
+                                "没有符合当前筛选或关键词条件的主题节点。".to_string()
+                            }
+                        } else {
+                            format!("{} 条节点，显示 {} 条", filtered.len(), filtered.len().min(20))
+                        },
+                        font_px,
+                        tp.text_muted,
+                    ));
+
+                    if !filtered.is_empty() {
+                        ui.add_space(8.0);
+                        let mut node_ys: Vec<f32> = Vec::new();
+                        let list_resp = Frame::NONE
+                            .inner_margin(Margin {
+                                left: 22,
+                                right: 4,
+                                top: 2,
+                                bottom: 2,
+                            })
+                            .show(ui, |ui| {
+                                for (idx, item) in filtered.iter().take(20).enumerate() {
+                                    if idx > 0 {
+                                        paint_subtle_divider(ui, tp.hairline);
+                                    }
+                                    ui.add_space(6.0);
+                                    let row_y = ui.cursor().min.y + 10.0;
+                                    node_ys.push(row_y);
+
+                                    let key = format!("mo-{}", item.row_id);
+                                    let open = state.echo_topic_expanded.contains(&key);
+                                    let ty_col = ledger_type_color(&item.r#type);
+                                    let title = truncate_chars(&item.text, 64);
+
+                                    ui.horizontal_wrapped(|ui| {
+                                        render_chip_badge(
+                                            ui,
+                                            ledger_type_label(&item.r#type),
+                                            ty_col,
+                                        );
+                                        let lbl_resp = ui.add(
+                                            egui::Label::new(crate::ui_kit::bold_text(
+                                                title,
+                                                14.0,
+                                                tp.accent_secondary,
+                                            ))
+                                            .sense(Sense::click()),
+                                        );
+                                        if lbl_resp.clicked() {
+                                            if open {
+                                                state.echo_topic_expanded.remove(&key);
+                                            } else {
+                                                state.echo_topic_expanded.insert(key.clone());
+                                            }
+                                        }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if paint_echo_blade_tab(
+                                                ui,
+                                                if open { "收起" } else { "展开详情" },
+                                                open,
+                                                tp.text_secondary,
+                                                font_px,
+                                            )
+                                            .clicked()
+                                            {
+                                                if open {
+                                                    state.echo_topic_expanded.remove(&key);
+                                                } else {
+                                                    state.echo_topic_expanded.insert(key.clone());
+                                                }
+                                            }
+                                        });
+                                    });
+
+                                    if open {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(item.text.as_str())
+                                                .size(13.5)
+                                                .color(tp.text_primary),
+                                        );
+                                        ui.add_space(3.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            let src_meta = format!(
+                                                "{} · 版本 #{} · {}",
+                                                item.source_label(),
+                                                item.row_id,
+                                                item.t.as_deref().unwrap_or("时间未记录")
+                                            );
+                                            ui.label(crate::ui_kit::mono_meta(
+                                                src_meta,
+                                                font_px,
+                                                tp.text_muted,
+                                            ));
+                                            if let Some(ptr) =
+                                                item.r#ref.as_deref().filter(|s| !s.trim().is_empty())
+                                            {
+                                                if crate::ui_kit::micro_pill_button(
+                                                    ui,
+                                                    "查看原文",
+                                                    tp.accent_secondary,
+                                                    false,
+                                                )
+                                                .clicked()
+                                                {
+                                                    jump_ptr = Some((ptr.to_string(), None));
+                                                }
+                                            }
+                                        });
+                                    }
+                                    ui.add_space(6.0);
+                                }
+                            });
+                        let weave_x = list_resp.response.rect.left() + 6.0;
+                        paint_jouska_vertical_weave(
+                            ui.painter(),
+                            weave_x,
+                            &node_ys,
+                            tp.seal_red,
+                            sheet_bg,
+                        );
+                    }
+                });
+        });
+
+    if let Some((ptr, source_id)) = jump_ptr {
+        state.open_echo_evidence(api, ptr, source_id);
+    }
+}
+
+/// 视图 C：接班卡（目标 / 已定决策 / 证据 / 剩余条件 / 下一步）。
+fn render_jouska_handoff_view(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut PanelsState,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    let font_px = crate::theme::scaled_px(crate::theme::type_scale::CAPTION);
+
+    let decisions_from_ledger: Vec<String> = state
+        .ledger_items
+        .iter()
+        .filter(|it| matches!(it.r#type.as_str(), "promise" | "lead" | "fact"))
+        .take(3)
+        .map(|it| format!("#{} {}", it.row_id, truncate_chars(&it.text, 56)))
+        .collect();
+
+    let has_live_evidence = state.ledger_stats.is_some()
+        || state.echo_doctor.is_some()
+        || state.echo_authority.is_some();
+
+    let target_val = state
+        .ledger_stats
+        .as_ref()
+        .and_then(|s| s.lead.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "未取证（当前尚未拉取到活跃接班目标）".to_string());
+
+    let decisions_val = if decisions_from_ledger.is_empty() {
+        "未取证（同步《墨》台账后将展示已定决策与承诺条目）".to_string()
+    } else {
+        decisions_from_ledger.join("；")
+    };
+
+    let evidence_val = match &state.echo_doctor {
+        Some(doc) if doc.ok => format!(
+            "ECHO 体检 {}（共 {} 项检查，时间 {}）",
+            doc.overall.as_deref().unwrap_or("已核验"),
+            doc.checks.len(),
+            doc.at.as_deref().unwrap_or("-")
+        ),
+        Some(doc) => format!(
+            "ECHO 体检存在告警（{}）",
+            doc.why
+                .as_deref()
+                .or(doc.error.as_deref())
+                .unwrap_or("待核查")
+        ),
+        None => "未取证（尚未运行本轮只读体检快照）".to_string(),
+    };
+
+    let remaining_val = if state.echo_v3.snapshot.is_some() {
+        "普通回合自动召回三段回执需在真实对话窗口持续核验，缺失项保持「未取证」。".to_string()
+    } else {
+        "生产召回钩子与本轮三段回执尚未全部接入，需先完成只读健康快照核对。".to_string()
+    };
+
+    let next_val = "同步最新《墨》台账与索引健康状态，确认无断链后继续推进当前主线。".to_string();
+
+    ScrollArea::vertical()
+        .id_salt("jouska_handoff_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(crate::ui_kit::bold_text("接班卡", 22.0, tp.text_primary));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::RefreshSync),
+                        "同步交接证据",
+                        tp.accent_secondary,
+                        false,
+                        elapsed,
+                    )
+                    .clicked()
+                    {
+                        refresh_jouska_axis(api, state, JouskaMemoryAxis::Handoff);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("交接范围、已定决策、已验证证据、剩余条件与接手后的第一步。")
+                    .size(font_px)
+                    .color(tp.text_secondary),
+            );
+            ui.add_space(12.0);
+
+            let sheet_bg = palette::with_alpha(tp.surface_1, if tp.is_light { 244 } else { 220 });
+            Frame::NONE
+                .fill(sheet_bg)
+                .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 180)))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 4.0).max(220.0));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(crate::ui_kit::bold_text(
+                            if has_live_evidence {
+                                "当前只读交接摘要"
+                            } else {
+                                "暂无实时交接记录"
+                            },
+                            16.0,
+                            tp.text_primary,
+                        ));
+                        render_chip_badge(
+                            ui,
+                            if has_live_evidence {
+                                "只读快照已同步"
+                            } else {
+                                "未取证 · 等待同步"
+                            },
+                            if has_live_evidence {
+                                tp.semantic_ok
+                            } else {
+                                tp.seal_red
+                            },
+                        );
+                    });
+                    ui.add_space(10.0);
+                    render_jouska_dl_rows(
+                        ui,
+                        &[
+                            ("目标", target_val.as_str(), tp.text_primary),
+                            ("已定决策", decisions_val.as_str(), tp.text_primary),
+                            ("证据", evidence_val.as_str(), tp.text_secondary),
+                            ("剩余条件", remaining_val.as_str(), tp.semantic_warn),
+                            ("下一步", next_val.as_str(), tp.accent_secondary),
+                        ],
+                    );
+                });
+        });
+}
+
+/// 视图 D：索引状态（只读生产健康快照）。
+fn render_jouska_health_view(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut PanelsState,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    let font_px = crate::theme::scaled_px(crate::theme::type_scale::CAPTION);
+
+    let ledger_row = match &state.ledger_stats {
+        Some(st) if st.ok => (
+            format!(
+                "共 {} 条（实时 {} 条，历史导入 {} 条，只读={}）",
+                st.total,
+                st.live_count,
+                st.imported_count,
+                if st.readonly { "是" } else { "否" }
+            ),
+            tp.semantic_ok,
+        ),
+        Some(st) => (
+            format!(
+                "异常（{}）",
+                st.error.as_deref().unwrap_or("读取失败")
+            ),
+            tp.semantic_err,
+        ),
+        None => ("未取证（尚未读取《墨》统计快照）".to_string(), tp.text_muted),
+    };
+
+    let authority_row = match &state.echo_authority {
+        Some(a) if a.ok == Some(true) => (
+            format!(
+                "已就绪（{}）",
+                a.issue
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("权威源一致")
+            ),
+            tp.semantic_ok,
+        ),
+        Some(a) => (
+            format!(
+                "需复查（{}）",
+                a.issue
+                    .as_deref()
+                    .or(a.code.as_deref())
+                    .unwrap_or("未就绪")
+            ),
+            tp.semantic_warn,
+        ),
+        None => ("未取证".to_string(), tp.text_muted),
+    };
+
+    let live_row = match (&state.echo_live, &state.index_status) {
+        (Some(lv), Some(idx)) => (
+            format!(
+                "实时守护：{} · 定时索引：{}（累计 {} 次）",
+                if lv.running == Some(true) {
+                    "运行中"
+                } else {
+                    "未运行"
+                },
+                if idx.enabled { "已启用" } else { "未启用" },
+                idx.runs
+            ),
+            if lv.running == Some(true) || idx.enabled {
+                tp.semantic_ok
+            } else {
+                tp.semantic_warn
+            },
+        ),
+        (Some(lv), None) => (
+            format!(
+                "实时守护：{}",
+                if lv.running == Some(true) {
+                    "运行中"
+                } else {
+                    lv.reason.as_deref().unwrap_or("未运行")
+                }
+            ),
+            tp.text_secondary,
+        ),
+        (None, Some(idx)) => (
+            format!(
+                "定时索引：{}（累计 {} 次）",
+                if idx.enabled { "已启用" } else { "未启用" },
+                idx.runs
+            ),
+            tp.text_secondary,
+        ),
+        (None, None) => ("未取证".to_string(), tp.text_muted),
+    };
+
+    let checkpoint_row = match &state.echo_sentinel {
+        Some(s) if s.ok && s.stale != Some(true) => (
+            format!(
+                "哨兵对齐（状态 {}）",
+                s.state.as_deref().unwrap_or("healthy")
+            ),
+            tp.semantic_ok,
+        ),
+        Some(s) => (
+            format!(
+                "需要复查（{}）",
+                s.why
+                    .as_deref()
+                    .or(s.state.as_deref())
+                    .unwrap_or("状态陈旧或异常")
+            ),
+            tp.semantic_warn,
+        ),
+        None => ("未取证".to_string(), tp.text_muted),
+    };
+
+    let recall_hook_row = if let Some(counters) = state
+        .echo_v3
+        .snapshot
+        .as_ref()
+        .and_then(|v| v.pointer("/status/counters"))
+    {
+        let total = counters
+            .get("totalRecalls")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        (
+            format!("已检测到观测入口（本次启动累计 {total} 次召回）"),
+            tp.semantic_ok,
+        )
+    } else {
+        ("生产入口未取证（点击同步获取快照）".to_string(), tp.seal_red)
+    };
+
+    let storage_row = match &state.storage_health {
+        Some(st) if st.ok => (
+            format!(
+                "四域分层健康：{}（只读={}）",
+                st.tier_status.as_deref().unwrap_or("正常"),
+                if st.readonly { "是" } else { "否" }
+            ),
+            tp.semantic_ok,
+        ),
+        Some(st) => (
+            format!(
+                "存储待排查（{}）",
+                st.error.as_deref().unwrap_or("状态异常")
+            ),
+            tp.semantic_warn,
+        ),
+        None => ("暂无生产测量 / 未取证".to_string(), tp.text_muted),
+    };
+
+    ScrollArea::vertical()
+        .id_salt("jouska_health_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(crate::ui_kit::bold_text("索引状态", 22.0, tp.text_primary));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::RefreshSync),
+                        "拉取只读健康快照",
+                        tp.semantic_ok,
+                        false,
+                        elapsed,
+                    )
+                    .clicked()
+                    {
+                        refresh_jouska_axis(api, state, JouskaMemoryAxis::Health);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("长期记忆与索引底座的只读生产健康快照（缺数直报未取证，绝不补零冒充就绪）。")
+                    .size(font_px)
+                    .color(tp.text_secondary),
+            );
+            ui.add_space(12.0);
+
+            let sheet_bg = palette::with_alpha(tp.surface_1, if tp.is_light { 244 } else { 220 });
+            Frame::NONE
+                .fill(sheet_bg)
+                .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 180)))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 4.0).max(220.0));
+                    render_jouska_dl_rows(
+                        ui,
+                        &[
+                            ("记忆记录", ledger_row.0.as_str(), ledger_row.1),
+                            ("ECHO 权威", authority_row.0.as_str(), authority_row.1),
+                            ("同步守护", live_row.0.as_str(), live_row.1),
+                            ("检查点与哨兵", checkpoint_row.0.as_str(), checkpoint_row.1),
+                            ("召回挂载", recall_hook_row.0.as_str(), recall_hook_row.1),
+                            ("索引与四域存储", storage_row.0.as_str(), storage_row.1),
+                        ],
+                    );
+                });
+        });
+}
+
+fn render_jouska_dl_rows(ui: &mut Ui, rows: &[(&str, &str, Color32)]) {
+    let tp = active_palette();
+    let font_px = crate::theme::scaled_px(crate::theme::type_scale::CAPTION);
+    for (idx, &(term, value, col)) in rows.iter().enumerate() {
+        if idx > 0 {
+            paint_subtle_divider(ui, tp.hairline);
+        }
+        ui.add_space(7.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(112.0, 20.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(crate::ui_kit::bold_text(term, font_px, tp.text_primary));
+                },
+            );
+            ui.label(RichText::new(value).size(13.5).color(col));
+        });
+        ui.add_space(7.0);
+    }
+}
+
+fn paint_subtle_divider(ui: &mut Ui, hairline: Color32) {
+    let w = ui.available_width().max(24.0);
+    let (r, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
+    if ui.is_rect_visible(r) {
+        ui.painter().line_segment(
+            [r.left_center(), r.right_center()],
+            Stroke::new(1.0_f32, palette::with_alpha(hairline, 150)),
+        );
     }
 }
 
@@ -5018,5 +6802,115 @@ mod performance_algorithm_tests {
         );
         assert_eq!(first, second);
         assert!(first.iter().flatten().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn jouska_round_receipt_is_honest_when_empty() {
+        let st = PanelsState::default();
+        let r = extract_jouska_round_receipt(&st);
+        assert!(!r.search_verified);
+        assert!(!r.context_verified);
+        assert!(!r.citation_verified);
+        assert!(r.search_badge.contains("暂无回执"));
+        assert!(r.context_badge.contains("暂无回执"));
+        assert!(r.citation_badge.contains("暂无回执"));
+        assert!(r.search_hits.is_empty());
+        assert!(r.citations.is_empty());
+    }
+
+    #[test]
+    fn jouska_round_receipt_extracts_real_hits_and_citations() {
+        let mut st = PanelsState::default();
+        st.echo_v3.recall_result = Some(serde_json::json!({
+            "stage": "L1",
+            "verdict": "high",
+            "abstained": false,
+            "results": [
+                {
+                    "ptr": "v4log:sess-1#12",
+                    "echoSourceId": "native",
+                    "snippet": "周三晚七点复核门禁矩阵"
+                }
+            ]
+        }));
+        let r = extract_jouska_round_receipt(&st);
+        assert!(r.search_verified);
+        assert_eq!(r.search_hits.len(), 1);
+        assert_eq!(r.search_hits[0].ptr, "v4log:sess-1#12");
+        assert!(r.citation_verified);
+        assert_eq!(r.citations.len(), 1);
+        // 尚无 HMM 窗口注入证据时，第二段依然诚实标未取证
+        assert!(!r.context_verified);
+    }
+
+    #[test]
+    fn jouska_round_receipt_prioritizes_real_last_turn_receipt_api() {
+        let mut st = PanelsState::default();
+        st.echo_last_turn_receipt = Some(serde_json::json!({
+            "ok": true,
+            "available": true,
+            "turnId": "turn-42",
+            "sessionId": "sess-main",
+            "recallStage": "L1",
+            "ms": 14,
+            "query": "上次复核门禁是什么结论",
+            "retrieved": [
+                { "ptr": "v4log:sess-main#88", "sourceId": "native", "snippet": "六大最终发布门均需实测" }
+            ],
+            "injected": [
+                { "ptr": "v4log:sess-main#88" }
+            ],
+            "cited": [
+                { "ptr": "v4log:sess-main#88", "snippet": "引用门禁结论" }
+            ]
+        }));
+        let r = extract_jouska_round_receipt(&st);
+        assert!(r.search_verified);
+        assert!(r.context_verified);
+        assert!(r.citation_verified);
+        assert_eq!(r.search_hits[0].ptr, "v4log:sess-main#88");
+        assert!(r.context_detail.contains("turn-42"));
+        assert_eq!(r.citations.len(), 1);
+
+        // available: false 诚实降级为未取证
+        st.echo_last_turn_receipt = Some(serde_json::json!({
+            "ok": true,
+            "available": false,
+            "reason": "no_turn_recorded"
+        }));
+        let r2 = extract_jouska_round_receipt(&st);
+        assert!(!r2.search_verified);
+        assert!(!r2.context_verified);
+        assert!(!r2.citation_verified);
+    }
+
+    #[test]
+    fn topic_card_view_parses_parallel_conflict_statuses() {
+        let raw = serde_json::json!({
+            "ok": true,
+            "source": "mo_ledger",
+            "readOnly": true,
+            "counts": { "active": 1, "proposed": 0, "withdrawn": 0, "unresolved": 0, "conflict": 1 },
+            "items": [
+                {
+                    "topic": "部署窗口",
+                    "state": "conflict",
+                    "values": ["周三晚", "周五晚"],
+                    "pointers": ["v4log:s1#1", "墨:9"],
+                    "byStatus": {
+                        "active": [{ "value": "周三晚", "pointers": ["v4log:s1#1"] }],
+                        "proposed": [{ "value": "周五晚", "pointers": ["墨:9"] }],
+                        "withdrawn": [],
+                        "unresolved": []
+                    }
+                }
+            ]
+        });
+        let (views, counts) = extract_topic_card_views(Some(&raw)).expect("valid topic card");
+        assert_eq!(counts[4], 1);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].state, "conflict");
+        assert_eq!(views[0].active_items.len(), 1);
+        assert_eq!(views[0].proposed_items.len(), 1);
     }
 }

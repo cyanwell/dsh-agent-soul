@@ -32,9 +32,36 @@ impl IonWindowMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Home => "首页",
-            Self::Together => "协作",
+            Self::Home => "回家",
+            Self::Together => "陪伴",
             Self::Focus => "专注",
+        }
+    }
+
+    #[cfg(test)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Together => "together",
+            Self::Focus => "focus",
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "home" | "回家" | "首页" => Some(Self::Home),
+            "together" | "陪伴" | "协作" => Some(Self::Together),
+            "focus" | "专注" => Some(Self::Focus),
+            _ => None,
+        }
+    }
+
+    pub fn cycle_next(self) -> Self {
+        match self {
+            Self::Home => Self::Together,
+            Self::Together => Self::Focus,
+            Self::Focus => Self::Home,
         }
     }
 
@@ -43,6 +70,54 @@ impl IonWindowMode {
             Self::Focus => Self::Together,
             Self::Together | Self::Home => Self::Focus,
         }
+    }
+}
+
+/// ION 04 专注态是否启用 100% 纯色实底（隐藏壁纸、关闭环境动效与 0ms 过渡）。
+#[inline]
+pub fn is_focus_solid_canvas(mode: IonWindowMode) -> bool {
+    matches!(mode, IonWindowMode::Focus)
+}
+
+/// ION 04 三态背景壁纸/空海景通透系数（回家 100% / 陪伴 72% / 专注 0%）。
+#[inline]
+pub fn backdrop_opacity_for_mode(mode: IonWindowMode) -> f32 {
+    match mode {
+        IonWindowMode::Home => 1.0,
+        IonWindowMode::Together => 0.72,
+        IonWindowMode::Focus => 0.0,
+    }
+}
+
+/// ION 04 三态外舱表面不透明度（回家通透 / 陪伴柔化高对比 / 专注 255 实底）。
+#[inline]
+pub fn panel_surface_alpha_for_mode(mode: IonWindowMode, is_dark: bool) -> u8 {
+    match mode {
+        IonWindowMode::Home => {
+            if is_dark {
+                198
+            } else {
+                224
+            }
+        }
+        IonWindowMode::Together => {
+            if is_dark {
+                222
+            } else {
+                240
+            }
+        }
+        IonWindowMode::Focus => 255,
+    }
+}
+
+/// ION 04 专注态 100% 纯色实底画布色（深色 `#040D22` / 浅色 `#FAF6EE`）。
+#[inline]
+pub fn focus_solid_canvas_color(is_dark: bool) -> Color32 {
+    if is_dark {
+        Color32::from_rgb(0x04, 0x0D, 0x22)
+    } else {
+        Color32::from_rgb(0xFA, 0xF6, 0xEE)
     }
 }
 
@@ -55,15 +130,50 @@ pub fn active(tp: &ThemePalette) -> bool {
 
 #[cfg(test)]
 mod ion_04_tests {
-    use super::IonWindowMode;
+    use super::{
+        backdrop_opacity_for_mode, focus_solid_canvas_color, is_focus_solid_canvas,
+        panel_surface_alpha_for_mode, IonWindowMode,
+    };
+    use egui::Color32;
 
     #[test]
     fn ion_04_modes_roundtrip_and_focus_toggle() {
         assert_eq!(IonWindowMode::default(), IonWindowMode::Together);
+        assert_eq!(IonWindowMode::Home.label(), "回家");
+        assert_eq!(IonWindowMode::Together.label(), "陪伴");
+        assert_eq!(IonWindowMode::Focus.label(), "专注");
+        assert_eq!(IonWindowMode::Home.cycle_next(), IonWindowMode::Together);
+        assert_eq!(IonWindowMode::Together.cycle_next(), IonWindowMode::Focus);
+        assert_eq!(IonWindowMode::Focus.cycle_next(), IonWindowMode::Home);
+        assert_eq!(IonWindowMode::from_str(IonWindowMode::Home.as_str()), Some(IonWindowMode::Home));
+        assert_eq!(IonWindowMode::from_str(IonWindowMode::Together.as_str()), Some(IonWindowMode::Together));
+        assert_eq!(IonWindowMode::from_str(IonWindowMode::Focus.as_str()), Some(IonWindowMode::Focus));
+        assert_eq!(IonWindowMode::from_str("unknown"), None);
         assert_eq!(IonWindowMode::Together.toggle_together_focus(), IonWindowMode::Focus);
         assert_eq!(IonWindowMode::Focus.toggle_together_focus(), IonWindowMode::Together);
         let encoded = serde_json::to_string(&IonWindowMode::Focus).unwrap();
         assert_eq!(serde_json::from_str::<IonWindowMode>(&encoded).unwrap(), IonWindowMode::Focus);
+    }
+
+    #[test]
+    fn ion_04_rendering_contract_helpers_match_spec() {
+        assert!(!is_focus_solid_canvas(IonWindowMode::Home));
+        assert!(!is_focus_solid_canvas(IonWindowMode::Together));
+        assert!(is_focus_solid_canvas(IonWindowMode::Focus));
+
+        assert!((backdrop_opacity_for_mode(IonWindowMode::Home) - 1.0).abs() < 1e-6);
+        assert!((backdrop_opacity_for_mode(IonWindowMode::Together) - 0.72).abs() < 1e-6);
+        assert!((backdrop_opacity_for_mode(IonWindowMode::Focus) - 0.0).abs() < 1e-6);
+
+        assert_eq!(panel_surface_alpha_for_mode(IonWindowMode::Home, true), 198);
+        assert_eq!(panel_surface_alpha_for_mode(IonWindowMode::Home, false), 224);
+        assert_eq!(panel_surface_alpha_for_mode(IonWindowMode::Together, true), 222);
+        assert_eq!(panel_surface_alpha_for_mode(IonWindowMode::Together, false), 240);
+        assert_eq!(panel_surface_alpha_for_mode(IonWindowMode::Focus, true), 255);
+        assert_eq!(panel_surface_alpha_for_mode(IonWindowMode::Focus, false), 255);
+
+        assert_eq!(focus_solid_canvas_color(true), Color32::from_rgb(0x04, 0x0D, 0x22));
+        assert_eq!(focus_solid_canvas_color(false), Color32::from_rgb(0xFA, 0xF6, 0xEE));
     }
 }
 

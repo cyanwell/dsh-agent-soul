@@ -191,7 +191,7 @@ pub fn render_echo_v3_observatory_subtab(
     state: &mut PanelsState,
     elapsed: f32,
 ) {
-    render_event_world_sidecar(ui);
+    render_event_world_sidecar(ui, state);
     let tp = active_palette();
 
     if !state.echo_v3.loaded && !state.echo_v3.loading {
@@ -257,7 +257,7 @@ pub fn render_echo_v3_observatory_subtab(
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(format!("观测接口提示：{err}"))
-                            .size(type_scale::MICRO)
+                            .size(crate::theme::scaled_px(type_scale::CAPTION))
                             .color(tp.semantic_err),
                     );
                 }
@@ -265,7 +265,7 @@ pub fn render_echo_v3_observatory_subtab(
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(msg)
-                            .size(type_scale::MICRO)
+                            .size(crate::theme::scaled_px(type_scale::CAPTION))
                             .color(tp.semantic_ok),
                     );
                 }
@@ -318,7 +318,7 @@ pub fn render_echo_v3_observatory_subtab(
                                     ui.set_min_width(ui.available_width().max(0.));
                                     ui.label(RichText::new(*title).size(type_scale::CAPTION).color(tp.text_secondary));
                                     ui.label(RichText::new(val.as_str()).font(FontId::new(17.0,crate::theme::font_family_bold())).color(*ink));
-                                    ui.label(RichText::new(*sub).size(type_scale::MICRO).color(tp.text_secondary));
+                                    ui.label(RichText::new(*sub).size(crate::theme::scaled_px(type_scale::CAPTION)).color(tp.text_secondary));
                                 });
                         }
                     });
@@ -442,7 +442,7 @@ pub fn render_echo_v3_observatory_subtab(
                                         } else {
                                             format!("来源 {sid}")
                                         };
-                                        ui.label(RichText::new(label).size(type_scale::MICRO).color(tp.text_secondary));
+                                        ui.label(RichText::new(label).size(crate::theme::scaled_px(type_scale::CAPTION)).color(tp.text_secondary));
                                     }
                                     if body {
                                         if item.get("answerCaution").and_then(Value::as_str).is_some() {
@@ -489,7 +489,7 @@ pub fn render_echo_v3_observatory_subtab(
                             let fval = it.get("fitness").and_then(Value::as_f64).unwrap_or(0.0);
                             let wins = it.get("wins").and_then(Value::as_u64).unwrap_or(0);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("{id}  (f={fval:.2}, 胜={wins})")).size(type_scale::MICRO).color(tp.text_primary));
+                                ui.label(RichText::new(format!("{id}  (f={fval:.2}, 胜={wins})")).size(crate::theme::scaled_px(type_scale::CAPTION)).color(tp.text_primary));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if micro_pill_button(ui, "休眠", tp.text_muted, false).clicked()
                                         && !state.echo_v3.action_busy
@@ -514,7 +514,7 @@ pub fn render_echo_v3_observatory_subtab(
                             let fval = it.get("fitness").and_then(Value::as_f64).unwrap_or(0.0);
                             let miss = it.get("missStreak").and_then(Value::as_u64).unwrap_or(0);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("{id}  (f={fval:.2}, 忽略={miss})")).size(type_scale::MICRO).color(tp.text_primary));
+                                ui.label(RichText::new(format!("{id}  (f={fval:.2}, 忽略={miss})")).size(crate::theme::scaled_px(type_scale::CAPTION)).color(tp.text_primary));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if micro_pill_button(ui, "一键唤醒", tp.semantic_ok, false).clicked()
                                         && !state.echo_v3.action_busy
@@ -628,7 +628,7 @@ pub fn render_echo_v3_observatory_subtab(
                                 render_chip_badge(ui, vd, if vd == "high" { tp.semantic_ok } else { tp.text_muted });
                                 ui.label(RichText::new(qp.chars().take(64).collect::<String>()).size(type_scale::CAPTION).color(tp.text_primary));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(RichText::new(format!("{ms}ms · 命中 {rc}")).size(type_scale::MICRO).color(tp.text_muted));
+                                    ui.label(RichText::new(format!("{ms}ms · 命中 {rc}")).size(crate::theme::scaled_px(type_scale::CAPTION)).color(tp.text_muted));
                                 });
                             });
                         }
@@ -641,20 +641,294 @@ pub fn render_echo_v3_observatory_subtab(
         });
 }
 
-fn render_event_world_sidecar(ui: &mut Ui) {
+/// 从实时 `echo_last_turn_receipt` 或 `/api/echo/kernel/recall` 结果中提取真实只读 `eventDiagnostics`。
+/// 遵循诚实原则：当 `available != true` 或没有任何结构化诊断字段时返回 `None`，绝不伪造静态装饰文本。
+fn extract_event_world_diagnostics(state: &PanelsState) -> Option<&Value> {
+    if let Some(receipt) = state.echo_last_turn_receipt.as_ref() {
+        let available = receipt
+            .get("available")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if available {
+            if let Some(diag) = receipt.get("eventDiagnostics").filter(|v| v.is_object()) {
+                return Some(diag);
+            }
+        }
+    }
+    state
+        .echo_v3
+        .recall_result
+        .as_ref()
+        .and_then(|v| v.get("eventDiagnostics"))
+        .filter(|v| v.is_object())
+}
+
+fn format_lag_interval(lag: Option<&Value>) -> String {
+    let Some(arr) = lag.and_then(Value::as_array) else {
+        return "未定".to_string();
+    };
+    if arr.len() != 2 {
+        return "未定".to_string();
+    }
+    let fmt_bound = |v: &Value| -> String {
+        if v.is_null() {
+            "无界".to_string()
+        } else if let Some(n) = v.as_i64() {
+            format!("{n}s")
+        } else if let Some(f) = v.as_f64() {
+            format!("{f:.1}s")
+        } else {
+            "未定".to_string()
+        }
+    };
+    format!("[{}, {}]", fmt_bound(&arr[0]), fmt_bound(&arr[1]))
+}
+
+fn format_causal_bounds_summary(bounds: &Value) -> String {
+    if let Some(obj) = bounds.as_object() {
+        let lower = obj.get("lower").or_else(|| obj.get("lo"));
+        let upper = obj.get("upper").or_else(|| obj.get("hi"));
+        let fmt_num = |v: Option<&Value>| -> String {
+            match v {
+                None => "未提供".to_string(),
+                Some(x) if x.is_null() => "null(不可辨识)".to_string(),
+                Some(x) => {
+                    if let Some(f) = x.as_f64() {
+                        format!("{f:.3}")
+                    } else if let Some(s) = x.as_str() {
+                        s.to_string()
+                    } else {
+                        x.to_string()
+                    }
+                }
+            }
+        };
+        let mut parts = Vec::new();
+        if lower.is_some() || upper.is_some() {
+            parts.push(format!("尖界 [{}, {}]", fmt_num(lower), fmt_num(upper)));
+        }
+        if let Some(st) = obj
+            .get("status")
+            .or_else(|| obj.get("state"))
+            .and_then(Value::as_str)
+        {
+            parts.push(format!("态:{st}"));
+        }
+        if let Some(warn) = obj
+            .get("warning")
+            .or_else(|| obj.get("reason"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(warn.to_string());
+        }
+        if !parts.is_empty() {
+            return parts.join(" · ");
+        }
+    }
+    bounds.to_string().chars().take(96).collect()
+}
+
+fn format_demand_summary(demand: &Value) -> Option<String> {
+    let obj = demand.as_object()?;
+    let mut tags: Vec<String> = Vec::new();
+    if obj.get("temporal").and_then(Value::as_bool) == Some(true)
+        || obj
+            .get("temporal")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    {
+        tags.push("时序约束".to_string());
+    }
+    if obj.get("neg").and_then(Value::as_bool) == Some(true) {
+        tags.push("否定范围".to_string());
+    }
+    if let Some(edges) = obj.get("edges").and_then(Value::as_array) {
+        if !edges.is_empty() {
+            tags.push(format!("顺序边 {}", edges.len()));
+        }
+    }
+    if let Some(rel) = obj.get("relation").and_then(Value::as_str) {
+        if !rel.is_empty() {
+            tags.push(format!("关系:{rel}"));
+        }
+    }
+    if let Some(proj) = obj.get("projection").and_then(Value::as_str) {
+        if !proj.is_empty() {
+            tags.push(format!("投影:{proj}"));
+        }
+    }
+    if let Some(q) = obj.get("q").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        let preview: String = q.chars().take(36).collect();
+        if tags.is_empty() {
+            return Some(format!("提问投影「{preview}」"));
+        }
+        return Some(format!("{} · 「{preview}」", tags.join(" / ")));
+    }
+    if tags.is_empty() {
+        None
+    } else {
+        Some(tags.join(" / "))
+    }
+}
+
+fn render_event_world_sidecar(ui: &mut Ui, state: &PanelsState) {
     let tp = active_palette();
-    Frame::NONE.fill(palette::with_alpha(tp.surface_1, 175)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(crate::ui_kit::bold_text("ECHO 4.5 事件世界旁注", 12.0, tp.accent_secondary));
-            ui.label(crate::ui_kit::mono_meta("只读 Sidecar · 不改变原召回排序", 11.0, tp.text_muted));
+    let caption_px = crate::theme::scaled_px(type_scale::CAPTION);
+    let diag_opt = extract_event_world_diagnostics(state);
+
+    let slot = ui.painter().add(egui::Shape::Noop);
+    let inner = Frame::NONE
+        .inner_margin(Margin {
+            left: 15,
+            right: 12,
+            top: 9,
+            bottom: 9,
+        })
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 4.0).max(180.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(bold_text(
+                    "ECHO 4.5 事件世界旁注",
+                    caption_px,
+                    tp.accent_secondary,
+                ));
+                render_chip_badge(ui, "只读诊断 Sidecar", tp.accent_secondary);
+                ui.label(
+                    RichText::new("只读观测，不改写原始召回排序")
+                        .size(caption_px)
+                        .color(tp.text_muted),
+                );
+            });
+            ui.add_space(5.0);
+
+            let Some(diag) = diag_opt else {
+                ui.label(
+                    RichText::new(
+                        "本轮暂无可核验事件世界诊断（需先完成一轮带记忆检索的对话）",
+                    )
+                    .size(caption_px)
+                    .color(tp.text_muted),
+                );
+                return;
+            };
+
+            let scope = diag
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("unresolved");
+            let annotations = diag
+                .get("annotations")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let causal_bounds = diag.get("causalBounds").filter(|v| !v.is_null());
+            let demand_summary = diag.get("demand").and_then(format_demand_summary);
+
+            if annotations.is_empty() && causal_bounds.is_none() && demand_summary.is_none() {
+                ui.label(
+                    RichText::new(
+                        "本轮暂无可核验事件世界诊断（需先完成一轮带记忆检索的对话）",
+                    )
+                    .size(caption_px)
+                    .color(tp.text_muted),
+                );
+                return;
+            }
+
+            let scope_col = if scope == "feasible" {
+                tp.semantic_ok
+            } else {
+                tp.semantic_warn
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 4.0);
+                render_chip_badge(ui, &format!("世界范围 · {scope}"), scope_col);
+                render_chip_badge(
+                    ui,
+                    &format!("STN 注解 {} 对", annotations.len()),
+                    tp.accent_primary,
+                );
+                if let Some(cb) = causal_bounds {
+                    render_chip_badge(
+                        ui,
+                        &format!("因果尖界 · {}", format_causal_bounds_summary(cb)),
+                        tp.accent_highlight,
+                    );
+                }
+                if let Some(dm) = demand_summary {
+                    render_chip_badge(ui, &format!("Demand · {dm}"), tp.semantic_info);
+                }
+            });
+
+            if !annotations.is_empty() {
+                ui.add_space(5.0);
+                for ann in annotations.iter().take(4) {
+                    let left = ann.get("left").and_then(Value::as_str).unwrap_or("-");
+                    let right = ann.get("right").and_then(Value::as_str).unwrap_or("-");
+                    let order = ann.get("order").and_then(Value::as_str).unwrap_or("omitted");
+                    let identity = ann
+                        .get("identity")
+                        .and_then(Value::as_str)
+                        .unwrap_or("omitted");
+                    let lag_str = format_lag_interval(ann.get("lag"));
+                    let id_col = match identity {
+                        "same" => tp.semantic_ok,
+                        "different" => tp.accent_highlight,
+                        _ => tp.semantic_warn,
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(crate::ui_kit::mono_meta(
+                            format!("{left} / {right}"),
+                            caption_px,
+                            tp.text_primary,
+                        ));
+                        ui.label(crate::ui_kit::mono_meta(
+                            format!("STN 顺序:{order}"),
+                            caption_px,
+                            tp.accent_secondary,
+                        ));
+                        ui.label(crate::ui_kit::mono_meta(
+                            format!("滞后:{lag_str}"),
+                            caption_px,
+                            tp.text_secondary,
+                        ));
+                        ui.label(crate::ui_kit::mono_meta(
+                            format!("身份 SAT:{identity}"),
+                            caption_px,
+                            id_col,
+                        ));
+                    });
+                }
+            }
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(crate::ui_kit::mono_meta("事件边界 · 当前召回帧", 11.0, tp.text_secondary));
-            ui.label(crate::ui_kit::mono_meta("因果区间 · 前后相邻窗口", 11.0, tp.text_secondary));
-            ui.label(crate::ui_kit::mono_meta("身份状态 · 未决", 11.0, tp.semantic_warn));
-        });
-    });
-    ui.add_space(6.0);
+    let rect = inner.response.rect;
+    let bg = palette::mix_color(
+        tp.surface_1,
+        tp.accent_secondary,
+        0.05,
+        if tp.is_light { 240 } else { 205 },
+    );
+    ui.painter().set(
+        slot,
+        egui::Shape::Vec(vec![
+            egui::Shape::rect_filled(rect, CornerRadius::same(6), bg),
+            egui::Shape::rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 160)),
+                StrokeKind::Inside,
+            ),
+            egui::Shape::rect_filled(
+                egui::Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
+                CornerRadius::ZERO,
+                tp.accent_secondary,
+            ),
+        ]),
+    );
+    ui.add_space(8.0);
 }
 
 fn render_echo_v31_governance_cards(
@@ -689,7 +963,7 @@ fn render_echo_v31_governance_cards(
         if let Some(err) = &state.echo_v3.v31_error {
             ui.label(
                 RichText::new(format!("v3.1 接口提示：{err}"))
-                    .size(type_scale::MICRO)
+                    .size(crate::theme::scaled_px(type_scale::CAPTION))
                     .color(tp.semantic_warn),
             );
             ui.add_space(4.0);
@@ -697,7 +971,7 @@ fn render_echo_v31_governance_cards(
         if let Some(msg) = &state.echo_v3.v31_message {
             ui.label(
                 RichText::new(msg)
-                    .size(type_scale::MICRO)
+                    .size(crate::theme::scaled_px(type_scale::CAPTION))
                     .color(tp.semantic_ok),
             );
             ui.add_space(4.0);
@@ -743,7 +1017,7 @@ fn render_echo_v31_governance_cards(
                         ui.set_min_width(142.0);
                         ui.label(
                             RichText::new(title)
-                                .size(type_scale::MICRO)
+                                .size(crate::theme::scaled_px(type_scale::CAPTION))
                                 .color(tp.text_muted),
                         );
                         ui.label(
@@ -753,7 +1027,7 @@ fn render_echo_v31_governance_cards(
                         );
                         ui.label(
                             RichText::new(sub)
-                                .size(type_scale::MICRO)
+                                .size(crate::theme::scaled_px(type_scale::CAPTION))
                                 .color(tp.text_secondary),
                         );
                     });
@@ -771,7 +1045,7 @@ fn render_echo_v31_governance_cards(
                 "最近扫描：{} · 扫描行数 {} · 隔离仅影响主动召回，随时可一键恢复",
                 scan_at, hy.last_scan.scanned_rows
             ))
-            .size(type_scale::MICRO)
+            .size(crate::theme::scaled_px(type_scale::CAPTION))
             .color(tp.text_muted),
         );
 
@@ -855,7 +1129,7 @@ fn render_echo_v31_governance_cards(
                             "{ptr}  {}",
                             snippet.chars().take(72).collect::<String>()
                         ))
-                        .size(type_scale::MICRO)
+                        .size(crate::theme::scaled_px(type_scale::CAPTION))
                         .color(tp.text_secondary),
                     );
                 });
@@ -974,7 +1248,7 @@ fn render_echo_v31_governance_cards(
                                         "moId #{} · 规则 #{}",
                                         item.mo_id, item.id
                                     ))
-                                    .size(type_scale::MICRO)
+                                    .size(crate::theme::scaled_px(type_scale::CAPTION))
                                     .color(tp.accent_secondary),
                                 );
                                 for cond in item.not_applicable_when.iter().take(4) {
@@ -991,7 +1265,7 @@ fn render_echo_v31_governance_cards(
                             if !item.note.is_empty() {
                                 ui.label(
                                     RichText::new(item.note.as_str())
-                                        .size(type_scale::MICRO)
+                                        .size(crate::theme::scaled_px(type_scale::CAPTION))
                                         .color(tp.text_secondary),
                                 );
                             }
@@ -1017,7 +1291,7 @@ fn render_echo_v31_governance_cards(
             ui.add_space(6.0);
             ui.label(
                 RichText::new("自动汇总高频 CRAG 弃权主题，帮助你快速识别并补齐知识库缺口。")
-                    .size(type_scale::MICRO)
+                    .size(crate::theme::scaled_px(type_scale::CAPTION))
                     .color(tp.text_secondary),
             );
             ui.add_space(6.0);
@@ -1069,7 +1343,7 @@ fn render_echo_v31_governance_cards(
                                             "弃权 {} 次 · 最近提问 {}",
                                             item.abstain_count, last_q
                                         ))
-                                        .size(type_scale::MICRO)
+                                        .size(crate::theme::scaled_px(type_scale::CAPTION))
                                         .color(tp.text_muted),
                                     );
                                     if !item.sample_queries.is_empty() {
@@ -1085,7 +1359,7 @@ fn render_echo_v31_governance_cards(
                                                 "例问：{}",
                                                 preview.chars().take(80).collect::<String>()
                                             ))
-                                            .size(type_scale::MICRO)
+                                            .size(crate::theme::scaled_px(type_scale::CAPTION))
                                             .color(tp.text_secondary),
                                         );
                                     }
@@ -1187,7 +1461,7 @@ fn render_echo_embedder_upgrade_card(
         ui.add_space(4.0);
         ui.label(
             RichText::new("双 model_key 零覆盖共存 · 后台增量建窗零停机热过渡")
-                .size(type_scale::MICRO)
+                .size(crate::theme::scaled_px(type_scale::CAPTION))
                 .color(tp.text_secondary),
         );
 
@@ -1195,7 +1469,7 @@ fn render_echo_embedder_upgrade_card(
             ui.add_space(4.0);
             ui.label(
                 RichText::new(format!("向量底座提示：{err}"))
-                    .size(type_scale::MICRO)
+                    .size(crate::theme::scaled_px(type_scale::CAPTION))
                     .color(tp.semantic_warn),
             );
         }
@@ -1203,7 +1477,7 @@ fn render_echo_embedder_upgrade_card(
             ui.add_space(4.0);
             ui.label(
                 RichText::new(msg)
-                    .size(type_scale::MICRO)
+                    .size(crate::theme::scaled_px(type_scale::CAPTION))
                     .color(tp.semantic_ok),
             );
         }
@@ -1260,7 +1534,7 @@ fn render_echo_embedder_upgrade_card(
                     },
                     hot_note
                 ))
-                .size(type_scale::MICRO)
+                .size(crate::theme::scaled_px(type_scale::CAPTION))
                 .color(tp.text_muted),
             );
         }
@@ -1365,7 +1639,7 @@ fn render_echo_embedder_upgrade_card(
             };
             ui.label(
                 RichText::new(job_txt)
-                    .size(type_scale::MICRO)
+                    .size(crate::theme::scaled_px(type_scale::CAPTION))
                     .color(if is_building {
                         tp.accent_primary
                     } else {
@@ -1380,7 +1654,7 @@ fn render_echo_embedder_upgrade_card(
             {
                 ui.label(
                     RichText::new(format!("建窗告警：{err}"))
-                        .size(type_scale::MICRO)
+                        .size(crate::theme::scaled_px(type_scale::CAPTION))
                         .color(tp.semantic_warn),
                 );
             }
@@ -1540,7 +1814,7 @@ fn render_embedder_tier_tile(
                 ui.label(
                     RichText::new(tier.model_id.as_str())
                         .monospace()
-                        .size(type_scale::MICRO)
+                        .size(crate::theme::scaled_px(type_scale::CAPTION))
                         .color(tp.text_muted),
                 );
             }
@@ -1571,20 +1845,20 @@ fn render_embedder_tier_tile(
                     "维度 {}d · 体积约 {} MB · 已建句窗 {}",
                     tier.dimension, tier.approx_size_mb, tier.window_count
                 ))
-                .size(type_scale::MICRO)
+                .size(crate::theme::scaled_px(type_scale::CAPTION))
                 .color(tp.text_secondary),
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("句窗覆盖率")
-                        .size(type_scale::MICRO)
+                        .size(crate::theme::scaled_px(type_scale::CAPTION))
                         .color(tp.text_muted),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("{cov:.1}%"))
-                            .size(type_scale::MICRO)
+                            .size(crate::theme::scaled_px(type_scale::CAPTION))
                             .color(tp.text_primary),
                     );
                 });
@@ -1700,7 +1974,7 @@ fn render_echo_v4_isotropy_and_vault_cards(
                                     ui.set_min_width(116.0);
                                     ui.label(
                                         RichText::new(k)
-                                            .size(type_scale::MICRO)
+                                            .size(crate::theme::scaled_px(type_scale::CAPTION))
                                             .color(tp.text_muted),
                                     );
                                     ui.label(bold_text(v, type_scale::CAPTION, col));
@@ -1724,7 +1998,7 @@ fn render_echo_v4_isotropy_and_vault_cards(
                                 frame.frame_id.as_str()
                             }
                         ))
-                        .size(type_scale::MICRO)
+                        .size(crate::theme::scaled_px(type_scale::CAPTION))
                         .color(tp.text_secondary),
                     );
                 } else {
@@ -1772,7 +2046,7 @@ fn render_echo_v4_isotropy_and_vault_cards(
             if let Some(msg) = vault_msg.as_deref() {
                 ui.label(
                     RichText::new(msg)
-                        .size(type_scale::MICRO)
+                        .size(crate::theme::scaled_px(type_scale::CAPTION))
                         .color(tp.semantic_ok),
                 );
                 ui.add_space(4.0);
@@ -1780,7 +2054,7 @@ fn render_echo_v4_isotropy_and_vault_cards(
             if let Some(err) = gov_error.as_deref() {
                 ui.label(
                     RichText::new(format!("治理接口提示：{err}"))
-                        .size(type_scale::MICRO)
+                        .size(crate::theme::scaled_px(type_scale::CAPTION))
                         .color(tp.semantic_warn),
                 );
                 ui.add_space(4.0);
@@ -1866,7 +2140,7 @@ fn render_echo_v4_isotropy_and_vault_cards(
                                         ui.label(
                                             RichText::new(&ver.version_id)
                                                 .monospace()
-                                                .size(type_scale::MICRO)
+                                                .size(crate::theme::scaled_px(type_scale::CAPTION))
                                                 .color(if is_active {
                                                     tp.accent_primary
                                                 } else {
@@ -1945,5 +2219,65 @@ fn render_echo_v4_isotropy_and_vault_cards(
         state.echo_v3.v4_vault_busy = true;
         state.echo_v3.v4_gov_error = None;
         api.rollback_echo_vault(ver_id, epoch);
+    }
+}
+
+#[cfg(test)]
+mod event_world_sidecar_tests {
+    use super::*;
+
+    #[test]
+    fn sidecar_diagnostics_returns_none_when_unavailable_or_empty() {
+        let mut st = PanelsState::default();
+        assert!(extract_event_world_diagnostics(&st).is_none());
+
+        st.echo_last_turn_receipt = Some(json!({
+            "ok": true,
+            "available": false,
+            "eventDiagnostics": { "scope": "feasible", "annotations": [] }
+        }));
+        assert!(
+            extract_event_world_diagnostics(&st).is_none(),
+            "available=false must not surface stale or synthetic eventDiagnostics"
+        );
+    }
+
+    #[test]
+    fn sidecar_diagnostics_extracts_stn_lag_identity_causal_and_demand() {
+        let mut st = PanelsState::default();
+        st.echo_last_turn_receipt = Some(json!({
+            "ok": true,
+            "available": true,
+            "eventDiagnostics": {
+                "scope": "feasible",
+                "annotations": [
+                    {
+                        "left": "v4log:s1#1",
+                        "right": "v4log:s1#2",
+                        "order": "before",
+                        "identity": "different",
+                        "lag": [60, 120]
+                    }
+                ],
+                "causalBounds": { "lower": 0.125, "upper": 0.5, "status": "bounded" },
+                "demand": { "q": "哪件事先发生？", "temporal": true, "edges": [["a", "b"]] }
+            }
+        }));
+        let diag = extract_event_world_diagnostics(&st).expect("should extract real diagnostics");
+        assert_eq!(diag.get("scope").and_then(Value::as_str), Some("feasible"));
+        assert_eq!(
+            format_lag_interval(diag.pointer("/annotations/0/lag")),
+            "[60s, 120s]"
+        );
+        assert_eq!(
+            format_lag_interval(Some(&json!([null, 0]))),
+            "[无界, 0s]"
+        );
+        let cb = format_causal_bounds_summary(diag.get("causalBounds").unwrap());
+        assert!(cb.contains("0.125"));
+        assert!(cb.contains("0.500"));
+        let dm = format_demand_summary(diag.get("demand").unwrap()).unwrap();
+        assert!(dm.contains("时序约束"));
+        assert!(dm.contains("顺序边 1"));
     }
 }

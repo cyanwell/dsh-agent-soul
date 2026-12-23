@@ -1419,6 +1419,7 @@ pub enum MessageHoverAction {
     Copy,
     Quote,
     Speak,
+    Remember,
 }
 
 /// 判断鼠标指针是否落在「消息气泡 + 间隙 + 底部操作条」的统一连续热区内（零断层防捉迷藏）。
@@ -1513,7 +1514,10 @@ pub fn render_message_hover_actions_aligned(
                     resp
                 };
                 if align_right {
-                    // right_to_left 布局下先放「引用」再放「复制」，视觉从左到右呈现为 [复制] [引用] 且紧贴气泡右边缘
+                    // right_to_left 布局下从左到右呈现为 [复制] [引用] [记住这条]
+                    if btn(ui, "记住这条").clicked() {
+                        act = Some(MessageHoverAction::Remember);
+                    }
                     if allow_speak && btn(ui, "朗读").clicked() {
                         act = Some(MessageHoverAction::Speak);
                     }
@@ -1532,6 +1536,9 @@ pub fn render_message_hover_actions_aligned(
                     }
                     if allow_speak && btn(ui, "朗读").clicked() {
                         act = Some(MessageHoverAction::Speak);
+                    }
+                    if btn(ui, "记住这条").clicked() {
+                        act = Some(MessageHoverAction::Remember);
                     }
                 }
                 let _ = elapsed;

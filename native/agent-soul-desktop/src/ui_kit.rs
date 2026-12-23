@@ -3843,15 +3843,6 @@ pub fn measure_action_pill_width(ui: &Ui, has_icon: bool, label: &str, primary: 
     (pad_x * 2.0 + icon_sz + gap + galley.size().x).ceil()
 }
 
-/// 精确测量 `status_beacon_button` 的真实宽度（与绘制路径 100% 同源）。
-pub fn measure_status_beacon_width(ui: &Ui, label: &str) -> f32 {
-    let font = FontId::proportional(scaled_px(11.0));
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, Color32::WHITE);
-    (10.0 + 10.0 + 6.0 + galley.size().x + 11.0).ceil()
-}
-
 /// 顶栏弹簧滑动胶囊专用导航按钮（激活底板由外层流体弹簧指示器统一绘制，悬停走八曜主题变形系统）。
 pub fn nav_pill_button_in_tray(
     ui: &mut Ui,
@@ -4301,6 +4292,7 @@ pub fn status_beacon(ui: &mut Ui, label: &str, color: Color32, pulsing: bool, el
 }
 
 /// 可点击呼吸发光状态胶囊按钮（供顶栏内核状态唤起 L2 双光轨诊断弹窗，七曜自动变形）
+#[cfg(test)]
 pub fn status_beacon_button(
     ui: &mut Ui,
     label: &str,

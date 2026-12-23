@@ -75,7 +75,6 @@ impl Default for ChatRoomPanelState {
     }
 }
 
-#[allow(dead_code)]
 impl ChatRoomPanelState {
     pub fn on_discovered_agents(&mut self, res: Result<Value, String>) {
         if let Ok(v) = res {

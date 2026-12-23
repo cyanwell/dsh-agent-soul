@@ -21,7 +21,17 @@ import {
   isSelfEchoMemory,
   formatReflexTailSection,
   selectNaturalAside,
+  recordLastTurnEchoReceipt,
+  getLastTurnEchoReceipt,
+  clearLastTurnEchoReceipt,
 } from '../src/memory/echo-kernel.mjs';
+import { diagnoseEventSidecar, eventDiagnosticsForRecall } from '../src/memory/echo-event-sidecar.mjs';
+import { AgentLoop } from '../src/agent/loop.mjs';
+import { SessionStore } from '../src/session/store.mjs';
+import { FRAME } from '../src/session/frame.mjs';
+import { createServer } from '../src/web/server.mjs';
+import { FIRST_CLASS_REPO_PLUGIN_IDS, createFirstClassRepoPluginDescriptors } from '../src/plugins/index.mjs';
+import { ProjectLedger } from '../src/harness/project-ledger.mjs';
 import {
   createOutbox,
   classifyExternalDelivery,
@@ -702,4 +712,486 @@ test('6. Issue #38 store.echoOpen v4log fallback resolves unindexed frames safel
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('7. Real recall rows adapt to STN order/lag, demand, and causalBounds (sidecar + MCP)', async () => {
+  const rows = Object.freeze([
+    Object.freeze({
+      ptr: 'v4log:sess-alpha#seq=10',
+      text: '先执行数据库迁移脚本',
+      ts: 1766200000000, // ms timestamp -> 1766200000 s
+      sourceId: 'native-v4',
+      sessionId: 'sess-alpha',
+      score: 0.91,
+    }),
+    Object.freeze({
+      ptr: 'v4log:sess-alpha#seq=14',
+      text: '迁移完成后重启网关服务',
+      ts: '2025-12-20T03:09:40.000Z', // 1766200180 s (+180s)
+      sourceId: 'native-v4',
+      sessionId: 'sess-alpha',
+      score: 0.87,
+    }),
+    Object.freeze({
+      ptr: 'log:ext-beta#seq=3',
+      text: '另一数据源未校准时钟的外部记录',
+      t: 1766200500,
+      echoSourceId: 'external-log',
+      session: 'sess-beta',
+      score: 0.72,
+    }),
+  ]);
+  const frozenBefore = JSON.stringify(rows);
+
+  const diag = diagnoseEventSidecar(rows, [], {
+    question: '为什么网关重启发生在数据库迁移之后？',
+    causalCounts: {
+      exposures: [0, 1],
+      results: [0, 1],
+      allowed: [[true, false], [false, true]],
+    },
+  });
+  assert.equal(JSON.stringify(rows), frozenBefore, 'sidecar must preserve recall rows byte-for-byte');
+  assert.equal(diag.scope, 'feasible');
+  assert.equal(diag.readOnly, true);
+  assert.equal(diag.affectsRecall, false);
+  assert.ok(diag.demand && typeof diag.demand === 'object', 'demand must be compiled when question is supplied');
+
+  const sameClockPair = diag.annotations.find(
+    (a) => a.left === 'v4log:sess-alpha#seq=10' && a.right === 'v4log:sess-alpha#seq=14',
+  );
+  assert.ok(sameClockPair, 'same-source pair annotation must exist');
+  assert.equal(sameClockPair.order, 'before');
+  assert.deepEqual(sameClockPair.lag, [180, 180]);
+  assert.equal(sameClockPair.sameEpisode, true);
+
+  const crossClockPair = diag.annotations.find(
+    (a) => a.left === 'v4log:sess-alpha#seq=10' && a.right === 'log:ext-beta#seq=3',
+  );
+  assert.ok(crossClockPair, 'cross-source pair annotation must exist');
+  assert.equal(crossClockPair.order, 'unresolved', 'uncalibrated distinct sources must stay unresolved');
+  assert.deepEqual(crossClockPair.lag, [null, null]);
+  assert.equal(crossClockPair.sameEpisode, false);
+
+  // causalBounds: exact sharp bounds & null vs 0 distinction & no-feasible-linkage alarm
+  assert.equal(diag.causalBounds.state, 'partial');
+  assert.deepEqual(diag.causalBounds.range, [0, 1]);
+  assert.equal(diag.causalBounds.lower, 0);
+  assert.equal(diag.causalBounds.upper, 1);
+
+  const missingVsZero = diagnoseEventSidecar([], [], {
+    causalCounts: { n00: 1, n11: 0, n1Missing: 1 },
+  });
+  assert.equal(missingVsZero.causalBounds.state, 'partial');
+  assert.deepEqual(missingVsZero.causalBounds.range, [-0.5, 1]);
+
+  const zeroObserved = diagnoseEventSidecar([], [], {
+    causalCounts: { n00: 1, n10: 1 },
+  });
+  assert.deepEqual(zeroObserved.causalBounds.range, [-0.5, 0.5]);
+
+  const impossible = diagnoseEventSidecar([], [], {
+    causalCounts: {
+      exposures: [0, 1],
+      results: [0, 1],
+      allowed: [[true, false], [true, false]],
+    },
+  });
+  assert.equal(impossible.causalBounds.state, 'no-feasible-linkage');
+
+  // P1-1 regression: unclocked recorded_ts rows must NEVER bind to certified reference clock n
+  const unclockedDiag = diagnoseEventSidecar([
+    { ptr: 'unclocked:1', ts: 1766200000, text: '无来源时钟记录 1' },
+    { ptr: 'unclocked:2', ts: 1766200500, text: '无来源时钟记录 2' },
+    { id: 'cert-ref', occurred: [1766200100, 1766200100], timeBasis: 'certified' },
+  ]);
+  assert.equal(unclockedDiag.scope, 'feasible');
+  const unclockedPair = unclockedDiag.annotations.find(
+    (a) => a.left === 'unclocked:1' && a.right === 'unclocked:2',
+  );
+  assert.ok(unclockedPair);
+  assert.equal(unclockedPair.order, 'unresolved', 'unclocked recorded_ts pair must remain unresolved');
+  assert.deepEqual(unclockedPair.lag, [null, null]);
+  const unclockedVsCert = unclockedDiag.annotations.find(
+    (a) => a.left === 'unclocked:1' && a.right === 'cert-ref',
+  );
+  assert.ok(unclockedVsCert);
+  assert.equal(unclockedVsCert.order, 'unresolved', 'unclocked recorded_ts must not align with certified clock n');
+  assert.deepEqual(unclockedVsCert.lag, [null, null]);
+
+  // Explicit occurred/clock/episode take precedence over ts/sourceId/sessionId
+  const explicitDiag = diagnoseEventSidecar([
+    { id: 'e1', occurred: [10, 10], timeBasis: 'certified', clock: 'clkA', ts: 999999, sourceId: 'other' },
+    { id: 'e2', occurred: [25, 25], timeBasis: 'certified', clock: 'clkA', ts: 100, sourceId: 'diff' },
+  ]);
+  assert.equal(explicitDiag.annotations[0].order, 'before');
+  assert.deepEqual(explicitDiag.annotations[0].lag, [15, 15]);
+
+  // MCP soul_echo_event_diagnose forwards question + causalCounts
+  const mcpRaw = await callTool('soul_echo_event_diagnose', {
+    mentions: rows.slice(0, 2),
+    question: '哪一步先发生？',
+    causalCounts: { exposures: [0, 1], results: [0, 1], allowed: [[true, false], [false, true]] },
+  });
+  const mcpRes = JSON.parse(mcpRaw);
+  assert.equal(mcpRes.scope, 'feasible');
+  assert.equal(mcpRes.annotations[0].order, 'before');
+  assert.deepEqual(mcpRes.annotations[0].lag, [180, 180]);
+  assert.ok(mcpRes.demand);
+  assert.equal(mcpRes.causalBounds.state, 'partial');
+  assert.deepEqual(mcpRes.causalBounds.range, [0, 1]);
+});
+
+test('8. AgentLoop wires eventDiagnostics, selectNaturalAside gating, and 3-stage last-turn receipt', async () => {
+  const dir = makeTempDir('as-v450-loop-');
+  clearLastTurnEchoReceipt();
+  try {
+    assert.deepEqual(getLastTurnEchoReceipt(), { available: false, reason: 'no_turn_recorded' });
+
+    const store = new SessionStore(path.join(dir, 'sessions'));
+    const created = store.create({ cwd: dir, title: 'v450-loop-test' });
+    const sid = typeof created === 'string' ? created : created.id;
+    const recallRows = [
+      {
+        ptr: 'v4log:s_hist#seq=11',
+        echoSourceId: 'native-v4',
+        sessionId: 's_hist',
+        ts: 1766201000,
+        score: 0.92,
+        snippet: '港口网关默认运行在 7310 端口，并启用回环校验。',
+      },
+      {
+        ptr: 'v4log:s_hist#seq=19',
+        echoSourceId: 'native-v4',
+        sessionId: 's_hist',
+        ts: 1766201120,
+        score: 0.61,
+        snippet: '后续补充：回环校验覆盖管理接口与虚拟化控制面。',
+      },
+    ];
+    const diagPayload = eventDiagnosticsForRecall({ results: recallRows }, [], { question: '端口和回环校验先后顺序？' });
+
+    const llm = {
+      protocol: 'openai',
+      provider: 'mock',
+      model: 'test-model',
+      maxTokens: 4096,
+      ready: () => true,
+      async chatRetry() {
+        return { text: '根据历史记录，港口网关默认运行在 7310 端口并启用了回环校验。', toolCalls: [] };
+      },
+    };
+    const loop = new AgentLoop({
+      store,
+      llm,
+      tools: [],
+      config: { dataDir: dir, workspace: dir, huanqi: { processGuard: false }, persona: { files: [] }, context: { maxTokens: 80000 } },
+    });
+    loop.__echoKernel = {
+      async recall({ query }) {
+        return {
+          ok: true,
+          traceId: 'trace-v450-1',
+          stage: 'L1',
+          verdict: 'high',
+          confidence: 0.89,
+          abstained: false,
+          results: recallRows,
+          ...eventDiagnosticsForRecall({ results: recallRows }, [], { question: query }),
+          trace: { traceId: 'trace-v450-1', stage: 'L1', returnedCount: 2 },
+          ms: 7,
+        };
+      },
+      observeOutcome({ traceId }) {
+        return {
+          ok: true,
+          observed: true,
+          traceId,
+          observations: [{ id: 'v4log:s_hist#seq=11', source: 'cited' }],
+          shifts: [],
+        };
+      },
+    };
+
+    store.append(sid, FRAME.USER, { text: '端口和回环校验先后顺序是什么？' });
+    const res = await loop.turn(sid, () => {});
+    assert.ok(res && typeof res.text === 'string' && res.text.includes('7310'));
+
+    const receipt = getLastTurnEchoReceipt();
+    assert.equal(receipt.available, true);
+    assert.equal(receipt.sessionId, sid);
+    assert.equal(receipt.recallStage, 'L1');
+    assert.equal(receipt.retrieved.length, 2);
+    assert.ok(receipt.injected.length >= 1);
+    assert.equal(receipt.cited.length, 1);
+    assert.equal(receipt.cited[0].ptr, 'v4log:s_hist#seq=11');
+    assert.ok(receipt.eventDiagnostics && receipt.eventDiagnostics.scope === 'feasible');
+    assert.equal(receipt.eventDiagnostics.annotations[0].order, 'before');
+    assert.deepEqual(receipt.eventDiagnostics.annotations[0].lag, [120, 120]);
+    assert.ok(receipt.eventDiagnostics.demand);
+    assert.equal(diagPayload.eventDiagnostics.scope, 'feasible');
+
+    // Natural aside gating in AgentLoop: narrow top-2 margin suppresses injection
+    let capturedTail = '';
+    const asideLoop = new AgentLoop({
+      store,
+      llm: {
+        protocol: 'openai',
+        provider: 'mock',
+        model: 'test-model',
+        maxTokens: 4096,
+        ready: () => true,
+        async chatRetry(_msgs, _specs, _onDelta, _maxAttempts, callOpts) {
+          capturedTail = String(callOpts?.runtimeTail?.text || callOpts?.runtimeTail || '');
+          return { text: '好的，继续当前任务。', toolCalls: [] };
+        },
+      },
+      tools: [],
+      config: { dataDir: dir, workspace: dir, huanqi: { processGuard: false }, persona: { files: [] }, context: { maxTokens: 80000 } },
+    });
+    asideLoop.__echoKernel = {
+      async recall() {
+        return {
+          ok: true,
+          traceId: 'trace-v450-aside-narrow',
+          stage: 'L1',
+          verdict: 'high',
+          naturalAside: true,
+          confidence: 0.85,
+          abstained: false,
+          results: [
+            { ptr: 'log:a#seq=1', echoSourceId: 's1', score: 0.81, snippet: '候选一：方案 A。' },
+            { ptr: 'log:a#seq=2', echoSourceId: 's2', score: 0.80, snippet: '候选二：方案 B。' },
+          ],
+          ms: 4,
+        };
+      },
+    };
+    store.append(sid, FRAME.USER, { text: '随便聊聊今天的安排' });
+    await asideLoop.turn(sid, () => {}, { naturalAside: true });
+    assert.equal(capturedTail.includes(ECHO_ASIDE_MARKER), false, 'narrow-margin naturalAside must return null and inject nothing');
+    assert.equal(getLastTurnEchoReceipt().asideSelected, false);
+
+    // Receipt sanitization strips secrets and unauthorized rows
+    const sanitized = recordLastTurnEchoReceipt({
+      turnId: 't-sec',
+      sessionId: 's-sec',
+      query: 'check Bearer secretTokenValue1234567890',
+      retrieved: [
+        { ptr: 'v4log:s#seq=1', allowed: false, snippet: 'SECRET_MUST_NOT_APPEAR' },
+        { ptr: 'v4log:s#seq=2', allowed: true, snippet: 'ok Bearer anotherSecretToken987654321' },
+      ],
+      injected: [],
+      cited: [],
+    });
+    assert.equal(sanitized.retrieved.length, 1);
+    assert.equal(JSON.stringify(sanitized).includes('SECRET_MUST_NOT_APPEAR'), false);
+    assert.equal(JSON.stringify(sanitized).includes('secretTokenValue1234567890'), false);
+    assert.equal(JSON.stringify(sanitized).includes('anotherSecretToken987654321'), false);
+  } finally {
+    clearLastTurnEchoReceipt();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('9. Live HTTP server exposes ECHO 4.5 endpoints, Soul VM /api/vms/* (auth+readonly), and Harness /api/harness/projects', async () => {
+  const dir = makeTempDir('as-v450-http-');
+  const prevReadonly = process.env.AGENT_SOUL_READONLY;
+  delete process.env.AGENT_SOUL_READONLY;
+  clearLastTurnEchoReceipt();
+
+  const metaDbPath = path.join(dir, 'meta.sqlite');
+  const metaStore = openMetaStore({ path: metaDbPath, mode: 'readwrite', migrateOnOpen: true });
+  metaStore.db.prepare(
+    'INSERT INTO mo_ledger (t, type, text, by, ref) VALUES (?, ?, ?, ?, ?)',
+  ).run('2026-12-20T09:00:00Z', 'fact', '发布窗口：周五上午 10:00', 'user', 'v4log:s_http#seq=1');
+  metaStore.db.prepare(
+    'INSERT INTO mo_ledger (t, type, text, by, ref) VALUES (?, ?, ?, ?, ?)',
+  ).run('2026-12-21T09:00:00Z', 'fact', '发布窗口：周六下午 14:00', 'user', 'v4log:s_http#seq=2');
+  metaStore.close();
+
+  const sessionStore = new SessionStore(path.join(dir, 'sessions'));
+  const srv = createServer({
+    store: sessionStore,
+    config: { dataDir: dir, workspace: dir, quiet: true, host: '127.0.0.1', port: 0 },
+  });
+
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const token = fs.readFileSync(path.join(dir, 'token.txt'), 'utf8').trim();
+    assert.ok(token.length >= 24);
+    const authHeaders = { 'X-Soul-Token': token };
+    // 9a. GET /api/echo/last-turn-receipt (auth gate + empty state + populated state)
+    const rUnauth = await fetch(`${base}/api/echo/last-turn-receipt`);
+    assert.equal(rUnauth.status, 401);
+
+    const rEmpty = await fetch(`${base}/api/echo/last-turn-receipt`, { headers: authHeaders });
+    assert.equal(rEmpty.status, 200);
+    const jEmpty = await rEmpty.json();
+    assert.equal(jEmpty.ok, true);
+    assert.equal(jEmpty.available, false);
+    assert.equal(jEmpty.reason, 'no_turn_recorded');
+
+    recordLastTurnEchoReceipt({
+      turnId: 'turn-http-1',
+      sessionId: 's_http',
+      query: '检查港口发布窗口',
+      retrieved: [{ ptr: 'v4log:s_http#seq=1', sourceId: 'native-v4', score: 0.9, snippet: '发布窗口：周五上午 10:00' }],
+      injected: [{ ptr: 'v4log:s_http#seq=1', sourceId: 'native-v4', body: true }],
+      cited: [{ ptr: 'v4log:s_http#seq=1', sourceId: 'native-v4', snippet: '发布窗口：周五上午 10:00' }],
+      eventDiagnostics: diagnoseEventSidecar([
+        { ptr: 'v4log:s_http#seq=1', ts: 1766200000, sourceId: 'native-v4', sessionId: 's_http' },
+        { ptr: 'v4log:s_http#seq=2', ts: 1766200600, sourceId: 'native-v4', sessionId: 's_http' },
+      ], [], { question: '哪条先记录？' }),
+      recallStage: 'L1',
+      ms: 6,
+    });
+    const rPop = await fetch(`${base}/api/echo/last-turn-receipt`, { headers: authHeaders });
+    assert.equal(rPop.status, 200);
+    const jPop = await rPop.json();
+    assert.equal(jPop.ok, true);
+    assert.equal(jPop.available, true);
+    assert.equal(jPop.turnId, 'turn-http-1');
+    assert.equal(jPop.retrieved.length, 1);
+    assert.equal(jPop.injected.length, 1);
+    assert.equal(jPop.cited.length, 1);
+    assert.equal(jPop.eventDiagnostics.annotations[0].order, 'before');
+    assert.deepEqual(jPop.eventDiagnostics.annotations[0].lag, [600, 600]);
+
+    // 9b. POST /api/echo/event-diagnose (auth gate + live diagnostics + causalBounds)
+    const rDiagUnauth = await fetch(`${base}/api/echo/event-diagnose`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mentions: [] }),
+    });
+    assert.equal(rDiagUnauth.status, 401);
+
+    const rDiag = await fetch(`${base}/api/echo/event-diagnose`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mentions: [
+          { ptr: 'v4log:s_http#seq=1', ts: 1766200000, sourceId: 'native-v4', sessionId: 's_http' },
+          { ptr: 'v4log:s_http#seq=2', ts: 1766200300, sourceId: 'native-v4', sessionId: 's_http' },
+        ],
+        question: '为什么网关重启发生在数据库迁移之后？',
+        causalCounts: { exposures: [0, 1], results: [0, 1], allowed: [[true, false], [false, true]] },
+      }),
+    });
+    assert.equal(rDiag.status, 200);
+    const jDiag = await rDiag.json();
+    assert.equal(jDiag.ok, true);
+    assert.equal(jDiag.scope, 'feasible');
+    assert.equal(jDiag.annotations[0].order, 'before');
+    assert.deepEqual(jDiag.annotations[0].lag, [300, 300]);
+    assert.ok(jDiag.demand);
+    assert.equal(jDiag.causalBounds.state, 'partial');
+    assert.deepEqual(jDiag.causalBounds.range, [0, 1]);
+
+    // 9c. GET /api/echo/topic-card?topic=... (auth gate + real mo_ledger projection)
+    const rTopicUnauth = await fetch(`${base}/api/echo/topic-card?topic=${encodeURIComponent('发布窗口')}`);
+    assert.equal(rTopicUnauth.status, 401);
+
+    const rTopic = await fetch(`${base}/api/echo/topic-card?topic=${encodeURIComponent('发布窗口')}`, { headers: authHeaders });
+    assert.equal(rTopic.status, 200);
+    const jTopic = await rTopic.json();
+    assert.equal(jTopic.ok, true);
+    assert.equal(jTopic.available, true);
+    assert.equal(jTopic.readOnly, true);
+    assert.equal(jTopic.source, 'mo_ledger');
+    assert.equal(jTopic.items.length, 1);
+    assert.equal(jTopic.items[0].state, 'conflict');
+    assert.ok(jTopic.items[0].pointers.includes('v4log:s_http#seq=1'));
+    assert.ok(jTopic.items[0].pointers.includes('v4log:s_http#seq=2'));
+
+    // 9d. Soul VM HTTP mount: GET /api/vms/env + write auth 401 + readonly 403
+    const rVmEnv = await fetch(`${base}/api/vms/env`);
+    assert.equal(rVmEnv.status, 200);
+    const jVmEnv = await rVmEnv.json();
+    assert.equal(jVmEnv.ok, true);
+    assert.ok(jVmEnv.env && typeof jVmEnv.env.platform === 'string');
+
+    const rVmWriteNoAuth = await fetch(`${base}/api/vms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'vm-unauth', name: 'No Auth' }),
+    });
+    assert.equal(rVmWriteNoAuth.status, 401);
+
+    process.env.AGENT_SOUL_READONLY = '1';
+    const rVmWriteReadonly = await fetch(`${base}/api/vms`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'vm-ro', name: 'Readonly Blocked' }),
+    });
+    assert.equal(rVmWriteReadonly.status, 403);
+    const jVmRo = await rVmWriteReadonly.json();
+    assert.equal(jVmRo.code, 'SOUL_READONLY');
+
+    // P1-2 regression: GET /api/vms/:id/screen.png enforces header-only X-Soul-Token (401) & SOUL_READONLY (403)
+    const rVmScreenRo = await fetch(`${base}/api/vms/box1/screen.png`, { headers: authHeaders });
+    assert.equal(rVmScreenRo.status, 403);
+    const jVmScreenRo = await rVmScreenRo.json();
+    assert.equal(jVmScreenRo.code, 'SOUL_READONLY');
+    assert.equal(fs.existsSync(path.join(dir, 'vms', '_shots')), false, 'readonly screen.png must not create _shots dir');
+
+    delete process.env.AGENT_SOUL_READONLY;
+    const rVmScreenNoAuth = await fetch(`${base}/api/vms/box1/screen.png`);
+    assert.equal(rVmScreenNoAuth.status, 401);
+    const rVmScreenQueryTok = await fetch(`${base}/api/vms/box1/screen.png?token=${encodeURIComponent(token)}`);
+    assert.equal(rVmScreenQueryTok.status, 401, 'query token must be rejected on screen.png');
+
+    // 9e. Harness Project Execution Layer: GET /api/harness/projects (zero-create when missing, real read when present)
+    const projDbPath = path.join(dir, 'project-ledger.sqlite');
+    const rProjEmpty = await fetch(`${base}/api/harness/projects`);
+    assert.equal(rProjEmpty.status, 200);
+    const jProjEmpty = await rProjEmpty.json();
+    assert.equal(jProjEmpty.ok, true);
+    assert.equal(jProjEmpty.available, false);
+    assert.equal(jProjEmpty.readOnly, true);
+    assert.deepEqual(jProjEmpty.projects, []);
+    assert.equal(fs.existsSync(projDbPath), false, 'readonly GET /api/harness/projects must not create sqlite file');
+
+    const ledger = new ProjectLedger(projDbPath);
+    try {
+      const onboarded = ledger.onboardProject({
+        projectId: 'proj-v450-demo',
+        name: 'AgentSoul 4.5 Demo',
+        goal: 'Verify project ledger HTTP wiring',
+        rootCwd: dir,
+      });
+      assert.equal(onboarded.ok, true);
+    } finally {
+      ledger.close();
+    }
+
+    const rProjLive = await fetch(`${base}/api/harness/projects`);
+    assert.equal(rProjLive.status, 200);
+    const jProjLive = await rProjLive.json();
+    assert.equal(jProjLive.ok, true);
+    assert.equal(jProjLive.available, true);
+    assert.equal(jProjLive.count, 1);
+    assert.equal(jProjLive.projects[0].projectId, 'proj-v450-demo');
+    assert.equal(jProjLive.projects[0].state, 'ONBOARDING');
+  } finally {
+    if (prevReadonly === undefined) delete process.env.AGENT_SOUL_READONLY;
+    else process.env.AGENT_SOUL_READONLY = prevReadonly;
+    clearLastTurnEchoReceipt();
+    try { srv.closeAllConnections?.(); } catch {}
+    await new Promise((resolve) => srv.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('10. FIRST_CLASS_REPO_PLUGIN_IDS includes soul-vm-bridge with safe disabled default', () => {
+  assert.ok(FIRST_CLASS_REPO_PLUGIN_IDS.includes('soul-vm-bridge'));
+  const descriptors = createFirstClassRepoPluginDescriptors();
+  const vmBridge = descriptors.find((d) => d.id === 'soul-vm-bridge');
+  assert.ok(vmBridge, 'soul-vm-bridge descriptor must be loaded from plugins/soul-vm-bridge/manifest.json');
+  assert.equal(vmBridge.enabled, false, 'soul-vm-bridge must stay disabled by default for safety');
+  assert.ok(vmBridge.capabilities.includes('tool'));
+  assert.ok(fs.existsSync(vmBridge.entryPath));
 });

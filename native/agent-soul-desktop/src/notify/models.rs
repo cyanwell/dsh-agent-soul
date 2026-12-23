@@ -34,6 +34,7 @@ pub const PLAY_ON_OPTIONS: [(&str, &str); 4] = [
 ];
 
 /// 声音来源（`sound.mode`）取值与中文说明。
+#[cfg(test)]
 pub const SOUND_MODES: [(&str, &str); 3] = [
     ("chime", "默认提示音"),
     ("tts", "语音播报"),

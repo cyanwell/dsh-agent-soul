@@ -1330,6 +1330,8 @@ export const TOOLS = [
     inputSchema: { type: 'object', properties: {
       mentions: { type: 'array', description: '已授权的结构化事件提及' },
       requests: { type: 'array', description: '要比较的 mention id 对' },
+      question: { type: 'string', description: '可选：待诊断问题文本（用于编译事件需求 demand）' },
+      causalCounts: { type: 'object', description: '可选：二元暴露/结果观察矩阵或边际计数（用于计算因果边界 causalBounds，严格区分 null 与 0）' },
       worldOptions: { type: 'object', description: '可选钟差与穷举界' },
     } },
   },
@@ -2058,7 +2060,11 @@ export async function callTool(name, args, ctx = {}) {
 async function callToolCore(name, args, ctx = {}) {
   if (name === 'soul_echo_event_diagnose') {
     const a = args && typeof args === 'object' ? args : {};
-    return JSON.stringify(diagnoseEventSidecar(a.mentions, a.requests, { worldOptions: a.worldOptions }), null, 2);
+    return JSON.stringify(diagnoseEventSidecar(a.mentions, a.requests, {
+      worldOptions: a.worldOptions,
+      ...(typeof a.question === 'string' ? { question: a.question } : {}),
+      ...(a.causalCounts && typeof a.causalCounts === 'object' ? { causalCounts: a.causalCounts } : {}),
+    }), null, 2);
   }
   // ★★ QQ 只读工具**在 store() 之前**分派 —— 这是判断，不是顺手：
   //   store() 会 loadConfig + new SessionStore()（构造函数里有 mkdirSync）。

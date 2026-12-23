@@ -569,6 +569,16 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/companion/bus/emit': '向 Live2D 桌宠发起 0-Token 直接气泡/动作推送，并向活跃陪伴会话写入 <=120 字 0-LLM 简记帧',
   'POST /api/companion/bus/ask': '向活跃陪伴会话串行发起受控伴聊模型请求（默认禁委派、限流与免打扰仲裁）',
   'POST /api/companion/bus/invoke': '主动触发已注册到桌宠开放总线的 @ 插件小指令（支持 0-Token 气泡直推与简记落盘）',
+  // ★ v4.5.0：ECHO 事件世界诊断 POST 入口与 Soul VM 控制面写路由
+  'POST /api/echo/event-diagnose': 'ECHO 4.5 只读事件世界与因果边界诊断（POST 传参，纯内存零落盘）',
+  'POST /api/vms': 'Soul VM 新建虚拟机配置与磁盘镜像',
+  'POST /api/vms/settings': 'Soul VM 修改默认存储根目录并落盘 soul-vm.config.json',
+  'POST /api/vms/engine/install': 'Soul VM 按需下载安装 QEMU 引擎',
+  'POST /api/vms/engine/import': 'Soul VM 导入本地 QEMU 引擎目录',
+  'POST /api/vms/engine/select': 'Soul VM 切换当前激活 QEMU 引擎',
+  'POST /api/vms/engine/remove': 'Soul VM 移除本地 QEMU 引擎记录',
+  'POST /api/vms/iso/save': 'Soul VM 保存镜像 ISO 记录',
+  'POST /api/vms/iso/remove': 'Soul VM 移除镜像 ISO 记录',
 };
 
 /** 带路径参数的 HTTP 写面模式（如 /api/sessions/:id/archive 等）。 */
@@ -746,6 +756,37 @@ export const HTTP_WRITE_ROUTE_PATTERNS = Object.freeze([
     pattern: /^\/api\/sessions\/[^/]+\/checkpoints\/[^/]+\/rewind$/,
     why: '自动生成 pre-rewind-safety 保护快照并以只追加控制帧安全回溯会话活跃视图（零丢原话）',
   },
+  // ★ v4.5.0：Soul VM 单台虚拟机生命周期与 QMP 操控带路径参数写面
+  {
+    method: 'PATCH',
+    route: 'PATCH /api/vms/:id',
+    pattern: /^\/api\/vms\/[^/]+$/,
+    why: 'Soul VM 更新单台虚拟机配置',
+  },
+  {
+    method: 'PUT',
+    route: 'PUT /api/vms/:id',
+    pattern: /^\/api\/vms\/[^/]+$/,
+    why: 'Soul VM 更新单台虚拟机配置',
+  },
+  {
+    method: 'DELETE',
+    route: 'DELETE /api/vms/:id',
+    pattern: /^\/api\/vms\/[^/]+$/,
+    why: 'Soul VM 删除单台虚拟机配置与磁盘',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/vms/:id/:action',
+    pattern: /^\/api\/vms\/[^/]+\/(?:start|stop|focus|mouse|key|snapshots|restore)$/,
+    why: 'Soul VM 启停/聚焦/键鼠/快照/恢复虚拟机操控动作',
+  },
+  {
+    method: 'GET',
+    route: 'GET /api/vms/:id/screen.png',
+    pattern: /^\/api\/vms\/[^/]+\/screen\.png$/,
+    why: 'Soul VM 通过 QMP screendump 截屏落盘并回传实时桌面图像（存在写盘与屏幕敏感数据，只读模式拒绝）',
+  },
 ]);
 
 /** 控制面例外 —— 不属于写面，但必须在 manifest 里有一格（否则「manifest 外无隐式放行」这句话有洞）。 */
@@ -913,6 +954,13 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/companion/bus/commands',
   // ★ Phase 0：受控多模态附件只读二进制回取（GET /api/attachments/:id）：0 写盘，且全方法强制 header-only x-soul-token 鉴权（严禁 query ?token=）
   '/api/attachments',
+  // ★ v4.5.0：ECHO 最近真实回合三段回执、主题现状卡只读投影、Soul VM 只读探针与 Harness 项目执行账本只读查询（0 写盘）
+  '/api/echo/last-turn-receipt',
+  '/api/echo/topic-card',
+  '/api/vms',
+  '/api/vms/env',
+  '/api/vms/engine/progress',
+  '/api/harness/projects',
 ];
 
 /**

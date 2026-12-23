@@ -142,8 +142,11 @@ export function createAuth({ dataDir, log = () => {} } = {}) {
 /** 严禁通过 URL query `?token=` 鉴权的路径前缀（防止暂存截图/附件及只读授权凭据经 URL、日志或 Referer 泄露）。 */
 export const HEADER_ONLY_AUTH_PATHS = ['/api/attachments', '/api/companion/grant-read-paths'];
 
+const VM_SCREEN_CAPTURE_RE = /^\/api\/vms\/[^/]+\/screen\.png$/;
+
 export function isHeaderOnlyAuthPath(pathname) {
   const p = String(pathname || '');
+  if (VM_SCREEN_CAPTURE_RE.test(p)) return true;
   for (const g of HEADER_ONLY_AUTH_PATHS) {
     if (p === g || p.indexOf(g + '/') === 0) return true;
   }
@@ -284,6 +287,8 @@ export function needsAuth(pathname, method, req) {
   if ((p === '/api/ledger' || p.indexOf('/api/ledger/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   if ((p === '/api/echo/hmm' || p.indexOf('/api/echo/hmm/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   if (p === '/api/echo/graph/enrich' && m !== 'GET' && m !== 'HEAD') return true;
+  if (p === '/api/echo/event-diagnose' && isWriteMethod(m)) return true;
+  if ((p === '/api/vms' || p.indexOf('/api/vms/') === 0) && (isWriteMethod(m) || VM_SCREEN_CAPTURE_RE.test(p))) return true;
   if ((p === '/api/storage' || p.indexOf('/api/storage/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   // ★ 提示音与语音播报（docs/notify-api.md）：读与其它只读 /api/* 同级；写（改设置 / 合成 / 增删常用语音 / 测试）与 POST /api/config 同级
   if ((p === '/api/notify' || p.indexOf('/api/notify/') === 0) && m !== 'GET' && m !== 'HEAD') return true;

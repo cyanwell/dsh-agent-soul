@@ -30,8 +30,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
-/// 左侧换魂色环安全净空（LG-003：`>= 64px`）
-pub const LEFT_SAFE_PX: f32 = 68.0;
 use std::sync::{Arc, OnceLock, RwLock};
 
 /// 严格收口的 6 档排印字号阶梯（全局小字下限 11.0px，舒适默认正文 14.0px，消灭 8.5–10.5px 蚂蚁字）。
@@ -2094,9 +2092,30 @@ pub fn with_test_low_power_lite_mode<R>(enabled: bool, f: impl FnOnce() -> R) ->
     f()
 }
 
+static ACTIVE_ION_WINDOW_MODE: AtomicU8 = AtomicU8::new(1);
+
+#[inline]
+pub fn active_ion_window_mode() -> crate::ion::IonWindowMode {
+    match ACTIVE_ION_WINDOW_MODE.load(Ordering::Relaxed) {
+        0 => crate::ion::IonWindowMode::Home,
+        2 => crate::ion::IonWindowMode::Focus,
+        _ => crate::ion::IonWindowMode::Together,
+    }
+}
+
+#[inline]
+pub fn set_active_ion_window_mode(mode: crate::ion::IonWindowMode) {
+    let encoded = match mode {
+        crate::ion::IonWindowMode::Home => 0,
+        crate::ion::IonWindowMode::Together => 1,
+        crate::ion::IonWindowMode::Focus => 2,
+    };
+    ACTIVE_ION_WINDOW_MODE.store(encoded, Ordering::Relaxed);
+}
+
 #[inline]
 pub fn active_motion_mode() -> MotionMode {
-    if is_low_power_lite_mode() {
+    if is_low_power_lite_mode() || crate::ion::is_focus_solid_canvas(active_ion_window_mode()) {
         return MotionMode::Off;
     }
     match ACTIVE_MOTION_MODE.load(Ordering::Relaxed) {

@@ -676,6 +676,18 @@ impl SdfSurfaceStyle {
     #[allow(dead_code)]
     #[inline]
     pub fn with_outer_l1_glass(mut self, tp: &ThemePalette) -> Self {
+        let ion_mode = crate::theme::active_ion_window_mode();
+        if crate::ion::is_focus_solid_canvas(ion_mode) {
+            self.ion_frost = 0.0;
+            self.refraction_strength = 0.0;
+            self.blur_layer = BlurSourceLayer::None;
+            for c in [&mut self.fill_top, &mut self.fill_bottom] {
+                if c.a() > 0 {
+                    *c = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 255);
+                }
+            }
+            return self;
+        }
         let mut clamped = tp.glass_refraction.clamp(0.0, 0.06);
         if tp.id == crate::theme::ThemeId::IonTide {
             let ov = crate::theme::active_theme_overrides();
@@ -696,6 +708,17 @@ impl SdfSurfaceStyle {
         } else {
             BlurSourceLayer::None
         };
+        let target_alpha = crate::ion::panel_surface_alpha_for_mode(ion_mode, !tp.is_light);
+        for c in [&mut self.fill_top, &mut self.fill_bottom] {
+            if c.a() > 0 && c.a() < 255 {
+                *c = Color32::from_rgba_unmultiplied(
+                    c.r(),
+                    c.g(),
+                    c.b(),
+                    c.a().max(target_alpha.saturating_sub(24)),
+                );
+            }
+        }
         self
     }
 

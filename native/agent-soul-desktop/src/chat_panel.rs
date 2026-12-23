@@ -679,8 +679,9 @@ mod chat_p0_tests {
         let mut st = ChatPanelState::default();
         st.initialized = true;
         assert!(st.left_rail_open);
-        assert!((206.0..=236.0).contains(&st.left_rail_width));
-        assert!(st.inspector.open);
+        assert!((206.0..=248.0).contains(&st.left_rail_width));
+        assert!(!st.inspector.open);
+        st.inspector.open = true;
         assert_eq!(st.inspector.active_tab, InspectorTab::SoulRig);
         assert!((360.0..=420.0).contains(&st.inspector.width));
 

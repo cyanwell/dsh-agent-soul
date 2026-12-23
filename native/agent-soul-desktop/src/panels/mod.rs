@@ -9,6 +9,7 @@ mod pulse_review;
 mod echo_panel;
 mod echo_v3_observatory;
 mod federation_panel;
+pub mod governance_panel;
 mod plugins_panel;
 mod team_panel;
 mod vital_panel;
@@ -24,6 +25,8 @@ pub use echo_panel::render_echo_panel;
 #[allow(unused_imports)]
 pub use echo_v3_observatory::{render_echo_v3_observatory_subtab, EchoV3ObservatoryState};
 pub use federation_panel::render_federation_panel;
+#[allow(unused_imports)]
+pub use governance_panel::{render_governance_panel, GovernancePanelState};
 pub use plugins_panel::{render_dualcore_panel, render_plugins_panel};
 #[allow(unused_imports)]
 pub use team_panel::{render_team_panel, TeamKindFilter, TeamRoomId};
@@ -1581,6 +1584,40 @@ pub(super) fn ledger_types() -> [(&'static str, &'static str, Color32); 8] {
     ]
 }
 
+/// JOUSKA `memory.html` 同轴四视图：本轮想起 / 主题线 / 接班卡 / 索引状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JouskaMemoryAxis {
+    #[default]
+    RoundRecall,
+    Topics,
+    Handoff,
+    Health,
+}
+
+impl JouskaMemoryAxis {
+    pub const ALL: [Self; 4] = [Self::RoundRecall, Self::Topics, Self::Handoff, Self::Health];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::RoundRecall => "本轮想起",
+            Self::Topics => "主题线",
+            Self::Handoff => "接班卡",
+            Self::Health => "索引状态",
+        }
+    }
+
+    pub fn accent(self) -> Color32 {
+        let tp = active_palette();
+        match self {
+            Self::RoundRecall => tp.seal_red,
+            Self::Topics => tp.accent_primary,
+            Self::Handoff => tp.accent_secondary,
+            Self::Health => tp.semantic_ok,
+        }
+    }
+}
+
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GovernanceLedgerView {
     Constraints,
@@ -1589,6 +1626,7 @@ pub enum GovernanceLedgerView {
     Audit,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryReceipt {
     pub status: MemoryReceiptStatus,
@@ -1596,6 +1634,7 @@ pub struct MemoryReceipt {
     pub last_detail: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryReceiptStatus { Remembered, Pending, Forgotten }
 
@@ -1606,10 +1645,19 @@ impl Default for MemoryReceipt {
 }
 
 pub struct PanelsState {
-    // ── ECHO / 3D 记忆星图 / 《墨》 / HMM / 索引 / 体检 / 日记 7 子页状态 ──
+    // ── ECHO / JOUSKA 记忆主轴 + 8 子页状态 ──
     pub echo_sub_tab: EchoSubTab,
+    pub echo_jouska_active: Option<JouskaMemoryAxis>,
+    pub echo_last_seen_sub_tab: EchoSubTab,
+    pub echo_topic_filter: String,
+    pub echo_topic_search: String,
+    pub echo_topic_expanded: HashSet<String>,
+    pub echo_last_turn_receipt: Option<serde_json::Value>,
+    pub echo_topic_card: Option<serde_json::Value>,
     pub echo_v3: EchoV3ObservatoryState,
+    #[allow(dead_code)]
     pub echo_memory_receipt: MemoryReceipt,
+    #[allow(dead_code)]
     pub governance_ledger_view: GovernanceLedgerView,
     pub pulse_review: pulse_review::PulseReview,
 
@@ -1875,6 +1923,13 @@ impl Default for PanelsState {
     fn default() -> Self {
         Self {
             echo_sub_tab: EchoSubTab::Search,
+            echo_jouska_active: Some(JouskaMemoryAxis::RoundRecall),
+            echo_last_seen_sub_tab: EchoSubTab::Search,
+            echo_topic_filter: "all".to_string(),
+            echo_topic_search: String::new(),
+            echo_topic_expanded: HashSet::new(),
+            echo_last_turn_receipt: None,
+            echo_topic_card: None,
             echo_v3: EchoV3ObservatoryState::default(),
             echo_memory_receipt: MemoryReceipt::default(),
             governance_ledger_view: GovernanceLedgerView::Constraints,
@@ -2123,6 +2178,9 @@ impl Default for PanelsState {
 impl PanelsState {
     pub fn open_echo_evidence(&mut self, api:&crate::api::ApiHub, ptr:String, source_id:Option<String>) {
         let source_id=source_id.filter(|s| !s.trim().is_empty());
+        self.echo_jouska_active = None;
+        self.echo_sub_tab = EchoSubTab::Search;
+        self.echo_last_seen_sub_tab = EchoSubTab::Search;
         self.open_busy=true;
         self.open_ptr=Some(ptr.clone());
         self.open_source_id=source_id.clone();
@@ -3271,7 +3329,7 @@ pub(super) fn render_hmm_phase_glow_badge(ui: &mut Ui, phase: HmmWindowPhase, el
     let text = format!("{short_zh} · {code_en}");
     let galley = ui
         .painter()
-        .layout_no_wrap(text, FontId::proportional(11.0), tp.text_primary);
+        .layout_no_wrap(text, FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)), tp.text_primary);
     let w = (26.0 + galley.size().x + 12.0).ceil();
     let h = 26.0_f32;
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
@@ -3401,7 +3459,7 @@ pub(super) fn paint_hmm_phase_dot_matrix(ui: &mut Ui, phase: HmmWindowPhase, ela
                 pos2(c.x, label_y),
                 Align2::CENTER_CENTER,
                 *lbl,
-                FontId::proportional(11.0),
+                FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
                 scol,
             );
         } else if i < cur_idx {
@@ -3415,7 +3473,7 @@ pub(super) fn paint_hmm_phase_dot_matrix(ui: &mut Ui, phase: HmmWindowPhase, ela
                 pos2(c.x, label_y),
                 Align2::CENTER_CENTER,
                 *lbl,
-                FontId::proportional(11.0),
+                FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
                 tp.text_secondary,
             );
         } else {
@@ -3429,7 +3487,7 @@ pub(super) fn paint_hmm_phase_dot_matrix(ui: &mut Ui, phase: HmmWindowPhase, ela
                 pos2(c.x, label_y),
                 Align2::CENTER_CENTER,
                 *lbl,
-                FontId::proportional(11.0),
+                FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
                 tp.text_muted,
             );
         }
@@ -3520,7 +3578,7 @@ pub(super) fn paint_canvas_latency_badge(
     let tp = active_palette();
     let galley = painter.layout_no_wrap(
         text.to_string(),
-        FontId::proportional(crate::theme::type_scale::MICRO),
+        FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
         tp.text_primary,
     );
     let rect = Rect::from_center_size(center, galley.size() + vec2(28.0, 9.0));
@@ -3635,6 +3693,65 @@ pub(super) fn render_icon_disc(
     paint_icon(p, r.center(), diameter * 0.56, icon, accent, elapsed);
 }
 
+/// 无框轻底雾 + 2px 底部光刃子页签按钮（替代旧版 `nav_pill_button` 框中框）。
+pub(super) fn render_frameless_subtab_button(
+    ui: &mut Ui,
+    icon: IconKind,
+    label: &str,
+    active: bool,
+    accent: Color32,
+    elapsed: f32,
+) -> Response {
+    let tp = active_palette();
+    let font = FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION));
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), tp.text_primary);
+    let w = (galley.size().x + 36.0).max(78.0);
+    let h = 30.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if active || resp.hovered() {
+            p.rect_filled(
+                rect,
+                CornerRadius::same(4),
+                palette::with_alpha(accent, if active { 24 } else { 12 }),
+            );
+        }
+        let icon_col = if active { accent } else { tp.text_secondary };
+        paint_icon(
+            p,
+            pos2(rect.left() + 14.0, rect.center().y),
+            13.0,
+            icon,
+            icon_col,
+            elapsed,
+        );
+        p.text(
+            pos2(rect.left() + 26.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            font,
+            if active {
+                tp.text_primary
+            } else if resp.hovered() {
+                tp.text_primary
+            } else {
+                tp.text_secondary
+            },
+        );
+        if active {
+            let blade = Rect::from_min_size(
+                pos2(rect.left() + 8.0, rect.bottom() - 2.0),
+                vec2((rect.width() - 16.0).max(12.0), 2.0),
+            );
+            p.rect_filled(blade, CornerRadius::ZERO, accent);
+        }
+    }
+    resp
+}
+
 #[allow(dead_code)]
 pub(super) fn render_segmented_glass_bar_wrapped(
     ui: &mut Ui,
@@ -3741,7 +3858,11 @@ pub(super) fn render_mini_stat(ui: &mut Ui, label: &str, value: &str, color: Col
         .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new(label).size(11.0).color(tp.text_muted));
+            ui.label(
+                RichText::new(label)
+                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
+                    .color(tp.text_muted),
+            );
             ui.label(crate::ui_kit::bold_text(value, 14.0, color));
         });
     let mut st = SdfSurfaceStyle::from_theme(
@@ -3865,7 +3986,7 @@ pub(super) fn paint_canvas_pill(painter: &Painter, center: Pos2, text: &str, acc
     let tp = active_palette();
     let galley = painter.layout_no_wrap(
         text.to_string(),
-        FontId::proportional(crate::theme::type_scale::MICRO),
+        FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
         tp.text_primary,
     );
     let rect = Rect::from_center_size(center, galley.size() + vec2(16.0, 8.0));

@@ -121,6 +121,7 @@ import { createUpdateChecker } from './update-checker.mjs';
 import { createUpdateRouter } from '../update/dual-channel-updater.mjs';
 import { createCompanionRouter } from '../companion/index.mjs';
 import { handleHarnessApi } from '../harness/http.mjs';
+import { handleVmHttp } from '../vm/http.mjs';
 import { openDatabase, openExternalReadonly } from '../db/engine.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
 import { createEventLoopGuard } from '../util/event-loop-guard.mjs';
@@ -3565,9 +3566,46 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         return res.end(req.method === 'HEAD' ? undefined : body);
       }
 
-      // —— v4.3.2 Wave 11：Harness 重启就绪度、排空控制与工作区巡检 (/api/harness/{readiness,drain,workspace}) ——
-      if (p === '/api/harness/readiness' || p === '/api/harness/drain' || p === '/api/harness/workspace') {
-        if (await handleHarnessApi(req, res, p, { harnessRuntime, pluginHost, workspace: codingRepoRoot, auth })) return;
+      // —— v4.5.0：Soul VM 轻量内置虚拟机控制面 (/api/vms/*，强制回环 + 写面与截屏 X-Soul-Token 401 + SOUL_READONLY 403) ——
+      if (p === '/api/vms' || p.startsWith('/api/vms/')) {
+        if (!isLoopbackReq(req)) {
+          return json(res, 403, { ok: false, code: 'LOOPBACK_ONLY', error: 'Soul VM 控制面仅允许本机回环访问' }, { 'Cache-Control': 'no-store' });
+        }
+        const isVmScreenCapture = /^\/api\/vms\/[^/]+\/screen\.png$/.test(p);
+        const vmIsWrite = (req.method !== 'GET' && req.method !== 'HEAD') || isVmScreenCapture;
+        if (vmIsWrite) {
+          if (hasForbiddenQueryToken(url)) {
+            return json(res, 401, {
+              ok: false,
+              code: 'QUERY_TOKEN_FORBIDDEN',
+              error: '禁止通过 URL 查询参数传递认证凭据，请使用 X-Soul-Token 请求头',
+            }, { 'Cache-Control': 'no-store' });
+          }
+          if (!isHeaderAuthorized(req)) {
+            return json(res, 401, {
+              ok: false,
+              code: 'UNAUTHORIZED',
+              error: 'missing-or-bad-token',
+              hint: 'Soul VM 写与截屏接口需要通过 X-Soul-Token 或 Authorization: Bearer 请求头提供有效宿主鉴权 token',
+            }, { 'Cache-Control': 'no-store' });
+          }
+          if (readonlyEnabled()) {
+            return json(res, 403, rejection('http', classifyHttp(req.method, p), { method: req.method, path: p }), { 'Cache-Control': 'no-store' });
+          }
+        }
+        const vmDataDir = (config && config.dataDir) || process.env.AGENT_SOUL_DATA || path.join(appRoot(), 'data');
+        const vmHandled = await handleVmHttp(req, res, {
+          pathname: p,
+          dataDir: vmDataDir,
+          readBody,
+          json,
+        });
+        if (vmHandled) return;
+      }
+
+      // —— v4.3.2 Wave 11 / v4.5.0：Harness 重启就绪度、排空控制、工作区巡检与项目执行账本 (/api/harness/{readiness,drain,workspace,projects}) ——
+      if (p === '/api/harness/readiness' || p === '/api/harness/drain' || p === '/api/harness/workspace' || p === '/api/harness/projects') {
+        if (await handleHarnessApi(req, res, p, { harnessRuntime, pluginHost, workspace: codingRepoRoot, dataDir: (config && config.dataDir) || null, auth })) return;
       }
 
       // —— v2.0.0：内置 Harness 六槽位/前缀缓存遥测与会话模型/思考强度 (/api/harness/engine & /api/harness/model) ——

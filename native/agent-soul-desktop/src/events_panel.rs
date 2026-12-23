@@ -11,11 +11,10 @@ use crate::models::{
     WakerDecideRequest, WakerItem, WakerResponse,
 };
 use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
-use crate::theme::{active_palette, active_theme, palette, ThemeId};
+use crate::theme::{active_palette, palette};
 use crate::ui_kit::{
     action_pill_button, paint_fading_hairline, paint_glass_panel_into_slot, paint_icon,
-    paint_obsidian_micro_brackets, paint_pill_tray, paint_pill_tray_into_slot, paint_radial_glow,
-    status_beacon, toggle_pill_switch, IconKind,
+    paint_pill_tray, paint_radial_glow, status_beacon, toggle_pill_switch, IconKind,
 };
 #[cfg(test)]
 use egui::Rect;
@@ -1094,23 +1093,110 @@ pub fn render_events_panel(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelSta
         .id_salt("events_panel_main_scroll")
         .auto_shrink([false; 2])
         .show(ui, |ui| {
-            render_events_toolbar(ui, api, state, elapsed);
-            render_presence_error_banner_if_any(ui, state);
-            render_six_kpi_strip(ui, state, elapsed);
+            // 进入 AuraBot 原生工坊时隐藏外层多余标题头与摘要条，仅保留单行 30px 无框光刃子页切条，
+            // 直接给 AuraBot 左导航 + 右画布释放 >200px 纵向视野。
+            if state.sub_tab == EventsSubTab::AurabotPanel {
+                render_aurabot_minimal_subtab_bar(ui, api, state);
+                render_presence_error_banner_if_any(ui, state);
+                render_aurabot_studio_tab(ui, api, state, elapsed);
+            } else {
+                render_events_toolbar(ui, api, state, elapsed);
+                render_presence_error_banner_if_any(ui, state);
+                render_compact_events_summary_bar(ui, state, elapsed);
+                ui.add_space(8.0);
 
-            // ── 4. 当前子页主体 ─────────────────────────────────────────────
-            match state.sub_tab {
-                EventsSubTab::AurabotPanel => {
-                    render_aurabot_studio_tab(ui, api, state, elapsed);
+                match state.sub_tab {
+                    EventsSubTab::AurabotPanel => unreachable!(),
+                    EventsSubTab::AurabotQq => render_aurabot_qq_tab(ui, api, state, elapsed),
+                    EventsSubTab::Waker => render_waker_tab(ui, api, state, elapsed),
+                    EventsSubTab::Questions => render_questions_tab(ui, api, state, elapsed),
+                    EventsSubTab::BusOutbox => render_bus_outbox_tab(ui, api, state, elapsed),
                 }
-                EventsSubTab::AurabotQq => render_aurabot_qq_tab(ui, api, state, elapsed),
-                EventsSubTab::Waker => render_waker_tab(ui, api, state, elapsed),
-                EventsSubTab::Questions => render_questions_tab(ui, api, state, elapsed),
-                EventsSubTab::BusOutbox => render_bus_outbox_tab(ui, api, state, elapsed),
             }
 
             ui.add_space(16.0);
         });
+}
+
+/// AuraBot 工坊激活时的极简 30px 无框光刃切换条（隐藏外层多余头，零框中框）。
+fn render_aurabot_minimal_subtab_bar(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState) {
+    let tp = active_palette();
+    let font_px = crate::theme::scaled_px(crate::theme::type_scale::CAPTION);
+    let mut chosen: Option<EventsSubTab> = None;
+
+    let bar = ui.horizontal(|ui| {
+        ui.set_min_height(30.0);
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for tab in EventsSubTab::ALL {
+            let active = state.sub_tab == tab;
+            let font = FontId::proportional(font_px);
+            let galley = ui
+                .painter()
+                .layout_no_wrap(tab.label_zh().to_string(), font.clone(), tp.text_primary);
+            let w = (galley.size().x + 18.0).max(56.0);
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+            if ui.is_rect_visible(rect) {
+                if active || resp.hovered() {
+                    ui.painter().rect_filled(
+                        rect,
+                        CornerRadius::same(3),
+                        palette::with_alpha(tab.accent(), if active { 20 } else { 10 }),
+                    );
+                }
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    tab.label_zh(),
+                    font,
+                    if active {
+                        tp.text_primary
+                    } else {
+                        tp.text_secondary
+                    },
+                );
+                if active {
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            pos2(rect.left() + 5.0, rect.bottom() - 2.0),
+                            vec2((rect.width() - 10.0).max(8.0), 2.0),
+                        ),
+                        CornerRadius::ZERO,
+                        tab.accent(),
+                    );
+                }
+            }
+            if resp.clicked() {
+                chosen = Some(tab);
+            }
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            render_presence_lease_compact_pill(ui, state);
+        });
+    });
+    let r = bar.response.rect;
+    ui.painter().line_segment(
+        [pos2(r.left(), r.bottom() + 1.0), pos2(r.right(), r.bottom() + 1.0)],
+        Stroke::new(0.75_f32, palette::with_alpha(tp.hairline, 140)),
+    );
+    crate::spotlight_tour::record_module_subtab_rect(ui.ctx(), r);
+    ui.add_space(4.0);
+
+    if let Some(tab) = chosen {
+        state.sub_tab = tab;
+        match tab {
+            EventsSubTab::AurabotPanel => state.dispatch_aurabot_rust_refresh(api),
+            EventsSubTab::AurabotQq => {
+                api.fetch_aurabot_status();
+                api.probe_qq_gateway();
+            }
+            EventsSubTab::Waker => api.fetch_waker(),
+            EventsSubTab::Questions => api.fetch_questions(),
+            EventsSubTab::BusOutbox => {
+                api.fetch_events();
+                api.fetch_outbox();
+            }
+        }
+    }
 }
 
 /// 统一提取当前活跃的灵犀单通道入站租约条目（优先 `GET /api/presence/status`，
@@ -1405,16 +1491,17 @@ fn render_presence_lease_badge_strip(ui: &mut Ui, state: &EventsPanelState, elap
     });
 }
 
-fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
+/// 单行 34px 紧凑等宽摘要条（替代旧版 6 联大卡，释放纵向空间）。
+fn render_compact_events_summary_bar(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
     let tp = active_palette();
     let waker_pending = state.waker.as_ref().map(|w| w.counts.act).unwrap_or(0);
     let open_q_cnt = state.questions.as_ref().map(|q| q.open.len()).unwrap_or(0);
 
     let (ab_val, ab_sub, ab_col) = match &state.aurabot {
         Some(ab) if ab.ready => (
-            "运行就绪".to_string(),
+            "就绪".to_string(),
             ab.mode.clone().unwrap_or_else(|| "native".to_string()),
-            crate::theme::active_palette().semantic_ok,
+            tp.semantic_ok,
         ),
         Some(ab) if ab.unconfigured == Some(true) => (
             "未配置".to_string(),
@@ -1424,14 +1511,14 @@ fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
         Some(ab) if ab.error.as_deref().map(|s| !s.is_empty()).unwrap_or(false) => (
             "异常".to_string(),
             truncate_chars(ab.error.as_deref().unwrap_or(""), 16),
-            crate::theme::active_palette().semantic_err,
+            tp.semantic_err,
         ),
         Some(ab) => (
             ab.state.clone().unwrap_or_else(|| "待机".to_string()),
             ab.mode.clone().unwrap_or_else(|| "builtin".to_string()),
-            crate::theme::active_palette().semantic_warn,
+            tp.semantic_warn,
         ),
-        None => ("等待遥测".to_string(), "未拉取".to_string(), tp.text_muted),
+        None => ("未取证".to_string(), "未拉取".to_string(), tp.text_muted),
     };
 
     let (qq_val, qq_col) = qq_status_badge_color(state.qq_probe.as_ref());
@@ -1483,116 +1570,65 @@ fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
         .and_then(|o| o.egress_mode.clone().or_else(|| o.mode.clone()))
         .unwrap_or_else(|| "off".to_string());
 
-    let cards: [(&str, String, String, Color32, IconKind); 6] = [
+    let items: [(&str, String, String, Color32, IconKind); 6] = [
         (
             "待决唤醒",
             waker_pending.to_string(),
-            if waker_pending > 0 {
-                "需要你拍板".to_string()
-            } else {
-                "队列清空".to_string()
-            },
-            if waker_pending > 0 {
-                crate::theme::active_palette().semantic_warn
-            } else {
-                crate::theme::active_palette().semantic_ok
-            },
+            if waker_pending > 0 { "需要拍板".to_string() } else { "队列清空".to_string() },
+            if waker_pending > 0 { tp.semantic_warn } else { tp.semantic_ok },
             IconKind::VitalPulse,
         ),
         (
             "待答问题",
             open_q_cnt.to_string(),
-            if open_q_cnt > 0 {
-                "ask_user 等待中".to_string()
-            } else {
-                "无阻塞提问".to_string()
-            },
-            if open_q_cnt > 0 {
-                crate::theme::active_palette().semantic_err
-            } else {
-                tp.accent_secondary
-            },
+            if open_q_cnt > 0 { "ask_user 等待中".to_string() } else { "无阻塞提问".to_string() },
+            if open_q_cnt > 0 { tp.semantic_err } else { tp.accent_secondary },
             IconKind::Warn,
         ),
-        ("灵犀状态", ab_val, ab_sub, ab_col, IconKind::Butterfly),
-        (
-            "QQ 网关状态",
-            qq_val.to_string(),
-            qq_sub,
-            qq_col,
-            IconKind::DualCoreShield,
-        ),
-        (
-            "事件总数",
-            event_total.to_string(),
-            format!("接入模式: {event_sub}"),
-            tp.accent_secondary,
-            IconKind::Layers,
-        ),
-        (
-            "出站记录数",
-            outbox_cnt.to_string(),
-            format!("出站通道: {outbox_sub}"),
-            tp.accent_primary,
-            IconKind::FederationMesh,
-        ),
+        ("灵犀", ab_val, ab_sub, ab_col, IconKind::Butterfly),
+        ("QQ 网关", qq_val.to_string(), qq_sub, qq_col, IconKind::DualCoreShield),
+        ("事件", event_total.to_string(), format!("模式: {event_sub}"), tp.accent_secondary, IconKind::Layers),
+        ("出站", outbox_cnt.to_string(), format!("通道: {outbox_sub}"), tp.accent_primary, IconKind::FederationMesh),
     ];
 
-    Frame::NONE
-        .fill(palette::with_alpha(
-            tp.surface_1,
-            if tp.is_light { 238 } else { 218 },
-        ))
-        .stroke(Stroke::new(0.75_f32, palette::with_alpha(tp.hairline, 110)))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            let n = cards.len() as f32;
-            let gap = 6.0_f32;
-            let avail = ui.available_width().max(120.0);
-            let cell_w = ((avail - gap * (n - 1.0)) / n).max(88.0);
-            let can_single_row = avail >= n * 96.0 + gap * (n - 1.0);
-            if can_single_row {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for (title, val, sub, accent, icon) in &cards {
-                        ui.allocate_ui_with_layout(
-                            vec2(cell_w, 28.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                let (ir, _) =
-                                    ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                                paint_icon(
-                                    ui.painter(),
-                                    ir.center(),
-                                    12.5,
-                                    *icon,
-                                    *accent,
-                                    elapsed,
+    let font_px = crate::theme::scaled_px(crate::theme::type_scale::CAPTION);
+    let bar = ui.allocate_ui_with_layout(
+        vec2(ui.available_width().max(180.0), 34.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_height(34.0);
+            ui.set_max_height(34.0);
+            ScrollArea::horizontal()
+                .id_salt("events_compact_summary_bar_scroll")
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        for (idx, (title, val, sub, accent, icon)) in items.iter().enumerate() {
+                            if idx > 0 {
+                                let (sep, _) = ui.allocate_exact_size(vec2(1.0, 14.0), Sense::hover());
+                                ui.painter().line_segment(
+                                    [sep.center_top(), sep.center_bottom()],
+                                    Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 130)),
                                 );
-                                ui.label(RichText::new(*title).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_muted));
-                                ui.label(crate::ui_kit::bold_text(val.as_str(), 12.5, *accent))
+                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let (ir, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+                                paint_icon(ui.painter(), ir.center(), 12.0, *icon, *accent, elapsed);
+                                ui.label(RichText::new(*title).size(font_px).color(tp.text_muted));
+                                ui.label(crate::ui_kit::mono_meta(val.as_str(), font_px, *accent))
                                     .on_hover_text(sub.as_str());
-                            },
-                        );
-                    }
+                            });
+                        }
+                    });
                 });
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(10.0, 4.0);
-                    for (title, val, sub, accent, icon) in &cards {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                            paint_icon(ui.painter(), ir.center(), 12.5, *icon, *accent, elapsed);
-                            ui.label(RichText::new(*title).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_muted));
-                            ui.label(crate::ui_kit::bold_text(val.as_str(), 12.5, *accent))
-                                .on_hover_text(sub.as_str());
-                        });
-                    }
-                });
-            }
-        });
+        },
+    );
+    let r = bar.response.rect;
+    ui.painter().line_segment(
+        [pos2(r.left(), r.bottom()), pos2(r.right(), r.bottom())],
+        Stroke::new(0.75_f32, palette::with_alpha(tp.hairline, 135)),
+    );
 }
 
 fn render_events_toolbar(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState, elapsed: f32) {
@@ -2397,14 +2433,13 @@ fn render_aurabot_qq_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                 }
             });
 
-            // 可折叠高级参数区（严格零预填隐私路径或 QQ 号！）
+            // 可折叠高级参数区（零嵌套描边卡片，仅顶部分隔线 + 轻内边距）
             if state.show_advanced_qq {
-                ui.add_space(12.0);
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
                 Frame::NONE
-                    .fill(palette::with_alpha(tp.bg_input, 222))
-                    .stroke(Stroke::new(1.0_f32, tp.border_glass))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::same(14))
+                    .inner_margin(Margin::symmetric(4, 2))
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(
@@ -2602,22 +2637,17 @@ fn render_aurabot_qq_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                 }
             }
 
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             let next_guide = qq_next_action_guide_zh(&conn.next_action, &conn.hint);
-            Frame::NONE
-                .fill(palette::mix_color(tp.bg_elevated, accent, 0.12, 225))
-                .stroke(Stroke::new(1.0_f32, palette::with_alpha(accent, 145)))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(12, 9))
-                .show(ui, |ui| {
-                    ui.label(crate::ui_kit::bold_text(
-                        "下一步指引",
-                        crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
-                        accent,
-                    ));
-                    ui.add_space(3.0);
-                    ui.label(RichText::new(next_guide).size(12.5).color(tp.text_primary));
-                });
+            accent_item_card(ui, accent, |ui| {
+                ui.label(crate::ui_kit::bold_text(
+                    "下一步指引",
+                    crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
+                    accent,
+                ));
+                ui.add_space(3.0);
+                ui.label(RichText::new(next_guide).size(12.5).color(tp.text_primary));
+            });
         });
     }
 }
@@ -2720,45 +2750,32 @@ fn render_waker_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState, ela
                 14.0,
                 tp.text_primary,
             ));
-            let filter_slot = ui.painter().add(Shape::Noop);
-            let filter_inner = Frame::NONE
-                .inner_margin(Margin::symmetric(5, 3))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                        for f in WakerViewFilter::ALL {
-                            let cnt = state
-                                .waker
-                                .as_ref()
-                                .map(|w| match f {
-                                    WakerViewFilter::Act => w.counts.act,
-                                    WakerViewFilter::Done => w.counts.done,
-                                    WakerViewFilter::Audit => w.counts.audit,
-                                    WakerViewFilter::Auto => w.counts.auto,
-                                    WakerViewFilter::Blocked => w.counts.blocked,
-                                })
-                                .unwrap_or(0);
-                            let label = format!("{} ({cnt})", f.label_zh());
-                            let chip_accent = if f == WakerViewFilter::Blocked && cnt > 0 {
-                                tp.semantic_err
-                            } else {
-                                tp.semantic_warn
-                            };
-                            if mini_toggle_chip(ui, &label, state.waker_filter == f, chip_accent)
-                                .clicked()
-                            {
-                                state.waker_filter = f;
-                            }
-                        }
-                    });
-                });
-            paint_pill_tray_into_slot(
-                ui.painter(),
-                filter_slot,
-                filter_inner.response.rect,
-                11.0,
-                tp.semantic_warn,
-            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                for f in WakerViewFilter::ALL {
+                    let cnt = state
+                        .waker
+                        .as_ref()
+                        .map(|w| match f {
+                            WakerViewFilter::Act => w.counts.act,
+                            WakerViewFilter::Done => w.counts.done,
+                            WakerViewFilter::Audit => w.counts.audit,
+                            WakerViewFilter::Auto => w.counts.auto,
+                            WakerViewFilter::Blocked => w.counts.blocked,
+                        })
+                        .unwrap_or(0);
+                    let label = format!("{} ({cnt})", f.label_zh());
+                    let chip_accent = if f == WakerViewFilter::Blocked && cnt > 0 {
+                        tp.semantic_err
+                    } else {
+                        tp.semantic_warn
+                    };
+                    if mini_toggle_chip(ui, &label, state.waker_filter == f, chip_accent).clicked()
+                    {
+                        state.waker_filter = f;
+                    }
+                }
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if action_pill_button(
                     ui,
@@ -3224,41 +3241,36 @@ fn render_questions_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState,
                     .color(tp.text_muted),
             );
         } else {
-            for q in answered_list.iter().take(20) {
-                Frame::NONE
-                    .fill(palette::with_alpha(tp.bg_card, 200))
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        palette::with_alpha(tp.border_glass, 100),
-                    ))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            mini_badge(ui, "已回答", crate::theme::active_palette().semantic_ok);
-                            ui.label(crate::ui_kit::bold_text(
-                                q.question.as_str(),
-                                12.5,
-                                tp.text_primary,
-                            ));
-                        });
-                        if let Some(ans) = q.answer.as_deref() {
-                            ui.add_space(3.0);
-                            ui.label(
-                                RichText::new(format!("回复: {ans}"))
-                                    .size(12.5)
-                                    .color(crate::theme::active_palette().accent_highlight),
-                            );
-                        }
-                        if let Some(at) = q.answered_at.as_deref() {
-                            ui.label(
-                                RichText::new(format!("时间: {at}"))
-                                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
-                                    .color(tp.text_muted),
-                            );
-                        }
+            for (idx, q) in answered_list.iter().take(20).enumerate() {
+                if idx > 0 {
+                    ui.separator();
+                }
+                accent_item_card(ui, tp.semantic_ok, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        mini_badge(ui, "已回答", tp.semantic_ok);
+                        ui.label(crate::ui_kit::bold_text(
+                            q.question.as_str(),
+                            12.5,
+                            tp.text_primary,
+                        ));
                     });
-                ui.add_space(6.0);
+                    if let Some(ans) = q.answer.as_deref() {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(format!("回复: {ans}"))
+                                .size(12.5)
+                                .color(tp.accent_highlight),
+                        );
+                    }
+                    if let Some(at) = q.answered_at.as_deref() {
+                        ui.label(
+                            RichText::new(format!("时间: {at}"))
+                                .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
+                                .color(tp.text_muted),
+                        );
+                    }
+                });
+                ui.add_space(4.0);
             }
         }
     });
@@ -3374,33 +3386,36 @@ fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
         state.outbox.as_ref(),
     );
     egui::CollapsingHeader::new(crate::ui_kit::bold_text(
-        "灵犀单轴实时事件脉冲时间线 · Inbound → Policy Route → Ask/Waker → Core Outbox",
+        "灵犀单轴实时事件脉冲时间线 · Inbound -> Policy Route -> Ask/Waker -> Core Outbox",
         crate::theme::scaled_px(crate::theme::type_scale::SUBTITLE),
         tp.text_primary,
     ))
     .default_open(true)
     .show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
+            let cap_px = crate::theme::scaled_px(crate::theme::type_scale::CAPTION);
             for (label, color) in [
                 ("Inbound Envelope", tp.accent_secondary),
                 ("Policy Route", tp.accent_primary),
                 ("Ask/Waker", tp.semantic_warn),
                 ("Core Outbox 回执", tp.semantic_info),
             ] {
-                ui.label(crate::ui_kit::bold_text(
-                    format!("● {label}"),
-                    crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
-                    color,
-                ));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let (dr, _) = ui.allocate_exact_size(vec2(8.0, 12.0), Sense::hover());
+                    ui.painter().circle_filled(dr.center(), 3.2, color);
+                    ui.label(crate::ui_kit::bold_text(label, cap_px, color));
+                });
             }
         });
+        let cap_px = crate::theme::scaled_px(crate::theme::type_scale::CAPTION);
         ui.label(
             RichText::new("Policy Route · 当前 API 未提供可验证路由记录，保留为空段")
-                .small()
+                .size(cap_px)
                 .color(tp.text_muted),
         );
         if pulses.is_empty() {
-            ui.label(RichText::new("暂无可显示的事件记录").color(tp.text_muted));
+            ui.label(RichText::new("暂无可显示的事件记录").size(cap_px).color(tp.text_muted));
         }
         for pulse in &pulses {
             let id_label = pulse
@@ -3416,7 +3431,7 @@ fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                         "Ask/Waker",
                         "Core Outbox 回执",
                     ][pulse.lane as usize],
-                    crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
+                    cap_px,
                     [
                         tp.accent_secondary,
                         tp.accent_primary,
@@ -3424,13 +3439,13 @@ fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                         tp.semantic_info,
                     ][pulse.lane as usize],
                 ));
-                ui.label(RichText::new(&pulse.title).color(tp.text_primary));
-                ui.label(RichText::new(id_label).small().color(tp.text_secondary));
+                ui.label(RichText::new(&pulse.title).size(cap_px).color(tp.text_primary));
+                ui.label(RichText::new(id_label).size(cap_px).color(tp.text_secondary));
                 if let Some(status) = &pulse.status {
-                    ui.label(RichText::new(status).small().color(tp.text_secondary));
+                    ui.label(RichText::new(status).size(cap_px).color(tp.text_secondary));
                 }
                 if !pulse.at.is_empty() {
-                    ui.label(RichText::new(&pulse.at).small().color(tp.text_muted));
+                    ui.label(RichText::new(&pulse.at).size(cap_px).color(tp.text_muted));
                 }
             });
         }
@@ -3809,88 +3824,80 @@ fn glass_section_box(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mu
     });
 }
 
-/// 带左侧 3px 抗锯齿语义色柱的七曜 SDF 子项卡片（Waker / Ask / 入站 / 出站统一复用）
+/// 轻量平铺语义列表行（3px 左侧语义色条 + 极轻底雾 + 底部分隔丝，彻底杜绝「卡片套卡片」）。
 fn accent_item_card(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mut Ui)) {
     let tp = active_palette();
-    let cur_theme = active_theme();
     let slot = ui.painter().add(Shape::Noop);
     let inner = Frame::NONE
         .inner_margin(Margin {
-            left: 17,
-            right: 13,
-            top: 11,
-            bottom: 11,
+            left: 14,
+            right: 8,
+            top: 8,
+            bottom: 8,
         })
         .show(ui, |ui| {
-            ui.set_min_width((ui.available_width() - 6.0).max(140.0));
+            ui.set_min_width((ui.available_width() - 4.0).max(140.0));
             add_contents(ui);
         });
     let rect = inner.response.rect;
-    let fill = palette::mix_color(
-        tp.bg_glass_strong,
-        accent,
-        if tp.is_light { 0.025 } else { 0.055 },
-        if tp.is_light { 244 } else { 216 },
+    let tint_bg = palette::with_alpha(accent, if tp.is_light { 12 } else { 16 });
+    ui.painter().set(
+        slot,
+        Shape::Vec(vec![
+            Shape::rect_filled(rect, CornerRadius::same(3), tint_bg),
+            Shape::rect_filled(
+                egui::Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
+                CornerRadius::ZERO,
+                accent,
+            ),
+            Shape::line_segment(
+                [rect.left_bottom(), rect.right_bottom()],
+                Stroke::new(0.75_f32, palette::with_alpha(tp.hairline, 120)),
+            ),
+        ]),
     );
-    let mut st = SdfSurfaceStyle::from_theme(
-        &tp,
-        None,
-        Some(fill),
-        Some(accent),
-        Some(accent),
-        false,
-        ui.ctx().input(|i| i.pointer.hover_pos()),
-    );
-    st.left_bar_width = 3.0;
-    if tp.glass_refraction > 0.02 {
-        st.blur_layer = BlurSourceLayer::L1StageBackdrop;
-    }
-    soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, rect, &st);
-    if cur_theme == ThemeId::ObsidianPrism {
-        paint_obsidian_micro_brackets(ui.painter(), rect, palette::with_alpha(accent, 130), 6.5);
-    }
 }
 
+/// 轻量内联探诊指标栏（去嵌套外框，3px 左色条 + 等宽数值，彻底消除 Hero 内卡片套卡片）。
 fn sub_metric_card(ui: &mut Ui, title: &str, value: &str, detail: &str, accent: Color32) {
     let tp = active_palette();
     let slot = ui.painter().add(Shape::Noop);
-    let inner = Frame::NONE.inner_margin(Margin::same(10)).show(ui, |ui| {
-        ui.set_min_width((ui.available_width() - 4.0).max(120.0));
-        ui.label(RichText::new(title).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_muted));
-        ui.add_space(3.0);
-        ui.label(crate::ui_kit::bold_text(value, 14.0, accent));
-        ui.add_space(2.0);
-        ui.label(
-            RichText::new(truncate_chars(detail, 44))
-                .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
-                .monospace()
-                .color(tp.text_secondary),
-        );
-    });
-    let mut st = SdfSurfaceStyle::from_theme(
-        &tp,
-        Some(if tp.use_chamfer {
-            0.0
-        } else if tp.is_light {
-            4.0
-        } else {
-            10.0
-        }),
-        Some(palette::mix_color(
-            tp.bg_input,
-            accent,
-            if tp.is_light { 0.03 } else { 0.06 },
-            if tp.is_light { 240 } else { 216 },
-        )),
-        Some(accent),
-        None,
-        false,
-        None,
+    let inner = Frame::NONE
+        .inner_margin(Margin {
+            left: 12,
+            right: 6,
+            top: 6,
+            bottom: 6,
+        })
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 4.0).max(120.0));
+            ui.label(
+                RichText::new(title)
+                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
+                    .color(tp.text_muted),
+            );
+            ui.add_space(2.0);
+            ui.label(crate::ui_kit::bold_text(value, 14.0, accent));
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(truncate_chars(detail, 44))
+                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
+                    .monospace()
+                    .color(tp.text_secondary),
+            );
+        });
+    let rect = inner.response.rect;
+    ui.painter().set(
+        slot,
+        Shape::rect_filled(
+            egui::Rect::from_min_size(
+                pos2(rect.left(), rect.top() + 4.0),
+                vec2(2.5, (rect.height() - 8.0).max(8.0)),
+            ),
+            CornerRadius::ZERO,
+            palette::with_alpha(accent, 190),
+        ),
     );
-    st.shadow_blur = 0.0;
-    st.shadow_color = Color32::TRANSPARENT;
-    st.blur_layer = BlurSourceLayer::None;
-    soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, inner.response.rect, &st);
 }
 
 fn labeled_input(ui: &mut Ui, label: &str, buf: &mut String, hint: &str, secret: bool) {
