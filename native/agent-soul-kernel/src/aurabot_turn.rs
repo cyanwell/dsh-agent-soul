@@ -1186,10 +1186,22 @@ impl agent_soul_aurabot::http_api::TestSendGateway for OneBotOutboxGateway {
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let segments = [OneBotSegment::text(text.to_string())];
+            self.send_test_segments(chat_id, &segments, "test-send")
+                .await
+        })
+    }
+
+    fn send_test_segments<'a>(
+        &'a self,
+        chat_id: &'a str,
+        segments: &'a [OneBotSegment],
+        label: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
             let cfg = self.runtime.api_state.config.read().clone();
             let core_outbox = should_route_via_core_outbox(&cfg);
             match self
-                .dispatch_segments_honest(chat_id, &segments, "test-send")
+                .dispatch_segments_honest(chat_id, segments, label)
                 .await
             {
                 OutboundDeliveryResult::Sent {

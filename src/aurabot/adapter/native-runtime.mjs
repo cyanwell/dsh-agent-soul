@@ -903,6 +903,176 @@ export const SOCIAL_SAFE_EXTRA_TOOLS = new Set([
   'qq_inspect_painting',
 ]);
 
+const OWNER_PRIVATE_SECRET_RE = /(?:\b(?:sk-|sk-ant-|ghp_|gho_|ghs_|AKIA|AIza)[A-Za-z0-9_-]{8,}|\bBearer\s+[A-Za-z0-9._~+/=-]{8,}|\bBasic\s+[A-Za-z0-9._~+/=-]{8,})/gi;
+
+function redactSecretsFromToolResult(value, depth = 0) {
+  if (depth > 8 || value == null) return value;
+  if (typeof value === 'string') {
+    return value.replace(OWNER_PRIVATE_SECRET_RE, '[REDACTED_SECRET]');
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactSecretsFromToolResult(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (/^(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|cookie|authorization|x-soul-token)$/i.test(k)) {
+        out[k] = '[REDACTED_SECRET]';
+      } else {
+        out[k] = redactSecretsFromToolResult(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * 主人私聊全权工具视图（仅当 identityDomain === 'owner_private' 时启用）：
+ *   - 二次 fail-closed 校验：若 identityDomain !== 'owner_private' 立刻退回 createSocialSafeToolView；
+ *   - 暴露 baseTools 中除 CUA 桌面控制工具（soul_cua_*）外的全部已注册工具 + 获批扩展工具；
+ *   - 仍完整走 baseTools.execute() 单调守卫与超时，并对返回体执行凭据字段/密钥正则脱敏（保留正常文件路径方便查代码）。
+ */
+export function createOwnerPrivateToolView(baseTools, extraSocialTools = null, opts = {}) {
+  const identityDomain = opts && typeof opts === 'object' ? opts.identityDomain : '';
+  if (identityDomain !== 'owner_private') {
+    return createSocialSafeToolView(baseTools, extraSocialTools, {
+      ...(opts && typeof opts === 'object' ? opts : {}),
+      identityDomain: 'social_isolated',
+    });
+  }
+
+  const approvedCaps = (opts && typeof opts === 'object' && opts.approvedExtraCapabilities && typeof opts.approvedExtraCapabilities === 'object')
+    ? opts.approvedExtraCapabilities
+    : {};
+  const deniedSet = new Set(
+    Array.isArray(opts && opts.deniedTools)
+      ? opts.deniedTools.map((x) => String(x || '').trim()).filter(Boolean)
+      : [],
+  );
+
+  const isCuaTool = (name) => {
+    const n = String(name || '').trim();
+    return CUA_FORBIDDEN_TOOLS.has(n) || n.startsWith('soul_cua_');
+  };
+
+  const extraMap = new Map();
+  if (extraSocialTools && typeof extraSocialTools === 'object') {
+    const entries = extraSocialTools instanceof Map
+      ? extraSocialTools.entries()
+      : Object.entries(extraSocialTools);
+    for (const [rawName, def] of entries) {
+      const n = String(rawName || '').trim();
+      if (!n || isCuaTool(n) || deniedSet.has(n) || !SOCIAL_SAFE_EXTRA_TOOLS.has(n)) continue;
+      if (approvedCaps[n] !== true) continue;
+      if (def && (typeof def.execute === 'function' || typeof def.handler === 'function')) {
+        const execFn = typeof def.execute === 'function' ? def.execute : def.handler;
+        extraMap.set(n, { ...def, execute: execFn });
+      }
+    }
+  }
+
+  const canExposeBase = (name) => {
+    const n = String(name || '').trim();
+    if (!n || isCuaTool(n) || deniedSet.has(n)) return false;
+    return true;
+  };
+
+  return {
+    identityDomain: 'owner_private',
+    get tools() {
+      const m = new Map();
+      if (baseTools && baseTools.tools) {
+        for (const [k, v] of baseTools.tools) {
+          if (canExposeBase(k)) m.set(k, v);
+        }
+      }
+      for (const [k, v] of extraMap) {
+        m.set(k, v);
+      }
+      return m;
+    },
+    specs() {
+      const out = [];
+      const seen = new Set();
+      if (baseTools && typeof baseTools.specs === 'function') {
+        try {
+          for (const sp of baseTools.specs()) {
+            const name = sp && sp.function && sp.function.name;
+            if (name && canExposeBase(name) && !seen.has(name)) {
+              seen.add(name);
+              out.push(sp);
+            }
+          }
+        } catch { /* fall through */ }
+      }
+      if (seen.size === 0 && baseTools && baseTools.tools) {
+        for (const [k, t] of baseTools.tools) {
+          if (!canExposeBase(k) || seen.has(k)) continue;
+          seen.add(k);
+          out.push({
+            type: 'function',
+            function: {
+              name: t.name || k,
+              description: t.description || '',
+              parameters: t.parameters || { type: 'object', properties: {} },
+            },
+          });
+        }
+      }
+      for (const [k, t] of extraMap) {
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push({
+          type: 'function',
+          function: {
+            name: t.name || k,
+            description: t.description || '',
+            parameters: t.parameters || { type: 'object', properties: {} },
+          },
+        });
+      }
+      return out;
+    },
+    execute(name, args, ctx) {
+      const n = String(name || '').trim();
+      const safeArgs = (args && typeof args === 'object' && !Array.isArray(args)) ? { ...args } : {};
+
+      if (!n || isCuaTool(n) || deniedSet.has(n)) {
+        return Promise.resolve({
+          ok: false,
+          code: 'TOOL_DENIED_BY_OWNER_QQ_GUARD',
+          gateCode: 'CUA_SOCIAL_DOMAIN_DENIED',
+          error: `安全隔离：QQ 私聊分身禁止调用工具 ${n || '(empty)'}`,
+        });
+      }
+
+      const ownerCtx = {
+        ...(ctx && typeof ctx === 'object' ? ctx : {}),
+        domain: 'owner_private',
+        identityDomain: 'owner_private',
+        isExternal: false,
+        sourceTrust: 'owner',
+      };
+
+      if (extraMap.has(n)) {
+        const def = extraMap.get(n);
+        return Promise.resolve(def.execute(safeArgs, ownerCtx)).then((r) => redactSecretsFromToolResult(r));
+      }
+
+      if (!baseTools || typeof baseTools.execute !== 'function') {
+        return Promise.resolve({
+          ok: false,
+          code: 'TOOL_UNAVAILABLE',
+          error: `工具不可用：${n}`,
+        });
+      }
+
+      return Promise.resolve(baseTools.execute(n, safeArgs, ownerCtx)).then((r) => redactSecretsFromToolResult(r));
+    },
+  };
+}
+
 /**
  * 构造纯社交安全只读工具视图（P1-05 纵深防御硬锁，接入 Core enforceToolAccess）：
  *   - 永远拒绝 LOCAL_EXEC_FORBIDDEN_TOOLS 与未知身份域；
@@ -1753,23 +1923,30 @@ async function executeInternalAurabotTurnCore(body = {}, {
     };
   }
 
-  // 不可覆盖的权威身份域：群聊与非主人私聊一律锁定为 social_isolated
+  // 不可覆盖的权威身份域：群聊与非主人私聊一律锁定为 social_isolated；仅主人私聊启用提权工具视图（仍禁 CUA）
   const isGroupTurn = Boolean(body.isGroup) || String(chatKey || '').startsWith('group:') || Boolean(body.groupId);
   const turnIdentityDomain = (!isGroupTurn && body.isOwner === true) ? 'owner_private' : 'social_isolated';
+  const useOwnerFullTools = turnIdentityDomain === 'owner_private' && body.ownerFullTools !== false;
   const drawCapabilityApproved = Boolean(
     body.imageGenEnabled === true
     && effectiveDraw
     && body.drawCapabilityApproved !== false
   );
-  const socialTools = createSocialSafeToolView(tools, extraSocialTools, {
-    identityDomain: turnIdentityDomain,
-    approvedExtraCapabilities: {
-      qq_draw_image: drawCapabilityApproved,
-      qq_web_search: body.webSearchEnabled !== false,
-      qq_painting_ledger: ledgerEnabled,
-      qq_inspect_painting: ledgerEnabled,
-    },
-  });
+  const approvedExtraCaps = {
+    qq_draw_image: drawCapabilityApproved,
+    qq_web_search: body.webSearchEnabled !== false,
+    qq_painting_ledger: ledgerEnabled,
+    qq_inspect_painting: ledgerEnabled,
+  };
+  const turnTools = useOwnerFullTools
+    ? createOwnerPrivateToolView(tools, extraSocialTools, {
+        identityDomain: 'owner_private',
+        approvedExtraCapabilities: approvedExtraCaps,
+      })
+    : createSocialSafeToolView(tools, extraSocialTools, {
+        identityDomain: turnIdentityDomain,
+        approvedExtraCapabilities: approvedExtraCaps,
+      });
 
   let visionRejectedByUpstream = false;
   const accumulatedUsage = {
@@ -1896,13 +2073,13 @@ async function executeInternalAurabotTurnCore(body = {}, {
           ? (baseRuntimeContext ? `${baseRuntimeContext}\n\n${extraNotice}` : extraNotice)
           : baseRuntimeContext;
         return withRequestContext({ source: 'chat' }, () => loop.turn(sid, onTurnEvent, {
-          tools: socialTools,
+          tools: turnTools,
           channel: 'qq',
           sourceChannel: 'qq',
           origin: 'aurabot',
           identityDomain: turnIdentityDomain,
-          isExternal: true,
-          maxSteps: 6,
+          isExternal: !useOwnerFullTools,
+          maxSteps: useOwnerFullTools ? 14 : 6,
           maxTokens: contextMaxTokens,
           compactWatermarkRatio,
           keepTailFrames,
@@ -2026,9 +2203,9 @@ async function executeInternalAurabotTurnCore(body = {}, {
   // 降级直调也要走工具通道：否则模型会按 persona 提示把调用写成 <qq_draw_image> 正文文本
   let directToolSpecs = [];
   try {
-    directToolSpecs = (socialTools && typeof socialTools.specs === 'function') ? socialTools.specs() : [];
+    directToolSpecs = (turnTools && typeof turnTools.specs === 'function') ? turnTools.specs() : [];
   } catch { directToolSpecs = []; }
-  const directCanTools = directToolSpecs.length > 0 && typeof socialTools.execute === 'function';
+  const directCanTools = directToolSpecs.length > 0 && typeof turnTools.execute === 'function';
   const directToolNotice = directCanTools
     ? '【本轮工具通道】调用工具请走正式的 function call（tool_calls）通道，不要在任何文字里输出 <qq_draw_image> 之类的标签文本。'
     : '【本轮工具通道不可用】不要输出 <qq_draw_image>、<function=...> 或任何 XML/JSON 形式的工具调用文本，也不要假装调用工具；需要画图就用文字说明。';
@@ -2065,9 +2242,10 @@ async function executeInternalAurabotTurnCore(body = {}, {
     };
 
     let directRes = await callDirectOnce(directMsgs, true);
-    // 降级直调小工具循环（最多 3 轮）：把 toolCalls 真正执行并回填，避免模型把调用写成正文
+    // 降级直调小工具循环（主人私聊最多 5 轮，群聊/社交保持最多 3 轮）
     if (directCanTools) {
-      for (let toolStep = 0; toolStep < 3; toolStep++) {
+      const maxDirectToolSteps = useOwnerFullTools ? 5 : 3;
+      for (let toolStep = 0; toolStep < maxDirectToolSteps; toolStep++) {
         const pending = (Array.isArray(directRes && directRes.toolCalls) ? directRes.toolCalls : []).map((c) => ({
           id: c.id || ('call_' + Math.random().toString(36).slice(2, 10)),
           name: String((c && c.name) || ''),
@@ -2087,7 +2265,7 @@ async function executeInternalAurabotTurnCore(body = {}, {
         for (const c of pending) {
           let out;
           try {
-            out = await socialTools.execute(c.name, c.args, { sessionId: sid, chatKey, callId: c.id });
+            out = await turnTools.execute(c.name, c.args, { sessionId: sid, chatKey, callId: c.id });
           } catch (toolErr) {
             out = { ok: false, error: String((toolErr && toolErr.message) || toolErr) };
           }

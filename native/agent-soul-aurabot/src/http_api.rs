@@ -23,10 +23,11 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use chrono::{Local, TimeZone};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -61,12 +62,41 @@ pub struct AurabotApiState {
     pub test_send_gateway: RwLock<Option<Arc<dyn TestSendGateway>>>,
 }
 
+const MAX_TEST_SEND_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TEST_SEND_IMAGE_B64_CHARS: usize = 5_600_000;
+const MAX_TEST_SEND_BODY_BYTES: usize = 8 * 1024 * 1024;
+
 pub trait TestSendGateway: Send + Sync {
     fn send_test<'a>(
         &'a self,
         chat_id: &'a str,
         text: &'a str,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>>;
+
+    fn send_test_segments<'a>(
+        &'a self,
+        chat_id: &'a str,
+        segments: &'a [OneBotSegment],
+        label: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        let fallback_text = {
+            let parts: Vec<String> = segments
+                .iter()
+                .filter_map(|seg| match seg {
+                    OneBotSegment::Text { text } if !text.trim().is_empty() => {
+                        Some(text.trim().to_string())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if parts.is_empty() {
+                label.to_string()
+            } else {
+                parts.join(" ")
+            }
+        };
+        Box::pin(async move { self.send_test(chat_id, &fallback_text).await })
+    }
 }
 
 impl AurabotApiState {
@@ -204,7 +234,10 @@ pub fn api_subrouter(state: Arc<AurabotApiState>) -> Router {
         .route("/snowluma/start", post(post_snowluma_start))
         .route("/snowluma/stop", post(post_snowluma_stop))
         .route("/snowluma/attach", post(post_snowluma_attach))
-        .route("/test-send", post(post_test_send))
+        .route(
+            "/test-send",
+            post(post_test_send).layer(DefaultBodyLimit::max(MAX_TEST_SEND_BODY_BYTES)),
+        )
         .route("/stickers", get(get_stickers))
         .route("/modules", get(get_modules))
         .route("/modules/reload", post(post_modules_reload))
@@ -1262,6 +1295,78 @@ struct TestSendBody {
     group_id: Option<String>,
     #[serde(default)]
     user_id: Option<String>,
+    #[serde(default)]
+    image_base64: Option<String>,
+}
+
+fn detect_safe_test_send_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8
+        && bytes[0] == 0x89
+        && bytes[1] == 0x50
+        && bytes[2] == 0x4e
+        && bytes[3] == 0x47
+        && bytes[4] == 0x0d
+        && bytes[5] == 0x0a
+        && bytes[6] == 0x1a
+        && bytes[7] == 0x0a
+    {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 6
+        && bytes[0] == b'G'
+        && bytes[1] == b'I'
+        && bytes[2] == b'F'
+        && bytes[3] == b'8'
+        && (bytes[4] == b'7' || bytes[4] == b'9')
+        && bytes[5] == b'a'
+    {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+fn validate_test_send_image_base64(raw: &str) -> Result<(String, usize, &'static str), &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("imageBase64 不能为空");
+    }
+    let payload = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+        let lower = trimmed.to_ascii_lowercase();
+        let Some(marker_pos) = lower.find(";base64,") else {
+            return Err("data URL 图片必须包含 ;base64, 标记");
+        };
+        &trimmed[(marker_pos + ";base64,".len())..]
+    } else {
+        trimmed
+    };
+    let compact: String = payload
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '\t' | '\r' | '\n'))
+        .collect();
+    if compact.is_empty() {
+        return Err("imageBase64 解码载荷为空");
+    }
+    if compact.len() > MAX_TEST_SEND_IMAGE_B64_CHARS {
+        return Err("imageBase64 体积超出上限（最大 4 MiB）");
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(compact.as_bytes())
+        .map_err(|_| "imageBase64 编码格式非法")?;
+    if decoded.is_empty() {
+        return Err("imageBase64 解码内容为空");
+    }
+    if decoded.len() > MAX_TEST_SEND_IMAGE_BYTES {
+        return Err("图片字节数超出上限（最大 4 MiB）");
+    }
+    let mime = detect_safe_test_send_image_mime(&decoded)
+        .ok_or("仅支持 PNG/JPEG/GIF/WEBP 图片魔数")?;
+    Ok((compact, decoded.len(), mime))
 }
 
 async fn post_test_send(
@@ -1269,19 +1374,6 @@ async fn post_test_send(
     Json(req): Json<TestSendBody>,
 ) -> (StatusCode, Json<Value>) {
     let cfg = state.config.read().clone();
-    let raw_text = req
-        .text
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("AuraBot 原生测试消息");
-    let cleaned = clean_outbound_text(raw_text);
-    if cleaned.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "清洗后的测试消息内容为空" })),
-        );
-    }
 
     let (is_group, target_str) = if let Some(gid) = req
         .group_id
@@ -1331,25 +1423,113 @@ async fn post_test_send(
         format!("private:{target_num}")
     };
 
+    let raw_image_b64 = req
+        .image_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_image = raw_image_b64.is_some();
+
+    let validated_image = if let Some(raw_b64) = raw_image_b64 {
+        let owner = cfg.owner_qq.trim();
+        if is_group || owner.is_empty() || target_str != owner {
+            state.log_event(
+                "warn",
+                "chat",
+                "TEST_SEND_IMAGE_DENIED",
+                &format!("拦截非主人私聊 test-send 传图请求 -> {target_label}"),
+                None,
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false,
+                    "code": "IMAGE_OWNER_PRIVATE_ONLY",
+                    "error": "安全隔离：test-send 传图仅允许发送至 ownerQq 本人私聊",
+                })),
+            );
+        }
+        match validate_test_send_image_base64(raw_b64) {
+            Ok(v) => Some(v),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "code": "INVALID_IMAGE_BASE64",
+                        "error": err,
+                    })),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let cleaned = if has_image {
+        req.text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(clean_outbound_text)
+            .unwrap_or_default()
+    } else {
+        let raw_text = req
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("AuraBot 原生测试消息");
+        let c = clean_outbound_text(raw_text);
+        if c.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "清洗后的测试消息内容为空" })),
+            );
+        }
+        c
+    };
+
+    let mut segments: Vec<OneBotSegment> = Vec::with_capacity(2);
+    if !cleaned.is_empty() {
+        segments.push(OneBotSegment::text(cleaned.clone()));
+    }
+    let (image_bytes, image_mime) = if let Some((clean_b64, img_len, img_mime)) = validated_image {
+        segments.push(OneBotSegment::image(format!("base64://{clean_b64}")));
+        (Some(img_len), Some(img_mime))
+    } else {
+        (None, None)
+    };
+    let summary_label = if cleaned.is_empty() {
+        "[图片]".to_string()
+    } else {
+        cleaned.clone()
+    };
+
     if cfg.dry_run {
         state.log_event(
             "info",
             "chat",
             "TEST_SEND_DRY_RUN",
             &format!("试运行拦截测试消息 -> {target_label}"),
-            Some(&cleaned),
+            Some(&summary_label),
         );
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "dryRun": true,
-                "sent": false,
-                "target": target_label,
-                "cleanedText": cleaned,
-                "message": "当前处于试运行模式（dryRun=true），未实际发出",
-            })),
-        );
+        let mut resp = json!({
+            "ok": true,
+            "dryRun": true,
+            "sent": false,
+            "target": target_label,
+            "cleanedText": cleaned,
+            "imageAttached": has_image,
+            "message": "当前处于试运行模式（dryRun=true），未实际发出",
+        });
+        if let Some(len) = image_bytes {
+            resp["imageBytes"] = json!(len);
+        }
+        if let Some(mime) = image_mime {
+            resp["imageMime"] = json!(mime);
+        }
+        return (StatusCode::OK, Json(resp));
     }
 
     let test_gateway = { state.test_send_gateway.read().clone() };
@@ -1359,7 +1539,9 @@ async fn post_test_send(
         } else {
             format!("private:{target_num}")
         };
-        let result = gateway.send_test(&chat_id, &cleaned).await;
+        let result = gateway
+            .send_test_segments(&chat_id, &segments, &summary_label)
+            .await;
         let delivery = result
             .get("state")
             .and_then(Value::as_str)
@@ -1385,7 +1567,15 @@ async fn post_test_send(
         let mut body = json!({
             "ok": true, "dryRun": false, "sent": sent, "state": public_state,
             "target": target_label, "cleanedText": cleaned,
+            "imageAttached": has_image,
+            "imageSent": has_image && sent,
         });
+        if let Some(len) = image_bytes {
+            body["imageBytes"] = json!(len);
+        }
+        if let Some(mime) = image_mime {
+            body["imageMime"] = json!(mime);
+        }
         if let Some(id) = external_id {
             body["externalMessageId"] = json!(id);
         }
@@ -1409,11 +1599,10 @@ async fn post_test_send(
         cfg.effective_http_token(),
         cfg.effective_ws_token(),
     );
-    let segs = [OneBotSegment::text(cleaned.clone())];
     let send_res = if is_group {
-        client.send_group_msg(target_num, &segs).await
+        client.send_group_msg(target_num, &segments).await
     } else {
-        client.send_private_msg(target_num, &segs).await
+        client.send_private_msg(target_num, &segments).await
     };
 
     match send_res {
@@ -1425,17 +1614,23 @@ async fn post_test_send(
                 &format!("测试消息已发送至 {target_label} (message_id={mid})"),
                 None,
             );
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "ok": true,
-                    "dryRun": false,
-                    "sent": true,
-                    "messageId": mid,
-                    "target": target_label,
-                    "cleanedText": cleaned,
-                })),
-            )
+            let mut resp = json!({
+                "ok": true,
+                "dryRun": false,
+                "sent": true,
+                "messageId": mid,
+                "target": target_label,
+                "cleanedText": cleaned,
+                "imageAttached": has_image,
+                "imageSent": has_image,
+            });
+            if let Some(len) = image_bytes {
+                resp["imageBytes"] = json!(len);
+            }
+            if let Some(mime) = image_mime {
+                resp["imageMime"] = json!(mime);
+            }
+            (StatusCode::OK, Json(resp))
         }
         Err(err) => {
             let safe_err = redact_secrets(

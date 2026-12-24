@@ -3327,3 +3327,165 @@ fn test_chat_hub_media_segments_merge_dedup_and_cap() {
         Some("https://cdn.example/img5.png")
     );
 }
+
+#[tokio::test]
+async fn test_26_test_send_image_owner_private_only_and_magic_validation() {
+    use agent_soul_aurabot::chat::hub::ChatHub;
+    use agent_soul_aurabot::chat::title_filter::TitleFilter;
+    use agent_soul_aurabot::http_api::{build_router, AurabotApiState, TestSendGateway};
+    use agent_soul_aurabot::onebot::OneBotSegment;
+    use agent_soul_aurabot::persona::PersonaStore;
+    use agent_soul_aurabot::storage::AurabotStorage;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use base64::Engine as _;
+    use http_body_util::BodyExt;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    struct RecordingGateway {
+        calls: Mutex<Vec<(String, Vec<OneBotSegment>, String)>>,
+    }
+
+    impl TestSendGateway for RecordingGateway {
+        fn send_test<'a>(
+            &'a self,
+            _chat_id: &'a str,
+            _text: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+            Box::pin(async { json!({ "state": "sent", "messageId": 1001 }) })
+        }
+
+        fn send_test_segments<'a>(
+            &'a self,
+            chat_id: &'a str,
+            segments: &'a [OneBotSegment],
+            label: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((chat_id.to_string(), segments.to_vec(), label.to_string()));
+            Box::pin(async {
+                json!({
+                    "state": "sent",
+                    "coreOutbox": true,
+                    "externalMessageId": "ext-img-001",
+                    "messageId": 2002
+                })
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("as-test-send-img-{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&dir);
+
+    let mut cfg = AurabotConfig::default();
+    cfg.owner_qq = "100001".to_string();
+    cfg.dry_run = false;
+    cfg.enabled = true;
+
+    let storage = Arc::new(AurabotStorage::open_in_memory().unwrap());
+    let title_filter = Arc::new(TitleFilter::new(Arc::new(MockTitleLookup)));
+    let hub = Arc::new(ChatHub::new(64));
+    let personas = Arc::new(PersonaStore::new(dir.join("personas")));
+    let state = AurabotApiState::with_config_path(
+        cfg,
+        Some(dir.join("config.json")),
+        storage,
+        title_filter,
+        hub,
+        personas,
+    );
+    let gw = Arc::new(RecordingGateway {
+        calls: Mutex::new(Vec::new()),
+    });
+    *state.test_send_gateway.write() = Some(gw.clone());
+    let app = build_router(state);
+
+    let post_json = |body: Value| {
+        let app = app.clone();
+        async move {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/aurabot/api/test-send")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let json_val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, json_val)
+        }
+    };
+
+    // 1x1 transparent PNG
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    // 1) Owner private with text + PNG -> 200 OK & both text/image segments sent
+    let (st, v) = post_json(json!({
+        "text": "早安晨报图",
+        "imageBase64": png_b64
+    }))
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={v}");
+    assert_eq!(v.get("sent").and_then(Value::as_bool), Some(true));
+    assert_eq!(v.get("imageAttached").and_then(Value::as_bool), Some(true));
+    assert_eq!(v.get("imageSent").and_then(Value::as_bool), Some(true));
+    assert_eq!(v.get("imageMime").and_then(Value::as_str), Some("image/png"));
+    assert_eq!(v.get("target").and_then(Value::as_str), Some("private:100001"));
+    {
+        let calls = gw.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "private:100001");
+        assert_eq!(calls[0].1.len(), 2);
+        assert!(matches!(&calls[0].1[0], OneBotSegment::Text { text } if text == "早安晨报图"));
+        assert!(matches!(&calls[0].1[1], OneBotSegment::Image { file, .. } if file.starts_with("base64://")));
+    }
+
+    // 2) Group target with imageBase64 -> 403 IMAGE_OWNER_PRIVATE_ONLY
+    let (st, v) = post_json(json!({
+        "groupId": "10001",
+        "text": "不应发出",
+        "imageBase64": png_b64
+    }))
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(v.get("code").and_then(Value::as_str), Some("IMAGE_OWNER_PRIVATE_ONLY"));
+
+    // 3) Stranger private target with imageBase64 -> 403 IMAGE_OWNER_PRIVATE_ONLY
+    let (st, v) = post_json(json!({
+        "userId": "200002",
+        "text": "不应发出",
+        "imageBase64": png_b64
+    }))
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(v.get("code").and_then(Value::as_str), Some("IMAGE_OWNER_PRIVATE_ONLY"));
+
+    // 4) Invalid magic (HTML bytes encoded as base64) -> 400 INVALID_IMAGE_BASE64
+    let html_b64 = base64::engine::general_purpose::STANDARD.encode(b"<html><body>bad</body></html>");
+    let (st, v) = post_json(json!({
+        "text": "伪造图片",
+        "imageBase64": html_b64
+    }))
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(v.get("code").and_then(Value::as_str), Some("INVALID_IMAGE_BASE64"));
+
+    // 5) Malformed base64 -> 400 INVALID_IMAGE_BASE64
+    let (st, v) = post_json(json!({
+        "text": "畸形编码",
+        "imageBase64": "%%%not-base64%%%"
+    }))
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(v.get("code").and_then(Value::as_str), Some("INVALID_IMAGE_BASE64"));
+
+    // Confirm blocked calls never reached gateway
+    assert_eq!(gw.calls.lock().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

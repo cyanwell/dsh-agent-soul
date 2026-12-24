@@ -1106,7 +1106,11 @@ pub fn render_events_panel(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelSta
                 ui.add_space(8.0);
 
                 match state.sub_tab {
-                    EventsSubTab::AurabotPanel => unreachable!(),
+                    EventsSubTab::AurabotPanel => {
+                        // 工具栏可能在同一帧将 sub_tab 切至 AurabotPanel；直接安全渲染并在下一帧切换为极简顶栏，严禁 unreachable!() 闪退
+                        render_aurabot_studio_tab(ui, api, state, elapsed);
+                        ui.ctx().request_repaint();
+                    }
                     EventsSubTab::AurabotQq => render_aurabot_qq_tab(ui, api, state, elapsed),
                     EventsSubTab::Waker => render_waker_tab(ui, api, state, elapsed),
                     EventsSubTab::Questions => render_questions_tab(ui, api, state, elapsed),
@@ -4712,5 +4716,31 @@ mod events_p0_tests {
             .contains("decode error: invalid type"));
         let _ = st.apply_ext_event(&ApiExtEvent::Events(Ok(EventsResponse::default())));
         assert!(st.events_error.is_none());
+    }
+
+    #[test]
+    fn switching_to_aurabot_panel_never_hits_unreachable() {
+        let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+        let mut st = EventsPanelState::default();
+        st.sub_tab = EventsSubTab::Waker;
+        let ctx = egui::Context::default();
+        let mut defs = egui::FontDefinitions::default();
+        let prop = defs
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        defs.families.insert(crate::theme::font_family_bold(), prop.clone());
+        defs.families.insert(crate::theme::font_family_serif(), prop);
+        ctx.set_fonts(defs);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_events_panel(ui, &api, &mut st, 0.0);
+                // 模拟同一帧工具栏切至 AurabotPanel，再渲染一次绝不触发 unreachable!()
+                st.sub_tab = EventsSubTab::AurabotPanel;
+                render_events_panel(ui, &api, &mut st, 0.016);
+            });
+        });
+        assert_eq!(st.sub_tab, EventsSubTab::AurabotPanel);
     }
 }

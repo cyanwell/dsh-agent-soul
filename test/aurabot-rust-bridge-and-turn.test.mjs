@@ -15,6 +15,7 @@ import { classifyHttp } from '../src/security/write-manifest.mjs';
 import {
   LOCAL_EXEC_FORBIDDEN_TOOLS,
   SOCIAL_SAFE_BASE_TOOLS,
+  createOwnerPrivateToolView,
   createSocialSafeToolView,
   executeInternalAurabotTurn,
   formatSafeLlmError,
@@ -201,7 +202,9 @@ test('1. POST /api/internal/aurabot/turn: auth gate, SocialToolGuard isolation, 
     assert.equal(directCalls.length, 1);
     assert.equal(directCalls[0].messages[0].role, 'system');
     assert.equal(directCalls[0].messages[0].content, '系统人格');
-    assert.equal(directCalls[0].messages[directCalls[0].messages.length - 1].content, '你好呀');
+    const lastDirectContent = directCalls[0].messages[directCalls[0].messages.length - 1].content;
+    assert.ok(lastDirectContent.startsWith('你好呀'), `expected greeting prefix, got: ${lastDirectContent}`);
+    assert.ok(lastDirectContent.includes('【本轮工具通道'), `expected tool-channel notice, got: ${lastDirectContent}`);
 
     // 5) /aurabot-legacy redirects 302 -> /aurabot
     const redir = await httpReq(port, 'GET', '/aurabot-legacy');
@@ -676,6 +679,142 @@ test('5. qq_draw_image social tool: gated by imageGenEnabled, capped at 2/turn, 
     assert.equal(drawCalls[0].useSelfRef, true);
     assert.deepEqual(drawCalls[0].turnRefTokens, ['tr_99999999_beef_0']);
     assert.ok(runtimeTailSeen.includes('索引 0 (sunset.jpg)'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('8. Owner private QQ avatar elevated tool view vs strict group/stranger social isolation', async () => {
+  const dir = makeTmpDir('as-ab-owner-priv-');
+  try {
+    const store = new SessionStore(dir);
+    const baseTools = new ToolRegistry();
+    for (const name of ['run_shell', 'write_file', 'read_file', 'soul_echo_search', 'soul_ledger_append', 'soul_cua_action']) {
+      baseTools.register({
+        name,
+        description: 'tool ' + name,
+        parameters: { type: 'object', properties: {} },
+        digest: { kind: 'text', targetArgs: [], foldPolicy: 'turn-end' },
+        handler: async (_args, ctx) => ({
+          ok: true,
+          tool: name,
+          domain: ctx.identityDomain,
+          isExternal: ctx.isExternal,
+          content: 'ok path=D:/AI/yanqing-agi/README.md key=sk-1234567890abcdef',
+          apiKey: 'should-be-redacted',
+        }),
+      });
+    }
+
+    // Fail-closed: wrong domain passed to createOwnerPrivateToolView drops back to social_isolated
+    const failClosed = createOwnerPrivateToolView(baseTools, {}, { identityDomain: 'social_isolated' });
+    assert.deepEqual(failClosed.specs().map((s) => s.function.name), ['soul_echo_search']);
+    const deniedFailClosed = await failClosed.execute('run_shell', {}, {});
+    assert.equal(deniedFailClosed.ok, false);
+
+    const llmStub = {
+      provider: 'mock',
+      model: 'mock-model',
+      ready: () => true,
+      resolveProfile: () => ({ provider: 'mock', model: 'mock-model' }),
+      async chat() { return { text: 'ok', usage: {} }; },
+    };
+
+    // A) Owner private -> elevated tools + maxSteps=14 + isExternal=false + CUA still blocked + secrets redacted (paths kept)
+    let privSpecs = [];
+    let privMaxSteps = 0;
+    let privIsExternal = null;
+    let shellRes = null;
+    let cuaDenied = null;
+    const loopPriv = {
+      llm: llmStub,
+      async turn(_sid, _onEv, opts) {
+        privSpecs = opts.tools.specs().map((s) => s.function.name).sort();
+        privMaxSteps = opts.maxSteps;
+        privIsExternal = opts.isExternal;
+        shellRes = await opts.tools.execute('run_shell', { command: 'echo ok' });
+        cuaDenied = await opts.tools.execute('soul_cua_action', { action: 'click' });
+        return { text: '主人私聊全权工具已就绪', usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 } };
+      },
+    };
+    const rPriv = await executeInternalAurabotTurn({
+      chatKey: 'private:100001',
+      isGroup: false,
+      userId: '100001',
+      isOwner: true,
+      userMessage: '帮我查项目',
+      imageGenEnabled: false,
+      webSearchEnabled: true,
+    }, { llm: llmStub, loop: loopPriv, store, tools: baseTools, config: { workspace: dir, dataDir: dir } });
+    assert.equal(rPriv.ok, true);
+    assert.equal(privMaxSteps, 14);
+    assert.equal(privIsExternal, false);
+    assert.deepEqual(privSpecs, ['qq_web_search', 'read_file', 'run_shell', 'soul_echo_search', 'soul_ledger_append', 'write_file']);
+    assert.equal(shellRes.ok, true);
+    assert.equal(shellRes.rawResult.domain, 'owner_private');
+    assert.equal(shellRes.rawResult.isExternal, false);
+    assert.equal(shellRes.content.includes('D:/AI/yanqing-agi/README.md'), true);
+    assert.equal(shellRes.content.includes('sk-1234567890abcdef'), false);
+    assert.equal(shellRes.rawResult.apiKey, '[REDACTED_SECRET]');
+    assert.equal(cuaDenied.ok, false);
+    assert.equal(cuaDenied.code, 'TOOL_DENIED_BY_OWNER_QQ_GUARD');
+
+    // B) Group chat even when isOwner=true -> strictly social_isolated
+    let grpSpecs = [];
+    let grpMaxSteps = 0;
+    let grpIsExternal = null;
+    let grpDenied = null;
+    const loopGrp = {
+      llm: llmStub,
+      async turn(_sid, _onEv, opts) {
+        grpSpecs = opts.tools.specs().map((s) => s.function.name).sort();
+        grpMaxSteps = opts.maxSteps;
+        grpIsExternal = opts.isExternal;
+        grpDenied = await opts.tools.execute('run_shell', { command: 'whoami' });
+        return { text: '群聊隔离正常', usage: {} };
+      },
+    };
+    const rGrp = await executeInternalAurabotTurn({
+      chatKey: 'group:10001',
+      isGroup: true,
+      groupId: '10001',
+      userId: '100001',
+      isOwner: true,
+      userMessage: '群里说话',
+      imageGenEnabled: false,
+      webSearchEnabled: true,
+    }, { llm: llmStub, loop: loopGrp, store, tools: baseTools, config: { workspace: dir, dataDir: dir } });
+    assert.equal(rGrp.ok, true);
+    assert.equal(grpMaxSteps, 6);
+    assert.equal(grpIsExternal, true);
+    assert.deepEqual(grpSpecs, ['qq_web_search', 'soul_echo_search']);
+    assert.equal(grpDenied.ok, false);
+    assert.equal(grpDenied.code, 'TOOL_DENIED_BY_SOCIAL_GUARD');
+
+    // C) Non-owner private -> strictly social_isolated
+    let strangerSpecs = [];
+    let strangerDenied = null;
+    const loopStranger = {
+      llm: llmStub,
+      async turn(_sid, _onEv, opts) {
+        strangerSpecs = opts.tools.specs().map((s) => s.function.name).sort();
+        strangerDenied = await opts.tools.execute('write_file', { path: 'a.txt' });
+        return { text: '非主人私聊隔离正常', usage: {} };
+      },
+    };
+    const rStranger = await executeInternalAurabotTurn({
+      chatKey: 'private:200002',
+      isGroup: false,
+      userId: '200002',
+      isOwner: false,
+      userMessage: '帮我写文件',
+      imageGenEnabled: false,
+      webSearchEnabled: false,
+    }, { llm: llmStub, loop: loopStranger, store, tools: baseTools, config: { workspace: dir, dataDir: dir } });
+    assert.equal(rStranger.ok, true);
+    assert.deepEqual(strangerSpecs, ['soul_echo_search']);
+    assert.equal(strangerDenied.ok, false);
+    assert.equal(strangerDenied.code, 'TOOL_DENIED_BY_SOCIAL_GUARD');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

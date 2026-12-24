@@ -132,7 +132,7 @@ impl CoreRecoveryTracker {
             return HealthTransition::StillOffline;
         }
         match outcome {
-            HealthProbeOutcome::Healthy => unreachable!(),
+            HealthProbeOutcome::Healthy => self.on_any_api_success(),
             HealthProbeOutcome::Disconnected => {
                 self.consecutive_timeouts = 0;
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
