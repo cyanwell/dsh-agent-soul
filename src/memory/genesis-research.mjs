@@ -90,6 +90,7 @@ export function createResearch(dir) {
       const job = s.queue[0];
       switch (action) {
         case 'enable':
+          if (mode === 'off') { if (!s.enabled) fail('请先授权'); s.paused = true; break; }
           if (!['energy','tray','independent'].includes(mode)) fail('模式无效');
           if (!s.enabled) Object.assign(s, { enabled:true, sessionId, expires:Date.now()+30*DAY, snapshot:snapshot() });
           s.mode = mode;
