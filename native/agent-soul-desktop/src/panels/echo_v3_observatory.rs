@@ -241,7 +241,8 @@ impl GenesisResearch {
             _ => { ui.label("仅桌面程序打开且空闲时研究。"); }
         }
         if enabled && self.mode == "off" {
-            ui.label("当前功能已关闭，后台不会继续消耗资源。");\n            if micro_pill_button(ui, "保存关闭", tp.accent_primary, false).clicked() { action = Some(json!({ "action": "pause" })); }\n        } else if !enabled || state["mode"].as_str() != Some(&self.mode) {
+            ui.label("当前功能已关闭，后台不会继续消耗资源。");
+            if micro_pill_button(ui, "保存关闭", tp.accent_primary, false).clicked() { action = Some(json!({ "action": "pause" })); }\n        } else if !enabled || state["mode"].as_str() != Some(&self.mode) {
             let label = if enabled { "保存运行模式" } else { "授权此会话 30 天" };
             if Self::valid_session(self.session.trim()) && micro_pill_button(ui, label, tp.accent_primary, true).clicked() {
                 action = Some(json!({ "action": "enable", "mode": self.mode }));
