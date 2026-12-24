@@ -137,7 +137,7 @@ export function bindGenesisResearch(panel, { apiGet, apiPost }) {
     el('Independent').hidden = mode.value !== 'independent';
     el('Editor').hidden = !enabled;
     el('Editor').disabled = busy || !!state?.paused;
-    el('Enable').textContent = enabled ? '保存模式' : '授权此会话';
+    el('Enable').textContent = enabled ? '保存模式' : '开启';
     const visible = {
       refresh: true, enable: !!state, revoke: enabled,
       pause: enabled && !state.paused, resume: enabled && state.paused,
@@ -328,14 +328,14 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
 
         <section id="g2Research" class="as-card" style="padding:14px 16px;min-width:0;font-size:12px;color:var(--text-secondary);overflow-wrap:anywhere">
           <div style="display:flex;align-items:center;justify-content:space-between">
-            <strong style="font-size:13px;color:var(--text-primary)">创生计划 G2 · 记忆检索纠偏</strong>
+            <strong style="font-size:13px;color:var(--text-primary)">会话记忆检索纠偏</strong>
             <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-action="refresh">刷新研究状态</button>
           </div>
-          <p>授权 30 天，仅在本机保存指定会话的未命中问题与纠偏记录。仅用内置开发语料验证，需手动应用。暂停时停用纠偏，回滚撤销最近一次应用。节能和常驻模式需桌面端在线。</p>
+          <p>默认关闭。开启后仅在本机保存指定会话的未命中问题与纠偏记录，不调用大模型。可随时关闭，关闭后不再进行后台研究。节能和常驻模式需桌面端在线。</p>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <label>会话 ID <input id="g2Session" class="as-input" autocomplete="off" placeholder="输入一个会话 ID"></label>
             <label>研究模式 <select id="g2Mode">
-              <option value="energy">节能</option><option value="tray">常驻</option><option value="independent">独立研究</option>
+              <option value="off">关闭</option><option value="energy">节能</option><option value="tray">常驻</option><option value="independent">独立研究</option>
             </select></label>
             <button id="g2Enable" type="button" class="as-btn as-btn-primary as-btn-sm" data-action="enable">授权此会话</button>
             <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-action="pause">暂停研究</button>
@@ -1178,3 +1178,4 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
   refresh();
   return { refresh };
 }
+
