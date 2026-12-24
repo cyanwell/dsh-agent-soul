@@ -196,7 +196,7 @@ impl GenesisResearch {
 
     fn render(&mut self, ui: &mut Ui, api: &ApiHub) {
         let tp = active_palette();
-        ui.label("授权后，仅在本机保存指定会话中检索未命中的问题。确认后进行研究，通过后仍需手动应用。");
+        ui.label("启用后，仅在本机保存指定会话中检索未命中的问题。研究使用内置样例，不调用大模型，结果仍需手动应用。");
         if self.pending {
             ui.spinner();
             return;
@@ -228,7 +228,7 @@ impl GenesisResearch {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            for (key, label) in [("energy", "节能"), ("tray", "托盘常驻"), ("independent", "独立研究")] {
+            for (key, label) in [("off", "关闭"), ("energy", "节能"), ("tray", "托盘常驻"), ("independent", "独立研究")] {
                 ui.radio_value(&mut self.mode, key.to_string(), label);
             }
         });
@@ -240,7 +240,8 @@ impl GenesisResearch {
             "tray" => { ui.label("桌面程序隐藏到托盘后仍可研究。"); }
             _ => { ui.label("仅桌面程序打开且空闲时研究。"); }
         }
-        if !enabled || state["mode"].as_str() != Some(&self.mode) {
+        if enabled && self.mode == "off" {
+            ui.label("当前功能已关闭，后台不会继续消耗资源。");\n            if micro_pill_button(ui, "保存关闭", tp.accent_primary, false).clicked() { action = Some(json!({ "action": "pause" })); }\n        } else if !enabled || state["mode"].as_str() != Some(&self.mode) {
             let label = if enabled { "保存运行模式" } else { "授权此会话 30 天" };
             if Self::valid_session(self.session.trim()) && micro_pill_button(ui, label, tp.accent_primary, true).clicked() {
                 action = Some(json!({ "action": "enable", "mode": self.mode }));
@@ -848,7 +849,7 @@ pub fn render_echo_v3_observatory_subtab(
             ui.add_space(10.0);
 
             themed_glass_card(ui, Some(tp.accent_primary), |ui| {
-                render_section_title(ui, IconKind::VitalPulse, "创生计划 · G1 检索实验室", tp.accent_primary, elapsed);
+                render_section_title(ui, IconKind::VitalPulse, "记忆检索对照实验", tp.accent_primary, elapsed);
                 ui.label("仅用内置开发题对照原查询与符号扩展。不会读取个人记忆或启用新策略。");
                 ui.horizontal_wrapped(|ui| {
                     if state.echo_v3.genesis_busy {
@@ -875,7 +876,7 @@ pub fn render_echo_v3_observatory_subtab(
             ui.add_space(10.0);
 
             themed_glass_card(ui, Some(tp.accent_primary), |ui| {
-                render_section_title(ui, IconKind::VitalPulse, "创生计划 · G2 记忆检索纠偏", tp.accent_primary, elapsed);
+                render_section_title(ui, IconKind::VitalPulse, "会话级记忆检索纠偏", tp.accent_primary, elapsed);
                 state.echo_v3.research.render(ui, api);
             });
             ui.add_space(10.0);
