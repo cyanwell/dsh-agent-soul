@@ -29,6 +29,50 @@ const KEY_SOURCE_LABEL = { dpapi: 'DPAPI 加密保存', env: '环境变量 AGENT
 
 const S = { cfg: null, phrases: [], voices: null, presets: null, status: null, pendingPhraseMode: {} };
 
+const ION_AUDIO_STORAGE_KEY = 'agentsoul.ion.uiAudioConfig.v1';
+const ION_AUDIO_CUES = [
+  { id: 'echo_hit', label: '回声命中', motif: 'D4 → A4', durationMs: 490, cooldownMs: 3000, cueDesc: 'ECHO 检索首次命中 / 四象限证据入槽' },
+  { id: 'memory_write', label: '记忆写入', motif: 'F4 → D4', durationMs: 510, cooldownMs: 4500, cueDesc: 'JOUSKA 记忆写入确认落位（整批最多一次）' },
+  { id: 'stage_complete', label: '阶段完成', motif: 'D4 → F4 → A4 → D5', durationMs: 840, cooldownMs: 5000, cueDesc: '星金完成涟漪 · Epoch 压缩验真通过' },
+  { id: 'task_delivered', label: '任务交付', motif: 'D4-F4-A4-C5-E5-D5', durationMs: 1560, cooldownMs: 12000, cueDesc: '主任务完整交付回执（gatesPassed: 20/20）' },
+  { id: 'soft_reminder', label: '柔和提醒', motif: 'E4 → D4', durationMs: 1130, cooldownMs: 30000, cueDesc: '前景浮层柔和提醒（待确认到期）' },
+];
+const ION_AUDIO_DEFAULT = { enabled: false, volume: 55, focusMuted: false, dndMuted: false, duckOnTts: true };
+
+function readIonAudioConfig() {
+  const api = window.AgentSoulNotify;
+  if (api && typeof api.getIonAudioConfig === 'function') return api.getIonAudioConfig();
+  try {
+    const raw = window.localStorage.getItem(ION_AUDIO_STORAGE_KEY);
+    if (raw) {
+      const p = JSON.parse(raw);
+      return {
+        enabled: p && p.enabled === true,
+        volume: Number.isFinite(Number(p && p.volume)) ? Math.max(0, Math.min(100, Math.round(Number(p.volume)))) : 55,
+        focusMuted: Boolean(p && p.focusMuted === true),
+        dndMuted: Boolean(p && p.dndMuted === true),
+        duckOnTts: !p || p.duckOnTts !== false,
+      };
+    }
+  } catch { /* ignore storage restrictions */ }
+  return { ...ION_AUDIO_DEFAULT };
+}
+
+function writeIonAudioConfig(patch) {
+  const api = window.AgentSoulNotify;
+  if (api && typeof api.setIonAudioConfig === 'function') return api.setIonAudioConfig(patch);
+  const cur = readIonAudioConfig();
+  const next = {
+    enabled: typeof patch.enabled === 'boolean' ? patch.enabled : cur.enabled,
+    volume: patch.volume !== undefined ? Math.max(0, Math.min(100, Math.round(Number(patch.volume) || 0))) : cur.volume,
+    focusMuted: typeof patch.focusMuted === 'boolean' ? patch.focusMuted : cur.focusMuted,
+    dndMuted: typeof patch.dndMuted === 'boolean' ? patch.dndMuted : cur.dndMuted,
+    duckOnTts: typeof patch.duckOnTts === 'boolean' ? patch.duckOnTts : cur.duckOnTts,
+  };
+  try { window.localStorage.setItem(ION_AUDIO_STORAGE_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+  return next;
+}
+
 const STYLE = `
 #sec-notify .nt-sub { margin: 20px 0 6px; font-size: 13.5px; font-weight: 600; color: var(--text-primary, #eef3ff); }
 #sec-notify .nt-inline { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -46,6 +90,12 @@ const STYLE = `
 #sec-notify .nt-add { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) auto; gap: 8px; margin-bottom: 10px; }
 #sec-notify .nt-text-cell { max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #sec-notify .nt-row-acts { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+#sec-notify .nt-ion-box { padding: 13px 14px; border-radius: 12px; background: var(--bg-surface, rgba(11, 15, 26, 0.55)); border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14)); display: flex; flex-direction: column; gap: 10px; margin-top: 6px; }
+#sec-notify .nt-ion-cues { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; }
+#sec-notify .nt-ion-cue { padding: 10px 12px; border-radius: 10px; background: var(--bg-elevated, rgba(24, 34, 58, 0.65)); border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14)); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+#sec-notify .nt-ion-cue-meta { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+#sec-notify .nt-ion-cue-title { font-size: 12.5px; font-weight: 600; color: var(--text-primary, #eef3ff); }
+#sec-notify .nt-ion-cue-sub { font-size: 11.5px; color: var(--text-muted, #8693ad); font-family: var(--font-mono, ui-monospace, Consolas, monospace); }
 @media (max-width: 920px) { #sec-notify .nt-add { grid-template-columns: 1fr; } }
 `;
 
@@ -130,6 +180,31 @@ function skeleton() {
     + row('冷却时间', 'cooldownSec', '<label class="nt-inline" style="font-size:12.5px"><input type="number" class="as-input nt-num" min="0" max="3600" step="1" data-nt="cooldownSec"> 秒内同一类只响一次</label>')
     + '<div class="nt-sub">两类提示</div>'
     + '<div class="nt-events">' + KINDS.map(eventCard).join('') + '</div>'
+    + '<div class="nt-sub">ION 交互轻音（WebAudio 合成 · 默认静音）</div>'
+    + '<div class="nt-ion-box" data-nt="ionAudioBox">'
+    + '<div class="nt-inline" style="justify-content:space-between">'
+    + '<label class="nt-inline" style="cursor:pointer;font-size:12.5px"><input type="checkbox" data-nt="ionEnabled"> <span>启用 ION 5 枚交互轻音（出厂默认静音 · 本地持久化）</span></label>'
+    + '<span class="as-pill" data-nt="ionStatusPill">已静音（默认）</span></div>'
+    + '<div class="nt-inline" style="font-size:12.5px">'
+    + '<span>轻音音量</span><input type="range" class="nt-range" min="0" max="100" step="1" data-nt="ionVolume">'
+    + '<span class="nt-val" data-nt="ionVolumeVal">55%</span></div>'
+    + '<div class="nt-inline" style="font-size:12px;gap:14px">'
+    + '<label class="nt-inline" style="cursor:pointer"><input type="checkbox" data-nt="ionFocusMuted"> Focus 专注模式静音</label>'
+    + '<label class="nt-inline" style="cursor:pointer"><input type="checkbox" data-nt="ionDndMuted"> 免打扰静音 (DND)</label>'
+    + '<label class="nt-inline" style="cursor:pointer"><input type="checkbox" data-nt="ionDuckTts"> TTS 播报期避让 (play_hold)</label>'
+    + '</div>'
+    + '<div class="nt-hint">纯程序化 WebAudio 合成（零外部音频资产），严格遵循各枚独立冷却时间与 TTS 人声避让。</div>'
+    + '<div class="nt-ion-cues">'
+    + ION_AUDIO_CUES.map((c) => '<div class="nt-ion-cue" data-ion-cue="' + c.id + '">'
+      + '<div class="nt-ion-cue-meta">'
+      + '<div class="nt-ion-cue-title">' + escapeHtml(c.label) + ' <span style="font-weight:400;color:var(--text-muted)">(' + escapeHtml(c.id) + ')</span></div>'
+      + '<div class="nt-ion-cue-sub">' + escapeHtml(c.motif) + ' · ' + c.durationMs + 'ms / 冷却 ' + (c.cooldownMs / 1000) + 's</div>'
+      + '<div class="nt-hint">' + escapeHtml(c.cueDesc) + '</div>'
+      + '</div>'
+      + '<button type="button" class="as-btn as-btn-ghost as-btn-sm" data-ion-preview="' + c.id + '">试听</button>'
+      + '</div>').join('')
+    + '</div>'
+    + '</div>'
     + '<div class="nt-sub">语音合成（4 引擎对齐）</div>'
     + row('合成引擎', 'tts.engine', '<div class="as-segmented" role="radiogroup" aria-label="合成引擎" data-nt="engine">'
       + '<button type="button" data-engine="local">系统 SAPI</button>'
@@ -343,8 +418,32 @@ function fillTts() {
   fillVoices();
 }
 
+function fillIonAudio() {
+  const cfg = readIonAudioConfig();
+  if ($('ionEnabled')) $('ionEnabled').checked = Boolean(cfg.enabled);
+  if ($('ionVolume')) $('ionVolume').value = String(cfg.volume);
+  if ($('ionVolumeVal')) $('ionVolumeVal').textContent = cfg.volume + '%';
+  if ($('ionFocusMuted')) $('ionFocusMuted').checked = Boolean(cfg.focusMuted);
+  if ($('ionDndMuted')) $('ionDndMuted').checked = Boolean(cfg.dndMuted);
+  if ($('ionDuckTts')) $('ionDuckTts').checked = cfg.duckOnTts !== false;
+  const pill = $('ionStatusPill');
+  if (pill) {
+    if (!cfg.enabled) {
+      pill.className = 'as-pill';
+      pill.textContent = '已静音（默认）';
+    } else if (cfg.focusMuted || cfg.dndMuted) {
+      pill.className = 'as-pill warn';
+      pill.textContent = cfg.focusMuted ? 'Focus 静音守卫中' : 'DND 免打扰静音中';
+    } else {
+      pill.className = 'as-pill ok';
+      pill.textContent = '已启用（WebAudio 合成）';
+    }
+  }
+}
+
 function fillAll() {
   const c = S.cfg;
+  fillIonAudio();
   if (!c) return;
   $('enabled').checked = Boolean(c.enabled);
   $('enabledText').textContent = c.enabled ? '已开启' : '已关闭（测试按钮照样能响）';
@@ -463,6 +562,9 @@ async function preview(kind) {
     const r = await apiPost('/api/notify/tts', { text }, { timeoutMs: 60000 });
     if (isErr(r) || !r.url) { msg('合成失败：' + errText(r), 'bad'); return; }
     msg((r.cached ? '用的是缓存里的语音' : '合成好了，已存进缓存') + '（' + (r.durationMs / 1000).toFixed(1) + ' 秒）', 'ok');
+    if (window.AgentSoulNotify && typeof window.AgentSoulNotify.holdTts === 'function') {
+      window.AgentSoulNotify.holdTts((Number(r.durationMs) || 3500) + 500);
+    }
     play(r.url, vol);
     loadPhrases();
     return;
@@ -470,6 +572,9 @@ async function preview(kind) {
   if (mode === 'phrase') {
     const id = card.querySelector('[data-ev="phraseId"]').value;
     if (!id) { msg('先选一条常用语音', 'bad'); return; }
+    if (window.AgentSoulNotify && typeof window.AgentSoulNotify.holdTts === 'function') {
+      window.AgentSoulNotify.holdTts(4000);
+    }
     play('/api/notify/audio/' + id, vol);
     return;
   }
@@ -654,6 +759,37 @@ function wire() {
   if (window.AgentSoulNotify && typeof window.AgentSoulNotify.onEvent === 'function') {
     window.AgentSoulNotify.onEvent(() => { loadStatus(); });
   }
+
+  // ION 5 枚交互轻音设置绑定（localStorage 持久化 + Focus/DND + TTS play_hold 避让）
+  const syncIon = (patch, note) => {
+    writeIonAudioConfig(patch);
+    fillIonAudio();
+    if (note) msg(note, 'ok');
+  };
+  if ($('ionEnabled')) $('ionEnabled').addEventListener('change', (e) => syncIon({ enabled: e.target.checked }, e.target.checked ? 'ION 交互轻音已启用（本地保存）' : 'ION 交互轻音已静音（本地保存）'));
+  if ($('ionFocusMuted')) $('ionFocusMuted').addEventListener('change', (e) => syncIon({ focusMuted: e.target.checked }, 'Focus 静音守卫已更新'));
+  if ($('ionDndMuted')) $('ionDndMuted').addEventListener('change', (e) => syncIon({ dndMuted: e.target.checked }, 'DND 免打扰守卫已更新'));
+  if ($('ionDuckTts')) $('ionDuckTts').addEventListener('change', (e) => syncIon({ duckOnTts: e.target.checked }, 'TTS play_hold 避让设置已更新'));
+  if ($('ionVolume')) {
+    $('ionVolume').addEventListener('input', (e) => {
+      if ($('ionVolumeVal')) $('ionVolumeVal').textContent = e.target.value + '%';
+    });
+    $('ionVolume').addEventListener('change', (e) => syncIon({ volume: Number(e.target.value) }, 'ION 轻音音量已保存'));
+  }
+  $$('[data-ion-preview]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const cueId = btn.dataset.ionPreview;
+      const api = window.AgentSoulNotify;
+      if (api && typeof api.triggerIonCue === 'function') {
+        const res = await api.triggerIonCue(cueId, { audition: true });
+        if (res && res.played) msg('已试听 ION 轻音：' + cueId, 'ok');
+        else msg('当前被守卫拦截（' + ((res && res.reason) || 'blocked') + '）', 'bad');
+        return;
+      }
+      msg('通知客户端未挂载，仅保存 ION 轻音配置', 'bad');
+    });
+  });
+  fillIonAudio();
 }
 
 if (host) {

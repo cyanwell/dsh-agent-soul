@@ -1,0 +1,100 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "endfield-industrial",
+  "codeNum": "16",
+  "name": "终末纪元 · Endfield",
+  "shortLabel": "16 终末",
+  "subtitle": "深钛炭黑基底 · 安全明黄协议标尺 · 非对称切角战术美学",
+  "description": "工业协议蓝图旗舰主题：深钛炭黑零偏色表面、安全明黄主强调与战术青语义信号，配合 tactical-hud 24px 微栅格与非对称斜切装甲轮廓。",
+  "author": "AgentSoul",
+  "version": "1.0.0",
+  "colorScheme": "dark",
+  "aliases": [
+    "endfield_industrial",
+    "endfield",
+    "arknights-endfield",
+    "终末纪元"
+  ],
+  "tags": [
+    "dark",
+    "tactical-hud",
+    "chamfer",
+    "industrial",
+    "desktop"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#0B0D10",
+      "canvas": "#0B0D10",
+      "card": "#121519",
+      "elevated": "#191D23",
+      "input": "#0E1115",
+      "code": "#0B0D10",
+      "glass": "rgba(18, 21, 25, 0.84)",
+      "glassStrong": "rgba(25, 29, 35, 0.94)"
+    },
+    "text": {
+      "primary": "#E8ECF0",
+      "secondary": "#9AA5B1",
+      "muted": "#8B97A4",
+      "code": "#E8ECF0"
+    },
+    "accent": {
+      "primary": "#FFE100",
+      "secondary": "#00D4AA",
+      "highlight": "#FFEE55",
+      "warm": "#FFE100",
+      "gradient": "linear-gradient(135deg, #FFE100 0%, #00D4AA 100%)",
+      "glow": "rgba(255, 225, 0, 0.38)"
+    },
+    "semantic": {
+      "ok": "#00D4AA",
+      "warn": "#FFE100",
+      "err": "#FF6B4A",
+      "info": "#5CC8FF"
+    },
+    "border": {
+      "subtle": "rgba(79, 90, 102, 0.56)",
+      "default": "#3A434E",
+      "strokeStrong": "#616B77",
+      "glow": "rgba(255, 225, 0, 0.56)",
+      "specular": "#E8ECF0"
+    },
+    "decor": {
+      "seal": "#FF4D2D",
+      "bookmarkPrimary": "#FFE100",
+      "bookmarkSecondary": "#00D4AA",
+      "doubleRim": null,
+      "auroraSweep": null
+    }
+  },
+  "surface": {
+    "style": "tactical-hud",
+    "radiusPx": 0,
+    "glassBlurPx": 0,
+    "borderWidthPx": 1.15,
+    "chamferPx": 14,
+    "chamferCorners": [2, 14, 2, 14],
+    "doubleRimInsetPx": 0,
+    "noiseAmount": 0.014,
+    "floatingIsland": false
+  },
+  "backdrop": {
+    "mode": "ambient",
+    "image": null,
+    "fallbackAsset": null,
+    "opacity": 0.28,
+    "scrim": "linear-gradient(180deg, rgba(11, 13, 16, 0.52), rgba(7, 9, 11, 0.84))",
+    "ambient": "radial-gradient(circle at 18% 18%, rgba(255, 225, 0, 0.10), transparent 44%), radial-gradient(circle at 84% 82%, rgba(0, 212, 170, 0.08), transparent 46%)"
+  },
+  "motion": {
+    "defaultMode": "full",
+    "sheen": true,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": null,
+    "stageMode": null
+  },
+  "preview": null
+}

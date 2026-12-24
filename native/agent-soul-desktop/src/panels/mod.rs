@@ -26,7 +26,9 @@ pub use echo_panel::render_echo_panel;
 pub use echo_v3_observatory::{render_echo_v3_observatory_subtab, EchoV3ObservatoryState};
 pub use federation_panel::render_federation_panel;
 #[allow(unused_imports)]
-pub use governance_panel::{render_governance_panel, GovernancePanelState};
+pub use governance_panel::{
+    render_governance_panel, GovernancePanelState, V452DurabilityRule,
+};
 pub use plugins_panel::{render_dualcore_panel, render_plugins_panel};
 #[allow(unused_imports)]
 pub use team_panel::{render_team_panel, TeamKindFilter, TeamRoomId};
@@ -1622,30 +1624,178 @@ impl JouskaMemoryAxis {
     }
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GovernanceLedgerView {
+    #[default]
     Constraints,
     Permissions,
     Receipts,
     Audit,
 }
 
-#[allow(dead_code)]
+impl GovernanceLedgerView {
+    pub const ALL: [Self; 4] = [
+        Self::Constraints,
+        Self::Permissions,
+        Self::Receipts,
+        Self::Audit,
+    ];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Constraints => "永久约束",
+            Self::Permissions => "权限边界",
+            Self::Receipts => "回执窗口",
+            Self::Audit => "门禁审计",
+        }
+    }
+
+    pub fn subtitle_zh(self) -> &'static str {
+        match self {
+            Self::Constraints => "stable 不可划掉红线 · 零复选框",
+            Self::Permissions => "grantsPermission: false · 隐私零泄露隔离",
+            Self::Receipts => "观测样本窗 · 运行态回执核验",
+            Self::Audit => "六大发布门与 20 项 Fail-Closed 门禁",
+        }
+    }
+
+    /// v4.5.2 硬红线：寄生记忆透镜永不授予任何写/执行权限。
+    pub const fn grants_permission(self) -> bool {
+        false
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryReceipt {
     pub status: MemoryReceiptStatus,
     pub scope: String,
     pub last_detail: String,
+    pub grants_permission: bool,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MemoryReceiptStatus { Remembered, Pending, Forgotten }
+pub enum MemoryReceiptStatus {
+    Remembered,
+    Pending,
+    Forgotten,
+}
+
+impl MemoryReceiptStatus {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Remembered => "已记住 (stable)",
+            Self::Pending => "待核验 (temporary)",
+            Self::Forgotten => "已撤回 (withdrawn)",
+        }
+    }
+
+    pub fn durability_tag(self) -> &'static str {
+        match self {
+            Self::Remembered => "stable",
+            Self::Pending => "temporary",
+            Self::Forgotten => "withdrawn",
+        }
+    }
+}
 
 impl Default for MemoryReceipt {
     fn default() -> Self {
-        Self { status: MemoryReceiptStatus::Pending, scope: "当前会话".into(), last_detail: "等待明确记忆范围".into() }
+        Self {
+            status: MemoryReceiptStatus::Pending,
+            scope: "当前会话".into(),
+            last_detail: "等待明确记忆范围".into(),
+            grants_permission: false,
+        }
+    }
+}
+
+impl MemoryReceipt {
+    /// 从真实回合回执与复核快照同步只读记忆回执（严守 grantsPermission=false）。
+    pub fn sync_from_echo_state(
+        &mut self,
+        last_turn_receipt: Option<&serde_json::Value>,
+        topic_card: Option<&serde_json::Value>,
+        pulse_response: &serde_json::Value,
+    ) {
+        self.grants_permission = false;
+
+        if let Some(lt) = last_turn_receipt {
+            if lt.get("available").and_then(Value::as_bool) == Some(true) {
+                let sid = lt
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("当前会话");
+                let turn_id = lt
+                    .get("turnId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("-");
+                let stage = lt
+                    .get("recallStage")
+                    .or_else(|| lt.get("stage"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("echo-4.5.2");
+                let retrieved_n = lt
+                    .get("retrieved")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                let cited_n = lt
+                    .get("cited")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                self.scope = format!("会话 {sid}");
+                if retrieved_n > 0 || cited_n > 0 {
+                    self.status = MemoryReceiptStatus::Remembered;
+                    self.last_detail = format!(
+                        "回合 {turn_id} · {stage} 检索 {retrieved_n} / 引用 {cited_n}"
+                    );
+                } else {
+                    self.status = MemoryReceiptStatus::Pending;
+                    self.last_detail = format!("回合 {turn_id} · {stage} 暂无命中，等待核验");
+                }
+                return;
+            }
+            if lt.get("reason").and_then(Value::as_str) == Some("withdrawn") {
+                self.status = MemoryReceiptStatus::Forgotten;
+                self.last_detail = "来源已撤回 (1-Hop 不可逆失效)".into();
+                return;
+            }
+        }
+
+        if let Some(tc) = topic_card {
+            let withdrawn_n = tc
+                .pointer("/counts/withdrawn")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let active_n = tc
+                .pointer("/counts/active")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if active_n > 0 {
+                self.status = MemoryReceiptStatus::Remembered;
+                self.scope = "话题卡 (mo_ledger)".into();
+                self.last_detail = format!("生效 {active_n} 项 · 已撤回 {withdrawn_n} 项");
+                return;
+            } else if withdrawn_n > 0 {
+                self.status = MemoryReceiptStatus::Forgotten;
+                self.scope = "话题卡 (mo_ledger)".into();
+                self.last_detail = format!("已撤回 {withdrawn_n} 项（不可逆）");
+                return;
+            }
+        }
+
+        if pulse_response["stats"]["stopped"].as_u64().unwrap_or(0) > 0
+            && pulse_response["stats"]["open"].as_u64().unwrap_or(0) == 0
+        {
+            self.status = MemoryReceiptStatus::Forgotten;
+            self.last_detail = "图脉冲约定已停止/撤回".into();
+        } else {
+            self.status = MemoryReceiptStatus::Pending;
+            self.last_detail = "等待明确记忆范围（暂无本轮实证回执）".into();
+        }
     }
 }
 
@@ -1660,9 +1810,7 @@ pub struct PanelsState {
     pub echo_last_turn_receipt: Option<serde_json::Value>,
     pub echo_topic_card: Option<serde_json::Value>,
     pub echo_v3: EchoV3ObservatoryState,
-    #[allow(dead_code)]
     pub echo_memory_receipt: MemoryReceipt,
-    #[allow(dead_code)]
     pub governance_ledger_view: GovernanceLedgerView,
     pub pulse_review: pulse_review::PulseReview,
 
@@ -2181,6 +2329,14 @@ impl Default for PanelsState {
 }
 
 impl PanelsState {
+    pub fn refresh_memory_receipt(&mut self) {
+        self.echo_memory_receipt.sync_from_echo_state(
+            self.echo_last_turn_receipt.as_ref(),
+            self.echo_topic_card.as_ref(),
+            self.pulse_review.response_snapshot(),
+        );
+    }
+
     pub fn open_echo_evidence(&mut self, api:&crate::api::ApiHub, ptr:String, source_id:Option<String>) {
         let source_id=source_id.filter(|s| !s.trim().is_empty());
         self.echo_jouska_active = None;

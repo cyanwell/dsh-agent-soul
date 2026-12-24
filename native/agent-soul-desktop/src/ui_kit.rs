@@ -859,7 +859,6 @@ pub fn block_card(
 }
 
 /// JOUSKA 蓝图分区标题原语（`| 标题 / 副标` + 1px 底线；Classic 模式自动平滑融合）。
-#[allow(dead_code)]
 pub fn section_header(
     ui: &mut Ui,
     tp: &ThemePalette,
@@ -873,6 +872,18 @@ pub fn section_header(
         tp.id == ThemeId::TideLetterR2,
     );
     let is_arc = crate::theme::is_tide_arc_shell();
+    let reveal_id = ui.make_persistent_id(("jouska_section_hdr", code, title));
+    let focus_solid = crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode());
+    let motion = active_motion_mode();
+    let reveal_seq = if is_arc && motion == MotionMode::Full && !focus_solid && !crate::theme::is_low_power_lite_mode() {
+        1
+    } else {
+        0
+    };
+    if reveal_seq == 0 {
+        ui_motion::oneshot_reset_instant(ui.ctx(), reveal_id, 0);
+    }
+    let reveal_p = ui_motion::oneshot_progress(ui.ctx(), reveal_id, reveal_seq, ui_motion::ION_SCENE_SEC);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 7.0;
         let (bar_r, _) = ui.allocate_exact_size(vec2(3.0, 15.0), Sense::hover());
@@ -912,8 +923,9 @@ pub fn section_header(
     if is_arc {
         let w = ui.available_width().max(80.0);
         let (line_r, _) = ui.allocate_exact_size(vec2(w, 4.0), Sense::hover());
+        let span = (line_r.width() * (0.25 + 0.75 * reveal_p)).min(line_r.width());
         ui.painter().line_segment(
-            [pos2(line_r.left(), line_r.center().y), pos2(line_r.right(), line_r.center().y)],
+            [pos2(line_r.left(), line_r.center().y), pos2(line_r.left() + span, line_r.center().y)],
             Stroke::new(0.8_f32, palette::with_alpha(tokens.hairline_muted, 145)),
         );
     }
@@ -1060,6 +1072,10 @@ pub fn fading_section_header(
     title: &str,
     sub: &str,
 ) {
+    if crate::theme::is_tide_arc_shell() {
+        section_header(ui, tp, code, title, sub, tp.accent_primary);
+        return;
+    }
     let cap_px = scaled_px(type_scale::CAPTION);
     let title_px = scaled_px(13.5);
     ui.horizontal(|ui| {
@@ -1109,6 +1125,14 @@ pub fn unified_status_rail(
     items: &[(&str, &str, &str, Color32)],
 ) {
     if items.is_empty() {
+        return;
+    }
+    if crate::theme::is_tide_arc_shell() {
+        let mapped: Vec<(&str, &str, &str, Option<Color32>)> = items
+            .iter()
+            .map(|&(label, value, sub, accent)| (label, value, sub, Some(accent)))
+            .collect();
+        blueprint_kpi_strip(ui, tp, &mapped);
         return;
     }
     let avail_w = ui.available_width().max(240.0);
@@ -1191,9 +1215,9 @@ pub fn unified_status_rail(
     }
 }
 
-/// ION `640ms` 单次扩散星金完成涟漪（`#FFCC80`，半径 `1.0x → 1.85x`，alpha `0.65 → 0.0`；`t <= 0 || t >= 1` 静默 0Hz）。
-#[allow(dead_code)]
+/// ION `640ms` (`ION_RING_SEC`) 单次扩散星金完成涟漪（`#FFCC80`，半径 `1.0x → 1.85x`，alpha `0.65 → 0.0`；`t <= 0 || t >= 1` 静默 0Hz）。
 pub fn paint_star_gold_ripple(painter: &Painter, center: Pos2, base_r: f32, t: f32) {
+    const _: f32 = ui_motion::ION_RING_SEC;
     if t <= 0.001 || t >= 0.999 || base_r <= 1.0 {
         return;
     }
@@ -1295,7 +1319,6 @@ pub(crate) fn build_sliding_vertical_blade_shapes(
 }
 
 /// JOUSKA 切角主操作按钮（TideArc 壳采用右斜切实心强调色 + 矢量菱形微标，Classic 壳走统一主题 CTA）。
-#[allow(dead_code)]
 pub fn primary_button(
     ui: &mut Ui,
     _tp: &ThemePalette,
@@ -1317,7 +1340,27 @@ pub fn primary_button(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let hov = ui_motion::animate_bool(ui.ctx(), resp.id.with("pbtn_hov"), resp.hovered(), 0.12);
+    let hov = ui_motion::animate_bool(
+        ui.ctx(),
+        resp.id.with("pbtn_hov"),
+        resp.hovered(),
+        ui_motion::ION_FEEDBACK_SEC,
+    );
+    let ring_id = resp.id.with("pbtn_ring");
+    let seq_id = resp.id.with("pbtn_ring_seq");
+    let mut ring_seq = ui.ctx().data(|d| d.get_temp::<u64>(seq_id).unwrap_or(0));
+    if resp.clicked() {
+        ring_seq = ring_seq.wrapping_add(1).max(1);
+        ui.ctx().data_mut(|d| d.insert_temp(seq_id, ring_seq));
+    }
+    if resp.secondary_clicked()
+        || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape))
+        || crate::theme::is_low_power_lite_mode()
+        || crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+    {
+        ui_motion::oneshot_reset_instant(ui.ctx(), ring_id, ring_seq);
+    }
+    let ring_t = ui_motion::oneshot_ring_progress(ui.ctx(), ring_id, ring_seq);
     let draw_rect = visual_press_rect(ui.ctx(), resp.id, rect, resp.is_pointer_button_down_on());
     if ui.is_rect_visible(rect) {
         let cut = (draw_rect.height() * 0.24).clamp(4.0, 7.0);
@@ -1351,6 +1394,9 @@ pub fn primary_button(
             galley,
             fg,
         );
+        if ring_t > 0.001 && ring_t < 0.999 {
+            paint_star_gold_ripple(p, draw_rect.center(), (draw_rect.height() * 0.48).max(8.0), ring_t);
+        }
         if resp.has_focus() {
             paint_focus_ring(p, rect, 2.0, _tp);
         }
@@ -1359,15 +1405,46 @@ pub fn primary_button(
 }
 
 /// JOUSKA 01/02/03/04 编号等宽 KPI 横带（告别沉重灰圆角套娃框，严守 G-028 栅格纪律）。
-#[allow(dead_code)]
 pub fn blueprint_kpi_strip(
     ui: &mut Ui,
     tp: &ThemePalette,
     items: &[(&str, &str, &str, Option<Color32>)],
 ) {
+    let strip_id = ui.make_persistent_id("jouska_blueprint_kpi_strip");
     if items.is_empty() {
+        ui_motion::oneshot_reset_instant(ui.ctx(), strip_id, 0);
         return;
     }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    items.len().hash(&mut hasher);
+    for (lbl, val, _, _) in items {
+        lbl.hash(&mut hasher);
+        val.hash(&mut hasher);
+    }
+    let fp = hasher.finish();
+    let fp_id = strip_id.with("fp");
+    let seq_id = strip_id.with("seq");
+    let (prev_fp, mut seq) = ui.ctx().data_mut(|d| {
+        let prev = d.get_temp::<u64>(fp_id);
+        let s = d.get_temp::<u64>(seq_id).unwrap_or(0);
+        d.insert_temp(fp_id, fp);
+        (prev, s)
+    });
+    if let Some(old_fp) = prev_fp {
+        if old_fp != fp {
+            seq = seq.wrapping_add(1).max(1);
+            ui.ctx().data_mut(|d| d.insert_temp(seq_id, seq));
+        }
+    }
+    if active_motion_mode() == MotionMode::Off
+        || crate::theme::is_low_power_lite_mode()
+        || crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+    {
+        ui_motion::oneshot_reset_instant(ui.ctx(), strip_id, seq);
+    }
+    let reveal_p = ui_motion::oneshot_progress(ui.ctx(), strip_id, seq, ui_motion::ION_RECALL_SEC);
+
     let tokens = crate::tide_r2::ArcBlueprintTokens::from_palette(
         tp,
         tp.id == ThemeId::TideLetterR2,
@@ -1397,7 +1474,7 @@ pub fn blueprint_kpi_strip(
         }
         let acc = accent_opt.unwrap_or(tokens.accent);
         p.rect_filled(
-            Rect::from_min_size(cell.left_top(), vec2(14.0, 2.5)),
+            Rect::from_min_size(cell.left_top(), vec2((14.0 * reveal_p).max(4.0), 2.5)),
             CornerRadius::ZERO,
             acc,
         );
@@ -1508,7 +1585,12 @@ pub fn interactive_chip(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let hov = ui_motion::animate_bool(ui.ctx(), resp.id.with("ichip_hov"), resp.hovered(), 0.12);
+    let hov = ui_motion::animate_bool(
+        ui.ctx(),
+        resp.id.with("ichip_hov"),
+        resp.hovered(),
+        ui_motion::ION_FEEDBACK_SEC,
+    );
     let act = ui_motion::animate_bool(ui.ctx(), resp.id.with("ichip_act"), active, 0.16);
     let draw_rect = visual_press_rect(ui.ctx(), resp.id, rect, resp.is_pointer_button_down_on());
 
@@ -1778,13 +1860,28 @@ pub fn compact_toolbar_header(
             .painter()
             .rect_filled(blade, CornerRadius::same(1), accent);
     }
-    ui.painter().line_segment(
-        [rect.left_bottom(), rect.right_bottom()],
-        Stroke::new(
-            0.75_f32,
-            palette::with_alpha(tp.hairline, if tp.is_light { 190 } else { 125 }),
-        ),
-    );
+    if !tp.archetype().is_editorial_paper()
+        && !crate::theme::is_low_power_lite_mode()
+        && !crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+    {
+        soul_gfx::aesthetics::paint_horizon_island_lightblade(
+            ui.painter(),
+            rect,
+            accent,
+            tp.accent_secondary,
+            (tp.id == ThemeId::P3rReload).then_some(tp.decor_seal),
+            elapsed,
+            active_motion_mode(),
+        );
+    } else {
+        ui.painter().line_segment(
+            [rect.left_bottom(), rect.right_bottom()],
+            Stroke::new(
+                0.75_f32,
+                palette::with_alpha(tp.hairline, if tp.is_light { 190 } else { 125 }),
+            ),
+        );
+    }
     selected
 }
 
@@ -1828,16 +1925,25 @@ pub fn render_floating_toast_layer_timed(
         _ => {
             let mut spring =
                 ui_motion::SpringState::new(28.0, 0.0, ui_motion::SpringConfig::SNAPPY_TAB);
-            spring.snap(28.0);
+            if !ok {
+                // 错误通知走 < 60ms 抢占旁路，零滑入延迟立即呈现
+                spring.snap(0.0);
+            } else {
+                spring.snap(28.0);
+            }
             spring
         }
     };
     slide.set_target(0.0);
-    let moving = if eff_motion == MotionMode::Full {
+    let error_preempt = !ok && remaining_sec > ui_motion::ION_ERROR_PREEMPT_SEC;
+    let moving = if eff_motion == MotionMode::Full && !error_preempt {
         let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
         slide.step_with_mode(dt, eff_motion)
     } else {
         slide.snap(0.0);
+        if !ok || remaining_sec <= 0.0 {
+            ui_motion::oneshot_reset_instant(ctx, id.with("toast_preempt"), 1);
+        }
         false
     };
     ctx.data_mut(|d| d.insert_temp(id, (message.to_string(), slide)));
@@ -4586,7 +4692,7 @@ pub fn action_pill_button_enabled(
         ui.ctx(),
         response.id.with("act_hov"),
         response.hovered(),
-        0.12,
+        ui_motion::ION_FEEDBACK_SEC,
     );
     let draw_rect = visual_press_rect(
         ui.ctx(),
@@ -4599,6 +4705,9 @@ pub fn action_pill_button_enabled(
         let p = ui.painter();
         let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
         if crate::theme::is_tide_arc_shell() {
+            if primary && enabled && icon.is_none() {
+                return primary_button(ui, &tp, label, accent);
+            }
             // TideArc 蓝图纸面按钮：主操作为切角实心高对比，次操作为干净无套娃扁平纸面（G-053）
             let tokens = crate::tide_r2::ArcBlueprintTokens::from_palette(
                 &tp,
@@ -5695,8 +5804,18 @@ pub fn styled_dropdown(
         is_open = !is_open;
     }
 
-    let open_t = ui_motion::animate_bool(ui.ctx(), popup_id.with("rot"), is_open, 0.14);
-    let hov = ui_motion::animate_bool(ui.ctx(), popup_id.with("hov"), resp.hovered(), 0.12);
+    let open_t = ui_motion::animate_bool(
+        ui.ctx(),
+        popup_id.with("rot"),
+        is_open,
+        ui_motion::ION_TRANSITION_SEC,
+    );
+    let hov = ui_motion::animate_bool(
+        ui.ctx(),
+        popup_id.with("hov"),
+        resp.hovered(),
+        ui_motion::ION_FEEDBACK_SEC,
+    );
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
@@ -5746,6 +5865,7 @@ pub fn styled_dropdown(
         let mut close_now = false;
         if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
             close_now = true;
+            ui_motion::oneshot_reset_instant(ui.ctx(), popup_id.with("scrim_seq"), 1);
         }
         let screen = ui.ctx().screen_rect();
         let pop_w = w.min((screen.width() - 24.0).max(140.0));
@@ -5755,6 +5875,26 @@ pub fn styled_dropdown(
         );
         let pop_y = (rect.bottom() + 4.0).min((screen.bottom() - 160.0).max(screen.top() + 8.0));
         let mouse_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+
+        if !close_now
+            && open_t > 0.02
+            && !crate::theme::is_low_power_lite_mode()
+            && !crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+        {
+            egui::Area::new(popup_id.with("scrim"))
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .fixed_pos(screen.left_top())
+                .show(ui.ctx(), |ui| {
+                    ui.set_clip_rect(screen);
+                    soul_gfx::aesthetics::paint_rack_focus_scrim(
+                        ui.painter(),
+                        screen,
+                        0.18 * open_t,
+                        tp.is_light,
+                    );
+                });
+        }
 
         let area_resp = egui::Area::new(popup_id.with("menu"))
             .order(egui::Order::Foreground)
@@ -5886,15 +6026,17 @@ pub fn modal_pop_anim_values(pop_t: f32) -> (f32, f32, f32) {
 }
 
 /// JOUSKA `dsh-splash.css` Rule 2 + Playbook v4 `G-050` 转场守恒封装：
-/// - `error_preempt = true`：错误/超时态 `<60ms` 旁路过渡立即完整呈现；
-/// - `elapsed_ms >= 580.0`：并发负载硬帽，强制完成揭幕落稳，绝不拖延阻塞交互。
+/// - `error_preempt = true`：错误/超时态 `<60ms` (`ION_ERROR_PREEMPT_SEC`) 旁路过渡立即完整呈现；
+/// - `elapsed_ms >= 580.0` (`ION_CONCURRENT_CAP_SEC`)：并发负载硬帽，强制完成揭幕落稳，绝不拖延阻塞交互。
 #[allow(dead_code)]
 #[inline]
 pub fn modal_pop_anim_capped(pop_t: f32, elapsed_ms: f32, error_preempt: bool) -> (f32, f32, f32) {
     if pop_t <= 0.01 {
         return (0.0, 1.0, 0.0);
     }
-    if error_preempt || elapsed_ms >= 580.0 {
+    let preempt_ms = ui_motion::ION_ERROR_PREEMPT_SEC * 1000.0;
+    let cap_ms = ui_motion::ION_CONCURRENT_CAP_SEC * 1000.0;
+    if error_preempt || (elapsed_ms < preempt_ms && error_preempt) || elapsed_ms >= cap_ms {
         return (1.0, 1.0, 0.0);
     }
     modal_pop_anim_values(pop_t)
@@ -5940,11 +6082,14 @@ pub fn show_themed_modal(
         .fixed_pos(screen.left_top())
         .show(ctx, |ui| {
             let (bg_rect, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            soul_gfx::paint_rack_focus_backdrop_alpha(ui.painter(), bg_rect, tp, opacity);
+            soul_gfx::aesthetics::paint_rack_focus_scrim(ui.painter(), bg_rect, opacity, tp.is_light);
             if bg_resp.clicked() && opacity > 0.25 {
                 close_requested = true;
             }
         });
+    if close_requested {
+        ui_motion::oneshot_reset_instant(ctx, id.with("modal_preempt"), 1);
+    }
 
     // 2. 居中有界模态卡片本体
     let modal_w = (width * scale).min((screen.width() - 32.0).max(280.0));

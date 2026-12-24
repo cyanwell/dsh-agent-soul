@@ -1,0 +1,99 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "tide-letter-r2",
+  "codeNum": "15",
+  "name": "潮汐来信 · Tide R2",
+  "shortLabel": "潮汐来信",
+  "subtitle": "海岸邮局 · 克莱因蓝与信纸纸面",
+  "description": "桌面端海岸邮局纸面主题：清冽海盐纸面基底、克莱因蓝主强调色与零模糊纯正编辑排版，保留信札印记与高可读对比。",
+  "author": "AgentSoul",
+  "version": "1.0.0",
+  "colorScheme": "light",
+  "aliases": [
+    "tide_letter_r2",
+    "tide-r2",
+    "潮汐来信"
+  ],
+  "tags": [
+    "light",
+    "paper",
+    "editorial",
+    "coastal",
+    "desktop"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#ECF1F3",
+      "canvas": "#ECF1F3",
+      "card": "#F5FAF6",
+      "elevated": "#FFFFFF",
+      "input": "#FFFFFF",
+      "code": "#F5FAF6",
+      "glass": "rgba(245, 250, 246, 0.94)",
+      "glassStrong": "rgba(255, 255, 255, 0.98)"
+    },
+    "text": {
+      "primary": "#081922",
+      "secondary": "#3F5066",
+      "muted": "#3F5066",
+      "code": "#081922"
+    },
+    "accent": {
+      "primary": "#002FA7",
+      "secondary": "#3A5B79",
+      "highlight": "#002FA7",
+      "warm": "#844008",
+      "gradient": "linear-gradient(135deg, #002FA7 0%, #3A5B79 100%)",
+      "glow": "rgba(0, 47, 167, 0.22)"
+    },
+    "semantic": {
+      "ok": "#005E53",
+      "warn": "#844008",
+      "err": "#982623",
+      "info": "#3F5066"
+    },
+    "border": {
+      "subtle": "rgba(150, 169, 187, 0.52)",
+      "default": "#96A9BB",
+      "strokeStrong": "#718497",
+      "glow": "rgba(0, 47, 167, 0.42)",
+      "specular": "#FFFFFF"
+    },
+    "decor": {
+      "seal": "#10232C",
+      "bookmarkPrimary": "#002FA7",
+      "bookmarkSecondary": "#3A5B79",
+      "doubleRim": null,
+      "auroraSweep": null
+    }
+  },
+  "surface": {
+    "style": "paper",
+    "radiusPx": 2,
+    "glassBlurPx": 0,
+    "borderWidthPx": 1,
+    "chamferPx": 0,
+    "chamferCorners": [0, 0, 0, 0],
+    "doubleRimInsetPx": 0,
+    "noiseAmount": 0,
+    "floatingIsland": false
+  },
+  "backdrop": {
+    "mode": "ambient",
+    "image": null,
+    "fallbackAsset": null,
+    "opacity": 0.18,
+    "scrim": "linear-gradient(180deg, rgba(236, 241, 243, 0.52), rgba(236, 241, 243, 0.80))",
+    "ambient": "radial-gradient(circle at 18% 16%, rgba(0, 47, 167, 0.08), transparent 46%), radial-gradient(circle at 84% 82%, rgba(58, 91, 121, 0.06), transparent 48%)"
+  },
+  "motion": {
+    "defaultMode": "reduced",
+    "sheen": false,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": null,
+    "stageMode": null
+  },
+  "preview": null
+}

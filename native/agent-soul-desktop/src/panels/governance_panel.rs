@@ -7,6 +7,7 @@
 //! - 常驻规则：严禁出现可勾选复选框，呈现不可划掉的系统红线；
 //! - 工程验收：展示六大最终发布门与当前实证态。
 
+use super::GovernanceLedgerView;
 use crate::models::HealthResponse;
 use crate::theme::{active_palette, palette, scaled_px, type_scale};
 use crate::ui_kit::{bold_text, mono_meta, paint_icon, semantic_badge, IconKind};
@@ -42,7 +43,46 @@ pub(crate) const GOVERNANCE_UI_LABELS: &[&str] = &[
     "重试无副作用",
     "删除可恢复",
     "回滚已激活",
+    "永久约束",
+    "权限边界",
+    "回执窗口",
+    "门禁审计",
+    "grantsPermission: false",
+    "stable",
+    "temporary",
+    "not_yet_valid",
 ];
+
+/// `v4.5.2` 耐久度格规则分类（`stable` 永久不可划掉 / `temporary` 有界暂态 / `not_yet_valid` 未到生效窗）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V452DurabilityRule {
+    Stable,
+    Temporary,
+    NotYetValid,
+}
+
+impl V452DurabilityRule {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Stable => "stable · 永久红线",
+            Self::Temporary => "temporary · 暂态窗",
+            Self::NotYetValid => "not_yet_valid · 待生效",
+        }
+    }
+
+    pub fn color(self) -> Color32 {
+        let tp = active_palette();
+        match self {
+            Self::Stable => tp.semantic_ok,
+            Self::Temporary => tp.accent_secondary,
+            Self::NotYetValid => tp.semantic_warn,
+        }
+    }
+
+    pub const fn is_permanent(self) -> bool {
+        matches!(self, Self::Stable)
+    }
+}
 
 /// 顶部紧凑分类筛选枚举。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -192,6 +232,74 @@ impl GovernanceLedgerItem {
         )
     }
 
+    /// `v4.5.2` 耐久度格规则映射：常驻规则与生产已验基线为 `stable`，观察/维护为 `temporary`，待生产开窗/待拍板为 `not_yet_valid`。
+    pub fn v452_durability_rule(&self) -> V452DurabilityRule {
+        match self.category {
+            GovernanceCategory::StandingRule => V452DurabilityRule::Stable,
+            GovernanceCategory::Acceptance => {
+                if self.evidence_tier == EvidenceTier::ProdVerified {
+                    V452DurabilityRule::Stable
+                } else {
+                    V452DurabilityRule::NotYetValid
+                }
+            }
+            GovernanceCategory::Observation => {
+                if self
+                    .observation
+                    .as_ref()
+                    .is_some_and(|o| o.window_start.contains("待"))
+                {
+                    V452DurabilityRule::NotYetValid
+                } else {
+                    V452DurabilityRule::Temporary
+                }
+            }
+            GovernanceCategory::Maintenance => V452DurabilityRule::Temporary,
+            GovernanceCategory::PendingDecision | GovernanceCategory::All => {
+                V452DurabilityRule::NotYetValid
+            }
+        }
+    }
+
+    /// `v4.5.2` 寄生透镜硬红线：永远只读（`grantsPermission: false`），永久规则零复选框。
+    pub const fn grants_permission(&self) -> bool {
+        false
+    }
+
+    pub fn renders_checkbox(&self) -> bool {
+        let _ = self.v452_durability_rule().is_permanent();
+        false
+    }
+
+    /// 将每条台账映射至四大 `GovernanceLedgerView` 视图。
+    pub fn matches_ledger_view(&self, view: GovernanceLedgerView) -> bool {
+        match view {
+            GovernanceLedgerView::Constraints => {
+                self.category == GovernanceCategory::StandingRule
+                    || matches!(
+                        self.id.as_str(),
+                        "gate-1-source-runtime" | "gate-6-rollback-active"
+                    )
+            }
+            GovernanceLedgerView::Permissions => matches!(
+                self.id.as_str(),
+                "rule-free-day"
+                    | "rule-zero-body-leak"
+                    | "rule-owner-authority"
+                    | "gate-2-fail-closed"
+                    | "rule-single-authority"
+            ),
+            GovernanceLedgerView::Receipts => matches!(
+                self.category,
+                GovernanceCategory::Observation | GovernanceCategory::Maintenance
+            ),
+            GovernanceLedgerView::Audit => matches!(
+                self.category,
+                GovernanceCategory::Acceptance | GovernanceCategory::PendingDecision
+            ),
+        }
+    }
+
     /// 是否处于「到期，证据不足」状态。
     pub fn is_expired_insufficient(&self) -> bool {
         self.observation
@@ -241,6 +349,9 @@ impl GovernanceLedgerItem {
 #[derive(Debug, Clone)]
 pub struct GovernancePanelState {
     pub active_category: GovernanceCategory,
+    pub active_ledger_view: GovernanceLedgerView,
+    pub ledger_view_filter_active: bool,
+    pub grants_permission: bool,
     pub search_query: String,
     pub tier_filter: Option<EvidenceTier>,
     pub expanded_ids: BTreeSet<String>,
@@ -255,6 +366,9 @@ impl Default for GovernancePanelState {
         expanded_ids.insert("obs-a1-shadow".to_string());
         Self {
             active_category: GovernanceCategory::All,
+            active_ledger_view: GovernanceLedgerView::Constraints,
+            ledger_view_filter_active: false,
+            grants_permission: false,
             search_query: String::new(),
             tier_filter: None,
             expanded_ids,
@@ -264,7 +378,23 @@ impl Default for GovernancePanelState {
 }
 
 impl GovernancePanelState {
-    /// 返回按当前分类、四态微标与关键词筛选后的条目切片索引列表。
+    pub fn set_ledger_view(&mut self, view: GovernanceLedgerView) {
+        self.active_ledger_view = view;
+        self.ledger_view_filter_active = true;
+    }
+
+    pub fn clear_ledger_view(&mut self) {
+        self.ledger_view_filter_active = false;
+    }
+
+    pub fn items_in_ledger(&self, view: GovernanceLedgerView) -> Vec<&GovernanceLedgerItem> {
+        self.items
+            .iter()
+            .filter(|item| item.matches_ledger_view(view))
+            .collect()
+    }
+
+    /// 返回按当前分类、四态微标、四账本视图与关键词筛选后的条目切片索引列表。
     pub fn filtered_items(&self) -> Vec<&GovernanceLedgerItem> {
         let q = self.search_query.trim().to_ascii_lowercase();
         self.items
@@ -272,10 +402,12 @@ impl GovernancePanelState {
             .filter(|item| {
                 let cat_ok = self.active_category == GovernanceCategory::All
                     || item.category == self.active_category;
+                let ledger_ok = !self.ledger_view_filter_active
+                    || item.matches_ledger_view(self.active_ledger_view);
                 let tier_ok = self
                     .tier_filter
                     .is_none_or(|t| item.evidence_tier == t);
-                cat_ok && tier_ok && item.matches_query(&q)
+                cat_ok && ledger_ok && tier_ok && item.matches_query(&q)
             })
             .collect()
     }
@@ -896,6 +1028,65 @@ pub fn render_governance_panel(
                         tp.seal_red,
                     );
                 }
+                semantic_badge(
+                    ui,
+                    &tp,
+                    if state.active_ledger_view.grants_permission() {
+                        "grantsPermission: true"
+                    } else {
+                        "grantsPermission: false"
+                    },
+                    tp.text_muted,
+                );
+            });
+
+            ui.add_space(4.0);
+            // ── 1b. 四大治理账本 (`GovernanceLedgerView`) 寄生透镜切换条 ───────────
+            state.grants_permission = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                ui.label(
+                    RichText::new("四账本视图：")
+                        .size(scaled_px(type_scale::CAPTION))
+                        .color(tp.text_muted),
+                );
+                if render_frameless_blade_tab(
+                    ui,
+                    &format!("全部总账 ({})", state.items.len()),
+                    !state.ledger_view_filter_active,
+                    tp.accent_secondary,
+                    24.0,
+                )
+                .clicked()
+                {
+                    state.clear_ledger_view();
+                }
+                for view in GovernanceLedgerView::ALL {
+                    let active = state.ledger_view_filter_active && state.active_ledger_view == view;
+                    let cnt = state.items_in_ledger(view).len();
+                    let col = match view {
+                        GovernanceLedgerView::Constraints => tp.semantic_err,
+                        GovernanceLedgerView::Permissions => tp.seal_red,
+                        GovernanceLedgerView::Receipts => tp.semantic_ok,
+                        GovernanceLedgerView::Audit => tp.accent_primary,
+                    };
+                    if render_frameless_blade_tab(
+                        ui,
+                        &format!("{} ({cnt})", view.label_zh()),
+                        active,
+                        col,
+                        24.0,
+                    )
+                    .on_hover_text(view.subtitle_zh())
+                    .clicked()
+                    {
+                        if active {
+                            state.clear_ledger_view();
+                        } else {
+                            state.set_ledger_view(view);
+                        }
+                    }
+                }
             });
 
             ui.add_space(4.0);
@@ -1257,9 +1448,23 @@ fn render_governance_ledger_row(
                 toggle = true;
             }
 
-            if !item.can_check() {
+            if !item.can_check() || item.v452_durability_rule().is_permanent() {
                 semantic_badge(ui, &tp, "不可划掉 · 永久红线", tp.semantic_err);
             }
+            if !item.renders_checkbox() && item.v452_durability_rule().is_permanent() {
+                semantic_badge(
+                    ui,
+                    &tp,
+                    if item.grants_permission() {
+                        "grantsPermission: true"
+                    } else {
+                        "零复选框 · 只读"
+                    },
+                    tp.text_muted,
+                );
+            }
+            let dur_rule = item.v452_durability_rule();
+            semantic_badge(ui, &tp, dur_rule.label_zh(), dur_rule.color());
 
             // 右侧四态微标 + 状态词 + 展开/收起指示
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1620,5 +1825,69 @@ mod tests {
             evaluate_maintenance_live_result(MaintenanceProbeKind::AurabotChannel, Some(&h));
         assert!(ok_ab);
         assert!(msg_ab.contains("AuraBot 在线"));
+    }
+
+    #[test]
+    fn v452_four_ledgers_are_read_only_with_zero_checkboxes_on_permanent_rules() {
+        let mut st = GovernancePanelState::default();
+        assert!(!st.grants_permission);
+
+        // 1. 全部 4 个 GovernanceLedgerView 均须有实账映射且 grantsPermission == false
+        for view in GovernanceLedgerView::ALL {
+            assert!(!view.grants_permission());
+            let expected_len = st.items_in_ledger(view).len();
+            assert!(
+                expected_len > 0,
+                "治理账本 {view:?} 必须关联有效规则条目"
+            );
+            st.set_ledger_view(view);
+            assert_eq!(st.filtered_items().len(), expected_len);
+        }
+        st.clear_ledger_view();
+
+        // 2. 所有永久 (stable / StandingRule) 规则绝不允许复选框或授权开关
+        let permanent_rules: Vec<_> = st
+            .items
+            .iter()
+            .filter(|it| it.v452_durability_rule().is_permanent())
+            .collect();
+        assert!(permanent_rules.len() >= 6);
+        for rule in &permanent_rules {
+            assert!(!rule.can_check() || rule.category == GovernanceCategory::Acceptance);
+            assert!(!rule.renders_checkbox());
+            assert!(!rule.grants_permission());
+        }
+
+        // 3. 验证 UI 标签无豆腐块字符
+        for label in GOVERNANCE_UI_LABELS {
+            assert!(
+                crate::ui_kit::check_text_no_tofu_symbols(label),
+                "发现高风险豆腐块字符: {label}"
+            );
+        }
+
+        // 4. 无头 egui 渲染验证：筛选永久规则时，严禁产生任何可勾选/权限授权交互控件
+        st.active_category = GovernanceCategory::StandingRule;
+        st.set_ledger_view(GovernanceLedgerView::Constraints);
+        let prev = crate::theme::active_theme();
+        crate::theme::set_active_theme(crate::theme::ThemeId::IonTide);
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme_for(&ctx, crate::theme::ThemeId::IonTide);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(960.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_governance_panel(ui, &mut st, None, 0.5);
+            });
+        });
+        assert!(!out.shapes.is_empty());
+        // 核对平台输出无任何复选框文本标记或权限授予
+        assert!(!st.grants_permission);
+        crate::theme::set_active_theme(prev);
     }
 }

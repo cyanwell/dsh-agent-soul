@@ -497,3 +497,121 @@ fn build_fading_top_rim(x0: f32, x1: f32, y: f32, center_col: Color32) -> Shape 
     mesh.add_triangle(1, 5, 4);
     Shape::mesh(mesh)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::soul_gfx::aesthetics::{
+        paint_composer_role_beam, paint_horizon_island_lightblade, paint_rack_focus_scrim,
+    };
+    use crate::soul_gfx::gl_state::is_gl_ready;
+    use crate::theme::{MotionMode, ThemeId};
+    use egui::{vec2, RawInput};
+    use std::time::Duration;
+
+    fn assert_zero_hz_idle(out: &egui::FullOutput, label: &str) {
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        assert_eq!(
+            delay, Duration::MAX,
+            "{label} must preserve 0Hz idle (never call request_repaint), got delay={delay:?}"
+        );
+    }
+
+    #[test]
+    fn cpu_smoke_awakened_aesthetics_primitives_and_0hz_idle() {
+        assert!(!is_gl_ready(), "unit tests must exercise CPU fallback path");
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 600.0));
+        let card = Rect::from_min_size(pos2(60.0, 120.0), vec2(420.0, 140.0));
+        let island = Rect::from_min_size(pos2(160.0, 12.0), vec2(480.0, 34.0));
+        let make_raw = |time_s: f64| RawInput {
+            screen_rect: Some(screen),
+            time: Some(time_s),
+            ..Default::default()
+        };
+
+        let ctx = egui::Context::default();
+        // 预热 egui Context 首两帧自动布局重绘
+        let _ = ctx.run(make_raw(0.0), |_| {});
+        let _ = ctx.run(make_raw(0.02), |_| {});
+
+        let ion = ThemeId::IonTide.palette();
+        let p3r = ThemeId::P3rReload.palette();
+
+        // 1. 三个已唤醒原语在 Full / Reduced / Off 全档位均安全输出 CPU 图元且 0Hz 静止
+        for (idx, mode) in [MotionMode::Full, MotionMode::Reduced, MotionMode::Off]
+            .into_iter()
+            .enumerate()
+        {
+            let out = ctx.run(make_raw(0.10 + idx as f64 * 0.05), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let p = ui.painter();
+                    paint_rack_focus_scrim(p, screen, 0.80, false);
+                    paint_rack_focus_scrim(p, screen, 0.45, true);
+                    paint_horizon_island_lightblade(
+                        p,
+                        island,
+                        p3r.accent_primary,
+                        p3r.accent_secondary,
+                        Some(p3r.decor_seal),
+                        1.25,
+                        mode,
+                    );
+                    paint_composer_role_beam(
+                        p,
+                        card,
+                        14.0,
+                        ion.accent_primary,
+                        ion.accent_secondary,
+                        0.85,
+                        1.25,
+                        mode,
+                    );
+                });
+            });
+            assert!(
+                !out.shapes.is_empty(),
+                "CPU fallback primitives must emit shapes under {mode:?}"
+            );
+            assert_zero_hz_idle(&out, &format!("awakened_primitives_{mode:?}"));
+        }
+
+        // 2. 边界静默输入（progress=0 / focus=0 / 过窄尺寸）安全退出且维持 0Hz idle
+        let out_idle = ctx.run(make_raw(0.50), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let p = ui.painter();
+                paint_rack_focus_scrim(p, screen, 0.0, false);
+                paint_horizon_island_lightblade(
+                    p,
+                    Rect::from_min_size(pos2(0.0, 0.0), vec2(24.0, 10.0)),
+                    ion.accent_primary,
+                    ion.accent_secondary,
+                    None,
+                    0.0,
+                    MotionMode::Off,
+                );
+                paint_composer_role_beam(
+                    p,
+                    card,
+                    12.0,
+                    ion.accent_primary,
+                    ion.accent_secondary,
+                    0.0,
+                    0.0,
+                    MotionMode::Off,
+                );
+            });
+        });
+        assert_zero_hz_idle(&out_idle, "awakened_primitives_settled_or_zero");
+
+        // 3. 核对基础 SDF 多边形 CPU Mesh 回退（RoundedRect / Chamfer45 / Hexagon）
+        let tp = ThemeId::EndfieldIndustrial.palette();
+        let style = SdfSurfaceStyle::from_theme(&tp, None, None, Some(tp.accent_primary), None, true, None);
+        let shapes = build_sdf_surface_cpu_shapes(card, &style, SdfSurfacePassMode::AllInOne);
+        assert!(!shapes.is_empty());
+    }
+}

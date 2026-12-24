@@ -243,7 +243,7 @@ test('Themes 21-Pack: Horizon Void & Horizon Porcelain compile as artless minima
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'as-zcl-t20-'));
   try {
     const listing = listThemes({ dataDir: tmpData });
-    assert.equal(listing.themes.length, 21);
+    assert.equal(listing.themes.length, 25);
     assert.equal(listing.state.activeThemeId, 'agentsoul-ion');
     const p3rChars = listing.themes.filter((t) => t.id.startsWith('p3r-') && t.id !== 'p3r-reload');
     assert.equal(p3rChars.length, 9);
@@ -259,7 +259,7 @@ test('Themes 21-Pack: Horizon Void & Horizon Porcelain compile as artless minima
   }
 });
 
-test('Theme Store: local-fallback exposes all 21 themes including 9 P3R AI character packs', async () => {
+test('Theme Store: local-fallback exposes all 25 themes including 9 P3R AI character packs', async () => {
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'as-zcl-store20-'));
   try {
     const req = { method: 'GET', url: '/api/themes/store', headers: {}, socket: { remoteAddress: '127.0.0.1' } };
@@ -274,8 +274,8 @@ test('Theme Store: local-fallback exposes all 21 themes including 9 P3R AI chara
     const body = res.json();
     assert.equal(body.ok, true);
     assert.equal(body.source, 'local-fallback');
-    assert.equal(body.count, 21);
-    assert.equal(body.themes.length, 21);
+    assert.equal(body.count, 25);
+    assert.equal(body.themes.length, 25);
     assert.ok(body.themes.some(t => t.id === 'agentsoul-ion'));
     for (const pid of ['p3r-gemini', 'p3r-deepseek', 'p3r-gpt', 'p3r-claude', 'p3r-kimi', 'p3r-qwen', 'p3r-minimax', 'p3r-grok', 'p3r-glm']) {
       assert.ok(body.themes.some((t) => t.id === pid), `theme store missing ${pid}`);

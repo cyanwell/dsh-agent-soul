@@ -1,0 +1,101 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "weave-linen-day",
+  "codeNum": "18",
+  "name": "暖亚麻昼织 · Weave Linen",
+  "shortLabel": "18 昼织",
+  "subtitle": "织我白昼纸墨 · WCAG AAA 14.8:1 暖亚麻 · 虚线缝合长文书房",
+  "description": "JOUSKA 织我白昼纸墨主题：暖亚麻纸面基底配松烟深墨 AAA 正文与织蓝强调色，零模糊纸质阅读界面。",
+  "author": "AgentSoul",
+  "version": "1.0.0",
+  "colorScheme": "light",
+  "aliases": [
+    "weave_linen_day",
+    "weave-day",
+    "warm-linen",
+    "暖亚麻昼织"
+  ],
+  "tags": [
+    "light",
+    "paper",
+    "editorial",
+    "linen",
+    "aaa",
+    "desktop"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#F7F2E8",
+      "canvas": "#F7F2E8",
+      "card": "#FCF9F2",
+      "elevated": "#FFFDF8",
+      "input": "#FFFDF9",
+      "code": "#F2ECE0",
+      "glass": "rgba(252, 249, 242, 0.94)",
+      "glassStrong": "rgba(255, 253, 248, 0.98)"
+    },
+    "text": {
+      "primary": "#231B15",
+      "secondary": "#4E3F33",
+      "muted": "#635244",
+      "code": "#231B15"
+    },
+    "accent": {
+      "primary": "#234B7A",
+      "secondary": "#8C4E12",
+      "highlight": "#1A3B63",
+      "warm": "#8C4E12",
+      "gradient": "linear-gradient(135deg, #234B7A 0%, #8C4E12 100%)",
+      "glow": "rgba(35, 75, 122, 0.24)"
+    },
+    "semantic": {
+      "ok": "#235A38",
+      "warn": "#874B0E",
+      "err": "#992F28",
+      "info": "#234B7A"
+    },
+    "border": {
+      "subtle": "rgba(158, 137, 116, 0.50)",
+      "default": "#9E8974",
+      "strokeStrong": "#95806C",
+      "glow": "rgba(35, 75, 122, 0.44)",
+      "specular": "#FFFDF8"
+    },
+    "decor": {
+      "seal": "#A63A32",
+      "bookmarkPrimary": "#234B7A",
+      "bookmarkSecondary": "#9C5D16",
+      "doubleRim": null,
+      "auroraSweep": null
+    }
+  },
+  "surface": {
+    "style": "paper",
+    "radiusPx": 10,
+    "glassBlurPx": 0,
+    "borderWidthPx": 0.9,
+    "chamferPx": 0,
+    "chamferCorners": [0, 0, 0, 0],
+    "doubleRimInsetPx": 0,
+    "noiseAmount": 0.008,
+    "floatingIsland": false
+  },
+  "backdrop": {
+    "mode": "ambient",
+    "image": null,
+    "fallbackAsset": null,
+    "opacity": 0.18,
+    "scrim": "linear-gradient(180deg, rgba(247, 242, 232, 0.56), rgba(239, 232, 219, 0.82))",
+    "ambient": "radial-gradient(circle at 18% 16%, rgba(35, 75, 122, 0.08), transparent 46%), radial-gradient(circle at 84% 80%, rgba(166, 58, 50, 0.05), transparent 48%)"
+  },
+  "motion": {
+    "defaultMode": "reduced",
+    "sheen": false,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": null,
+    "stageMode": null
+  },
+  "preview": null
+}

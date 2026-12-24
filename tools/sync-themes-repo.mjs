@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // tools/sync-themes-repo.mjs
-// 将原生 8 主题同步入顶层 themes/<slug>/，校验 WCAG 2.1 + <= 2MB 社区 PR 体积红线 + 隐私路径零命中，并生成 themes/registry.json。
+// 将原生内置主题同步入顶层 themes/<slug>/（严禁覆盖 themes/p3r-glm DEC-001 #34E89E），校验 WCAG 2.1 + <= 2MB 社区 PR 体积红线 + 隐私路径零命中，并生成/校验 themes/registry.json。
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,6 +14,8 @@ const REPO_THEMES_DIR = path.join(ROOT, 'themes');
 const MAX_PR_THEME_BYTES = 2 * 1024 * 1024;
 const PRIVACY_PATH_RE = /(?:[A-Za-z]:\\Users\\[^\\/\s]+|\/Users\/[^/\s]+|\/home\/[^/\s]+)/i;
 
+const DEC_001_THEME_ID = 'p3r-glm';
+const DEC_001_ACCENT_HEX = '#34E89E';
 const checkOnly = process.argv.includes('--check');
 
 function dirSizeBytes(dir) {
@@ -30,12 +32,19 @@ if (!checkOnly && fs.existsSync(LEGACY_DIR)) {
   fs.mkdirSync(REPO_THEMES_DIR, { recursive: true });
   for (const ent of fs.readdirSync(LEGACY_DIR, { withFileTypes: true })) {
     if (!ent.isDirectory() || ent.name.startsWith('_')) continue;
+    // DEC-001 & SSOT guard: never overwrite p3r-glm or P3R cast manifests from legacy web theme dir
+    if (ent.name === DEC_001_THEME_ID || ent.name.startsWith('p3r-')) continue;
     const srcDir = path.join(LEGACY_DIR, ent.name);
     const dstDir = path.join(REPO_THEMES_DIR, ent.name);
     fs.mkdirSync(dstDir, { recursive: true });
     for (const f of fs.readdirSync(srcDir, { withFileTypes: true })) {
       if (!f.isFile()) continue;
-      fs.copyFileSync(path.join(srcDir, f.name), path.join(dstDir, f.name));
+      // Do not copy generated CSS token sheets (e.g. ion.tokens.css) into themes/ pack dir
+      if (f.name.endsWith('.css')) continue;
+      const dstFile = path.join(dstDir, f.name);
+      // Never overwrite an existing top-level themes/<slug>/manifest.json (authoritative repo pack)
+      if (f.name === 'manifest.json' && fs.existsSync(dstFile)) continue;
+      fs.copyFileSync(path.join(srcDir, f.name), dstFile);
     }
   }
 }
@@ -71,6 +80,12 @@ for (const ent of fs.readdirSync(REPO_THEMES_DIR, { withFileTypes: true })) {
     errors.push(`${slug}: total size ${totalBytes} exceeds 2MB git PR limit (move large .microrig to externalAssets)`);
   }
   const wcag = evaluateThemeWcag(m);
+  if (slug === DEC_001_THEME_ID) {
+    const accentPrimary = String(m?.tokens?.accent?.primary || '').trim().toUpperCase();
+    if (accentPrimary !== DEC_001_ACCENT_HEX) {
+      errors.push(`${slug}: DEC-001 violation (tokens.accent.primary=${accentPrimary || '<empty>'}, expected ${DEC_001_ACCENT_HEX})`);
+    }
+  }
   entries.push({
     id: m.id,
     codeNum: m.codeNum || '',
@@ -101,7 +116,22 @@ const registry = {
   themes: entries,
 };
 
-if (!checkOnly) {
-  fs.writeFileSync(path.join(REPO_THEMES_DIR, 'registry.json'), JSON.stringify(registry, null, 2) + '\n', 'utf8');
+const registryPath = path.join(REPO_THEMES_DIR, 'registry.json');
+const expectedRegistryText = JSON.stringify(registry, null, 2) + '\n';
+
+if (checkOnly) {
+  if (!fs.existsSync(registryPath)) {
+    console.error('Theme repo check FAILED:\n - missing themes/registry.json (run node tools/sync-themes-repo.mjs)');
+    process.exit(1);
+  }
+  const actualRegistryText = fs.readFileSync(registryPath, 'utf8').replace(/\r\n/g, '\n');
+  if (actualRegistryText !== expectedRegistryText) {
+    console.error('Theme repo check FAILED:\n - themes/registry.json is out of date with themes/ directories (run node tools/sync-themes-repo.mjs)');
+    process.exit(1);
+  }
+} else {
+  fs.writeFileSync(registryPath, expectedRegistryText, 'utf8');
 }
-console.log(`Theme repo sync/check OK: ${entries.length} themes verified.`);
+const officialCount = entries.filter((e) => e.official).length;
+const communityCount = entries.length - officialCount;
+console.log(`Theme repo sync/check OK: ${entries.length} themes verified (${officialCount} official + ${communityCount} community).`);

@@ -1106,6 +1106,14 @@ impl NotifyEvent {
     pub fn is_for_native(&self) -> bool {
         sink_accepts_native(&self.sink)
     }
+
+    /// 将当前通知事件精确映射到编译期内嵌 ION 轻音（若存在）。
+    ///
+    /// - 显式事件类型/来源：`echo_hit` / `memory_write` / `stage_complete` / `task_delivered` / `soft_reminder`；
+    /// - 当内核未附带独立音频（`audio == None`）时，`done` → `TaskDelivered`、`attention` → `SoftReminder`。
+    pub fn ion_audio_cue(&self) -> Option<IonAudioCue> {
+        IonAudioCue::from_event_fields(&self.kind, &self.source, self.audio.is_some())
+    }
 }
 
 pub fn sink_accepts_native(sink: &str) -> bool {
@@ -1377,7 +1385,6 @@ pub fn resolve_audio_path(url: &str, base_url: &str) -> Result<String, String> {
 // ── ION v2.0 5 枚编译期内嵌事件音与单通道非重叠冷却守卫 ─────────────────────
 
 /// ION Style v2.0 5 枚默认静默事件音（编译期 `include_bytes!` 内嵌，脱离源码树独立单包仍可离线播放）。
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IonAudioCue {
@@ -1393,7 +1400,6 @@ pub enum IonAudioCue {
     SoftReminder,
 }
 
-#[allow(dead_code)]
 impl IonAudioCue {
     pub const COUNT: usize = 5;
 
@@ -1416,6 +1422,7 @@ impl IonAudioCue {
         }
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -1424,6 +1431,32 @@ impl IonAudioCue {
             Self::StageComplete => "stage_complete",
             Self::TaskDelivered => "task_delivered",
             Self::SoftReminder => "soft_reminder",
+        }
+    }
+
+    /// 从事件 `kind` / `source` 字段精确映射对应的 ION 轻音类型。
+    pub fn from_event_fields(kind: &str, source: &str, has_kernel_audio: bool) -> Option<Self> {
+        let k = kind.trim().to_ascii_lowercase();
+        let s = source.trim().to_ascii_lowercase();
+        match k.as_str() {
+            "echo_hit" | "echo" => Some(Self::EchoHit),
+            "memory_write" | "memory" => Some(Self::MemoryWrite),
+            "stage_complete" | "stage" => Some(Self::StageComplete),
+            "task_delivered" => Some(Self::TaskDelivered),
+            "soft_reminder" => Some(Self::SoftReminder),
+            "done" if !has_kernel_audio => match s.as_str() {
+                "stage" | "stage_complete" => Some(Self::StageComplete),
+                _ => Some(Self::TaskDelivered),
+            },
+            "attention" if !has_kernel_audio => Some(Self::SoftReminder),
+            _ => match s.as_str() {
+                "echo" | "echo_hit" => Some(Self::EchoHit),
+                "memory" | "memory_write" | "mo" => Some(Self::MemoryWrite),
+                "stage" | "stage_complete" => Some(Self::StageComplete),
+                "task_delivered" => Some(Self::TaskDelivered),
+                "soft_reminder" => Some(Self::SoftReminder),
+                _ => None,
+            },
         }
     }
 
@@ -1474,7 +1507,6 @@ impl IonAudioCue {
 }
 
 /// ION 界面轻音反馈配置（严守 `enabled_by_default = false` 默认静音铁律）。
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct IonUiAudioConfig {
@@ -1496,8 +1528,23 @@ impl Default for IonUiAudioConfig {
     }
 }
 
+impl IonUiAudioConfig {
+    /// 规整并校验字段范围（音量钳位到 `0..=100`）。
+    #[inline]
+    pub fn normalized(mut self) -> Self {
+        self.volume = self.volume.min(100);
+        self
+    }
+
+    /// 检查配置是否合法（音量在 `0..=100` 区间）。
+    #[allow(dead_code)]
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.volume <= 100
+    }
+}
+
 /// ION 事件音被守卫静默丢弃的原因（便于单测与观测）。
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IonAudioSkipReason {
     Disabled,
@@ -1517,7 +1564,6 @@ pub enum IonAudioSkipReason {
 /// 3. 语音播报（TTS / 内核提示音 `play_hold`）期间直接静默丢弃，绝不调用 `PlaySoundW` 掐断人声；
 /// 4. 全局单通道非重叠（`overlap = false`）：上一枚轻音未播完时不叠音；
 /// 5. 每枚事件音独立冷却（`3s / 4.5s / 5s / 12s / 30s`），批量动作只响一次。
-#[allow(dead_code)]
 #[derive(Debug, Default)]
 pub struct IonAudioGate {
     channel_busy_until: Option<Instant>,
@@ -1525,8 +1571,8 @@ pub struct IonAudioGate {
     tts_hold_until: Option<Instant>,
 }
 
-#[allow(dead_code)]
 impl IonAudioGate {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self::default()
     }
@@ -1550,6 +1596,7 @@ impl IonAudioGate {
         cfg: IonUiAudioConfig,
         focus_mode: bool,
     ) -> Result<(), IonAudioSkipReason> {
+        let cfg = cfg.normalized();
         if !cfg.enabled || cfg.volume == 0 {
             return Err(IonAudioSkipReason::Disabled);
         }
@@ -1592,6 +1639,7 @@ impl IonAudioGate {
     }
 
     /// 重置全部冷却与占用态（仅测试或设置重置用）。
+    #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.channel_busy_until = None;
         self.last_played = [None; IonAudioCue::COUNT];
@@ -1600,7 +1648,7 @@ impl IonAudioGate {
 
 #[cfg(test)]
 mod ion_audio_cue_tests {
-    use super::{IonAudioCue, IonAudioGate, IonAudioSkipReason, IonUiAudioConfig};
+    use super::{IonAudioCue, IonAudioGate, IonAudioSkipReason, IonUiAudioConfig, NotifyEvent, DEFAULT_VOLUME};
     use crate::notify::wav::parse_wav;
     use std::time::{Duration, Instant};
 
@@ -1719,5 +1767,64 @@ mod ion_audio_cue_tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn ion_ui_audio_config_defaults_muted_and_normalizes_serde_roundtrip() {
+        let def = IonUiAudioConfig::default();
+        assert!(!def.enabled);
+        assert_eq!(def.volume, DEFAULT_VOLUME);
+        assert!(!def.do_not_disturb);
+        assert!(def.is_valid());
+
+        // 空 JSON 或缺省字段保持默认静音（enabled = false）
+        let empty: IonUiAudioConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, def);
+        assert!(!empty.enabled);
+
+        let partial: IonUiAudioConfig = serde_json::from_str(r#"{"volume":250,"doNotDisturb":true}"#).unwrap();
+        assert!(!partial.enabled);
+        assert!(!partial.is_valid());
+        let clamped = partial.normalized();
+        assert_eq!(clamped.volume, 100);
+        assert!(clamped.do_not_disturb);
+        assert!(clamped.is_valid());
+
+        // Serialize / Deserialize 往返
+        let custom = IonUiAudioConfig {
+            enabled: true,
+            volume: 65,
+            do_not_disturb: true,
+        };
+        let json = serde_json::to_string(&custom).unwrap();
+        let decoded: IonUiAudioConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, custom);
+    }
+
+    #[test]
+    fn notify_event_maps_ion_audio_cues_accurately() {
+        let echo = NotifyEvent::from_json_str(r#"{"type":"notify","kind":"echo_hit","sink":"native"}"#).unwrap();
+        assert_eq!(echo.ion_audio_cue(), Some(IonAudioCue::EchoHit));
+
+        let mem = NotifyEvent::from_json_str(r#"{"type":"notify","kind":"memory_write","sink":"all"}"#).unwrap();
+        assert_eq!(mem.ion_audio_cue(), Some(IonAudioCue::MemoryWrite));
+
+        let stage = NotifyEvent::from_json_str(r#"{"type":"notify","kind":"stage_complete","sink":"native"}"#).unwrap();
+        assert_eq!(stage.ion_audio_cue(), Some(IonAudioCue::StageComplete));
+
+        let delivered = NotifyEvent::from_json_str(r#"{"type":"notify","kind":"task_delivered","sink":"native"}"#).unwrap();
+        assert_eq!(delivered.ion_audio_cue(), Some(IonAudioCue::TaskDelivered));
+
+        let reminder = NotifyEvent::from_json_str(r#"{"type":"notify","kind":"soft_reminder","sink":"native"}"#).unwrap();
+        assert_eq!(reminder.ion_audio_cue(), Some(IonAudioCue::SoftReminder));
+
+        // 传统 done / attention 无内核 audio 时分别映射 TaskDelivered / SoftReminder；有 audio 时让位给内核音频
+        let done_no_audio = NotifyEvent::from_json_str(r#"{"type":"notify","kind":"done","sink":"native"}"#).unwrap();
+        assert_eq!(done_no_audio.ion_audio_cue(), Some(IonAudioCue::TaskDelivered));
+        let done_with_audio = NotifyEvent::from_json_str(
+            r#"{"type":"notify","kind":"done","sink":"native","audio":{"url":"/api/notify/chime/done","volume":70}}"#,
+        )
+        .unwrap();
+        assert_eq!(done_with_audio.ion_audio_cue(), None);
     }
 }

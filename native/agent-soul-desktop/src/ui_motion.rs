@@ -24,33 +24,27 @@ pub const SPRING_MAX_FRAME_DT: f32 = 0.05;
 /// `MotionMode::Reduced` 下透明度/色彩通道的标准 90ms 过渡时长
 pub const REDUCED_FADE_SEC: f32 = 0.09;
 
-// ── ION Style v2.0 四拍语义动效常量（严格静息 0Hz / 580ms 并发硬帽 / 0ms 瞬收） ──
+// ── ION Style v3.0 五拍语义动效常量（严格静息 0Hz / 580ms 并发硬帽 / 0ms 瞬收 / 640ms 非截断完成涟漪） ──
 
 /// 第 1 拍：按压微馈 (`feedbackMs = 120ms`)
-#[allow(dead_code)]
 pub const ION_FEEDBACK_SEC: f32 = 0.12;
-/// 第 2 拍：ECHO 回溯显影 / 证据连线 (`recallMs = 320ms`)
-#[allow(dead_code)]
+/// 第 2 拍：家族转场 / 场景切入 (`transitionMs = 280ms`)
+pub const ION_TRANSITION_SEC: f32 = 0.28;
+/// 第 3 拍：ECHO 回溯显影 / 证据连线 (`recallMs = 320ms`)
 pub const ION_RECALL_SEC: f32 = 0.32;
-/// 第 3 拍：单次确认落位 (`commitMs = 420ms`)
-#[allow(dead_code)]
+/// 第 4 拍：单次确认落位 (`commitMs = 420ms`)
 pub const ION_COMMIT_SEC: f32 = 0.42;
-/// 第 4 拍：场景显影标称时长 (`sceneMs = 720ms`，并发受 `ION_CONCURRENT_CAP_SEC = 580ms` 约束)
-#[allow(dead_code)]
+/// 场景显影标称时长 (`sceneMs = 720ms`，经由 `oneshot_progress` 时受 `ION_CONCURRENT_CAP_SEC = 580ms` 约束)
 pub const ION_SCENE_SEC: f32 = 0.72;
-/// 星金任务完成单次涟漪 (`ring = 640ms`，永不循环)
-#[allow(dead_code)]
+/// 星金任务完成单次涟漪 (`ring = 640ms`，经由 `oneshot_ring_progress` 运行完整时长、永不循环)
 pub const ION_RING_SEC: f32 = 0.64;
 /// 并发动画硬帽 `G-050` (`580ms`)
-#[allow(dead_code)]
 pub const ION_CONCURRENT_CAP_SEC: f32 = 0.58;
 /// 错误/超时抢占旁路响应上限 (`< 60ms`)
-#[allow(dead_code)]
 pub const ION_ERROR_PREEMPT_SEC: f32 = 0.06;
 
-/// ION Style v2.0 标准缓动曲线 `cubic-bezier(0.2, 0.75, 0.2, 1.0)`。
+/// ION Style v2.0/v3.0 标准缓动曲线 `cubic-bezier(0.2, 0.75, 0.2, 1.0)`。
 /// 保证端点精确 `0.0 -> 0.0`、`1.0 -> 1.0`，单调非减且无 NaN。
-#[allow(dead_code)]
 pub fn cubic_ion_ease(t: f32) -> f32 {
     if !t.is_finite() || t <= 0.0 {
         return 0.0;
@@ -106,7 +100,6 @@ struct OneshotAnimState {
 /// - `MotionMode::Off` 或 `duration_s <= 0.0`：`0ms` 瞬收直达 `1.0`，**0 重绘**；
 /// - `MotionMode::Reduced`：压缩至 `REDUCED_FADE_SEC (90ms)` 轻淡入；
 /// - 到达 `1.0` 后标记 `done = true` 并立即停止请求重绘（严格 **0Hz 静息**）。
-#[allow(dead_code)]
 pub fn oneshot_progress(
     ctx: &egui::Context,
     id: egui::Id,
@@ -122,13 +115,42 @@ pub fn oneshot_progress(
     )
 }
 
-#[allow(dead_code)]
 pub fn oneshot_progress_with_mode(
     ctx: &egui::Context,
     id: egui::Id,
     trigger_seq: u64,
     duration_s: f32,
     mode: MotionMode,
+) -> f32 {
+    oneshot_progress_inner(ctx, id, trigger_seq, duration_s, mode, true)
+}
+
+/// 星金任务完成单次涟漪专用进度驱动（`0.0..=1.0`，运行完整 `ION_RING_SEC = 0.64s`，不受 `0.58s` 并发硬帽截断）：
+/// - `trigger_seq == 0`：静息已收敛，直接返回 `1.0` 且 **0 重绘**；
+/// - `MotionMode::Full`：运行完整 `ION_RING_SEC (0.64s)`；
+/// - `MotionMode::Reduced`：压缩至 `REDUCED_FADE_SEC (90ms)`；
+/// - `MotionMode::Off`：`0ms` 瞬收直达 `1.0`，**0 重绘**；
+/// - 到达 `done == true` 后立即停止请求重绘（严格 **0Hz 静息**）。
+pub fn oneshot_ring_progress(ctx: &egui::Context, id: egui::Id, trigger_seq: u64) -> f32 {
+    oneshot_ring_progress_with_mode(ctx, id, trigger_seq, crate::theme::active_motion_mode())
+}
+
+pub fn oneshot_ring_progress_with_mode(
+    ctx: &egui::Context,
+    id: egui::Id,
+    trigger_seq: u64,
+    mode: MotionMode,
+) -> f32 {
+    oneshot_progress_inner(ctx, id, trigger_seq, ION_RING_SEC, mode, false)
+}
+
+fn oneshot_progress_inner(
+    ctx: &egui::Context,
+    id: egui::Id,
+    trigger_seq: u64,
+    duration_s: f32,
+    mode: MotionMode,
+    cap_concurrent: bool,
 ) -> f32 {
     if trigger_seq == 0 || !duration_s.is_finite() || duration_s <= 0.0 || mode == MotionMode::Off {
         ctx.data_mut(|d| {
@@ -145,7 +167,13 @@ pub fn oneshot_progress_with_mode(
     }
 
     let eff_dur = match mode {
-        MotionMode::Full => duration_s.clamp(0.01, ION_CONCURRENT_CAP_SEC),
+        MotionMode::Full => {
+            if cap_concurrent {
+                duration_s.clamp(0.01, ION_CONCURRENT_CAP_SEC)
+            } else {
+                duration_s.max(0.01)
+            }
+        }
         MotionMode::Reduced => duration_s.min(REDUCED_FADE_SEC).max(0.01),
         MotionMode::Off => return 1.0,
     };
@@ -195,15 +223,14 @@ pub fn oneshot_progress_with_mode(
     progress
 }
 
-/// 关闭/取消时的 `0ms` 瞬收辅助：立即标记指定单拍动效为完成态，零后续唤醒。
-#[allow(dead_code)]
+/// 关闭/取消/错误抢占时的 `0ms` 瞬收辅助：立即标记指定单拍动效为完成态，零后续唤醒。
 pub fn oneshot_reset_instant(ctx: &egui::Context, id: egui::Id, seq: u64) {
     ctx.data_mut(|d| {
         d.insert_temp(
             id,
             OneshotAnimState {
                 last_seq: seq,
-                elapsed: ION_CONCURRENT_CAP_SEC,
+                elapsed: ION_CONCURRENT_CAP_SEC.max(ION_RING_SEC),
                 done: true,
             },
         );
@@ -1474,5 +1501,155 @@ mod v422_hover_spring_tests {
                 .unwrap_or(std::time::Duration::MAX),
             std::time::Duration::MAX
         );
+    }
+
+    #[test]
+    fn v453_oneshot_ring_progress_runs_full_640ms_and_preempt_resets_to_0hz() {
+        assert!((ION_FEEDBACK_SEC - 0.12).abs() < 1e-6);
+        assert!((ION_TRANSITION_SEC - 0.28).abs() < 1e-6);
+        assert!((ION_RECALL_SEC - 0.32).abs() < 1e-6);
+        assert!((ION_COMMIT_SEC - 0.42).abs() < 1e-6);
+        assert!((ION_SCENE_SEC - 0.72).abs() < 1e-6);
+        assert!((ION_RING_SEC - 0.64).abs() < 1e-6);
+        assert!((ION_CONCURRENT_CAP_SEC - 0.58).abs() < 1e-6);
+        assert!((ION_ERROR_PREEMPT_SEC - 0.06).abs() < 1e-6);
+
+        let ctx = egui::Context::default();
+        let make_raw = |time_s: f64| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(640.0, 480.0),
+            )),
+            time: Some(time_s),
+            ..Default::default()
+        };
+
+        // 预热 egui 初始帧
+        let _ = ctx.run(make_raw(0.0), |_| {});
+        let _ = ctx.run(make_raw(0.01), |_| {});
+
+        // 1. 对比测试：在 t_elapsed = 0.60s（12 * 0.05s）时：
+        //    - oneshot_progress(ION_SCENE_SEC) 已受 0.58s 硬帽封顶完成 (1.0)
+        //    - oneshot_ring_progress(0.64s) 仍未完成 (< 1.0)，且在 0.65s 时落稳到 1.0 并停帧 (0Hz)
+        let cap_id = egui::Id::new("v453_cap_check");
+        let ring_id = egui::Id::new("v453_ring_check");
+        let mut cap_at_600ms = 0.0_f32;
+        let mut ring_at_600ms = 0.0_f32;
+        let mut ring_repaint_at_600ms = std::time::Duration::MAX;
+        for step in 1..=12 {
+            let t = 0.01 + step as f64 * 0.05;
+            let out = ctx.run(make_raw(t), |ctx| {
+                cap_at_600ms =
+                    oneshot_progress_with_mode(ctx, cap_id, 1, ION_SCENE_SEC, MotionMode::Full);
+                ring_at_600ms = oneshot_ring_progress_with_mode(ctx, ring_id, 1, MotionMode::Full);
+            });
+            if step == 12 {
+                ring_repaint_at_600ms = out
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map(|v| v.repaint_delay)
+                    .unwrap_or(std::time::Duration::MAX);
+            }
+        }
+        assert_eq!(
+            cap_at_600ms, 1.0,
+            "oneshot_progress must clamp Full mode at ION_CONCURRENT_CAP_SEC (0.58s)"
+        );
+        assert!(
+            ring_at_600ms < 1.0 && ring_at_600ms > 0.8,
+            "oneshot_ring_progress must NOT clamp at 0.58s (0.60s < 0.64s), got {ring_at_600ms}"
+        );
+        assert_ne!(
+            ring_repaint_at_600ms,
+            std::time::Duration::MAX,
+            "ring at 0.60s should still schedule next frame until 0.64s"
+        );
+
+        // 再推进 0.05s -> 0.65s (>= 0.64s)，ring 必须落稳 1.0 并返回 0Hz 零重绘
+        let mut ring_settled = 0.0_f32;
+        let out_done = ctx.run(make_raw(0.66), |ctx| {
+            ring_settled = oneshot_ring_progress_with_mode(ctx, ring_id, 1, MotionMode::Full);
+        });
+        assert_eq!(ring_settled, 1.0);
+        assert_eq!(
+            out_done
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(std::time::Duration::MAX),
+            std::time::Duration::MAX,
+            "oneshot_ring_progress must stop repainting (0Hz) once done == true"
+        );
+
+        // 2. Reduced 模式遵守 REDUCED_FADE_SEC (0.09s)
+        let red_id = egui::Id::new("v453_ring_reduced");
+        let mut red_mid = 0.0_f32;
+        let _ = ctx.run(make_raw(1.00), |ctx| {
+            red_mid = oneshot_ring_progress_with_mode(ctx, red_id, 1, MotionMode::Reduced);
+        });
+        assert!(red_mid > 0.0 && red_mid < 1.0, "red_mid={red_mid}");
+        let mut red_done = 0.0_f32;
+        let out_red = ctx.run(make_raw(1.10), |ctx| {
+            red_done = oneshot_ring_progress_with_mode(ctx, red_id, 1, MotionMode::Reduced);
+        });
+        assert_eq!(red_done, 1.0);
+        assert_eq!(
+            out_red
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(std::time::Duration::MAX),
+            std::time::Duration::MAX
+        );
+
+        // 3. Off 模式与 trigger_seq == 0 均为 0ms 瞬收零重绘
+        let off_id = egui::Id::new("v453_ring_off");
+        let mut off_val = 0.0_f32;
+        let mut zero_val = 0.0_f32;
+        let out_zero = ctx.run(make_raw(1.20), |ctx| {
+            off_val = oneshot_ring_progress_with_mode(ctx, off_id, 3, MotionMode::Off);
+            zero_val = oneshot_ring_progress_with_mode(ctx, off_id, 0, MotionMode::Full);
+        });
+        assert_eq!(off_val, 1.0);
+        assert_eq!(zero_val, 1.0);
+        assert_eq!(
+            out_zero
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(std::time::Duration::MAX),
+            std::time::Duration::MAX
+        );
+
+        // 4. oneshot_reset_instant 立即抢占瞬收至 1.0 且停止后续重绘（锁定全局 MotionMode::Full 以免受并行单测干扰）
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = crate::theme::active_theme_overrides();
+        let mut full_ov = prev.clone();
+        full_ov.motion_mode = MotionMode::Full;
+        crate::theme::set_active_theme_overrides(full_ov);
+
+        let preempt_id = egui::Id::new("v453_preempt");
+        let mut started = 0.0_f32;
+        let _ = ctx.run(make_raw(2.00), |ctx| {
+            started = oneshot_ring_progress(ctx, preempt_id, 7);
+        });
+        assert!(started < 1.0, "started={started}");
+        oneshot_reset_instant(&ctx, preempt_id, 7);
+        let mut after_reset = 0.0_f32;
+        let out_reset = ctx.run(make_raw(2.02), |ctx| {
+            after_reset = oneshot_ring_progress_with_mode(ctx, preempt_id, 7, MotionMode::Full);
+        });
+        assert_eq!(after_reset, 1.0);
+        assert_eq!(
+            out_reset
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(std::time::Duration::MAX),
+            std::time::Duration::MAX
+        );
+        crate::theme::set_active_theme_overrides(prev);
     }
 }

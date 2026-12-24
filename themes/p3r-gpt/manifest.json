@@ -88,6 +88,8 @@
   "backdrop": {
     "mode": "image",
     "image": "backdrop.webp",
+    "fit": "negative-space",
+    "negativeSpaceColor": "#C2D1ED",
     "fallbackAsset": "/assets/bg-whale-abyss.jpg",
     "opacity": 0.22,
     "scrim": "linear-gradient(180deg, rgba(235, 240, 250, 0.72) 0%, rgba(235, 240, 250, 0.88) 100%)",

@@ -1082,9 +1082,9 @@ test('6. P1-10/14/22: External asset allowlist & sizeBytes match, horizon-porcel
   }
 });
 
-test('7. All 21 registered themes pass 3-Redline community audit & CLI strict exit-code contract (P2-05)', () => {
+test('7. All 25 registered themes pass 3-Redline community audit & CLI strict exit-code contract (P2-05)', () => {
   const reg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'themes', 'registry.json'), 'utf8'));
-  assert.equal(reg.themes.length, 21);
+  assert.equal(reg.themes.length, 25);
 
   for (const item of reg.themes) {
     const mfPath = path.resolve(REPO_ROOT, item.path);
@@ -1100,7 +1100,7 @@ test('7. All 21 registered themes pass 3-Redline community audit & CLI strict ex
     assert.ok(report.metrics.wcag.minRatio >= 4.5);
   }
 
-  // CLI --profile community --all --json exits 0 with 21/21 pass
+  // CLI --profile community --all --json exits 0 with 25/25 pass
   const stdout = execFileSync(
     process.execPath,
     [path.join(REPO_ROOT, 'tools', 'audit-themes.mjs'), '--profile', 'community', '--all', '--json'],
@@ -1108,8 +1108,8 @@ test('7. All 21 registered themes pass 3-Redline community audit & CLI strict ex
   );
   const cliReport = JSON.parse(stdout);
   assert.equal(cliReport.ok, true);
-  assert.equal(cliReport.total, 21);
-  assert.equal(cliReport.passed, 21);
+  assert.equal(cliReport.total, 25);
+  assert.equal(cliReport.passed, 25);
   assert.equal(cliReport.failed, 0);
   assert.equal(cliReport.blockingIssuesCount, 0);
 

@@ -327,7 +327,7 @@ pub fn render_composer(
     let cur_theme = active_theme();
     let shell_style = ComposerShellStyle::from_theme(&tp);
     let is_editorial = matches!(shell_style, ComposerShellStyle::EditorialFlat);
-    let _ = (cur_theme, elapsed);
+    let _ = cur_theme;
     let mut actions = Vec::new();
 
     if model_supports_vision == Some(true) {
@@ -1577,8 +1577,21 @@ pub fn render_composer(
         comp_st.border_color = tp.accent_primary;
     }
 
-    // 发送瞬间单次 420ms 45° 扫光确认（对齐 ION v2.0 commitMs，收束后自动 0Hz 休眠）
-    if actions.iter().any(|a| {
+    // 发送瞬间单次 420ms 45° 扫光确认（对齐 ION v3.0 ION_COMMIT_SEC，收束后自动 0Hz 休眠；取消/错误 < 60ms 抢占瞬收）
+    let send_sweep_id = Id::new("ws_comp_send_sweep_451");
+    let abort_or_error_preempt = read_only_archived
+        || disconnected_reason.is_some_and(|r| !r.trim().is_empty())
+        || matches!(composer_state.steering_state, SteeringState::Failed { .. })
+        || actions
+            .iter()
+            .any(|a| matches!(a, ComposerAction::AbortTurn));
+    if abort_or_error_preempt {
+        crate::ui_motion::oneshot_reset_instant(
+            ui.ctx(),
+            send_sweep_id,
+            composer_state.send_sweep_seq,
+        );
+    } else if actions.iter().any(|a| {
         matches!(
             a,
             ComposerAction::SendNow(_)
@@ -1590,20 +1603,27 @@ pub fn render_composer(
     }
     let mut send_sweep_p = -1.0_f32;
     if composer_state.send_sweep_seq > 0
+        && !abort_or_error_preempt
         && motion_mode == crate::theme::MotionMode::Full
         && !is_editorial
         && !ion_focus_solid
     {
         let p = crate::ui_motion::oneshot_progress(
             ui.ctx(),
-            Id::new("ws_comp_send_sweep_451"),
+            send_sweep_id,
             composer_state.send_sweep_seq,
-            0.42,
+            crate::ui_motion::ION_COMMIT_SEC,
         );
         if p > 0.0 && p < 0.999 {
             send_sweep_p = p;
             comp_st = comp_st.with_sweep_progress(send_sweep_p);
         }
+    } else if composer_state.send_sweep_seq > 0 && !abort_or_error_preempt {
+        crate::ui_motion::oneshot_reset_instant(
+            ui.ctx(),
+            send_sweep_id,
+            composer_state.send_sweep_seq,
+        );
     }
     soul_gfx::paint_sdf_surface_into_slot(
         ui.painter(),
@@ -1612,8 +1632,44 @@ pub fn render_composer(
         &comp_st,
     );
 
-    // ION 14px 切角专属双对角装饰角条：右上薰衣草 22x2px + 左下冰青 35x2px
+    // 4h. JOUSKA 角色同步边缘流光束（严格尊重 MotionMode 与 0Hz idle，不触发额外重绘）
     let rect = comp_inner.response.rect;
+    if !is_editorial
+        && !crate::theme::is_low_power_lite_mode()
+        && !ion_focus_solid
+        && focus_anim > 0.02
+    {
+        let beam_radius = match shell_style {
+            ComposerShellStyle::SoftRounded => 16.0,
+            ComposerShellStyle::IonChamfer14 => 10.0,
+            ComposerShellStyle::P3rCut => 8.0,
+            ComposerShellStyle::EditorialFlat => 8.0,
+        };
+        let (beam_primary, beam_secondary) = if composer_state.drag_hover_active {
+            (tp.accent_highlight, tp.accent_primary)
+        } else if matches!(composer_state.steering_state, SteeringState::Failed { .. }) {
+            (tp.semantic_err, tp.semantic_warn)
+        } else {
+            (comp_accent.unwrap_or(tp.accent_primary), tp.accent_secondary)
+        };
+        let beam_strength = if streaming || composer_state.drag_hover_active {
+            focus_anim * 0.85
+        } else {
+            focus_anim * 0.52
+        };
+        crate::soul_gfx::aesthetics::paint_composer_role_beam(
+            ui.painter(),
+            rect,
+            beam_radius,
+            beam_primary,
+            beam_secondary,
+            beam_strength,
+            elapsed,
+            motion_mode,
+        );
+    }
+
+    // ION 14px 切角专属双对角装饰角条：右上薰衣草 22x2px + 左下冰青 35x2px
     if shell_style == ComposerShellStyle::IonChamfer14 && !ion_focus_solid {
         // 右上 45° 薰衣草角条（紧贴 14px 斜边）
         let tr_a = pos2(rect.right() - 15.5, rect.top() + 0.5);
@@ -1736,6 +1792,124 @@ mod ime_backspace_tests {
             ComposerShellStyle::from_theme(&ThemeId::SpatialAstralStudy.palette()),
             ComposerShellStyle::SoftRounded
         );
+    }
+
+    #[test]
+    fn composer_motion_v3_role_beam_and_error_preempt_preserve_0hz_idle() {
+        use super::{render_composer, ComposerUiState};
+        use crate::chat_panel::StepBudget;
+        use crate::theme::{
+            active_theme_overrides, set_active_theme_overrides, MotionMode,
+            TEST_GLOBAL_THEME_LOCK,
+        };
+        use egui::{pos2, vec2, RawInput, Rect};
+        use std::time::Duration;
+
+        let _guard = TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = active_theme_overrides();
+        let prev_ion = crate::theme::active_ion_window_mode();
+        let prev_lp = crate::theme::is_low_power_lite_mode();
+        crate::theme::set_active_ion_window_mode(crate::ion::IonWindowMode::Together);
+        crate::theme::set_low_power_lite_mode(false);
+        let mut full_ov = prev.clone();
+        full_ov.motion_mode = MotionMode::Full;
+        set_active_theme_overrides(full_ov);
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name("Bold".into()), prop);
+        }
+        ctx.set_fonts(fonts);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 640.0));
+        let make_raw = |time_s: f64| RawInput {
+            screen_rect: Some(screen),
+            time: Some(time_s),
+            ..Default::default()
+        };
+
+        let mut input = String::from("test role beam");
+        let mut state = ComposerUiState::default();
+        state.send_sweep_seq = 2;
+
+        // 1. 先验证 Full 模式下发送触发 ION_COMMIT_SEC (0.42s) 扫光，随后 AbortTurn / 断连抢占立即 oneshot_reset_instant 至 1.0
+        let sweep_id = egui::Id::new("ws_comp_send_sweep_451");
+        let _ = ctx.run(make_raw(0.0), |ctx| {
+            let p = crate::ui_motion::oneshot_progress(
+                ctx,
+                sweep_id,
+                state.send_sweep_seq,
+                crate::ui_motion::ION_COMMIT_SEC,
+            );
+            assert!(p < 1.0, "ION_COMMIT_SEC sweep must start active in Full mode, p={p}");
+        });
+
+        // 2. 切到 MotionMode::Off + 错误断连抢占，连续稳定帧后验证 0Hz 静止（无额外重绘）
+        let mut off_ov = prev.clone();
+        off_ov.motion_mode = MotionMode::Off;
+        set_active_theme_overrides(off_ov);
+
+        let mut last_out = None;
+        for step in 1..=8 {
+            let t = step as f64 * 0.05;
+            let out = ctx.run(make_raw(t), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_composer(
+                        ui,
+                        &mut input,
+                        &[],
+                        &mut state,
+                        &[],
+                        true,
+                        false,
+                        false,
+                        false,
+                        false,
+                        "glm-5",
+                        Some(true),
+                        "default",
+                        false,
+                        None,
+                        false,
+                        None,
+                        false,
+                        StepBudget::Preset120,
+                        "主会话",
+                        Some("连接中断"),
+                        1.0 + step as f32 * 0.05,
+                    );
+                });
+            });
+            last_out = Some(out);
+        }
+        let out_idle = last_out.expect("composer rendered");
+        assert!(!out_idle.shapes.is_empty());
+        let delay = out_idle
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        assert_eq!(
+            delay, Duration::MAX,
+            "composer role beam + preempt under MotionMode::Off must preserve 0Hz idle"
+        );
+        // 验证抢占后 oneshot_progress 保持 1.0 瞬收完成态
+        let post_preempt = crate::ui_motion::oneshot_progress_with_mode(
+            &ctx,
+            sweep_id,
+            state.send_sweep_seq,
+            crate::ui_motion::ION_COMMIT_SEC,
+            MotionMode::Full,
+        );
+        assert_eq!(post_preempt, 1.0);
+
+        crate::theme::set_low_power_lite_mode(prev_lp);
+        crate::theme::set_active_ion_window_mode(prev_ion);
+        set_active_theme_overrides(prev);
     }
 }
 
@@ -1939,7 +2113,7 @@ fn paint_solid_pill_cta(
 ) -> egui::Response {
     let font = FontId::new(
         crate::theme::scaled_px(type_scale::CAPTION),
-        crate::theme::font_family_bold(),
+        crate::theme::bold_family_for(ui.ctx()),
     );
     let fg = if enabled {
         crate::theme::contrast_on(accent)

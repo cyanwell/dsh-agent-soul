@@ -58,6 +58,7 @@
     "border": {
       "subtle": "rgba(73, 230, 255, 0.20)",
       "default": "#1C3F82",
+      "strokeStrong": "#4C74B7",
       "glow": "rgba(73, 230, 255, 0.62)",
       "specular": "#DDF9FF"
     },
@@ -85,9 +86,16 @@
     "noiseAmount": 0.025,
     "floatingIsland": false
   },
+  "derivedTokenOverrides": {
+    "strokeStrong": "#4C74B7",
+    "scope": "surface0-2",
+    "note": "WCAG 2.1 AA (>=3.0:1) on surface0-2 (#050C1F, #081538, #0D1F4F) per contracts/theme-tokens-ssot.json; does not override surface3 or deep modals globally"
+  },
   "backdrop": {
     "mode": "image",
     "image": "backdrop.webp",
+    "fit": "negative-space",
+    "negativeSpaceColor": "#0A3EB8",
     "fallbackAsset": "/assets/bg-whale-abyss.jpg",
     "opacity": 0.36,
     "scrim": "linear-gradient(180deg, rgba(5, 12, 31, 0.48) 0%, rgba(5, 12, 31, 0.72) 52%, rgba(3, 7, 20, 0.90) 100%)",

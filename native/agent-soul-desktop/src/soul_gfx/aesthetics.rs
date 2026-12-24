@@ -1924,7 +1924,6 @@ pub fn paint_endfield_tactical_grid_wipe(
 ///
 /// - `focus_strength` in `0.0..=1.0`：聚焦/流式生成/拖拽活跃态渐强；
 /// - `MotionMode::Off` 时仅绘制极克制静态微边，零动画重绘。
-#[allow(dead_code)]
 pub fn paint_composer_role_beam(
     painter: &Painter,
     rect: Rect,
@@ -2033,7 +2032,6 @@ pub fn paint_composer_role_beam(
 }
 
 /// 3d. HORIZON 无框光刃灵动岛底部微光刃高光线（冰电青 / 当前角色主色渐隐光刃）。
-#[allow(dead_code)]
 pub fn paint_horizon_island_lightblade(
     painter: &Painter,
     island_rect: Rect,
@@ -2108,7 +2106,6 @@ pub fn paint_horizon_island_lightblade(
 ///
 /// - GL 就绪时自动联动 `soul_gfx::blur_cache` L2 Dual-Kawase 真景深模糊快照；
 /// - 无头/CPU 模式降级为多层径向暗角 + 柔霜景深遮罩，绝不 panic。
-#[allow(dead_code)]
 pub fn paint_rack_focus_scrim(
     painter: &Painter,
     screen_rect: Rect,

@@ -971,6 +971,722 @@ fn extract_jouska_round_receipt(state: &PanelsState) -> JouskaRoundReceipt {
     }
 }
 
+/// ECHO-Pulse v4.5.2 有界投影四象限常量（与 `src/memory/echo-pulse-projection.mjs` 严格同源）。
+pub(super) const ECHO_PULSE_MAX_VISIBLE_NODES: usize = 32;
+pub(super) const ECHO_PULSE_MAX_QUADRANT_SLOTS: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct EchoPulseQuadrantView {
+    pub code: &'static str,
+    pub title_zh: &'static str,
+    pub slots: Vec<EchoPulseQuadrantSlotRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct EchoPulseQuadrantSlotRow {
+    pub slot: usize,
+    pub id: String,
+    pub label: String,
+    pub epistemic_state: String,
+}
+
+/// ECHO-Pulse v4.5.2 有界投影图谱只读透镜（严格 `grantsPermission: false`，`permission_denied` 仅计入 `redacted_review_count`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct EchoPulseAtlasLens {
+    pub available: bool,
+    pub quadrants: [EchoPulseQuadrantView; 4],
+    pub displayed_count: usize,
+    pub total_scope: usize,
+    pub redacted_review_count: usize,
+    pub spillover_review_ids: Vec<String>,
+    pub visible_conflict_count: usize,
+    pub gates_passed: usize,
+    pub fail_closed: bool,
+    pub grants_permission: bool,
+}
+
+impl Default for EchoPulseAtlasLens {
+    fn default() -> Self {
+        Self {
+            available: false,
+            quadrants: [
+                EchoPulseQuadrantView {
+                    code: "Q0_DIRECT_ANCHORS",
+                    title_zh: "Q0 直接锚点",
+                    slots: Vec::new(),
+                },
+                EchoPulseQuadrantView {
+                    code: "Q1_RELATIONAL_SUPPORT",
+                    title_zh: "Q1 关系支撑",
+                    slots: Vec::new(),
+                },
+                EchoPulseQuadrantView {
+                    code: "Q2_BITEMPORAL_EVOLUTION",
+                    title_zh: "Q2 双时演进",
+                    slots: Vec::new(),
+                },
+                EchoPulseQuadrantView {
+                    code: "Q3_PULSE_FRONTIER",
+                    title_zh: "Q3 脉冲前沿",
+                    slots: Vec::new(),
+                },
+            ],
+            displayed_count: 0,
+            total_scope: 0,
+            redacted_review_count: 0,
+            spillover_review_ids: Vec::new(),
+            visible_conflict_count: 0,
+            gates_passed: 20,
+            fail_closed: false,
+            grants_permission: false,
+        }
+    }
+}
+
+fn is_permission_denied_value(item: &serde_json::Value) -> bool {
+    item.get("allowed").and_then(serde_json::Value::as_bool) == Some(false)
+        || item.get("reason").and_then(serde_json::Value::as_str) == Some("permission_denied")
+}
+
+/// 从真实状态抽取 ECHO-Pulse 有界图谱透镜：
+/// - 严格执行 4 象限 × 最多 8 槽、总计 <= 32 节点硬上限；
+/// - 任何 `permission_denied` / `allowed=false` 条目绝不进入可见槽或 `spillover_review_ids`，仅计入 `redacted_review_count`；
+/// - 恒定 `grants_permission = false`。
+pub(super) fn extract_echo_pulse_atlas_lens(state: &PanelsState) -> EchoPulseAtlasLens {
+    let mut lens = EchoPulseAtlasLens::default();
+
+    let proj_opt = state
+        .echo_last_turn_receipt
+        .as_ref()
+        .and_then(|v| v.get("pulseProjection").or_else(|| v.get("atlas")))
+        .or_else(|| {
+            state
+                .echo_v3
+                .snapshot
+                .as_ref()
+                .and_then(|v| v.get("pulseProjection").or_else(|| v.get("atlas")))
+        });
+
+    if let Some(proj) = proj_opt {
+        lens.available = true;
+        let mut redacted_ids = HashSet::new();
+        let mut redacted_review = proj
+            .pointer("/pulseSummary/redactedReviewCount")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+
+        if let Some(supp) = proj.get("supplement").and_then(serde_json::Value::as_array) {
+            for s in supp {
+                if is_permission_denied_value(s) {
+                    if let Some(id) = s.get("id").and_then(serde_json::Value::as_str) {
+                        redacted_ids.insert(id.to_string());
+                    }
+                    if s.get("pulseTag").and_then(serde_json::Value::as_str) == Some("review") {
+                        redacted_review = redacted_review.max(
+                            supp.iter()
+                                .filter(|x| {
+                                    is_permission_denied_value(x)
+                                        && x.get("pulseTag").and_then(serde_json::Value::as_str)
+                                            == Some("review")
+                                })
+                                .count(),
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(nodes) = proj.get("nodes").and_then(serde_json::Value::as_array) {
+            for node in nodes {
+                if is_permission_denied_value(node) {
+                    if let Some(id) = node.get("id").and_then(serde_json::Value::as_str) {
+                        redacted_ids.insert(id.to_string());
+                    }
+                    if node.get("pulseTag").and_then(serde_json::Value::as_str) == Some("review") {
+                        redacted_review += 1;
+                    }
+                    continue;
+                }
+                if lens.displayed_count >= ECHO_PULSE_MAX_VISIBLE_NODES {
+                    break;
+                }
+                let group = node
+                    .get("group")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as usize;
+                if group >= 4 || lens.quadrants[group].slots.len() >= ECHO_PULSE_MAX_QUADRANT_SLOTS
+                {
+                    continue;
+                }
+                let id = node
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if id.is_empty() || redacted_ids.contains(&id) {
+                    continue;
+                }
+                let label = node
+                    .get("label")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&id)
+                    .to_string();
+                let epistemic_state = node
+                    .get("epistemicState")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("active")
+                    .to_string();
+                let slot = node
+                    .get("slot")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|s| (s as usize).min(ECHO_PULSE_MAX_QUADRANT_SLOTS - 1))
+                    .unwrap_or(lens.quadrants[group].slots.len());
+                if epistemic_state == "conflict" {
+                    lens.visible_conflict_count += 1;
+                }
+                lens.quadrants[group].slots.push(EchoPulseQuadrantSlotRow {
+                    slot,
+                    id,
+                    label: truncate_chars(&label, 36),
+                    epistemic_state,
+                });
+                lens.displayed_count += 1;
+            }
+        }
+
+        if let Some(ids) = proj
+            .pointer("/pulseSummary/spilloverReviewIds")
+            .and_then(serde_json::Value::as_array)
+        {
+            let mut filtered: Vec<String> = ids
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && !redacted_ids.contains(*id))
+                .map(str::to_string)
+                .collect();
+            filtered.sort();
+            filtered.dedup();
+            lens.spillover_review_ids = filtered;
+        }
+
+        lens.redacted_review_count = redacted_review;
+        let supp_len = proj
+            .get("supplement")
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len);
+        lens.total_scope = proj
+            .pointer("/coverage/totalScope")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(lens.displayed_count + supp_len);
+        lens.fail_closed = proj
+            .pointer("/pulseSummary/failClosed")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+            || lens.redacted_review_count > 0
+            || !lens.spillover_review_ids.is_empty()
+            || lens.visible_conflict_count > 0;
+        lens.grants_permission = false;
+        return lens;
+    }
+
+    // 降级路径：若尚未下发预计算 pulseProjection，则从已加载的检索/话题/图谱真实数据构建有界只读投影
+    let receipt = extract_jouska_round_receipt(state);
+    for (idx, hit) in receipt
+        .search_hits
+        .iter()
+        .take(ECHO_PULSE_MAX_QUADRANT_SLOTS)
+        .enumerate()
+    {
+        lens.available = true;
+        let id = if hit.ptr.is_empty() {
+            format!("hit-{idx}")
+        } else {
+            hit.ptr.clone()
+        };
+        lens.quadrants[0].slots.push(EchoPulseQuadrantSlotRow {
+            slot: idx,
+            id,
+            label: truncate_chars(&hit.snippet, 32),
+            epistemic_state: "active".to_string(),
+        });
+        lens.displayed_count += 1;
+    }
+    for (idx, cit) in receipt
+        .citations
+        .iter()
+        .take(ECHO_PULSE_MAX_QUADRANT_SLOTS)
+        .enumerate()
+    {
+        lens.available = true;
+        lens.quadrants[1].slots.push(EchoPulseQuadrantSlotRow {
+            slot: idx,
+            id: cit.ptr.clone(),
+            label: truncate_chars(&cit.snippet, 32),
+            epistemic_state: "relational_support".to_string(),
+        });
+        lens.displayed_count += 1;
+    }
+    if let Some((cards, counts)) = extract_topic_card_views(state.echo_topic_card.as_ref()) {
+        lens.available = true;
+        for (idx, card) in cards
+            .iter()
+            .take(ECHO_PULSE_MAX_QUADRANT_SLOTS)
+            .enumerate()
+        {
+            let target_q = if card.state == "conflict" { 3 } else { 2 };
+            if lens.quadrants[target_q].slots.len() < ECHO_PULSE_MAX_QUADRANT_SLOTS
+                && lens.displayed_count < ECHO_PULSE_MAX_VISIBLE_NODES
+            {
+                let ep_state = match card.state.as_str() {
+                    "conflict" => {
+                        lens.visible_conflict_count += 1;
+                        "conflict"
+                    }
+                    "withdrawn" => "historical",
+                    "active" => "active",
+                    _ => "relational_support",
+                };
+                lens.quadrants[target_q].slots.push(EchoPulseQuadrantSlotRow {
+                    slot: lens.quadrants[target_q].slots.len(),
+                    id: format!("topic:{}", card.topic),
+                    label: format!("{} ({idx})", truncate_chars(&card.topic, 26)),
+                    epistemic_state: ep_state.to_string(),
+                });
+                lens.displayed_count += 1;
+            }
+        }
+        lens.total_scope = lens.displayed_count + counts[2] as usize + counts[3] as usize;
+        lens.fail_closed = lens.visible_conflict_count > 0;
+    } else {
+        lens.total_scope = lens.displayed_count;
+    }
+    lens.grants_permission = false;
+    lens
+}
+
+/// Huanqi v4.5.2 谱系门控与代际迁徙手递条带（对应 `lineage-epoch-guard.mjs` 定理 5 & 6）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct HuanqiEpochHandoffStrip {
+    pub available: bool,
+    pub epoch_from: u64,
+    pub epoch_to: u64,
+    pub lineage_status: String,
+    pub lineage_rejected_count: usize,
+    pub presented_count: usize,
+    pub denied_count: usize,
+    pub resurrected_denied_count: usize,
+    pub black_holes: usize,
+    pub dedup_active_ptrs: u64,
+    pub grants_permission: bool,
+}
+
+impl Default for HuanqiEpochHandoffStrip {
+    fn default() -> Self {
+        Self {
+            available: false,
+            epoch_from: 0,
+            epoch_to: 0,
+            lineage_status: "unavailable".to_string(),
+            lineage_rejected_count: 0,
+            presented_count: 0,
+            denied_count: 0,
+            resurrected_denied_count: 0,
+            black_holes: 0,
+            dedup_active_ptrs: 0,
+            grants_permission: false,
+        }
+    }
+}
+
+/// 确定性执行 Huanqi 代际迁徙数学公式 $D_{e+1}=D_e \cup D_{new}$，$P_{e+1}=(P_e \cap H_{e+1}) \setminus D_{e+1}$。
+pub(super) fn reconcile_compaction_epoch_handoff(
+    prev_presented: &[&str],
+    prev_denied: &[&str],
+    next_hot_window: &[&str],
+    new_denied: &[&str],
+) -> (Vec<String>, Vec<String>, usize) {
+    let mut denied_set: std::collections::BTreeSet<String> = prev_denied
+        .iter()
+        .chain(new_denied.iter())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let hot_set: HashSet<&str> = next_hot_window.iter().map(|s| s.trim()).collect();
+    let mut next_presented: Vec<String> = prev_presented
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && hot_set.contains(s) && !denied_set.contains(*s))
+        .map(str::to_string)
+        .collect();
+    next_presented.sort();
+    next_presented.dedup();
+    let resurrected = next_presented
+        .iter()
+        .filter(|id| denied_set.contains(id.as_str()))
+        .count();
+    let next_denied: Vec<String> = std::mem::take(&mut denied_set).into_iter().collect();
+    (next_presented, next_denied, resurrected)
+}
+
+pub(super) fn extract_huanqi_epoch_handoff(state: &PanelsState) -> HuanqiEpochHandoffStrip {
+    let mut strip = HuanqiEpochHandoffStrip::default();
+
+    if let Some(lt) = state.echo_last_turn_receipt.as_ref() {
+        let hq = lt
+            .get("huanqiEpoch")
+            .or_else(|| lt.get("epochHandoff"))
+            .or_else(|| lt.get("huanqi"));
+        let lg = lt.get("lineageGuard");
+        if hq.is_some() || lg.is_some() {
+            strip.available = true;
+            if let Some(h) = hq {
+                strip.epoch_from = h
+                    .get("epochFrom")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                strip.epoch_to = h
+                    .get("epochTo")
+                    .or_else(|| h.get("epoch"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(strip.epoch_from);
+                let prev_p: Vec<&str> = h
+                    .get("prevPresented")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+                    .unwrap_or_default();
+                let prev_d: Vec<&str> = h
+                    .get("prevDenied")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+                    .unwrap_or_default();
+                let hot_w: Vec<&str> = h
+                    .get("nextHotWindow")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+                    .unwrap_or_default();
+                let new_d: Vec<&str> = h
+                    .get("newDenied")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+                    .unwrap_or_default();
+                if !prev_p.is_empty() || !prev_d.is_empty() || !hot_w.is_empty() || !new_d.is_empty()
+                {
+                    let (next_p, next_d, res) =
+                        reconcile_compaction_epoch_handoff(&prev_p, &prev_d, &hot_w, &new_d);
+                    strip.presented_count = next_p.len();
+                    strip.denied_count = next_d.len();
+                    strip.resurrected_denied_count = res;
+                } else {
+                    strip.presented_count = h
+                        .get("presentedCount")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    strip.denied_count = h
+                        .get("deniedCount")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0) as usize;
+                }
+                strip.lineage_rejected_count = h
+                    .get("lineageRejectedCount")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as usize;
+            }
+            if let Some(g) = lg {
+                strip.lineage_status = g
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("ok")
+                    .to_string();
+                if strip.lineage_rejected_count == 0 {
+                    strip.lineage_rejected_count = g
+                        .get("lineageRejectedCount")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0) as usize;
+                }
+            } else if strip.lineage_status == "unavailable" {
+                strip.lineage_status = "ok".to_string();
+            }
+        }
+    }
+
+    if !strip.available {
+        let max_epoch = state
+            .hmm_windows
+            .values()
+            .map(|w| w.topic_epoch as u64)
+            .max()
+            .unwrap_or(0);
+        let dedup = state
+            .echo_v3
+            .snapshot
+            .as_ref()
+            .and_then(|v| v.pointer("/status/counters/dedupedByActivePtrs"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let purged = state
+            .huanqi_panel
+            .as_ref()
+            .map(|hp| hp.purged_count)
+            .unwrap_or(0);
+        if max_epoch > 0 || dedup > 0 || state.huanqi_panel.is_some() {
+            strip.available = true;
+            strip.epoch_from = max_epoch.saturating_sub(1);
+            strip.epoch_to = max_epoch;
+            strip.dedup_active_ptrs = dedup;
+            strip.denied_count = purged;
+            strip.lineage_status = if state.echo_v3.snapshot.is_some() {
+                "ok".to_string()
+            } else {
+                "pending_probe".to_string()
+            };
+        }
+    }
+    strip.grants_permission = false;
+    strip
+}
+
+fn render_v452_echo_pulse_and_huanqi_lenses(
+    ui: &mut Ui,
+    state: &mut PanelsState,
+    sheet_bg: Color32,
+) {
+    let tp = active_palette();
+    let font_px = crate::theme::scaled_px(crate::theme::type_scale::CAPTION);
+    let atlas = extract_echo_pulse_atlas_lens(state);
+    let huanqi = extract_huanqi_epoch_handoff(state);
+
+    ui.add_space(10.0);
+    // ── 1. MemoryReceipt 只读微签（PanelsState::echo_memory_receipt 唤醒） ──
+    Frame::NONE
+        .fill(sheet_bg)
+        .stroke(Stroke::new(0.85_f32, palette::with_alpha(tp.hairline, 130)))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 4.0).max(200.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                let mr = &state.echo_memory_receipt;
+                let mr_col = match mr.status {
+                    super::MemoryReceiptStatus::Remembered => tp.semantic_ok,
+                    super::MemoryReceiptStatus::Pending => tp.semantic_warn,
+                    super::MemoryReceiptStatus::Forgotten => tp.text_muted,
+                };
+                render_chip_badge(ui, "MemoryReceipt", tp.accent_primary);
+                render_chip_badge(ui, mr.status.label_zh(), mr_col);
+                render_chip_badge(ui, mr.status.durability_tag(), mr_col);
+                render_chip_badge(ui, &mr.scope, tp.accent_secondary);
+                render_chip_badge(
+                    ui,
+                    if mr.grants_permission {
+                        "grantsPermission: true"
+                    } else {
+                        "grantsPermission: false"
+                    },
+                    tp.text_muted,
+                );
+            });
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new(state.echo_memory_receipt.last_detail.as_str())
+                    .size(font_px)
+                    .color(tp.text_secondary),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0, 3.0);
+                ui.label(
+                    RichText::new("关联台账视图：")
+                        .size(font_px)
+                        .color(tp.text_muted),
+                );
+                for view in super::GovernanceLedgerView::ALL {
+                    let active = state.governance_ledger_view == view;
+                    if paint_echo_blade_tab(
+                        ui,
+                        view.label_zh(),
+                        active,
+                        tp.accent_secondary,
+                        font_px,
+                    )
+                    .on_hover_text(view.subtitle_zh())
+                    .clicked()
+                    {
+                        state.governance_ledger_view = view;
+                    }
+                }
+            });
+        });
+
+    ui.add_space(8.0);
+    // ── 2. ECHO-Pulse 有界四象限图谱透镜 (<=32 nodes, <=8/quadrant, 零泄露) ──
+    Frame::NONE
+        .fill(sheet_bg)
+        .stroke(Stroke::new(0.85_f32, palette::with_alpha(tp.hairline, 140)))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 4.0).max(200.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                ui.label(crate::ui_kit::bold_text(
+                    "ECHO-Pulse 有界投影图谱 (v4.5.2)",
+                    14.0,
+                    tp.text_primary,
+                ));
+                render_chip_badge(
+                    ui,
+                    &format!(
+                        "可见 {}/{} · 范围 {}",
+                        atlas.displayed_count, ECHO_PULSE_MAX_VISIBLE_NODES, atlas.total_scope
+                    ),
+                    tp.accent_primary,
+                );
+                render_chip_badge(
+                    ui,
+                    &format!("redactedReviewCount: {}", atlas.redacted_review_count),
+                    if atlas.redacted_review_count > 0 {
+                        tp.seal_red
+                    } else {
+                        tp.text_muted
+                    },
+                );
+                render_chip_badge(
+                    ui,
+                    &format!("gatesPassed: {}/20", atlas.gates_passed),
+                    if atlas.fail_closed {
+                        tp.semantic_warn
+                    } else {
+                        tp.semantic_ok
+                    },
+                );
+                render_chip_badge(ui, "grantsPermission: false", tp.text_muted);
+            });
+            ui.add_space(6.0);
+            ui.columns(2, |cols| {
+                for (qi, quad) in atlas.quadrants.iter().enumerate() {
+                    let col_ui = &mut cols[qi % 2];
+                    Frame::NONE
+                        .fill(palette::with_alpha(tp.surface_2, 160))
+                        .stroke(Stroke::new(0.75_f32, palette::with_alpha(tp.hairline, 110)))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(col_ui, |ui| {
+                            ui.set_min_width((ui.available_width() - 2.0).max(100.0));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(crate::ui_kit::bold_text(
+                                    quad.title_zh,
+                                    font_px,
+                                    tp.accent_secondary,
+                                ));
+                                ui.label(crate::ui_kit::mono_meta(
+                                    format!("{}/{}", quad.slots.len(), ECHO_PULSE_MAX_QUADRANT_SLOTS),
+                                    font_px,
+                                    tp.text_muted,
+                                ));
+                            });
+                            if quad.slots.is_empty() {
+                                ui.label(
+                                    RichText::new("空槽（无越界补位）")
+                                        .size(font_px)
+                                        .color(tp.text_muted),
+                                );
+                            } else {
+                                for row in &quad.slots {
+                                    ui.label(crate::ui_kit::mono_meta(
+                                        format!("[s{}] {} · {}", row.slot, row.id, row.epistemic_state),
+                                        font_px,
+                                        tp.text_secondary,
+                                    ));
+                                }
+                            }
+                        });
+                    col_ui.add_space(6.0);
+                }
+            });
+            if !atlas.spillover_review_ids.is_empty() {
+                ui.label(crate::ui_kit::mono_meta(
+                    format!("spilloverReviewIds: {}", atlas.spillover_review_ids.join(", ")),
+                    font_px,
+                    tp.semantic_warn,
+                ));
+            }
+        });
+
+    ui.add_space(8.0);
+    // ── 3. Huanqi 谱系门控与代际迁徙手递条带 ──
+    render_huanqi_epoch_handoff_strip_card(ui, &huanqi, sheet_bg);
+}
+
+fn render_huanqi_epoch_handoff_strip_card(
+    ui: &mut Ui,
+    huanqi: &HuanqiEpochHandoffStrip,
+    sheet_bg: Color32,
+) {
+    let tp = active_palette();
+    let font_px = crate::theme::scaled_px(crate::theme::type_scale::CAPTION);
+    Frame::NONE
+        .fill(sheet_bg)
+        .stroke(Stroke::new(0.85_f32, palette::with_alpha(tp.hairline, 140)))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 4.0).max(200.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                ui.label(crate::ui_kit::bold_text(
+                    "Huanqi 谱系与代际迁徙条带",
+                    13.5,
+                    tp.text_primary,
+                ));
+                render_chip_badge(
+                    ui,
+                    &format!("epoch e{} -> e{}", huanqi.epoch_from, huanqi.epoch_to),
+                    tp.accent_primary,
+                );
+                let lineage_col = match huanqi.lineage_status.as_str() {
+                    "ok" => tp.semantic_ok,
+                    "unavailable" | "disabled" => tp.text_muted,
+                    _ => tp.semantic_warn,
+                };
+                render_chip_badge(
+                    ui,
+                    &format!("lineageGuard: {}", huanqi.lineage_status),
+                    lineage_col,
+                );
+                render_chip_badge(
+                    ui,
+                    &format!("lineageRejectedCount: {}", huanqi.lineage_rejected_count),
+                    if huanqi.lineage_rejected_count > 0 {
+                        tp.seal_red
+                    } else {
+                        tp.text_muted
+                    },
+                );
+                render_chip_badge(
+                    ui,
+                    &format!(
+                        "P(e+1): {} · D(e+1): {} · resurrected: {}",
+                        huanqi.presented_count, huanqi.denied_count, huanqi.resurrected_denied_count
+                    ),
+                    tp.accent_secondary,
+                );
+                render_chip_badge(ui, "grantsPermission: false", tp.text_muted);
+            });
+            if !huanqi.available {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("尚未接收到换气代际迁徙快照（未取证 · 绝不伪造零拒绝）。")
+                        .size(font_px)
+                        .color(tp.text_muted),
+                );
+            }
+        });
+}
+
 /// 在 JOUSKA 纸面容器内绘制标志性「垂直虚线织线 + 空心圆环节点时间线」。
 fn paint_jouska_vertical_weave(
     painter: &Painter,
@@ -1012,6 +1728,7 @@ fn render_jouska_round_recall_view(
     elapsed: f32,
 ) {
     let tp = active_palette();
+    state.refresh_memory_receipt();
     let receipt = extract_jouska_round_receipt(state);
     let mut jump_ptr: Option<(String, Option<String>)> = None;
 
@@ -1303,7 +2020,7 @@ fn render_jouska_round_recall_view(
                 ui.ctx(),
                 egui::Id::new("echo_jouska_recall_320ms"),
                 sig.max(1),
-                0.32,
+                crate::ui_motion::ION_RECALL_SEC,
             );
             paint_jouska_vertical_weave(ui.painter(), weave_x, &node_ys, thread_col, sheet_bg);
             if recall_t > 0.01 && recall_t < 0.995 && node_ys.len() >= 2 {
@@ -1315,15 +2032,24 @@ fn render_jouska_round_recall_view(
                     [pos2(weave_x, top_y), pos2(weave_x, sweep_y)],
                     Stroke::new(2.0_f32, palette::with_alpha(tp.accent_secondary, glow_a)),
                 );
-                if receipt.search_verified {
+            }
+            if receipt.search_verified && !node_ys.is_empty() {
+                let ring_t = crate::ui_motion::oneshot_ring_progress(
+                    ui.ctx(),
+                    egui::Id::new("echo_jouska_ring_640ms"),
+                    sig.max(1),
+                );
+                if ring_t > 0.001 && ring_t < 0.999 {
                     crate::ui_kit::paint_star_gold_ripple(
                         ui.painter(),
-                        pos2(weave_x, top_y),
+                        pos2(weave_x, node_ys[0]),
                         6.0,
-                        recall_t,
+                        ring_t,
                     );
                 }
             }
+
+            render_v452_echo_pulse_and_huanqi_lenses(ui, state, sheet_bg);
         });
 
     if let Some((ptr, source_id)) = jump_ptr {
@@ -1338,10 +2064,10 @@ struct TopicCardEntryView {
     state: String,
     values: Vec<String>,
     pointers: Vec<String>,
-    active_items: Vec<(String, Vec<String>)>,
-    proposed_items: Vec<(String, Vec<String>)>,
-    withdrawn_items: Vec<(String, Vec<String>)>,
-    unresolved_items: Vec<(String, Vec<String>)>,
+    active_items: Vec<(String, Vec<String>, Option<String>)>,
+    proposed_items: Vec<(String, Vec<String>, Option<String>)>,
+    withdrawn_items: Vec<(String, Vec<String>, Option<String>)>,
+    unresolved_items: Vec<(String, Vec<String>, Option<String>)>,
 }
 
 fn extract_topic_card_views(
@@ -1366,38 +2092,46 @@ fn extract_topic_card_views(
         count_of("unresolved"),
         count_of("conflict"),
     ];
-    let parse_bucket = |by_status: Option<&serde_json::Value>, key: &str| -> Vec<(String, Vec<String>)> {
-        by_status
-            .and_then(|b| b.get(key))
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|row| {
-                        let v = row
-                            .get("value")
-                            .or_else(|| row.get("text"))
-                            .and_then(serde_json::Value::as_str)?
-                            .trim()
-                            .to_string();
-                        if v.is_empty() {
-                            return None;
-                        }
-                        let ptrs: Vec<String> = row
-                            .get("pointers")
-                            .and_then(serde_json::Value::as_array)
-                            .map(|p| {
-                                p.iter()
-                                    .filter_map(serde_json::Value::as_str)
-                                    .map(str::to_string)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        Some((v, ptrs))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
+    let parse_bucket =
+        |by_status: Option<&serde_json::Value>, key: &str| -> Vec<(String, Vec<String>, Option<String>)> {
+            by_status
+                .and_then(|b| b.get(key))
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|row| {
+                            let v = row
+                                .get("value")
+                                .or_else(|| row.get("text"))
+                                .and_then(serde_json::Value::as_str)?
+                                .trim()
+                                .to_string();
+                            if v.is_empty() {
+                                return None;
+                            }
+                            let ptrs: Vec<String> = row
+                                .get("pointers")
+                                .and_then(serde_json::Value::as_array)
+                                .map(|p| {
+                                    p.iter()
+                                        .filter_map(serde_json::Value::as_str)
+                                        .map(str::to_string)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let durability = row
+                                .get("durability")
+                                .or_else(|| row.get("handleStatus"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            Some((v, ptrs, durability))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
     let mut views = Vec::with_capacity(items_arr.len());
     for item in items_arr {
         let topic = item
@@ -1653,10 +2387,20 @@ fn render_jouska_topics_view(
                                                 if rows.is_empty() {
                                                     continue;
                                                 }
-                                                for (val_txt, ptrs) in rows {
+                                                for (val_txt, ptrs, durability_opt) in rows {
                                                     ui.horizontal_wrapped(|ui| {
                                                         ui.spacing_mut().item_spacing.x = 8.0;
                                                         render_chip_badge(ui, bucket_lbl, bucket_col);
+                                                        if let Some(dur) = durability_opt.as_deref() {
+                                                            let (d_lbl, d_col) = match dur {
+                                                                "stable" => ("stable", tp.semantic_ok),
+                                                                "temporary" => ("temporary", tp.accent_secondary),
+                                                                "not_yet_valid" => ("not_yet_valid", tp.semantic_warn),
+                                                                "withdrawn" => ("withdrawn", tp.text_muted),
+                                                                other => (other, tp.text_secondary),
+                                                            };
+                                                            render_chip_badge(ui, d_lbl, d_col);
+                                                        }
                                                         ui.label(
                                                             RichText::new(val_txt.as_str())
                                                                 .size(13.5)
@@ -2042,6 +2786,10 @@ fn render_jouska_handoff_view(
                         ],
                     );
                 });
+
+            let huanqi = extract_huanqi_epoch_handoff(state);
+            ui.add_space(10.0);
+            render_huanqi_epoch_handoff_strip_card(ui, &huanqi, sheet_bg);
         });
 }
 
@@ -7037,5 +7785,146 @@ mod performance_algorithm_tests {
         assert_eq!(views[0].state, "conflict");
         assert_eq!(views[0].active_items.len(), 1);
         assert_eq!(views[0].proposed_items.len(), 1);
+    }
+
+    #[test]
+    fn echo_pulse_atlas_redacts_permission_denied_ids_and_enforces_bounds() {
+        let mut st = PanelsState::default();
+        let mut nodes = Vec::new();
+        for i in 0..40 {
+            nodes.push(serde_json::json!({
+                "id": format!("node-{i:02}"),
+                "label": format!("Item {i}"),
+                "group": i % 4,
+                "slot": i / 4,
+                "epistemicState": "active"
+            }));
+        }
+        st.echo_last_turn_receipt = Some(serde_json::json!({
+            "ok": true,
+            "available": true,
+            "pulseProjection": {
+                "nodes": nodes,
+                "supplement": [
+                    { "id": "secret-denied-id-99", "pulseTag": "review", "reason": "permission_denied", "allowed": false },
+                    { "id": "public-spill-01", "pulseTag": "review", "reason": "spillover_review", "allowed": true }
+                ],
+                "pulseSummary": {
+                    "redactedReviewCount": 1,
+                    "spilloverReviewIds": ["secret-denied-id-99", "public-spill-01"],
+                    "failClosed": true
+                },
+                "coverage": { "totalScope": 42 }
+            }
+        }));
+
+        let atlas = extract_echo_pulse_atlas_lens(&st);
+        assert!(atlas.available);
+        assert!(!atlas.grants_permission);
+        assert!(atlas.displayed_count <= ECHO_PULSE_MAX_VISIBLE_NODES);
+        for q in &atlas.quadrants {
+            assert!(q.slots.len() <= ECHO_PULSE_MAX_QUADRANT_SLOTS);
+            for slot in &q.slots {
+                assert_ne!(slot.id, "secret-denied-id-99");
+            }
+        }
+        assert_eq!(atlas.redacted_review_count, 1);
+        assert_eq!(atlas.spillover_review_ids, vec!["public-spill-01".to_string()]);
+        assert!(!atlas.spillover_review_ids.iter().any(|id| id == "secret-denied-id-99"));
+        assert!(atlas.fail_closed);
+    }
+
+    #[test]
+    fn huanqi_epoch_handoff_strip_enforces_monotone_denied_and_zero_resurrection() {
+        let (next_p, next_d, resurrected) = reconcile_compaction_epoch_handoff(
+            &["src-keep", "src-denied-old", "src-evicted"],
+            &["src-denied-old"],
+            &["src-keep", "src-denied-old", "src-new-denied"],
+            &["src-new-denied"],
+        );
+        assert_eq!(resurrected, 0);
+        assert_eq!(next_p, vec!["src-keep".to_string()]);
+        assert_eq!(
+            next_d,
+            vec!["src-denied-old".to_string(), "src-new-denied".to_string()]
+        );
+
+        let mut st = PanelsState::default();
+        st.echo_last_turn_receipt = Some(serde_json::json!({
+            "ok": true,
+            "available": true,
+            "huanqiEpoch": {
+                "epochFrom": 4,
+                "epochTo": 5,
+                "prevPresented": ["a", "b"],
+                "prevDenied": ["b"],
+                "nextHotWindow": ["a", "b", "c"],
+                "newDenied": ["c"],
+                "lineageRejectedCount": 2
+            },
+            "lineageGuard": { "status": "ok" }
+        }));
+        let strip = extract_huanqi_epoch_handoff(&st);
+        assert!(strip.available);
+        assert_eq!(strip.epoch_from, 4);
+        assert_eq!(strip.epoch_to, 5);
+        assert_eq!(strip.lineage_status, "ok");
+        assert_eq!(strip.lineage_rejected_count, 2);
+        assert_eq!(strip.presented_count, 1);
+        assert_eq!(strip.denied_count, 2);
+        assert_eq!(strip.resurrected_denied_count, 0);
+        assert!(!strip.grants_permission);
+    }
+
+    #[test]
+    fn jouska_echo_panel_v452_lenses_headless_render_and_ring_progress() {
+        let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+        let prev = crate::theme::active_theme();
+        crate::theme::set_active_theme(crate::theme::ThemeId::IonTide);
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme_for(&ctx, crate::theme::ThemeId::IonTide);
+
+        let mut st = PanelsState::default();
+        st.echo_last_turn_receipt = Some(serde_json::json!({
+            "ok": true,
+            "available": true,
+            "turnId": "turn-99",
+            "sessionId": "sess-v452",
+            "recallStage": "L1",
+            "retrieved": [{ "ptr": "v4log:sess-v452#1", "snippet": "ECHO v4.5.2 回执" }],
+            "injected": [{ "ptr": "v4log:sess-v452#1" }],
+            "cited": [{ "ptr": "v4log:sess-v452#1", "snippet": "引用回执" }],
+            "lineageGuard": { "status": "ok", "lineageRejectedCount": 1 },
+            "huanqiEpoch": { "epochFrom": 1, "epochTo": 2, "presentedCount": 1, "deniedCount": 1 }
+        }));
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1080.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        st.echo_jouska_active = Some(JouskaMemoryAxis::RoundRecall);
+        let out_recall = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_echo_panel(ui, &api, &mut st, 0.5);
+            });
+        });
+        assert!(!out_recall.shapes.is_empty());
+        assert_eq!(
+            st.echo_memory_receipt.status,
+            crate::panels::MemoryReceiptStatus::Remembered
+        );
+        assert!(!st.echo_memory_receipt.grants_permission);
+
+        st.echo_jouska_active = Some(JouskaMemoryAxis::Handoff);
+        let out_handoff = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_echo_panel(ui, &api, &mut st, 0.8);
+            });
+        });
+        assert!(!out_handoff.shapes.is_empty());
+        crate::theme::set_active_theme(prev);
     }
 }

@@ -37,12 +37,12 @@ function startThemeServer(dataDir) {
   });
 }
 
-test('Wave4: top-level themes/ loads all 21 themes (9 official + 12 community incl. 9 P3R characters) and registry.json is valid', async () => {
+test('Wave4: top-level themes/ loads all 25 themes (13 official + 12 community incl. 9 P3R characters) and registry.json is valid', async () => {
   const regPath = path.join(REPO_ROOT, 'themes', 'registry.json');
   assert.ok(fs.existsSync(regPath), 'themes/registry.json should exist');
   const reg = JSON.parse(fs.readFileSync(regPath, 'utf8'));
-  assert.equal(reg.count, 21);
-  assert.equal(reg.themes.filter((t) => t.official).length, 9);
+  assert.equal(reg.count, 25);
+  assert.equal(reg.themes.filter((t) => t.official).length, 13);
   assert.equal(reg.themes.find((t) => t.id === "agentsoul-ion").official, true);
   assert.equal(reg.themes.filter((t) => !t.official).length, 12);
   assert.equal(reg.maxGitThemeBytes, 2 * 1024 * 1024);
@@ -55,13 +55,28 @@ test('Wave4: top-level themes/ loads all 21 themes (9 official + 12 community in
   const { srv, base } = await startThemeServer(tmp);
   try {
     const listing = listThemes({ dataDir: tmp });
-    assert.equal(listing.themes.length, 21);
+    assert.equal(listing.themes.length, 25);
     assert.equal(listing.state.activeThemeId, "agentsoul-ion");
     assert.ok(listing.themes.some((t) => t.id === 'abyssal-biolume'));
     assert.ok(listing.themes.some((t) => t.id === 'gemini-starcat'));
     assert.ok(listing.themes.some((t) => t.id === 'p3r-reload'));
     assert.ok(listing.themes.some((t) => t.id === 'horizon-porcelain'));
     assert.ok(listing.themes.some((t) => t.id === 'horizon-void'));
+    assert.ok(listing.themes.some((t) => t.id === 'tide-letter-r2'));
+    assert.ok(listing.themes.some((t) => t.id === 'endfield-industrial' && t.surface?.style === 'tactical-hud'));
+    assert.ok(listing.themes.some((t) => t.id === 'weave-linen-day'));
+    assert.ok(listing.themes.some((t) => t.id === 'weave-indigo-night'));
+    for (const pid of ['p3r-reload', ...P3R_CHARACTER_IDS]) {
+      const diskManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'themes', pid, 'manifest.json'), 'utf8'));
+      assert.equal(diskManifest.backdrop?.fit, 'negative-space', `${pid} should declare backdrop.fit="negative-space"`);
+      assert.match(String(diskManifest.backdrop?.negativeSpaceColor || ''), /^#[0-9a-fA-F]{6}$/, `${pid} should declare hex negativeSpaceColor`);
+      if (pid === 'p3r-glm') {
+        assert.equal(diskManifest.tokens?.accent?.primary, '#34E89E', 'DEC-001: p3r-glm accent must stay #34E89E');
+      }
+      if (pid === 'p3r-reload') {
+        assert.equal(diskManifest.tokens?.border?.strokeStrong, '#4C74B7', 'p3r-reload strokeStrong must match SSOT #4C74B7');
+      }
+    }
     for (const pid of P3R_CHARACTER_IDS) {
       const found = listing.themes.find((t) => t.id === pid);
       assert.ok(found, `missing P3R character theme ${pid}`);

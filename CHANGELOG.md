@@ -1,3 +1,19 @@
+## [4.5.3] — 2026-12-24
+
+AgentSoul v4.5.3（Phase 3 Wave A + Wave B 升级版：SSOT 令牌单源化、`DEC-001` 防漂移、Motion v3.0 与声学持久化、休眠视觉原语唤醒、`v4.5.2` 寄生记忆透镜与 25 套主题清单全量对齐）：
+
+- **主题 SSOT 单源化、`DEC-001` 与 25 套主题清单对齐**：
+  - 建立仓库内单源契约 `contracts/theme-tokens-ssot.json` 与同步校验器 `tools/sync-theme-tokens.mjs`，确定性生成 `native/agent-soul-desktop/src/ion_tokens.rs` 与 `src/web/themes/agentsoul-ion/ion.tokens.css`；`DEC-001` 锁定 `p3r-glm` 主强调色为 `#34E89E`，`p3r-reload` `surface0-2` 派生描边 `strokeStrong` 升级为 `#4C74B7`（WCAG 2.1 AA >= 3.0:1）。
+  - 为 `p3r-reload` 与 9 套 P3R 角色主题 manifest 补齐 `backdrop.fit: "negative-space"` 与 `negativeSpaceColor`；补齐 4 套桌面独占主题静态 manifest（`tide-letter-r2`、`endfield-industrial`（`surface.style: "tactical-hud"`）、`weave-linen-day`、`weave-indigo-night`），刷新 `themes/registry.json` 至 **25 套主题（13 官方 + 12 社区）** 并加固 `tools/sync-themes-repo.mjs` 防覆盖保护。
+  - 升级 `tools/ui-design-gate.mjs` 至 v2（`>= 11.5px` 跨 `px/rem/em/pt` 与插件 `.mjs` 扫描、未定义 CSS 变量零容忍、`DEC-001` 与 SSOT token drift 校验）；修复 `src/web/server.mjs` `/lumen`、`/lumen-classic`、`/galaxy`、`/sphere`、`/committee` 路由对齐与 `settings_panel.rs` 7 分页及旧文案清理。
+- **Motion v3.0、休眠宝石唤醒与 ION 声学持久化**：
+  - `native/agent-soul-desktop/src/ui_motion.rs` 新增 `ION_TRANSITION_SEC (0.28s)` 与无截断专用环动画采样 `oneshot_ring_progress`（承载 `ION_RING_SEC 0.64s` 与 `ION_RECALL_SEC 0.32s`，保持通用并发 `oneshot_progress` 的 `0.58s` 上限封顶），并接入 `oneshot_reset_instant`（`< 60ms` 错误/取消抢占复位）。
+  - 唤醒 `soul_gfx/aesthetics.rs` 与 `ui_kit.rs` 休眠原语（`paint_rack_focus_scrim`、`paint_horizon_island_lightblade`、`paint_composer_role_beam`、`section_header`、`primary_button`、`blueprint_kpi_strip`），替换 `composer.rs` 硬编码时长并保持 `0Hz` 空闲静止守恒。
+  - 桌面端 `notify/service.rs` 与 `config.rs` 接入默认静音 ION 事件轻音（`IonUiAudioConfig.enabled = false` + `IonAudioGate` + `desktop-prefs.json` 原子持久化）；Web 端新建 `src/web/shared/ion-motion-v3.css` 并同步 `notify-client.js` / `notify-settings.js` 声学对等。
+- **`v4.5.2` 寄生记忆透镜（严格 `grantsPermission: false`）**：
+  - 桌面端（`panels/{mod,echo_panel,pulse_review,governance_panel}.rs`、`workspace/right_inspector.rs`）与 Web 端（`src/web/echo.html`、`src/web/shared/pulse-review.js`）挂载有界 `ECHO-Pulse` 图谱、`Huanqi` 换气纪元条带、`Durability 1-Hop` 撤回生命周期与四账本治理只读视图，永久性规则严格零复选框。
+- 完整升级说明见 [docs/releases/release-notes-4.5.3.md](docs/releases/release-notes-4.5.3.md)。
+
 ## [4.5.2] — 2026-12-24
 
 AgentSoul v4.5.2（数理内核增量加固版：新增三个仅依赖 `node:crypto` 的零外部依赖叶子模块，统一透传导出，保持既有调用路径 100% 向后兼容）：

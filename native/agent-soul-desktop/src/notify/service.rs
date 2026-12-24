@@ -25,6 +25,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -316,6 +317,7 @@ struct Inner {
     api: ApiClientConfig,
     opts: NotifyOptions,
     backend: PlaybackBackend,
+    prefs_dir: Option<PathBuf>,
     shared: Mutex<Shared>,
     ui_tx: std_mpsc::Sender<NotifyUiEvent>,
     repaint: Option<egui::Context>,
@@ -428,9 +430,10 @@ impl Inner {
 /// 提示音后台服务句柄。
 pub struct NotifyService {
     inner: Arc<Inner>,
-    cmd_tx: mpsc::UnboundedSender<Cmd>,
-    ui_rx: Mutex<std_mpsc::Receiver<NotifyUiEvent>>,
+    cmd_tx: Option<mpsc::UnboundedSender<Cmd>>,
+    ui_rx: Option<Mutex<std_mpsc::Receiver<NotifyUiEvent>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    owns_lifecycle: bool,
 }
 
 impl NotifyService {
@@ -442,14 +445,62 @@ impl NotifyService {
         backend: PlaybackBackend,
         opts: NotifyOptions,
     ) -> Result<Self, String> {
+        let app_root = crate::config::discover_app_root();
+        #[cfg(not(test))]
+        let prefs_dir = Some(crate::lifecycle::resolve_desktop_prefs_dir(app_root.as_deref()));
+        #[cfg(test)]
+        let prefs_dir: Option<PathBuf> = None;
+        Self::start_with_prefs_dir_and_root(base_url, token, repaint, backend, opts, app_root, prefs_dir)
+    }
+
+    /// 指定偏好目录启动后台服务（用于测试隔离 `desktop-prefs.json` 持久化）。
+    #[cfg(test)]
+    pub(crate) fn start_with_prefs_dir(
+        base_url: &str,
+        token: Option<String>,
+        repaint: Option<egui::Context>,
+        backend: PlaybackBackend,
+        opts: NotifyOptions,
+        prefs_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        Self::start_with_prefs_dir_and_root(
+            base_url,
+            token,
+            repaint,
+            backend,
+            opts,
+            crate::config::discover_app_root(),
+            prefs_dir,
+        )
+    }
+
+    fn start_with_prefs_dir_and_root(
+        base_url: &str,
+        token: Option<String>,
+        repaint: Option<egui::Context>,
+        backend: PlaybackBackend,
+        opts: NotifyOptions,
+        app_root: Option<PathBuf>,
+        prefs_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let safe_base = validate_target_url(base_url)?;
         let (ui_tx, ui_rx) = std_mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let initial_ion_cfg = prefs_dir
+            .as_deref()
+            .map(crate::config::load_ion_ui_audio_config)
+            .unwrap_or_default()
+            .normalized();
+        let shared = Shared {
+            ion_audio_cfg: initial_ion_cfg,
+            ..Shared::default()
+        };
         let inner = Arc::new(Inner {
-            api: ApiClientConfig::new(safe_base, token, crate::config::discover_app_root()),
+            api: ApiClientConfig::new(safe_base, token, app_root),
             opts,
             backend,
-            shared: Mutex::new(Shared::default()),
+            prefs_dir,
+            shared: Mutex::new(shared),
             ui_tx,
             repaint,
             shutdown: AtomicBool::new(false),
@@ -462,20 +513,40 @@ impl NotifyService {
             .map_err(|e| format!("启动提示音后台线程失败: {e}"))?;
         Ok(Self {
             inner,
-            cmd_tx,
-            ui_rx: Mutex::new(ui_rx),
+            cmd_tx: Some(cmd_tx),
+            ui_rx: Some(Mutex::new(ui_rx)),
             thread: Mutex::new(Some(handle)),
+            owns_lifecycle: true,
         })
+    }
+
+    /// 从既有 `Arc<Inner>` 构造轻量非托管句柄（仅用于后台事件流安全调用 `trigger_ion_cue` / `trigger_ion_cue_batch`，
+    /// 析构时绝不停止后台线程或播放器）。
+    fn handle_for_cue(inner: &Arc<Inner>) -> Self {
+        Self {
+            inner: Arc::clone(inner),
+            cmd_tx: None,
+            ui_rx: None,
+            thread: Mutex::new(None),
+            owns_lifecycle: false,
+        }
     }
 
     /// 发送请求；服务已停止时返回 `false`。
     pub fn send(&self, cmd: NotifyCommand) -> bool {
-        !self.inner.is_shutdown() && self.cmd_tx.send(Cmd::User(cmd)).is_ok()
+        !self.inner.is_shutdown()
+            && self
+                .cmd_tx
+                .as_ref()
+                .is_some_and(|tx| tx.send(Cmd::User(cmd)).is_ok())
     }
 
     /// 取出所有待处理的结果（设置页每帧调用）。
     pub fn drain_ui_events(&self) -> Vec<NotifyUiEvent> {
-        match self.ui_rx.lock() {
+        let Some(rx) = self.ui_rx.as_ref() else {
+            return Vec::new();
+        };
+        match rx.lock() {
             Ok(rx) => rx.try_iter().collect(),
             Err(p) => p.into_inner().try_iter().collect(),
         }
@@ -486,19 +557,22 @@ impl NotifyService {
     }
 
     /// 读取当前 ION 界面轻音反馈配置（默认关闭）。
-    #[allow(dead_code)]
     pub fn ion_ui_audio_config(&self) -> IonUiAudioConfig {
         self.inner.update(|s| s.ion_audio_cfg)
     }
 
-    /// 更新 ION 界面轻音反馈配置（开关 / 音量 / 免打扰）。
-    #[allow(dead_code)]
+    /// 更新 ION 界面轻音反馈配置（开关 / 音量 / 免打扰），并原子持久化至 `desktop-prefs.json`。
     pub fn set_ion_ui_audio_config(&self, cfg: IonUiAudioConfig) {
+        let cfg = cfg.normalized();
         self.inner.update(|s| s.ion_audio_cfg = cfg);
+        if let Some(dir) = self.inner.prefs_dir.as_deref() {
+            if let Err(e) = crate::config::save_ion_ui_audio_config(dir, cfg) {
+                eprintln!("[notify] 保存 ION 轻音配置失败: {e}");
+            }
+        }
     }
 
     /// 触发一枚编译期内嵌 ION 事件音（经默认静音 / Focus / 免打扰 / TTS `play_hold` 避让 / 非重叠 / 独立冷却守卫）。
-    #[allow(dead_code)]
     pub fn trigger_ion_cue(
         &self,
         cue: IonAudioCue,
@@ -509,7 +583,6 @@ impl NotifyService {
     }
 
     /// 批量触发 ION 事件音（如批量写入多条记忆时整批仅响一次）。
-    #[allow(dead_code)]
     pub fn trigger_ion_cue_batch(
         &self,
         cue: IonAudioCue,
@@ -521,7 +594,6 @@ impl NotifyService {
     }
 
     /// 设置页试听内嵌 ION 轻音（若正在 TTS 播报则自动避让不掐断人声）。
-    #[allow(dead_code)]
     pub fn preview_ion_cue(&self, cue: IonAudioCue, volume: u32) -> Result<PlayReport, String> {
         self.inner.preview_ion_cue_now(cue, volume)
     }
@@ -570,6 +642,9 @@ impl NotifyService {
 
     /// 同 [`Self::shutdown`]，可指定最长等待；返回后台线程是否已经结束。
     pub fn shutdown_within(&self, max_wait: Duration) -> bool {
+        if !self.owns_lifecycle {
+            return true;
+        }
         if self.inner.shutdown.swap(true, Ordering::SeqCst) {
             return self
                 .thread
@@ -577,7 +652,9 @@ impl NotifyService {
                 .unwrap_or_else(|p| p.into_inner())
                 .is_none();
         }
-        let _ = self.cmd_tx.send(Cmd::Shutdown);
+        if let Some(tx) = self.cmd_tx.as_ref() {
+            let _ = tx.send(Cmd::Shutdown);
+        }
         self.inner.wake.notify_one();
         let mut slot = self.thread.lock().unwrap_or_else(|p| p.into_inner());
         let finished = match slot.take() {
@@ -605,7 +682,9 @@ impl NotifyService {
 
 impl Drop for NotifyService {
     fn drop(&mut self) {
-        self.shutdown();
+        if self.owns_lifecycle {
+            self.shutdown();
+        }
     }
 }
 
@@ -653,7 +732,7 @@ async fn command_loop(
         match cmd {
             NotifyCommand::ReconnectNow => inner.wake.notify_one(),
             NotifyCommand::PlayIonCue { cue, focus_mode } => {
-                let _ = inner.try_play_ion_cue_at(cue, 1, focus_mode, Instant::now());
+                let _ = NotifyService::handle_for_cue(&inner).trigger_ion_cue(cue, focus_mode);
             }
             NotifyCommand::PreviewIonCue { cue, volume } => {
                 let res = inner.preview_ion_cue_now(cue, volume);
@@ -1434,7 +1513,7 @@ async fn stream_loop(inner: Arc<Inner>, play_tx: mpsc::UnboundedSender<PlayJob>)
 
 /// 读事件流直到断开；返回断开原因。
 async fn read_event_stream(
-    inner: &Inner,
+    inner: &Arc<Inner>,
     mut body: Incoming,
     tracker: &mut SeqTracker,
     play_tx: &mpsc::UnboundedSender<PlayJob>,
@@ -1482,7 +1561,7 @@ async fn read_event_stream(
 }
 
 async fn poll_recent_once(
-    inner: &Inner,
+    inner: &Arc<Inner>,
     tracker: &mut SeqTracker,
     play_tx: &mpsc::UnboundedSender<PlayJob>,
 ) -> PollOutcome {
@@ -1504,8 +1583,8 @@ async fn poll_recent_once(
             let fresh = tracker.accept_poll(items, latest, now_ms(), inner.opts.stale_after_ms);
             let stale = tracker.stale_skipped();
             inner.update(|s| s.snap.events_stale = stale);
-            for ev in fresh {
-                handle_event(inner, ev, play_tx);
+            if !fresh.is_empty() {
+                handle_events_batch(inner, fresh, play_tx, current_focus_mode(), None);
             }
             PollOutcome::Ok
         }
@@ -1521,45 +1600,114 @@ async fn poll_recent_once(
     }
 }
 
-/// 处理一条事件：只认发给本端或两端的；推角落提示，并把音频交给播放队列。
-fn handle_event(inner: &Inner, ev: NotifyEvent, play_tx: &mpsc::UnboundedSender<PlayJob>) {
+#[inline]
+fn current_focus_mode() -> bool {
+    crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+}
+
+/// 处理一条事件：只认发给本端或两端的；推角落提示，并把音频交给播放队列或派发 ION 轻音。
+fn handle_event(inner: &Arc<Inner>, ev: NotifyEvent, play_tx: &mpsc::UnboundedSender<PlayJob>) {
+    handle_event_with_focus(inner, ev, play_tx, current_focus_mode(), None);
+}
+
+fn handle_event_with_focus(
+    inner: &Arc<Inner>,
+    ev: NotifyEvent,
+    play_tx: &mpsc::UnboundedSender<PlayJob>,
+    focus_mode: bool,
+    now_override: Option<Instant>,
+) {
+    handle_event_core(inner, ev, play_tx, focus_mode, true, now_override);
+    inner.repaint();
+}
+
+/// 批量处理轮询补回的多条事件：普通音频逐条入队；无内核音频的同类型 ION 轻音按批次合并至多响一次。
+fn handle_events_batch(
+    inner: &Arc<Inner>,
+    events: Vec<NotifyEvent>,
+    play_tx: &mpsc::UnboundedSender<PlayJob>,
+    focus_mode: bool,
+    now_override: Option<Instant>,
+) {
+    let mut cue_counts = [0usize; IonAudioCue::COUNT];
+    for ev in events {
+        if let Some(cue) = handle_event_core(inner, ev, play_tx, focus_mode, false, now_override) {
+            cue_counts[cue.index()] += 1;
+        }
+    }
+    let svc = NotifyService::handle_for_cue(inner);
+    for cue in IonAudioCue::ALL {
+        let count = cue_counts[cue.index()];
+        if count > 0 {
+            match now_override {
+                Some(now) => {
+                    let _ = inner.try_play_ion_cue_at(cue, count, focus_mode, now);
+                }
+                None => {
+                    let _ = svc.trigger_ion_cue_batch(cue, count, focus_mode);
+                }
+            }
+        }
+    }
+    inner.repaint();
+}
+
+fn handle_event_core(
+    inner: &Arc<Inner>,
+    ev: NotifyEvent,
+    play_tx: &mpsc::UnboundedSender<PlayJob>,
+    focus_mode: bool,
+    dispatch_cue: bool,
+    now_override: Option<Instant>,
+) -> Option<IonAudioCue> {
+    let now = now_override.unwrap_or_else(Instant::now);
     inner.update(|s| s.snap.events_seen += 1);
     if !ev.is_for_native() {
-        return;
+        return None;
     }
     let kind = ev.kind_enum();
+    let mapped_cue = ev.ion_audio_cue();
     let title = {
         let t = ev.title.trim();
         if t.is_empty() {
             kind.map(NotifyKind::default_title_zh)
+                .or_else(|| mapped_cue.map(IonAudioCue::label_zh))
                 .unwrap_or("智能体提示")
                 .to_string()
         } else {
             t.to_string()
         }
     };
-    let now = Instant::now();
+    let show_toast =
+        kind.is_some() || !ev.title.trim().is_empty() || !ev.text.trim().is_empty();
     inner.update(|s| {
         s.snap.events_handled += 1;
         s.snap.last_event_title = Some(title.clone());
         s.snap.last_event_at = Some(now);
-        s.next_toast_id += 1;
-        let id = s.next_toast_id;
-        s.toasts.push_back(NotifyToast {
-            id,
-            kind,
-            title,
-            text: ev.text.trim().to_string(),
-            fallback: ev.fallback.is_some(),
-            fallback_reason: ev.fallback_reason.clone(),
-            created: now,
-            shown_at: None,
-        });
-        while s.toasts.len() > TOAST_MAX_VISIBLE {
-            s.toasts.pop_front();
+        if show_toast {
+            s.next_toast_id += 1;
+            let id = s.next_toast_id;
+            s.toasts.push_back(NotifyToast {
+                id,
+                kind,
+                title,
+                text: ev.text.trim().to_string(),
+                fallback: ev.fallback.is_some(),
+                fallback_reason: ev.fallback_reason.clone(),
+                created: now,
+                shown_at: None,
+            });
+            while s.toasts.len() > TOAST_MAX_VISIBLE {
+                s.toasts.pop_front();
+            }
         }
     });
     if let Some(audio) = &ev.audio {
+        let vol = audio.volume.unwrap_or(DEFAULT_VOLUME);
+        if vol > 0 {
+            // 在音频入队瞬间即举起 TTS / 提示音护盾，防止同批次 ION 轻音抢播掐断人声
+            inner.set_tts_hold_until(Some(now + Duration::from_secs(2)));
+        }
         let expires_at = event_play_deadline(
             now,
             ev.ts,
@@ -1569,11 +1717,31 @@ fn handle_event(inner: &Inner, ev: NotifyEvent, play_tx: &mpsc::UnboundedSender<
         );
         let _ = play_tx.send(PlayJob::event_until(
             audio.url.clone(),
-            audio.volume.unwrap_or(DEFAULT_VOLUME),
+            vol,
             expires_at,
         ));
+        return None;
     }
-    inner.repaint();
+    if dispatch_cue {
+        if let Some(cue) = mapped_cue {
+            let svc = NotifyService::handle_for_cue(inner);
+            let dispatch = |target: IonAudioCue| match now_override {
+                Some(ts) => {
+                    let _ = inner.try_play_ion_cue_at(target, 1, focus_mode, ts);
+                }
+                None => {
+                    let _ = svc.trigger_ion_cue(target, focus_mode);
+                }
+            };
+            match cue {
+                IonAudioCue::EchoHit => dispatch(IonAudioCue::EchoHit),
+                IonAudioCue::MemoryWrite => dispatch(IonAudioCue::MemoryWrite),
+                IonAudioCue::StageComplete | IonAudioCue::TaskDelivered => dispatch(cue),
+                IonAudioCue::SoftReminder => dispatch(IonAudioCue::SoftReminder),
+            }
+        }
+    }
+    mapped_cue
 }
 
 /// 事件提示音最晚什么时候还能放：排队最多等 `max_wait`，而且不超出事件的播放窗口（`ts + window_ms`）。
@@ -1882,19 +2050,20 @@ async fn fetch_audio(inner: &Inner, path: &str) -> Result<Vec<u8>, String> {
 mod ion_cue_service_tests {
     use super::*;
 
-    fn test_inner() -> (Inner, std_mpsc::Receiver<Vec<u8>>) {
+    fn test_inner() -> (Arc<Inner>, std_mpsc::Receiver<Vec<u8>>) {
         let (play_tx, play_rx) = std_mpsc::channel();
         let (ui_tx, _ui_rx) = std_mpsc::channel();
-        let inner = Inner {
+        let inner = Arc::new(Inner {
             api: ApiClientConfig::new("http://127.0.0.1:7310".to_string(), None, None),
             opts: NotifyOptions::default(),
             backend: PlaybackBackend::Capture(play_tx),
+            prefs_dir: None,
             shared: Mutex::new(Shared::default()),
             ui_tx,
             repaint: None,
             shutdown: AtomicBool::new(false),
             wake: Notify::new(),
-        };
+        });
         (inner, play_rx)
     }
 
@@ -1945,5 +2114,214 @@ mod ion_cue_service_tests {
             .try_recv()
             .expect("enabled ION cue must emit prepared WAV bytes");
         assert!(parse_wav(&captured).is_ok());
+    }
+
+    #[test]
+    fn notify_service_persists_ion_ui_audio_config_across_restart() {
+        let dir = std::env::temp_dir().join(format!("as-notify-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("desktop-prefs.json"), r#"{"theme":"agentsoul-ion"}"#).unwrap();
+
+        let (tx1, _rx1) = std_mpsc::channel();
+        let svc1 = NotifyService::start_with_prefs_dir(
+            "http://127.0.0.1:7310",
+            None,
+            None,
+            PlaybackBackend::Capture(tx1),
+            NotifyOptions::default(),
+            Some(dir.clone()),
+        )
+        .unwrap();
+        // 初次启动默认静音
+        assert!(!svc1.ion_ui_audio_config().enabled);
+        // 触发调用在默认静音下保持静默
+        assert_eq!(
+            svc1.trigger_ion_cue(IonAudioCue::EchoHit, false),
+            Err(IonAudioSkipReason::Disabled)
+        );
+        assert_eq!(
+            svc1.trigger_ion_cue_batch(IonAudioCue::MemoryWrite, 0, false),
+            Err(IonAudioSkipReason::EmptyBatch)
+        );
+
+        let updated = IonUiAudioConfig {
+            enabled: true,
+            volume: 60,
+            do_not_disturb: false,
+        };
+        svc1.set_ion_ui_audio_config(updated);
+        assert_eq!(svc1.ion_ui_audio_config(), updated);
+        svc1.shutdown();
+
+        // 重启后从 desktop-prefs.json 恢复开关与音量
+        let (tx2, _rx2) = std_mpsc::channel();
+        let svc2 = NotifyService::start_with_prefs_dir(
+            "http://127.0.0.1:7310",
+            None,
+            None,
+            PlaybackBackend::Capture(tx2),
+            NotifyOptions::default(),
+            Some(dir.clone()),
+        )
+        .unwrap();
+        assert_eq!(svc2.ion_ui_audio_config(), updated);
+        svc2.shutdown();
+
+        let raw = std::fs::read_to_string(dir.join("desktop-prefs.json")).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(val.get("theme").and_then(|v| v.as_str()), Some("agentsoul-ion"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_event_paths_dispatch_four_ion_cues_respecting_gate() {
+        let (inner, play_rx) = test_inner();
+        let (job_tx, mut job_rx) = mpsc::unbounded_channel();
+        let t0 = Instant::now();
+
+        let make_ev = |seq: u64, kind: &str| {
+            NotifyEvent::from_json_str(&format!(
+                r#"{{"type":"notify","seq":{seq},"kind":"{kind}","sink":"native","ts":1733240000000}}"#
+            ))
+            .unwrap()
+        };
+
+        // 1. 默认静音：4 类真实事件经过 handle_event_with_focus 均不出声
+        for (i, kind) in ["echo_hit", "memory_write", "stage_complete", "soft_reminder"]
+            .iter()
+            .enumerate()
+        {
+            handle_event_with_focus(
+                &inner,
+                make_ev(i as u64 + 1, kind),
+                &job_tx,
+                false,
+                Some(t0),
+            );
+        }
+        assert!(play_rx.try_recv().is_err(), "muted by default must emit 0 WAVs");
+
+        // 开启开关
+        inner.update(|s| {
+            s.ion_audio_cfg = IonUiAudioConfig {
+                enabled: true,
+                volume: 70,
+                do_not_disturb: false,
+            };
+        });
+
+        // 2. Focus 模式静音：所有事件静默丢弃
+        handle_event_with_focus(&inner, make_ev(10, "echo_hit"), &job_tx, true, Some(t0));
+        assert!(play_rx.try_recv().is_err(), "focus mode must mute ION cues");
+
+        // 3. 免打扰静音
+        inner.update(|s| s.ion_audio_cfg.do_not_disturb = true);
+        handle_event_with_focus(&inner, make_ev(11, "memory_write"), &job_tx, false, Some(t0));
+        assert!(play_rx.try_recv().is_err(), "DND must mute ION cues");
+        inner.update(|s| s.ion_audio_cfg.do_not_disturb = false);
+
+        // 4. 正常逐条触发 4 类真实生产事件路径（跨开单通道占用 + 各自冷却窗口）
+        let events = [
+            (0u64, "echo_hit"),
+            (2, "memory_write"),
+            (5, "stage_complete"),
+            (10, "soft_reminder"),
+        ];
+        for (idx, (sec_off, kind)) in events.iter().enumerate() {
+            handle_event_with_focus(
+                &inner,
+                make_ev(20 + idx as u64, kind),
+                &job_tx,
+                false,
+                Some(t0 + Duration::from_secs(*sec_off)),
+            );
+            let wav = play_rx
+                .try_recv()
+                .unwrap_or_else(|_| panic!("event path {kind} should emit ION WAV"));
+            assert!(parse_wav(&wav).is_ok());
+        }
+
+        // 5. 同冷却期内再次触发 EchoHit（3s 冷却）被门控拦截
+        handle_event_with_focus(
+            &inner,
+            make_ev(30, "echo_hit"),
+            &job_tx,
+            false,
+            Some(t0 + Duration::from_secs(1)),
+        );
+        assert!(play_rx.try_recv().is_err(), "EchoHit cooldown must suppress replay");
+
+        // 6. 批处理路径：多条 memory_write 在同一批次中至多响一次；若批次内含 TTS/内核音频则避让
+        let t_batch = t0 + Duration::from_secs(50);
+        handle_events_batch(
+            &inner,
+            vec![
+                make_ev(40, "memory_write"),
+                make_ev(41, "memory_write"),
+                make_ev(42, "memory_write"),
+            ],
+            &job_tx,
+            false,
+            Some(t_batch),
+        );
+        assert!(play_rx.try_recv().is_ok(), "batch should emit once");
+        assert!(play_rx.try_recv().is_err(), "batch must not emit multiple WAVs");
+
+        // 批次含内核 TTS 音频：主动举起 play_hold，同批或紧邻 ION 轻音必须避让
+        let t_tts = t0 + Duration::from_secs(100);
+        let tts_ev = NotifyEvent::from_json_str(
+            r#"{"type":"notify","seq":50,"kind":"done","sink":"native","audio":{"url":"/api/notify/audio/tts1","volume":70,"mode":"tts"}}"#,
+        )
+        .unwrap();
+        handle_events_batch(
+            &inner,
+            vec![tts_ev, make_ev(51, "task_delivered")],
+            &job_tx,
+            false,
+            Some(t_tts),
+        );
+        assert!(job_rx.try_recv().is_ok(), "kernel audio job should still be queued");
+        assert!(
+            play_rx.try_recv().is_err(),
+            "ION cue must duck when kernel TTS/audio job is active in batch"
+        );
+
+        // 7. 生产实时路径（now_override = None）经由轻量句柄直接路由到 trigger_ion_cue / trigger_ion_cue_batch，
+        //    且轻量句柄析构绝不会触发 shutdown
+        let (live_inner, live_play_rx) = test_inner();
+        let (live_job_tx, _live_job_rx) = mpsc::unbounded_channel();
+        live_inner.update(|s| {
+            s.ion_audio_cfg = IonUiAudioConfig {
+                enabled: true,
+                volume: 70,
+                do_not_disturb: false,
+            };
+        });
+        handle_event_with_focus(&live_inner, make_ev(60, "task_delivered"), &live_job_tx, false, None);
+        assert!(
+            !live_inner.is_shutdown(),
+            "cue handle drop must never shut down service"
+        );
+        let live_wav = live_play_rx
+            .try_recv()
+            .expect("live handle_event path must emit TaskDelivered WAV");
+        assert!(parse_wav(&live_wav).is_ok());
+
+        handle_events_batch(
+            &live_inner,
+            vec![make_ev(61, "soft_reminder"), make_ev(62, "soft_reminder")],
+            &live_job_tx,
+            false,
+            None,
+        );
+        assert!(
+            !live_inner.is_shutdown(),
+            "batch cue handle drop must never shut down service"
+        );
+        assert!(
+            live_play_rx.try_recv().is_err(),
+            "channel busy from TaskDelivered (1560ms) must block overlapping SoftReminder"
+        );
     }
 }

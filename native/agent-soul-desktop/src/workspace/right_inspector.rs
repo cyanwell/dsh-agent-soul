@@ -295,6 +295,12 @@ pub struct RightInspectorState {
     pub coding_error: Option<String>,
     pub coding_action_busy: Option<String>,
     pub coding_hook_results: HashMap<String, CodingHookTestResponse>,
+
+    // v4.5.2 只读寄生透镜摘要观测缓存（严格 grantsPermission: false）
+    pub v452_echo_pulse_status: Option<String>,
+    pub v452_redacted_count: usize,
+    pub v452_one_hop_active: usize,
+    pub v452_one_hop_withdrawn: usize,
 }
 
 impl Default for RightInspectorState {
@@ -355,6 +361,10 @@ impl Default for RightInspectorState {
             coding_error: None,
             coding_action_busy: None,
             coding_hook_results: HashMap::new(),
+            v452_echo_pulse_status: None,
+            v452_redacted_count: 0,
+            v452_one_hop_active: 0,
+            v452_one_hop_withdrawn: 0,
         }
     }
 }
@@ -880,7 +890,16 @@ pub fn render_right_inspector(
         other_tab => {
             Frame::NONE
                 .inner_margin(Margin::symmetric(11, 8))
-                .show(ui, |ui| match other_tab {
+                .show(ui, |ui| {
+                    render_v452_readonly_summary_chips(
+                        ui,
+                        inspector,
+                        chat_snapshot,
+                        context_vitals,
+                        cache_snap,
+                    );
+                    ui.add_space(6.0);
+                    match other_tab {
                     InspectorTab::DraftReview => {
                         if let Some(t) =
                             render_draft_review_tab(ui, inspector, chat_snapshot, gallery, elapsed)
@@ -921,11 +940,156 @@ pub fn render_right_inspector(
                         }
                     }
                     InspectorTab::SoulRig => {}
+                }
                 });
         }
     }
 
     (pt_nav, toast_out, open_floating_req)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct V452InspectorSummary {
+    echo_pulse_chip: String,
+    echo_pulse_ok: bool,
+    huanqi_epoch_chip: String,
+    huanqi_ok: bool,
+    durability_hop_chip: String,
+    grants_permission: bool,
+}
+
+fn derive_v452_inspector_summary(
+    inspector: &RightInspectorState,
+    chat_snapshot: &ChatPanelState,
+    context_vitals: Option<&ContextVitalsResponse>,
+    cache_snap: Option<&CacheTelemetrySnapshot>,
+) -> V452InspectorSummary {
+    let (echo_pulse_chip, echo_pulse_ok) = if let Some(dsb) = context_vitals
+        .and_then(|v| v.dsb_decision_summary.as_ref())
+    {
+        (
+            format!(
+                "ECHO-Pulse: +{} / 0:{} / -1:{} · 屏蔽 {}",
+                dsb.counts.full,
+                dsb.counts.pointer,
+                dsb.counts.conflict_warning,
+                inspector.v452_redacted_count
+            ),
+            dsb.counts.conflict_warning == 0 && inspector.v452_redacted_count == 0,
+        )
+    } else if let Some(status) = inspector.v452_echo_pulse_status.as_deref() {
+        (
+            format!("ECHO-Pulse: {status} · 屏蔽 {}", inspector.v452_redacted_count),
+            inspector.v452_redacted_count == 0,
+        )
+    } else {
+        (
+            format!("ECHO-Pulse: 只读待采样 · 屏蔽 {}", inspector.v452_redacted_count),
+            false,
+        )
+    };
+
+    let latest_seq = inspector
+        .checkpoints
+        .as_ref()
+        .and_then(|c| c.checkpoints.last().map(|cp| cp.seq))
+        .unwrap_or(0);
+    let prefix_stable = cache_snap
+        .map(|s| s.prefix_stable)
+        .or_else(|| {
+            context_vitals
+                .and_then(|v| v.six_slots.as_ref())
+                .map(|s| s.prefix_cache_boundary.prefix_stable)
+        });
+    let (huanqi_epoch_chip, huanqi_ok) = if latest_seq > 0 || prefix_stable.is_some() {
+        let state_txt = match prefix_stable {
+            Some(true) => "前缀锁定",
+            Some(false) => "已重建",
+            None => chat_snapshot
+                .last_compact_note
+                .as_deref()
+                .unwrap_or("代际对齐"),
+        };
+        (format!("Huanqi 纪元: e#{latest_seq} · {state_txt}"), true)
+    } else if let Some(note) = chat_snapshot.last_compact_note.as_deref() {
+        (format!("Huanqi 纪元: {}", note.chars().take(18).collect::<String>()), true)
+    } else {
+        ("Huanqi 纪元: 未取证".to_string(), false)
+    };
+
+    let stable_constraints = context_vitals
+        .and_then(|v| v.dsb_decision_summary.as_ref())
+        .map(|d| d.decisions.iter().filter(|x| x.is_hard_constraint).count())
+        .unwrap_or(0);
+    let durability_hop_chip = format!(
+        "Durability 1-Hop: {} 活 / {} 撤 (stable:{})",
+        inspector.v452_one_hop_active,
+        inspector.v452_one_hop_withdrawn,
+        stable_constraints,
+    );
+
+    V452InspectorSummary {
+        echo_pulse_chip,
+        echo_pulse_ok,
+        huanqi_epoch_chip,
+        huanqi_ok,
+        durability_hop_chip,
+        grants_permission: false,
+    }
+}
+
+fn render_v452_readonly_summary_chips(
+    ui: &mut Ui,
+    inspector: &RightInspectorState,
+    chat_snapshot: &ChatPanelState,
+    context_vitals: Option<&ContextVitalsResponse>,
+    cache_snap: Option<&CacheTelemetrySnapshot>,
+) {
+    let tp = active_palette();
+    let summary = derive_v452_inspector_summary(inspector, chat_snapshot, context_vitals, cache_snap);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+        semantic_badge(
+            ui,
+            &tp,
+            &summary.echo_pulse_chip,
+            if summary.echo_pulse_ok {
+                tp.semantic_ok
+            } else {
+                tp.accent_secondary
+            },
+        );
+        semantic_badge(
+            ui,
+            &tp,
+            &summary.huanqi_epoch_chip,
+            if summary.huanqi_ok {
+                tp.accent_primary
+            } else {
+                tp.text_muted
+            },
+        );
+        semantic_badge(
+            ui,
+            &tp,
+            &summary.durability_hop_chip,
+            if inspector.v452_one_hop_withdrawn > 0 {
+                tp.semantic_warn
+            } else {
+                tp.text_secondary
+            },
+        );
+        semantic_badge(
+            ui,
+            &tp,
+            if summary.grants_permission {
+                "grantsPermission: true"
+            } else {
+                "只读 · grantsPermission: false"
+            },
+            tp.text_muted,
+        );
+    });
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -5201,5 +5365,78 @@ mod v42_inspector_tests {
         assert_eq!(cycle_group_index(0, -1, 3), 2);
         assert_eq!(cycle_group_index(2, 1, 3), 0);
         assert_eq!(cycle_group_index(1, 1, 3), 2);
+    }
+
+    #[test]
+    fn v452_right_inspector_preserves_seven_tabs_and_renders_readonly_chips() {
+        assert_eq!(InspectorTab::ALL.len(), 7);
+
+        let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+        let mut ins = RightInspectorState::default();
+        ins.v452_redacted_count = 2;
+        ins.v452_one_hop_active = 3;
+        ins.v452_one_hop_withdrawn = 1;
+        ins.active_tab = InspectorTab::Telemetry;
+
+        let mut chat = ChatPanelState::default();
+        let vitals: ContextVitalsResponse = serde_json::from_str(
+            r#"{
+            "ok": true,
+            "sixSlots": {
+                "sampled": true,
+                "budgetTokens": 12000,
+                "totalTokens": 8000,
+                "prefixCacheBoundary": { "prefixStable": true, "lockedPrefixTokens": 3200 }
+            },
+            "dsbDecisionSummary": {
+                "ok": true,
+                "counts": { "full": 2, "pointer": 1, "omitted": 0, "conflictWarning": 0 },
+                "decisions": [
+                    { "id": "c1", "state": 1, "isHardConstraint": true, "tokenCost": 32 }
+                ]
+            }
+        }"#,
+        )
+        .unwrap();
+        chat.context_vitals = Some(vitals);
+
+        let summary = derive_v452_inspector_summary(&ins, &chat, chat.context_vitals.as_ref(), None);
+        assert!(summary.echo_pulse_chip.contains("ECHO-Pulse"));
+        assert!(summary.echo_pulse_chip.contains("屏蔽 2"));
+        assert!(summary.huanqi_epoch_chip.contains("Huanqi 纪元"));
+        assert!(summary.durability_hop_chip.contains("3 活 / 1 撤"));
+        assert!(summary.durability_hop_chip.contains("stable:1"));
+        assert!(!summary.grants_permission);
+
+        let prev = active_theme();
+        set_active_theme(ThemeId::IonTide);
+        let ctx = egui::Context::default();
+        apply_theme_for(&ctx, ThemeId::IonTide);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(440.0, 820.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_right_inspector(
+                    ui,
+                    &api,
+                    &mut ins,
+                    &chat,
+                    Some("s-v452"),
+                    None,
+                    &[],
+                    None,
+                    None,
+                    chat.context_vitals.as_ref(),
+                    None,
+                    &[],
+                    None,
+                    1.0,
+                );
+            });
+        });
+        assert!(!out.shapes.is_empty());
+        set_active_theme(prev);
     }
 }

@@ -1,0 +1,590 @@
+/* ============================================================================
+   AgentSoul ION Style v3.0 × Motion System v3.0
+   5 Semantic Beats · 580ms Concurrent Cap · 640ms Non-Looping Star-Gold Ring
+   < 60ms Error Preempt (48ms) · 4-Tier Degradation · 4-Family Curves
+   v4.5.2 Parasitic Lens Layout & 1-Hop Durability Transitions
+   ============================================================================ */
+
+:root {
+  /* ── Motion System v3.0 Semantic Beats & Hard Boundaries ────────────────── */
+  --motion-preempt: 48ms;
+  --motion-beat-1: 120ms;
+  --motion-beat-2: 280ms;
+  --motion-beat-3: 320ms;
+  --motion-beat-4: 420ms;
+  --motion-cap: 580ms;
+  --motion-ring: 640ms;
+  --motion-reduced: 90ms;
+  --motion-withdraw: 360ms;
+
+  --motion-feedback: var(--motion-beat-1);
+  --motion-ion-wipe: var(--motion-beat-2);
+  --motion-prism-wipe: var(--motion-beat-3);
+  --motion-ion-recall: var(--motion-beat-3);
+  --motion-endfield-curtain: var(--motion-beat-4);
+  --motion-ion-commit: var(--motion-beat-4);
+  --motion-dur-scale: 1;
+
+  --motion-capped-recall: min(var(--motion-ion-recall), var(--motion-cap));
+  --motion-capped-commit: min(var(--motion-ion-commit), var(--motion-cap));
+  --motion-capped-curtain: min(var(--motion-endfield-curtain), var(--motion-cap));
+
+  /* ── 4-Family Motion Curves (Dual-Platform Parity with Rust SpringPool) ── */
+  --ease-ion: cubic-bezier(0.20, 0.75, 0.20, 1.00);
+  --ease-tactical: cubic-bezier(0.16, 1.00, 0.30, 1.00);
+  --ease-paper: cubic-bezier(0.25, 0.65, 0.35, 1.00);
+  --ease-p3r: cubic-bezier(0.12, 0.92, 0.18, 1.00);
+  --motion-family-ease: var(--ease-ion);
+}
+
+/* ── 4-Family Curve Bindings ──────────────────────────────────────────────── */
+[data-theme="agentsoul-ion"],
+[data-theme="horizon-porcelain"],
+[data-theme="horizon-void"],
+[data-theme="spatial-astral-study"],
+[data-surface-style="liquid-glass"] {
+  --motion-family-ease: var(--ease-ion);
+}
+
+[data-theme="endfield-industrial"],
+[data-theme="obsidian-prism"],
+[data-surface-style="tactical-hud"] {
+  --motion-family-ease: var(--ease-tactical);
+}
+
+[data-theme="neo-celadon-editorial"],
+[data-theme="sunlit-conservatory"],
+[data-theme="tide-letter-r2"],
+[data-theme="weave-linen-day"],
+[data-theme="weave-indigo-night"],
+[data-surface-style="paper"],
+[data-surface-style="bookmark"] {
+  --motion-family-ease: var(--ease-paper);
+}
+
+[data-theme="p3r-reload"],
+[data-theme^="p3r-"],
+[data-surface-style="chamfer"] {
+  --motion-family-ease: var(--ease-p3r);
+}
+
+/* ── Motion Keyframes (0Hz Idle Once Settled; Non-Looping) ────────────────── */
+@keyframes ionV3Reveal {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ionV3InkVeil {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ionV3DiagonalWipe {
+  0% {
+    opacity: 0;
+    transform: translateX(-18%) skewX(-16deg);
+  }
+  35% {
+    opacity: 0.9;
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) skewX(0deg);
+  }
+}
+
+@keyframes ionV3EndfieldCurtain {
+  0% {
+    opacity: 0;
+    clip-path: inset(0 100% 0 0);
+  }
+  100% {
+    opacity: 1;
+    clip-path: inset(0 0 0 0);
+  }
+}
+
+@keyframes ionV3StarGoldRing {
+  0% {
+    opacity: 0.55;
+    transform: scale(0.45);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.85);
+  }
+}
+
+/* ── Semantic Beat Utility Classes ────────────────────────────────────────── */
+.ion-v3-beat-feedback {
+  transition:
+    background-color calc(var(--motion-feedback) * var(--motion-dur-scale)) var(--motion-family-ease),
+    border-color calc(var(--motion-feedback) * var(--motion-dur-scale)) var(--motion-family-ease),
+    color calc(var(--motion-feedback) * var(--motion-dur-scale)) var(--motion-family-ease),
+    transform calc(var(--motion-feedback) * var(--motion-dur-scale)) var(--motion-family-ease);
+}
+
+.ion-v3-wipe {
+  animation: ionV3Reveal calc(var(--motion-ion-wipe) * var(--motion-dur-scale)) var(--motion-family-ease) 1 both;
+}
+
+.ion-v3-recall {
+  animation: ionV3Reveal calc(var(--motion-capped-recall) * var(--motion-dur-scale)) var(--motion-family-ease) 1 both;
+}
+
+.ion-v3-commit {
+  animation: ionV3Reveal calc(var(--motion-capped-commit) * var(--motion-dur-scale)) var(--motion-family-ease) 1 both;
+}
+
+/* Family-specific transition expressions */
+[data-theme="p3r-reload"] .ion-v3-wipe,
+[data-theme^="p3r-"] .ion-v3-wipe,
+[data-surface-style="chamfer"] .ion-v3-wipe {
+  animation: ionV3DiagonalWipe calc(var(--motion-ion-wipe) * var(--motion-dur-scale)) var(--ease-p3r) 1 both;
+}
+
+[data-theme="endfield-industrial"] .ion-v3-commit,
+[data-surface-style="tactical-hud"] .ion-v3-commit {
+  animation: ionV3EndfieldCurtain calc(var(--motion-capped-curtain) * var(--motion-dur-scale)) var(--ease-tactical) 1 both;
+}
+
+/* EditorialPaper: strictly opacity-only ink-veil with zero spatial displacement */
+[data-theme="neo-celadon-editorial"] .ion-v3-wipe,
+[data-theme="neo-celadon-editorial"] .ion-v3-recall,
+[data-theme="neo-celadon-editorial"] .ion-v3-commit,
+[data-surface-style="paper"] .ion-v3-wipe,
+[data-surface-style="paper"] .ion-v3-recall,
+[data-surface-style="paper"] .ion-v3-commit,
+[data-surface-style="bookmark"] .ion-v3-wipe,
+[data-surface-style="bookmark"] .ion-v3-recall,
+[data-surface-style="bookmark"] .ion-v3-commit {
+  animation: ionV3InkVeil calc(var(--motion-ion-wipe) * var(--motion-dur-scale)) var(--ease-paper) 1 both;
+}
+
+/* Star-Gold Completion Ripple (640ms, strictly non-looping) */
+.ion-v3-ring {
+  position: relative;
+}
+
+.ion-v3-ring.is-ring-active::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: inherit;
+  border: 1.5px solid var(--status-warn, var(--ion-accent-warm));
+  pointer-events: none;
+  animation: ionV3StarGoldRing var(--motion-ring) var(--ease-ion) 1 forwards;
+}
+
+/* Error / Cancel Preempt Bypass (< 60ms -> 48ms) */
+.ion-v3-preempt {
+  animation: none !important;
+  transition:
+    opacity var(--motion-preempt) linear,
+    border-color var(--motion-preempt) linear,
+    background-color var(--motion-preempt) linear !important;
+}
+
+/* ── 4-Tier Motion Degradation (Full / Reduced / Off / LowPowerLite) ───────── */
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-motion-mode="off"]):not([data-motion-mode="Off"]):not([data-motion-mode="low-power-lite"]):not([data-motion-mode="LowPowerLite"]) {
+    --motion-dur-scale: 0;
+  }
+
+  :root:not([data-motion-mode="off"]):not([data-motion-mode="Off"]):not([data-motion-mode="low-power-lite"]):not([data-motion-mode="LowPowerLite"]) .ion-v3-wipe,
+  :root:not([data-motion-mode="off"]):not([data-motion-mode="Off"]):not([data-motion-mode="low-power-lite"]):not([data-motion-mode="LowPowerLite"]) .ion-v3-recall,
+  :root:not([data-motion-mode="off"]):not([data-motion-mode="Off"]):not([data-motion-mode="low-power-lite"]):not([data-motion-mode="LowPowerLite"]) .ion-v3-commit {
+    animation: ionV3InkVeil var(--motion-reduced) linear 1 both !important;
+  }
+
+  :root:not([data-motion-mode="off"]):not([data-motion-mode="Off"]):not([data-motion-mode="low-power-lite"]):not([data-motion-mode="LowPowerLite"]) .ion-v3-beat-feedback,
+  :root:not([data-motion-mode="off"]):not([data-motion-mode="Off"]):not([data-motion-mode="low-power-lite"]):not([data-motion-mode="LowPowerLite"]) .v452-hop-card {
+    transition: opacity var(--motion-reduced) linear !important;
+    transform: none !important;
+  }
+
+  .ion-v3-ring.is-ring-active::after {
+    animation: none !important;
+    opacity: 0 !important;
+  }
+}
+
+[data-motion-mode="reduced"],
+[data-motion-mode="Reduced"],
+[data-motion="reduced"] {
+  --motion-dur-scale: 0;
+}
+
+[data-motion-mode="reduced"] .ion-v3-wipe,
+[data-motion-mode="reduced"] .ion-v3-recall,
+[data-motion-mode="reduced"] .ion-v3-commit,
+[data-motion-mode="Reduced"] .ion-v3-wipe,
+[data-motion-mode="Reduced"] .ion-v3-recall,
+[data-motion-mode="Reduced"] .ion-v3-commit,
+[data-motion="reduced"] .ion-v3-wipe,
+[data-motion="reduced"] .ion-v3-recall,
+[data-motion="reduced"] .ion-v3-commit {
+  animation: ionV3InkVeil var(--motion-reduced) linear 1 both !important;
+}
+
+[data-motion-mode="reduced"] .ion-v3-beat-feedback,
+[data-motion-mode="reduced"] .v452-hop-card,
+[data-motion-mode="Reduced"] .ion-v3-beat-feedback,
+[data-motion-mode="Reduced"] .v452-hop-card,
+[data-motion="reduced"] .ion-v3-beat-feedback,
+[data-motion="reduced"] .v452-hop-card {
+  transition: opacity var(--motion-reduced) linear !important;
+  transform: none !important;
+}
+
+[data-motion-mode="reduced"] .ion-v3-ring.is-ring-active::after,
+[data-motion-mode="Reduced"] .ion-v3-ring.is-ring-active::after,
+[data-motion="reduced"] .ion-v3-ring.is-ring-active::after {
+  animation: none !important;
+  opacity: 0 !important;
+}
+
+[data-motion-mode="off"],
+[data-motion-mode="Off"],
+[data-motion="off"],
+[data-motion-mode="low-power-lite"],
+[data-motion-mode="LowPowerLite"] {
+  --motion-dur-scale: 0;
+}
+
+[data-motion-mode="off"] *,
+[data-motion-mode="off"] *::before,
+[data-motion-mode="off"] *::after,
+[data-motion-mode="Off"] *,
+[data-motion-mode="Off"] *::before,
+[data-motion-mode="Off"] *::after,
+[data-motion-mode="low-power-lite"] *,
+[data-motion-mode="low-power-lite"] *::before,
+[data-motion-mode="low-power-lite"] *::after,
+[data-motion-mode="LowPowerLite"] *,
+[data-motion-mode="LowPowerLite"] *::before,
+[data-motion-mode="LowPowerLite"] *::after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+}
+
+[data-motion-mode="low-power-lite"] *,
+[data-motion-mode="LowPowerLite"] * {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* ── v4.5.2 Parasitic Lens Styles (Read-Only · grantsPermission: false) ───── */
+.v452-lens-dock {
+  margin-top: 18px;
+  padding: 18px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--stroke-strong, var(--border-default));
+  background: var(--bg-surface-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.v452-lens-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.v452-lens-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.v452-readonly-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--status-info-border);
+  background: var(--status-info-bg);
+  color: var(--status-info);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.v452-lens-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .v452-lens-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.v452-subcard {
+  padding: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.v452-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.v452-mono-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--stroke-strong, var(--border-subtle));
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+}
+
+.v452-mono-pill[data-tone="ok"] {
+  color: var(--status-ok);
+  border-color: var(--status-ok-border);
+  background: var(--status-ok-bg);
+}
+
+.v452-mono-pill[data-tone="warn"] {
+  color: var(--status-warn);
+  border-color: var(--status-warn-border);
+  background: var(--status-warn-bg);
+}
+
+.v452-mono-pill[data-tone="bad"] {
+  color: var(--status-bad);
+  border-color: var(--status-bad-border);
+  background: var(--status-bad-bg);
+}
+
+/* Bounded ECHO-Pulse 4-Quadrant Atlas SVG */
+.v452-atlas-frame {
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--stroke-strong, var(--border-default));
+  background: var(--bg-void);
+  padding: 8px;
+}
+
+.v452-atlas-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.v452-atlas-axis {
+  stroke: var(--stroke-strong, var(--border-default));
+  stroke-width: 1;
+}
+
+.v452-atlas-qlabel {
+  fill: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.v452-atlas-nlabel {
+  fill: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.v452-edge {
+  fill: none;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+}
+
+.v452-edge-pos {
+  stroke: var(--status-ok);
+}
+
+.v452-edge-evo {
+  stroke: var(--accent-violet);
+  stroke-dasharray: 5 4;
+}
+
+.v452-edge-conflict {
+  stroke: var(--status-bad);
+  stroke-dasharray: 2 3;
+}
+
+.v452-node-active {
+  fill: var(--status-ok);
+  stroke: var(--bg-void);
+  stroke-width: 1.5;
+}
+
+.v452-node-support {
+  fill: var(--accent-ice);
+  stroke: var(--bg-void);
+  stroke-width: 1.5;
+}
+
+.v452-node-evo {
+  fill: var(--accent-violet);
+  stroke: var(--bg-void);
+  stroke-width: 1.5;
+}
+
+.v452-node-conflict {
+  fill: var(--status-bad);
+  stroke: var(--bg-void);
+  stroke-width: 1.5;
+}
+
+.v452-spillover-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+/* Huanqi Epoch Handoff Strip */
+.v452-epoch-bar {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 640px) {
+  .v452-epoch-bar {
+    grid-template-columns: 1fr;
+  }
+}
+
+.v452-epoch-bucket {
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.v452-epoch-k {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.v452-epoch-v {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+/* Durability 1-Hop Withdrawal Cards (360ms transition; zero checkboxes on stable) */
+.v452-hop-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.v452-hop-card {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--stroke-strong, var(--border-default));
+  background: var(--bg-elevated);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  transition:
+    opacity calc(var(--motion-withdraw) * var(--motion-dur-scale)) var(--motion-family-ease),
+    border-color calc(var(--motion-withdraw) * var(--motion-dur-scale)) var(--motion-family-ease),
+    background-color calc(var(--motion-withdraw) * var(--motion-dur-scale)) var(--motion-family-ease);
+}
+
+.v452-hop-card[data-durability="stable"] {
+  border-left: 3px solid var(--accent-ice);
+}
+
+.v452-hop-card[data-hop-status="source_withdrawn"] {
+  border-style: dashed;
+  border-color: var(--status-bad-border);
+  opacity: 0.76;
+}
+
+.v452-hop-card[data-hop-status="invalidated"] {
+  border-style: dotted;
+  border-color: var(--border-subtle);
+  opacity: 0.58;
+  transition: none !important;
+}
+
+.v452-hop-card[data-hop-status="not_yet_valid"] {
+  border-color: var(--status-warn-border);
+}
+
+.v452-hop-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.v452-hop-title {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.v452-hop-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.v452-hop-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}

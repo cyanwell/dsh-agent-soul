@@ -1,13 +1,18 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use url::Url;
 use serde::{Deserialize, Serialize};
 use crate::ion::IonWindowMode;
+use crate::notify::models::IonUiAudioConfig;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 7310;
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const ION_UI_AUDIO_CONFIG_KEY: &str = "ion_ui_audio_config";
+
+static PREFS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 可独立序列化的桌面偏好片段。放在 config 模块可以让旧的
 /// `desktop-prefs.json` 缺失字段时安全回退，不要求改动模型协议。
@@ -92,12 +97,14 @@ pub fn load_desktop_ui_prefs(data_dir: &Path) -> DesktopUiPrefs {
     }
 }
 
-/// 原子持久化 4 项扩展高频偏好 + `ion_window_mode` 到 `data_dir/desktop-prefs.json`：
-/// - 保留文件中全部既有键（主题、壁纸、shellMode、低功耗快照等）；
+/// 原子读写更新 `data_dir/desktop-prefs.json`：
+/// - 保留文件中全部既有键（主题、壁纸、shellMode、低功耗快照、工作区布局等）；
 /// - 若现有非空 JSON 已损坏则拒写（保护用户历史配置不被误清空）；
-/// - 经临时文件 + `sync_all` + 原子重命名落盘。
-#[allow(dead_code)]
-pub fn save_desktop_ui_prefs(data_dir: &Path, prefs: &DesktopUiPrefs) -> Result<(), String> {
+/// - 经唯一临时文件 + `sync_all` + 原子重命名落盘。
+fn mutate_desktop_prefs_json(
+    data_dir: &Path,
+    mutate: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<(), String>,
+) -> Result<(), String> {
     use std::io::Write;
     fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
     let path = data_dir.join("desktop-prefs.json");
@@ -118,26 +125,12 @@ pub fn save_desktop_ui_prefs(data_dir: &Path, prefs: &DesktopUiPrefs) -> Result<
         serde_json::Map::new()
     };
 
-    let patch_raw = encode_desktop_ui_prefs(prefs);
-    let patch_val: serde_json::Value = serde_json::from_str(&patch_raw)
-        .map_err(|e| format!("序列化扩展桌面偏好失败: {e}"))?;
-    if let Some(patch_obj) = patch_val.as_object() {
-        for key in [
-            "ion_window_mode",
-            "right_inspector_open",
-            "left_rail_collapsed",
-            "echo_search_mode",
-            "team_default_view",
-        ] {
-            if let Some(v) = patch_obj.get(key) {
-                root.insert(key.to_string(), v.clone());
-            }
-        }
-    }
+    mutate(&mut root)?;
 
     let serialized = serde_json::to_string_pretty(&serde_json::Value::Object(root))
         .map_err(|e| format!("格式化 desktop-prefs.json 失败: {e}"))?;
-    let tmp = data_dir.join(format!("desktop-prefs.{}.tmp", std::process::id()));
+    let seq = PREFS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = data_dir.join(format!("desktop-prefs.{}.{}.tmp", std::process::id(), seq));
     {
         let mut f = fs::File::create(&tmp).map_err(|e| format!("创建临时偏好文件失败: {e}"))?;
         f.write_all(serialized.as_bytes())
@@ -154,14 +147,87 @@ pub fn save_desktop_ui_prefs(data_dir: &Path, prefs: &DesktopUiPrefs) -> Result<
     Ok(())
 }
 
+/// 从 `desktop-prefs.json` 原始文本解析 ION 界面轻音反馈配置；
+/// 缺失 `ion_ui_audio_config` 字段、为空对象 `{}` 或 JSON 损坏时安全返回默认静音配置（`enabled = false`）。
+pub fn decode_ion_ui_audio_config(raw: &str) -> IonUiAudioConfig {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return IonUiAudioConfig::default();
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return IonUiAudioConfig::default();
+    };
+    let Some(obj) = val.as_object() else {
+        return IonUiAudioConfig::default();
+    };
+    let Some(entry) = obj
+        .get(ION_UI_AUDIO_CONFIG_KEY)
+        .or_else(|| obj.get("ionUiAudioConfig"))
+    else {
+        return IonUiAudioConfig::default();
+    };
+    serde_json::from_value::<IonUiAudioConfig>(entry.clone())
+        .unwrap_or_default()
+        .normalized()
+}
+
+/// 从 `data_dir/desktop-prefs.json` 读取 ION 界面轻音反馈配置；文件缺失或解析失败时返回默认静音（`enabled = false`）。
+pub fn load_ion_ui_audio_config(data_dir: &Path) -> IonUiAudioConfig {
+    let path = data_dir.join("desktop-prefs.json");
+    match fs::read_to_string(&path) {
+        Ok(raw) => decode_ion_ui_audio_config(&raw),
+        Err(_) => IonUiAudioConfig::default(),
+    }
+}
+
+/// 将 `IonUiAudioConfig` 原子持久化到 `data_dir/desktop-prefs.json`（保留全部既有键，损坏时拒写）。
+pub fn save_ion_ui_audio_config(data_dir: &Path, cfg: IonUiAudioConfig) -> Result<(), String> {
+    let normalized = cfg.normalized();
+    let val = serde_json::to_value(normalized)
+        .map_err(|e| format!("序列化 ION 轻音偏好失败: {e}"))?;
+    mutate_desktop_prefs_json(data_dir, |root| {
+        root.insert(ION_UI_AUDIO_CONFIG_KEY.to_string(), val);
+        Ok(())
+    })
+}
+
+/// 原子持久化 4 项扩展高频偏好 + `ion_window_mode` 到 `data_dir/desktop-prefs.json`：
+/// - 保留文件中全部既有键（主题、壁纸、shellMode、低功耗快照等）；
+/// - 若现有非空 JSON 已损坏则拒写（保护用户历史配置不被误清空）；
+/// - 经临时文件 + `sync_all` + 原子重命名落盘。
+#[allow(dead_code)]
+pub fn save_desktop_ui_prefs(data_dir: &Path, prefs: &DesktopUiPrefs) -> Result<(), String> {
+    let patch_raw = encode_desktop_ui_prefs(prefs);
+    let patch_val: serde_json::Value = serde_json::from_str(&patch_raw)
+        .map_err(|e| format!("序列化扩展桌面偏好失败: {e}"))?;
+    mutate_desktop_prefs_json(data_dir, |root| {
+        if let Some(patch_obj) = patch_val.as_object() {
+            for key in [
+                "ion_window_mode",
+                "right_inspector_open",
+                "left_rail_collapsed",
+                "echo_search_mode",
+                "team_default_view",
+            ] {
+                if let Some(v) = patch_obj.get(key) {
+                    root.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod ion_prefs_tests {
     use super::{
-        decode_desktop_prefs, decode_desktop_ui_prefs, encode_desktop_prefs,
-        encode_desktop_ui_prefs, load_desktop_ui_prefs, save_desktop_ui_prefs, DesktopPrefs,
-        DesktopUiPrefs,
+        decode_desktop_prefs, decode_desktop_ui_prefs, decode_ion_ui_audio_config,
+        encode_desktop_prefs, encode_desktop_ui_prefs, load_desktop_ui_prefs,
+        load_ion_ui_audio_config, save_desktop_ui_prefs, save_ion_ui_audio_config, DesktopPrefs,
+        DesktopUiPrefs, ION_UI_AUDIO_CONFIG_KEY,
     };
     use crate::ion::IonWindowMode;
+    use crate::notify::models::IonUiAudioConfig;
 
     #[test]
     fn missing_ion_mode_is_backward_compatible() {
@@ -205,6 +271,79 @@ mod ion_prefs_tests {
         // 损坏 JSON 时拒写保护
         std::fs::write(&prefs_path, "{broken-json").unwrap();
         assert!(save_desktop_ui_prefs(&dir, &custom).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ion_ui_audio_config_backward_compatible_and_atomic_roundtrip() {
+        // 1. 缺失字段 / "{}" / 既有旧键不破坏默认静音（enabled = false）
+        let from_empty = decode_ion_ui_audio_config("{}");
+        assert_eq!(from_empty, IonUiAudioConfig::default());
+        assert!(!from_empty.enabled);
+
+        let from_legacy = decode_ion_ui_audio_config(r#"{"theme":"agentsoul-ion","ion_window_mode":"focus"}"#);
+        assert_eq!(from_legacy, IonUiAudioConfig::default());
+        assert!(!from_legacy.enabled);
+
+        let from_partial = decode_ion_ui_audio_config(
+            r#"{"ion_ui_audio_config":{"volume":180,"doNotDisturb":true}}"#,
+        );
+        assert!(!from_partial.enabled);
+        assert_eq!(from_partial.volume, 100);
+        assert!(from_partial.do_not_disturb);
+
+        // 2. 原子写盘保留既有键，读取准确恢复，且不残留临时文件
+        let dir = std::env::temp_dir().join(format!(
+            "as-ion-ui-audio-prefs-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(load_ion_ui_audio_config(&dir), IonUiAudioConfig::default());
+
+        let prefs_path = dir.join("desktop-prefs.json");
+        std::fs::write(
+            &prefs_path,
+            r#"{"theme":"p3r-glm","workspaceLayout":{"leftRatio":0.25},"ion_window_mode":"together"}"#,
+        )
+        .unwrap();
+
+        let custom = IonUiAudioConfig {
+            enabled: true,
+            volume: 85,
+            do_not_disturb: false,
+        };
+        save_ion_ui_audio_config(&dir, custom).unwrap();
+
+        let restored = load_ion_ui_audio_config(&dir);
+        assert_eq!(restored, custom);
+
+        let raw_after = std::fs::read_to_string(&prefs_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw_after).unwrap();
+        assert_eq!(parsed.get("theme").and_then(|v| v.as_str()), Some("p3r-glm"));
+        assert_eq!(
+            parsed.get("ion_window_mode").and_then(|v| v.as_str()),
+            Some("together")
+        );
+        assert!(parsed.get("workspaceLayout").is_some());
+        assert_eq!(
+            parsed
+                .get(ION_UI_AUDIO_CONFIG_KEY)
+                .and_then(|v| v.get("enabled"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let leftover_tmp = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp, "atomic write must not leave .tmp files");
+
+        // 3. 损坏 JSON 时拒写保护
+        std::fs::write(&prefs_path, "{corrupt-json").unwrap();
+        assert!(save_ion_ui_audio_config(&dir, custom).is_err());
+        assert_eq!(std::fs::read_to_string(&prefs_path).unwrap(), "{corrupt-json");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

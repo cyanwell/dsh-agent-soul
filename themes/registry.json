@@ -1,7 +1,7 @@
 {
   "schema": "agentsoul.theme-registry/v1",
   "maxGitThemeBytes": 2097152,
-  "count": 21,
+  "count": 25,
   "themes": [
     {
       "id": "obsidian-prism",
@@ -18,7 +18,7 @@
         "tactical",
         "monolith"
       ],
-      "sizeBytes": 2502,
+      "sizeBytes": 2599,
       "wcagPass": true,
       "path": "themes/obsidian-prism/manifest.json"
     },
@@ -37,7 +37,7 @@
         "astral",
         "spatial"
       ],
-      "sizeBytes": 2598,
+      "sizeBytes": 2697,
       "wcagPass": true,
       "path": "themes/spatial-astral-study/manifest.json"
     },
@@ -75,7 +75,7 @@
         "ocean",
         "bioluminescent"
       ],
-      "sizeBytes": 2608,
+      "sizeBytes": 2706,
       "wcagPass": true,
       "path": "themes/abyssal-biolume/manifest.json"
     },
@@ -94,7 +94,7 @@
         "journal",
         "botanical"
       ],
-      "sizeBytes": 2498,
+      "sizeBytes": 2593,
       "wcagPass": true,
       "path": "themes/sunlit-conservatory/manifest.json"
     },
@@ -132,7 +132,7 @@
         "dusk",
         "study"
       ],
-      "sizeBytes": 2525,
+      "sizeBytes": 2620,
       "wcagPass": true,
       "path": "themes/golden-dusk-study/manifest.json"
     },
@@ -152,9 +152,49 @@
         "aurora",
         "starcat"
       ],
-      "sizeBytes": 279531,
+      "sizeBytes": 279628,
       "wcagPass": true,
       "path": "themes/gemini-starcat/manifest.json"
+    },
+    {
+      "id": "tide-letter-r2",
+      "codeNum": "15",
+      "name": "潮汐来信 · Tide R2",
+      "shortLabel": "潮汐来信",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "light",
+      "official": true,
+      "tags": [
+        "light",
+        "paper",
+        "editorial",
+        "coastal",
+        "desktop"
+      ],
+      "sizeBytes": 2577,
+      "wcagPass": true,
+      "path": "themes/tide-letter-r2/manifest.json"
+    },
+    {
+      "id": "endfield-industrial",
+      "codeNum": "16",
+      "name": "终末纪元 · Endfield",
+      "shortLabel": "16 终末",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": true,
+      "tags": [
+        "dark",
+        "tactical-hud",
+        "chamfer",
+        "industrial",
+        "desktop"
+      ],
+      "sizeBytes": 2671,
+      "wcagPass": true,
+      "path": "themes/endfield-industrial/manifest.json"
     },
     {
       "id": "agentsoul-ion",
@@ -173,9 +213,51 @@
         "orbital",
         "glass"
       ],
-      "sizeBytes": 888910,
+      "sizeBytes": 889194,
       "wcagPass": true,
       "path": "themes/agentsoul-ion/manifest.json"
+    },
+    {
+      "id": "weave-linen-day",
+      "codeNum": "18",
+      "name": "暖亚麻昼织 · Weave Linen",
+      "shortLabel": "18 昼织",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "light",
+      "official": true,
+      "tags": [
+        "light",
+        "paper",
+        "editorial",
+        "linen",
+        "aaa",
+        "desktop"
+      ],
+      "sizeBytes": 2630,
+      "wcagPass": true,
+      "path": "themes/weave-linen-day/manifest.json"
+    },
+    {
+      "id": "weave-indigo-night",
+      "codeNum": "19",
+      "name": "深海靛夜织 · Weave Indigo",
+      "shortLabel": "19 夜织",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": true,
+      "tags": [
+        "dark",
+        "paper",
+        "editorial",
+        "indigo",
+        "aaa",
+        "desktop"
+      ],
+      "sizeBytes": 2662,
+      "wcagPass": true,
+      "path": "themes/weave-indigo-night/manifest.json"
     },
     {
       "id": "p3r-reload",
@@ -194,7 +276,7 @@
         "cobalt",
         "cyan"
       ],
-      "sizeBytes": 120854,
+      "sizeBytes": 121360,
       "wcagPass": true,
       "path": "themes/p3r-reload/manifest.json"
     },
@@ -215,7 +297,7 @@
         "porcelain",
         "cobalt"
       ],
-      "sizeBytes": 3259,
+      "sizeBytes": 3367,
       "wcagPass": true,
       "path": "themes/horizon-porcelain/manifest.json"
     },
@@ -258,7 +340,7 @@
         "purple",
         "pink"
       ],
-      "sizeBytes": 132746,
+      "sizeBytes": 132816,
       "wcagPass": true,
       "path": "themes/p3r-gemini/manifest.json"
     },
@@ -280,7 +362,7 @@
         "cobalt",
         "cyan"
       ],
-      "sizeBytes": 109591,
+      "sizeBytes": 109661,
       "wcagPass": true,
       "path": "themes/p3r-deepseek/manifest.json"
     },
@@ -302,7 +384,7 @@
         "silver",
         "indigo"
       ],
-      "sizeBytes": 130986,
+      "sizeBytes": 131056,
       "wcagPass": true,
       "path": "themes/p3r-gpt/manifest.json"
     },
@@ -324,7 +406,7 @@
         "terracotta",
         "amber"
       ],
-      "sizeBytes": 121753,
+      "sizeBytes": 121824,
       "wcagPass": true,
       "path": "themes/p3r-claude/manifest.json"
     },
@@ -346,7 +428,7 @@
         "moon",
         "silver"
       ],
-      "sizeBytes": 125068,
+      "sizeBytes": 125141,
       "wcagPass": true,
       "path": "themes/p3r-kimi/manifest.json"
     },
@@ -368,7 +450,7 @@
         "porcelain",
         "blue"
       ],
-      "sizeBytes": 121752,
+      "sizeBytes": 121823,
       "wcagPass": true,
       "path": "themes/p3r-qwen/manifest.json"
     },
@@ -390,7 +472,7 @@
         "coral",
         "crimson"
       ],
-      "sizeBytes": 118162,
+      "sizeBytes": 118235,
       "wcagPass": true,
       "path": "themes/p3r-minimax/manifest.json"
     },
@@ -412,7 +494,7 @@
         "crimson",
         "gold"
       ],
-      "sizeBytes": 128975,
+      "sizeBytes": 129045,
       "wcagPass": true,
       "path": "themes/p3r-grok/manifest.json"
     },
@@ -434,7 +516,7 @@
         "charcoal",
         "cyan"
       ],
-      "sizeBytes": 127592,
+      "sizeBytes": 127781,
       "wcagPass": true,
       "path": "themes/p3r-glm/manifest.json"
     }

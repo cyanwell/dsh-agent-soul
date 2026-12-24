@@ -40,6 +40,77 @@
   var PLAY_LOCK = 'agentsoul-notify-play';
   var CHANNEL = 'agentsoul-notify';
   var GESTURES = ['pointerdown', 'keydown', 'touchstart'];
+  var ION_CONFIG_KEY = 'agentsoul.ion.uiAudioConfig.v1';
+  var ION_DEFAULT_CONFIG = {
+    enabled: false,
+    volume: 55,
+    focusMuted: false,
+    dndMuted: false,
+    duckOnTts: true,
+  };
+  var ION_CUES = {
+    echo_hit: {
+      id: 'echo_hit',
+      label: '回声命中',
+      motif: 'D4 → A4',
+      durationMs: 490,
+      cooldownMs: 3000,
+      notes: [
+        { freq: 293.66, startMs: 0, durMs: 180, gain: 0.14 },
+        { freq: 440.00, startMs: 150, durMs: 320, gain: 0.16 },
+      ],
+    },
+    memory_write: {
+      id: 'memory_write',
+      label: '记忆写入',
+      motif: 'F4 → D4',
+      durationMs: 510,
+      cooldownMs: 4500,
+      notes: [
+        { freq: 349.23, startMs: 0, durMs: 200, gain: 0.14 },
+        { freq: 293.66, startMs: 170, durMs: 320, gain: 0.15 },
+      ],
+    },
+    stage_complete: {
+      id: 'stage_complete',
+      label: '阶段完成',
+      motif: 'D4 → F4 → A4 → D5',
+      durationMs: 840,
+      cooldownMs: 5000,
+      notes: [
+        { freq: 293.66, startMs: 0, durMs: 180, gain: 0.12 },
+        { freq: 349.23, startMs: 150, durMs: 180, gain: 0.13 },
+        { freq: 440.00, startMs: 300, durMs: 200, gain: 0.14 },
+        { freq: 587.33, startMs: 460, durMs: 360, gain: 0.16 },
+      ],
+    },
+    task_delivered: {
+      id: 'task_delivered',
+      label: '任务交付',
+      motif: 'D4-F4-A4-C5-E5-D5',
+      durationMs: 1560,
+      cooldownMs: 12000,
+      notes: [
+        { freq: 293.66, startMs: 0, durMs: 200, gain: 0.11 },
+        { freq: 349.23, startMs: 180, durMs: 200, gain: 0.12 },
+        { freq: 440.00, startMs: 360, durMs: 220, gain: 0.13 },
+        { freq: 523.25, startMs: 560, durMs: 240, gain: 0.14 },
+        { freq: 659.25, startMs: 800, durMs: 280, gain: 0.15 },
+        { freq: 587.33, startMs: 1080, durMs: 460, gain: 0.16 },
+      ],
+    },
+    soft_reminder: {
+      id: 'soft_reminder',
+      label: '柔和提醒',
+      motif: 'E4 → D4',
+      durationMs: 1130,
+      cooldownMs: 30000,
+      notes: [
+        { freq: 329.63, startMs: 0, durMs: 440, gain: 0.12 },
+        { freq: 293.66, startMs: 420, durMs: 680, gain: 0.12 },
+      ],
+    },
+  };
 
   var state = {
     role: 'starting',              // leader（连事件流）/ follower（听领头页转发）/ poll（各自短轮询）
@@ -61,6 +132,11 @@
     blocked: 0,
     lastEvent: null,
     gestureHooked: false,
+    ionConfig: null,
+    ttsHoldUntil: 0,
+    cuePlayingUntil: 0,
+    cueLastAt: {},
+    ionCuesPlayed: 0,
   };
 
   var hasLocks = false;
@@ -186,8 +262,195 @@
     }
   }
 
+  function normalizeIonConfig(raw) {
+    var src = raw && typeof raw === 'object' ? raw : {};
+    var vol = Number(src.volume);
+    if (!isFinite(vol)) vol = ION_DEFAULT_CONFIG.volume;
+    vol = Math.max(0, Math.min(100, Math.round(vol)));
+    return {
+      enabled: src.enabled === true,
+      volume: vol,
+      focusMuted: src.focusMuted === true,
+      dndMuted: src.dndMuted === true,
+      duckOnTts: src.duckOnTts !== false,
+    };
+  }
+
+  function loadIonConfig() {
+    if (state.ionConfig) return state.ionConfig;
+    var parsed = null;
+    try {
+      var raw = window.localStorage.getItem(ION_CONFIG_KEY);
+      if (raw) parsed = JSON.parse(raw);
+    } catch (e) { parsed = null; }
+    state.ionConfig = normalizeIonConfig(parsed);
+    return state.ionConfig;
+  }
+
+  function saveIonConfig(next) {
+    var cfg = normalizeIonConfig(next);
+    state.ionConfig = cfg;
+    try { window.localStorage.setItem(ION_CONFIG_KEY, JSON.stringify(cfg)); } catch (e) { /* ignore storage errors */ }
+    if (bc) {
+      try { bc.postMessage({ t: 'ionAudioConfig', cfg: cfg }); } catch (e) { /* ignore */ }
+    }
+    return cfg;
+  }
+
+  function setIonAudioConfig(patch) {
+    var cur = loadIonConfig();
+    var merged = {
+      enabled: cur.enabled,
+      volume: cur.volume,
+      focusMuted: cur.focusMuted,
+      dndMuted: cur.dndMuted,
+      duckOnTts: cur.duckOnTts,
+    };
+    if (patch && typeof patch === 'object') {
+      if (typeof patch.enabled === 'boolean') merged.enabled = patch.enabled;
+      if (patch.volume !== undefined) merged.volume = patch.volume;
+      if (typeof patch.focusMuted === 'boolean') merged.focusMuted = patch.focusMuted;
+      if (typeof patch.dndMuted === 'boolean') merged.dndMuted = patch.dndMuted;
+      if (typeof patch.duckOnTts === 'boolean') merged.duckOnTts = patch.duckOnTts;
+    }
+    return saveIonConfig(merged);
+  }
+
+  function holdTts(durationMs) {
+    var ms = Number(durationMs);
+    if (!isFinite(ms) || ms <= 0) ms = 3000;
+    ms = Math.min(30000, ms);
+    var until = Date.now() + ms;
+    if (until > state.ttsHoldUntil) state.ttsHoldUntil = until;
+    return state.ttsHoldUntil;
+  }
+
+  function readDomGuards() {
+    var focus = false;
+    var dnd = false;
+    var lowPower = false;
+    try {
+      var rootEl = typeof document !== 'undefined' ? document.documentElement : null;
+      var bodyEl = typeof document !== 'undefined' ? document.body : null;
+      var attr = function (name) {
+        return (rootEl && typeof rootEl.getAttribute === 'function' && rootEl.getAttribute(name))
+          || (bodyEl && typeof bodyEl.getAttribute === 'function' && bodyEl.getAttribute(name))
+          || '';
+      };
+      var winMode = String(attr('data-window-mode') || attr('data-ion-mode') || '').toLowerCase();
+      if (winMode === 'focus') focus = true;
+      if (String(attr('data-dnd') || '').toLowerCase() === 'true') dnd = true;
+      var mot = String(attr('data-motion-mode') || '').toLowerCase();
+      if (mot === 'low-power-lite' || mot === 'lowpowerlite') lowPower = true;
+    } catch (e) { /* ignore */ }
+    return { focus: focus, dnd: dnd, lowPower: lowPower };
+  }
+
+  function inspectIonAudioGate(cueId, opts) {
+    var o = opts && typeof opts === 'object' ? opts : {};
+    var cue = ION_CUES[String(cueId || '')];
+    if (!cue) return { ok: false, reason: 'unknown_cue', cue: null };
+    var cfg = loadIonConfig();
+    var dom = readDomGuards();
+    var audition = o.audition === true;
+    var now = Date.now();
+
+    if (!audition && !cfg.enabled) return { ok: false, reason: 'disabled_by_default', cue: cue };
+    if (cfg.focusMuted || dom.focus) return { ok: false, reason: 'focus_muted', cue: cue };
+    if (cfg.dndMuted || dom.dnd) return { ok: false, reason: 'dnd_muted', cue: cue };
+    if (!audition && dom.lowPower) return { ok: false, reason: 'low_power_lite', cue: cue };
+    if (cfg.duckOnTts !== false && now < state.ttsHoldUntil) {
+      return { ok: false, reason: 'tts_play_hold', retryAfterMs: state.ttsHoldUntil - now, cue: cue };
+    }
+    if (!audition && now < state.cuePlayingUntil) {
+      return { ok: false, reason: 'overlap_guard', retryAfterMs: state.cuePlayingUntil - now, cue: cue };
+    }
+    if (!audition) {
+      var last = state.cueLastAt[cue.id] || 0;
+      if (last && now - last < cue.cooldownMs) {
+        return { ok: false, reason: 'cooldown', retryAfterMs: cue.cooldownMs - (now - last), cue: cue };
+      }
+    }
+    return { ok: true, reason: 'allowed', cue: cue, volume: o.volume !== undefined ? o.volume : cfg.volume };
+  }
+
+  function synthesizeIonCue(ctx, cue, volume) {
+    if (!ctx || typeof ctx.createOscillator !== 'function' || typeof ctx.createGain !== 'function') {
+      return false;
+    }
+    var volScale = gainOf(volume);
+    if (volScale <= 0) return false;
+    var baseTime = typeof ctx.currentTime === 'number' ? ctx.currentTime : 0;
+    for (var i = 0; i < cue.notes.length; i += 1) {
+      var n = cue.notes[i];
+      var t0 = baseTime + n.startMs / 1000;
+      var tDur = Math.max(0.04, n.durMs / 1000);
+      var tEnd = t0 + tDur;
+      var peak = Math.max(0.0001, Math.min(0.45, n.gain * volScale));
+
+      var osc = ctx.createOscillator();
+      var g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(n.freq, t0);
+
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(peak, t0 + Math.min(0.018, tDur * 0.25));
+      g.gain.exponentialRampToValueAtTime(0.0001, tEnd);
+
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(tEnd + 0.01);
+
+      // Subtle harmonic shimmer (triangle 2x overtone, purely procedural DSP)
+      var harm = ctx.createOscillator();
+      var hg = ctx.createGain();
+      harm.type = 'triangle';
+      harm.frequency.setValueAtTime(n.freq * 2, t0);
+      hg.gain.setValueAtTime(0.0001, t0);
+      hg.gain.linearRampToValueAtTime(Math.max(0.0001, peak * 0.16), t0 + 0.012);
+      hg.gain.exponentialRampToValueAtTime(0.0001, tEnd);
+      harm.connect(hg);
+      hg.connect(ctx.destination);
+      harm.start(t0);
+      harm.stop(tEnd + 0.01);
+    }
+    return true;
+  }
+
+  function triggerIonCue(cueId, opts) {
+    var gate = inspectIonAudioGate(cueId, opts);
+    if (!gate.ok) return Promise.resolve({ ok: false, reason: gate.reason, played: false });
+    var cue = gate.cue;
+    var ctx = audioCtx();
+    if (!ctx) return Promise.resolve({ ok: false, reason: 'no_audio_context', played: false });
+    var audition = Boolean(opts && opts.audition === true);
+    var ready = ctx.state === 'running' ? Promise.resolve(true) : (audition ? unlock(400) : Promise.resolve(false));
+    return ready.then(function (ok) {
+      if (!ok) return { ok: false, reason: 'autoplay_locked', played: false };
+      var recheck = inspectIonAudioGate(cueId, opts);
+      if (!recheck.ok) return { ok: false, reason: recheck.reason, played: false };
+      var synthOk = synthesizeIonCue(ctx, cue, gate.volume);
+      if (!synthOk) return { ok: false, reason: 'synth_unavailable', played: false };
+      var now = Date.now();
+      state.cuePlayingUntil = now + cue.durationMs;
+      if (!audition) state.cueLastAt[cue.id] = now;
+      state.ionCuesPlayed += 1;
+      return { ok: true, reason: 'played', played: true, cueId: cue.id, durationMs: cue.durationMs };
+    }).catch(function () { return { ok: false, reason: 'synth_error', played: false }; });
+  }
+
+  function triggerIonCueBatch(cueId, count, opts) {
+    var n = Number(count);
+    if (!isFinite(n) || n <= 0) return Promise.resolve({ ok: false, reason: 'empty_batch', played: false });
+    return triggerIonCue(cueId, opts);
+  }
+
   function play(url, volume) {
     if (!safeUrl(url)) return Promise.resolve(false);
+    if (url.indexOf('/api/tts/') === 0 || url.indexOf('/api/notify/audio/') === 0) {
+      holdTts(4000);
+    }
     var ctx = audioCtx();
     if (!ctx) return playWithElement(url, volume);
     var ready = ctx.state === 'running' ? Promise.resolve(true) : unlock(400);
@@ -327,7 +590,13 @@
     state.listeners.slice().forEach(function (fn) { try { fn(ev); } catch (e) { /* 监听者的错不影响播放 */ } });
     if (ev.sink !== 'web' && ev.sink !== 'all') return;
     if (typeof ev.ts === 'number' && Math.abs(Date.now() - ev.ts) > STALE_MS) return;
-    if (!ev.audio || !safeUrl(ev.audio.url)) return;
+    if (ev.audio && (ev.audio.mode === 'tts' || ev.audio.mode === 'phrase')) {
+      holdTts(4500);
+    }
+    if (!ev.audio || !safeUrl(ev.audio.url)) {
+      if (ev.ionCue) triggerIonCue(ev.ionCue);
+      return;
+    }
     var go = function () {
       claim(ev.seq, ev.ts).then(function (mine) { if (mine) play(ev.audio.url, ev.audio.volume); });
     };
@@ -421,6 +690,7 @@
         if (!d) return;
         if (d.t === 'event') handleEvent(d.ev);
         else if (d.t === 'claimed') noteBcClaim(d);
+        else if (d.t === 'ionAudioConfig' && d.cfg) state.ionConfig = normalizeIonConfig(d.cfg);
       };
     }
     if (!hasLocks || !bc) {
@@ -444,9 +714,19 @@
 
   window.AgentSoulNotify = {
     version: 1,
+    ION_AUDIO_CUES: Object.keys(ION_CUES).map(function (k) {
+      var c = ION_CUES[k];
+      return { id: c.id, label: c.label, motif: c.motif, durationMs: c.durationMs, cooldownMs: c.cooldownMs };
+    }),
     /** 设置页试听用：只接受 /api/notify/ 下的地址；volume 是 0–100。 */
     play: function (url, volume) { return play(url, volume); },
     unlock: function () { return unlock(800); },
+    holdTts: function (durationMs) { return holdTts(durationMs); },
+    getIonAudioConfig: function () { return Object.assign({}, loadIonConfig()); },
+    setIonAudioConfig: function (patch) { return Object.assign({}, setIonAudioConfig(patch)); },
+    inspectIonAudioGate: function (cueId, opts) { return inspectIonAudioGate(cueId, opts); },
+    triggerIonCue: function (cueId, opts) { return triggerIonCue(cueId, opts); },
+    triggerIonCueBatch: function (cueId, count, opts) { return triggerIonCueBatch(cueId, count, opts); },
     /** 订阅收到的每一条事件（不管 sink 是谁）；返回取消订阅的函数。 */
     onEvent: function (fn) {
       if (typeof fn !== 'function') return function () {};
@@ -466,9 +746,23 @@
         played: state.played,
         blocked: state.blocked,
         lastEvent: state.lastEvent,
+        ionAudio: Object.assign({ cuesPlayed: state.ionCuesPlayed, ttsHoldActive: Date.now() < state.ttsHoldUntil }, loadIonConfig()),
       };
     },
   };
+
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('agentsoul:tts-hold', function (e) {
+      var ms = e && e.detail && typeof e.detail.durationMs === 'number' ? e.detail.durationMs : 4000;
+      holdTts(ms);
+    });
+    window.addEventListener('storage', function (e) {
+      if (e && e.key === ION_CONFIG_KEY) {
+        state.ionConfig = null;
+        loadIonConfig();
+      }
+    });
+  }
 
   hookGestures();
   start();
