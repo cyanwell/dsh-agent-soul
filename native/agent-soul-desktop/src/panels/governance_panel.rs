@@ -1190,7 +1190,7 @@ pub fn render_governance_panel(
                     }
                 }
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.scope(|ui| {
                     if !state.search_query.trim().is_empty()
                         && render_frameless_blade_tab(ui, "清空", false, tp.text_secondary, 26.0)
                             .clicked()
@@ -1204,6 +1204,7 @@ pub fn render_governance_panel(
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::symmetric(8, 4))
                         .show(ui, |ui| {
+                            ui.set_min_width(search_w);
                             ui.add(
                                 egui::TextEdit::singleline(&mut state.search_query)
                                     .frame(false)
@@ -1467,7 +1468,7 @@ fn render_governance_ledger_row(
             semantic_badge(ui, &tp, dur_rule.label_zh(), dur_rule.color());
 
             // 右侧四态微标 + 状态词 + 展开/收起指示
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 let fold_lbl = if expanded { "收起" } else { "详情" };
                 if render_frameless_blade_tab(ui, fold_lbl, expanded, tp.text_secondary, 22.0)
                     .clicked()

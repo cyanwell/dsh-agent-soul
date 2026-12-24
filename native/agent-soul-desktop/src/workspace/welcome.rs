@@ -9,6 +9,7 @@ pub(super) fn render_welcome_hero(
     max_w: f32,
     max_h: f32,
     elapsed: f32,
+    has_wallpaper: bool,
 ) {
     if active_desktop_shell_mode() == DesktopShellMode::TideArc {
         render_tide_arc_welcome_hero(ui, api, state, health, max_w);
@@ -70,13 +71,14 @@ pub(super) fn render_welcome_hero(
         return;
     }
     let is_editorial = tp.archetype().is_editorial_paper();
-    let hero_w = max_w.min(640.0);
-    let top_gap = (max_h * 0.12).clamp(24.0, 84.0);
+    let hero_w = if has_wallpaper { (max_w * 0.42).clamp(320.0, 440.0) } else { max_w.min(640.0) };
+    let top_gap = if has_wallpaper { (max_h * 0.16).clamp(36.0, 96.0) } else { (max_h * 0.12).clamp(24.0, 84.0) };
     ui.add_space(top_gap);
 
-    // 1. 4.5.1 轻盈诗意问候区（12px Mono 眉标 + Serif/Bold 问候 + 3 枚 36px 轻圆角建议胶囊，取代 118px 重卡）
-    Frame::NONE
-        .inner_margin(Margin::symmetric(4, 4))
+    // 1. 4.5.1 轻盈诗意问候区（有壁纸时铺局部柔化羽化软底，无硬框、不遮脸、不糊全屏）
+    let hero_soft_slot = ui.painter().add(egui::Shape::Noop);
+    let hero_resp = Frame::NONE
+        .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.set_max_width(hero_w);
             ui.horizontal(|ui| {
@@ -84,11 +86,11 @@ pub(super) fn render_welcome_hero(
                 if is_editorial {
                     paint_celadon_diamond_mark(ui, 12.0, tp.accent_primary);
                 }
-                ui.label(mono_meta(
-                    &format!("AGENTSOUL  /  {}", cur_theme.display_name()),
-                    type_scale::EYEBROW_MONO,
-                    tp.accent_primary,
-                ));
+                ui.label(
+                    RichText::new(format!("AGENTSOUL  /  {}", cur_theme.display_name()))
+                        .size(crate::theme::scaled_px(type_scale::EYEBROW_MONO))
+                        .color(tp.accent_primary),
+                );
             });
 
             ui.add_space(10.0);
@@ -119,6 +121,27 @@ pub(super) fn render_welcome_hero(
                     .color(tp.text_secondary),
             );
         });
+    if has_wallpaper {
+        let r = hero_resp.response.rect.expand2(vec2(24.0, 14.0));
+        let center = r.center();
+        let rx = (r.width() * 0.5).max(1.0);
+        let ry = (r.height() * 0.5).max(1.0);
+        let peak_a = if tp.is_light { 138 } else { 148 };
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(center, palette::with_alpha(tp.surface_0, peak_a));
+        let segs = 24usize;
+        for i in 0..=segs {
+            let ang = (i as f32 / segs as f32) * std::f32::consts::TAU;
+            mesh.colored_vertex(
+                pos2(center.x + ang.cos() * rx, center.y + ang.sin() * ry),
+                palette::with_alpha(tp.surface_0, 0),
+            );
+        }
+        for i in 1..=segs as u32 {
+            mesh.add_triangle(0, i, i + 1);
+        }
+        ui.painter().set(hero_soft_slot, egui::Shape::mesh(mesh));
+    }
 
     ui.add_space(14.0);
 
@@ -662,7 +685,7 @@ pub(super) fn render_tide_arc_welcome_hero(
             pos2(banner_rect.left() + 14.0, banner_rect.bottom() - 14.0),
             Align2::LEFT_CENTER,
             format!("{}  ·  {}", theme.code_num(), theme.display_name()),
-            FontId::monospace(11.0),
+            FontId::proportional(crate::theme::scaled_px(11.5)),
             tp.text_primary,
         );
         soul_gfx::stage_widgets::paint_surface_style_craft_overlay(
@@ -709,7 +732,7 @@ pub(super) fn render_tide_arc_welcome_hero(
             } else {
                 "AGENT SOUL   /   OUTGOING"
             },
-            FontId::monospace(11.0),
+            FontId::proportional(crate::theme::scaled_px(11.5)),
             tp.accent_primary,
         );
         painter.text(
@@ -777,7 +800,7 @@ pub(super) fn render_tide_arc_welcome_hero(
                 badge_c,
                 Align2::CENTER_CENTER,
                 *number,
-                FontId::monospace(11.0),
+                FontId::new(crate::theme::scaled_px(11.5), crate::theme::bold_family_for(ui.ctx())),
                 tp.accent_primary,
             );
             painter.text(

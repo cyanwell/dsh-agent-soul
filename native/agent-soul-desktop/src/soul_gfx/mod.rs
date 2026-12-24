@@ -324,7 +324,7 @@ impl SdfSurfaceStyle {
                     blur_layer = BlurSourceLayer::None;
                     refraction_strength = 0.0;
                 }
-                noise_amount = tp.noise_amount.max(0.024);
+                noise_amount = tp.noise_amount.clamp(0.0, 0.0078);
             }
             SurfaceStyleOverride::LiquidGlass
                 if tp.id == crate::theme::ThemeId::IonTide && explicit_surface.is_none() =>
@@ -361,7 +361,7 @@ impl SdfSurfaceStyle {
                 shimmer_strength = if top_shimmer { 0.50 } else { 0.22 };
                 blur_layer = BlurSourceLayer::None;
                 refraction_strength = 0.0;
-                noise_amount = tp.noise_amount;
+                noise_amount = tp.noise_amount.clamp(0.0, 0.0078);
             }
             SurfaceStyleOverride::LiquidGlass => {
                 shape = ClipShape::RoundedRect {
@@ -420,7 +420,7 @@ impl SdfSurfaceStyle {
                     blur_layer = BlurSourceLayer::None;
                     refraction_strength = 0.0;
                 }
-                noise_amount = 0.012;
+                noise_amount = 0.0078;
             }
             SurfaceStyleOverride::Paper => {
                 shape = ClipShape::RoundedRect {
@@ -438,7 +438,7 @@ impl SdfSurfaceStyle {
                     palette::with_alpha(tp.hairline, if tp.is_light { 218 } else { 176 });
                 border_color_alt = Color32::TRANSPARENT;
                 dual_rail_glow = 0.0;
-                double_border_inset = 3.5;
+                double_border_inset = 0.0;
                 double_border_color = if tp.decor_double_rim.a() > 24 {
                     tp.decor_double_rim
                 } else {
@@ -449,12 +449,12 @@ impl SdfSurfaceStyle {
                 } else {
                     palette::with_alpha(tp.bg_deep, 64)
                 };
-                shadow_blur = 4.0;
-                shadow_offset = vec2(0.0, 1.5);
+                shadow_blur = 0.0;
+                shadow_offset = egui::Vec2::ZERO;
                 shimmer_strength = 0.08;
                 blur_layer = BlurSourceLayer::None;
                 refraction_strength = 0.0;
-                noise_amount = 0.042;
+                noise_amount = 0.0078;
             }
             SurfaceStyleOverride::Chamfer => {
                 let corners = if ov.surface_style == Some(SurfaceStyleOverride::Chamfer) {
@@ -493,7 +493,7 @@ impl SdfSurfaceStyle {
                 shimmer_strength = if top_shimmer { 0.94 } else { 0.58 };
                 blur_layer = BlurSourceLayer::None;
                 refraction_strength = 0.0;
-                noise_amount = tp.noise_amount.max(0.015);
+                noise_amount = tp.noise_amount.clamp(0.0, 0.0078);
             }
             SurfaceStyleOverride::Bookmark => {
                 shape = ClipShape::RoundedRect {
@@ -527,7 +527,7 @@ impl SdfSurfaceStyle {
                 shimmer_strength = 0.22;
                 blur_layer = BlurSourceLayer::None;
                 refraction_strength = 0.0;
-                noise_amount = tp.noise_amount.max(0.024);
+                noise_amount = tp.noise_amount.clamp(0.0, 0.0078);
             }
             SurfaceStyleOverride::DoubleRim => {
                 shape = if ov.surface_style == Some(SurfaceStyleOverride::DoubleRim) {
@@ -559,7 +559,7 @@ impl SdfSurfaceStyle {
                 border_color_alt =
                     palette::with_alpha(tp.accent_secondary, if tp.is_light { 224 } else { 210 });
                 dual_rail_glow = 0.28;
-                double_border_inset = 3.5;
+                double_border_inset = 0.0;
                 double_border_color = if tp.decor_double_rim.a() > 40 {
                     tp.decor_double_rim
                 } else {
@@ -575,7 +575,7 @@ impl SdfSurfaceStyle {
                 shimmer_strength = if top_shimmer { 0.90 } else { 0.56 };
                 blur_layer = BlurSourceLayer::None;
                 refraction_strength = 0.0;
-                noise_amount = tp.noise_amount.max(0.016);
+                noise_amount = tp.noise_amount.clamp(0.0, 0.0078);
             }
             SurfaceStyleOverride::Solid => {
                 shape = ClipShape::RoundedRect {
@@ -660,7 +660,7 @@ impl SdfSurfaceStyle {
                 shimmer_strength = if top_shimmer { 0.54 } else { 0.26 };
                 blur_layer = BlurSourceLayer::None;
                 refraction_strength = 0.0;
-                noise_amount = tp.noise_amount.max(0.014);
+                noise_amount = tp.noise_amount.clamp(0.0, 0.0078);
                 hud_grid_alpha = if crate::theme::is_low_power_lite_mode() {
                     0.0
                 } else {
@@ -1639,8 +1639,8 @@ mod tests {
         // 3. Paper: 4px 微角 + 0.75px 乌丝外框 + 3.5px 内缩双框 + 高纤维噪点 + 零模糊
         assert_eq!(paper.shape, ClipShape::RoundedRect { radius: 4.0 });
         assert!((paper.border_width - 0.75).abs() < 1e-4);
-        assert!((paper.double_border_inset - 3.5).abs() < 1e-4);
-        assert!(paper.noise_amount >= 0.04);
+        assert!((paper.double_border_inset - 0.0).abs() < 1e-4);
+        assert!(paper.noise_amount <= 0.0078);
         assert_eq!(paper.blur_layer, BlurSourceLayer::None);
 
         // 4. Chamfer: 非对称 45° 斜切八边形 + 1.35px 战术边线
@@ -1655,11 +1655,11 @@ mod tests {
         // 5. Bookmark: 12px 纸感圆角 + 零折射
         assert_eq!(bookmark.shape, ClipShape::RoundedRect { radius: 12.0 });
         assert_eq!(bookmark.blur_layer, BlurSourceLayer::None);
-        assert!(bookmark.noise_amount > 0.01);
+        assert!(bookmark.noise_amount <= 0.0078);
 
-        // 6. DoubleRim: 16px 圆角 + 双轨极光描边 + 3.5px 内缩双细线
+        // 6. DoubleRim: 16px 圆角 + 双轨极光描边（v4.6.1 去除多余内缩双细线，保持通透）
         assert_eq!(double_rim.shape, ClipShape::RoundedRect { radius: 16.0 });
-        assert!(double_rim.double_border_inset > 0.0);
+        assert!((double_rim.double_border_inset - 0.0).abs() < 1e-4);
         assert!(double_rim.dual_rail_glow > 0.20);
         assert_ne!(double_rim.border_color_alt, Color32::TRANSPARENT);
 

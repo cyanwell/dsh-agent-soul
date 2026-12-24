@@ -430,7 +430,7 @@ pub fn compute_negative_space_portrait_rect(
     let img_ar = iw / ih;
 
     let (height_frac, center_x_frac) = match scene {
-        NegativeSpaceScene::ZenWallpaper => (0.97_f32, 0.50_f32),
+        NegativeSpaceScene::ZenWallpaper => (0.94_f32, 0.685_f32),
         NegativeSpaceScene::Workspace => (0.96_f32, 0.52_f32),
         NegativeSpaceScene::StageWithActor => (0.91_f32, compute_negative_space_stage_center_x(vw)),
     };
@@ -1303,6 +1303,7 @@ pub struct TextureLruCache {
     inflight_full_gen: HashMap<String, u64>,
     latest_full_request_key: Option<String>,
     last_ready_p3r_full_key: Option<String>,
+    pending_ready: Vec<(String, ColorImage, TextureOptions, bool, u64, Option<Color32>)>,
 }
 
 impl Default for TextureLruCache {
@@ -1329,6 +1330,7 @@ impl TextureLruCache {
             inflight_full_gen: HashMap::new(),
             latest_full_request_key: None,
             last_ready_p3r_full_key: None,
+            pending_ready: Vec::new(),
         }
     }
 
@@ -1354,6 +1356,7 @@ impl TextureLruCache {
             while dec.rx.try_recv().is_ok() {}
             self.inflight_thumbs.clear();
             self.inflight_full_gen.clear();
+            self.pending_ready.clear();
             return 0;
         }
         if let Ok(mut guard) = dec.repaint_ctx.lock() {
@@ -1362,15 +1365,9 @@ impl TextureLruCache {
             }
         }
 
+        let latest_full_gen = dec.latest_full_gen.load(Ordering::Acquire);
         let mut uploaded = 0usize;
-        let mut ready_batch: Vec<(
-            String,
-            ColorImage,
-            TextureOptions,
-            bool,
-            u64,
-            Option<Color32>,
-        )> = Vec::new();
+        let mut ready_batch = std::mem::take(&mut self.pending_ready);
         let mut failed_batch: Vec<(String, bool, u64)> = Vec::new();
         let mut skipped_batch: Vec<(String, bool, u64)> = Vec::new();
         let mut hit_frame_cap = false;
@@ -1395,7 +1392,6 @@ impl TextureLruCache {
                     ));
                     if ready_batch.len() >= ASYNC_TEX_MAX_UPLOADS_PER_FRAME {
                         hit_frame_cap = true;
-                        break;
                     }
                 }
                 AsyncDecodeResult::Skipped {
@@ -1438,6 +1434,16 @@ impl TextureLruCache {
         }
 
         for (key, color_image, options, is_full, full_gen, edge_bg_color) in ready_batch {
+            if uploaded >= ASYNC_TEX_MAX_UPLOADS_PER_FRAME {
+                self.pending_ready.push((key, color_image, options, is_full, full_gen, edge_bg_color));
+                continue;
+            }
+            if is_full && latest_full_gen != full_gen {
+                if self.inflight_full_gen.get(&key) == Some(&full_gen) {
+                    self.inflight_full_gen.remove(&key);
+                }
+                continue;
+            }
             if is_full {
                 if self.inflight_full_gen.get(&key) == Some(&full_gen) {
                     self.inflight_full_gen.remove(&key);
@@ -1696,18 +1702,13 @@ impl TextureLruCache {
         ctx: &Context,
         locator: &V22AssetLocator,
         theme: ThemeId,
-    ) -> TextureId {
+    ) -> Option<TextureId> {
+        let path = locator.resolve_micro_texture(theme)?;
         let key = format!("v23_micro_{}", theme.as_str());
         if let Some(h) = self.inner.get(&key) {
-            return h.id();
+            return Some(h.id());
         }
-        if let Some(path) = locator.resolve_micro_texture(theme) {
-            if let Some(id) = self.load_or_get_file(ctx, &key, &path, TextureOptions::LINEAR_REPEAT)
-            {
-                return id;
-            }
-        }
-        self.ensure_procedural_grain(ctx)
+        self.load_or_get_file(ctx, &key, &path, TextureOptions::LINEAR_REPEAT)
     }
 
     /// 加载极光氛围叠加纹理（`tex-astral-aurora.webp`）。
@@ -1776,7 +1777,7 @@ impl TextureLruCache {
         for y in 0..size {
             for x in 0..size {
                 let h = hash_2d(x as u32, y as u32);
-                let v = (h & 0xFF) as u8;
+                let v = 127 + ((h % 3) as u8);
                 rgba.push(v);
                 rgba.push(v);
                 rgba.push(v);
@@ -1801,6 +1802,7 @@ impl TextureLruCache {
         self.inflight_full_gen.clear();
         self.latest_full_request_key = None;
         self.last_ready_p3r_full_key = None;
+        self.pending_ready.clear();
         if let Some(dec) = &self.async_decoder {
             dec.latest_full_gen.fetch_add(1, Ordering::AcqRel);
         }
@@ -1853,7 +1855,7 @@ impl TextureLruCache {
             let edge_bg_color = self.edge_colors.get(&key).copied();
             let is_portrait = entry.style == P3rWallpaperStyle::Portrait || size[1] > size[0];
             self.last_ready_p3r_full_key = Some(key.clone());
-            self.latest_full_request_key = Some(key);
+            self.latest_full_request_key = Some(key.clone());
             return Some(P3rWallpaperVisual {
                 tex_id,
                 size,
@@ -1878,11 +1880,15 @@ impl TextureLruCache {
                 };
                 if dec.full_tx.send(job).is_ok() {
                     self.inflight_full_gen.insert(key.clone(), gen);
-                    self.latest_full_request_key = Some(key);
+                    self.latest_full_request_key = Some(key.clone());
                 }
             }
         }
         // 无缝过渡防黑闪：返回上一张已就绪壁纸及其真实对应的尺寸/边缘色/竖图属性托底
+        if self.last_ready_p3r_full_key.as_deref() != Some(key.as_str())
+            && (self.failed_keys.contains_key(&key) || self.latest_full_request_key.as_deref() != Some(key.as_str())) {
+            self.last_ready_p3r_full_key = None;
+        }
         if let Some(prev_key) = self.last_ready_p3r_full_key.clone() {
             if let Some(h) = self.inner.get(&prev_key) {
                 let size = h.size();
@@ -2499,30 +2505,14 @@ impl V22AssetLocator {
 
     /// 定位无缝微肌理文件（宣纸 / 墨曜颗粒 / 碳黑磨砂）。
     pub fn resolve_micro_texture(&self, theme: ThemeId) -> Option<PathBuf> {
-        let candidates: &[&str] = match theme {
-            ThemeId::NeoCeladonEditorial
-            | ThemeId::SunlitConservatory
-            | ThemeId::HorizonPorcelain
-            | ThemeId::TideLetterR2
-            | ThemeId::WeaveLinenDay => &["tex-xuan-paper.png", "tex-xuan-paper.webp"],
-            ThemeId::ObsidianPrism | ThemeId::P3rReload | ThemeId::EndfieldIndustrial => {
-                &["tex-slate-matte.png", "tex-obsidian-grain.png"]
+        match theme {
+            ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+            | ThemeId::WeaveLinenDay | ThemeId::WeaveIndigoNight => {
+                ["tex-xuan-paper.png", "tex-xuan-paper.webp"].iter()
+                    .find_map(|name| self.resolve_v22(name))
             }
-            ThemeId::AbyssalBiolume
-            | ThemeId::SpatialAstralStudy
-            | ThemeId::AstrolabeLattice
-            | ThemeId::GoldenDuskStudy
-            | ThemeId::GeminiStarcat
-            | ThemeId::IonTide
-            | ThemeId::HorizonVoid
-            | ThemeId::WeaveIndigoNight => &["tex-obsidian-grain.png", "tex-slate-matte.png"],
-        };
-        for name in candidates {
-            if let Some(p) = self.resolve_v22(name) {
-                return Some(p);
-            }
+            _ => None,
         }
-        None
     }
 
     /// 定位极光氛围叠加图（`tex-astral-aurora.webp`）。
@@ -3000,6 +2990,14 @@ impl P3rWallpaperCatalog {
             );
         }
         let mut catalog = Self::discover_in_dirs(&roots);
+        if catalog.find_by_slug(P3R_ENDFIELD_SLUG).is_none() {
+            let locator = V22AssetLocator::discover(None);
+            if let Some(path) = locator.resolve_endfield_p3r_wallpaper() {
+                if let Some(entry) = classify_p3r_wallpaper_file(&path) {
+                    catalog.entries.push(entry);
+                }
+            }
+        }
         // 若 `wallpapers/p3r-4k` 未含 `endfield_s2`，补充探测 `assets/v22/endfield-p3r.*`
         if catalog.find_by_slug(P3R_ENDFIELD_SLUG).is_none() {
             let mut v22_cands: Vec<PathBuf> = Vec::new();
@@ -4041,15 +4039,15 @@ mod tests {
         let portrait_sz = [2160usize, 3240usize];
         let screen_1080p = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
 
-        // 1. 禅意全屏：居中 97% 高度，完整 2:3 比例，顶部留呼吸、底部贴齐
+        // 1. 禅意全屏：v4.6.1 智能右移让位（94% 高度，右移至 68.5%），完整 2:3 比例，避免遮挡左侧问候文字
         let zen = compute_negative_space_portrait_rect(
             screen_1080p,
             portrait_sz,
             NegativeSpaceScene::ZenWallpaper,
         );
-        assert!((zen.height() - 1080.0 * 0.97).abs() < 1.0);
+        assert!((zen.height() - 1080.0 * 0.94).abs() < 1.0);
         assert!((zen.width() / zen.height() - (2.0 / 3.0)).abs() < 0.005);
-        assert!((zen.center().x - 960.0).abs() < 1.0);
+        assert!((zen.center().x - 1920.0 * 0.685).abs() < 1.0);
         assert!((zen.bottom() - 1080.0).abs() < 0.5);
         assert!(zen.top() > 20.0, "顶部必须保留呼吸空间");
 

@@ -54,6 +54,9 @@ pub fn with_sdf_clipped_surface<R>(
             move |info, gl_painter| {
                 let gl = gl_painter.gl();
                 let restore_fbo = gl_painter.intermediate_fbo();
+                let vp = info.viewport_in_pixels();
+                let clip = info.clip_rect_in_pixels();
+                if vp.width_px <= 0 || vp.height_px <= 0 || clip.width_px <= 0 || clip.height_px <= 0 { return; }
                 unsafe {
                     let _guard = FastCallbackGuard::new(gl, restore_fbo);
                     if !probe_stencil_8bit_once(gl) {
@@ -150,6 +153,9 @@ pub fn with_sdf_clipped_surface<R>(
             move |info, gl_painter| {
                 let gl = gl_painter.gl();
                 let restore_fbo = gl_painter.intermediate_fbo();
+                let vp = info.viewport_in_pixels();
+                let clip = info.clip_rect_in_pixels();
+                if vp.width_px <= 0 || vp.height_px <= 0 || clip.width_px <= 0 || clip.height_px <= 0 { return; }
                 unsafe {
                     let _guard = FastCallbackGuard::new(gl, restore_fbo);
                     let has_st = cached_has_8bit_stencil() == Some(true);

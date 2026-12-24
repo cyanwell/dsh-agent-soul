@@ -12,7 +12,7 @@ use crate::models::LlmProviderInfo;
 use crate::theme::{active_palette, palette, type_scale};
 use crate::ui_kit::{action_pill_button, paint_icon, status_beacon, toggle_pill_switch, IconKind};
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin,
+    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Margin,
     Rect, RichText, Sense, Stroke, StrokeKind, Ui,
 };
 use std::time::Instant;
@@ -376,7 +376,7 @@ pub(super) fn render_model_core_tab(ui: &mut Ui, api: &ApiHub, state: &mut Setti
                 );
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 if action_pill_button(
                     ui,
                     Some(IconKind::RefreshSync),

@@ -480,7 +480,7 @@ fn render_committee_summary_list(
                     cm.phase != "CLOSED" && cm.phase != "DONE",
                     elapsed,
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.scope(|ui| {
                     render_chip_badge(ui, &cm.acceptance_profile, tp.text_muted);
                 });
             });
@@ -711,7 +711,7 @@ fn render_committee_state_machine_view(ui: &mut Ui, graph: &CommitteeGraphRespon
                         phase_accent(&graph.committee.phase),
                         elapsed,
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.scope(|ui| {
                         render_chip_badge(
                             ui,
                             if graph.committee.sealed {
@@ -964,7 +964,7 @@ fn render_committee_dag_view(ui: &mut Ui, graph: &CommitteeGraphResponse, elapse
                         ui.label(
                             crate::ui_kit::bold_text(format!("[{}] {}", node.id, node.title), 12.5, tp.text_primary),
                         );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.scope(|ui| {
                             render_chip_badge(
                                 ui,
                                 &format!("委员: {}", node.owner_member),

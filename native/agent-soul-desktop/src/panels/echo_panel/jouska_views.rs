@@ -33,7 +33,7 @@ pub(super) fn render_jouska_round_recall_view(
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(crate::ui_kit::bold_text("本轮想起", 22.0, tp.text_primary));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.scope(|ui| {
                     if action_pill_button(
                         ui,
                         Some(IconKind::SearchEcho),
@@ -137,7 +137,7 @@ pub(super) fn render_jouska_round_recall_view(
                     node_ys.push(s1_top + 11.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(crate::ui_kit::bold_text("检索命中", 15.0, tp.text_primary));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.scope(|ui| {
                             render_chip_badge(
                                 ui,
                                 &receipt.search_badge,
@@ -206,7 +206,7 @@ pub(super) fn render_jouska_round_recall_view(
                             15.0,
                             tp.text_primary,
                         ));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.scope(|ui| {
                             render_chip_badge(
                                 ui,
                                 &receipt.context_badge,
@@ -244,7 +244,7 @@ pub(super) fn render_jouska_round_recall_view(
                     node_ys.push(s3_top + 11.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(crate::ui_kit::bold_text("回复引用", 15.0, tp.text_primary));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.scope(|ui| {
                             render_chip_badge(
                                 ui,
                                 &receipt.citation_badge,
@@ -506,7 +506,7 @@ pub(super) fn render_jouska_topics_view(
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(crate::ui_kit::bold_text("主题线", 22.0, tp.text_primary));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.scope(|ui| {
                     if action_pill_button(
                         ui,
                         Some(IconKind::RefreshSync),
@@ -651,7 +651,7 @@ pub(super) fn render_jouska_topics_view(
                                                 }
                                             }
                                             if !is_conflict {
-                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                ui.scope(|ui| {
                                                     if paint_echo_blade_tab(
                                                         ui,
                                                         if open { "收起" } else { "展开详情" },
@@ -872,7 +872,7 @@ pub(super) fn render_jouska_topics_view(
                                                 state.echo_topic_expanded.insert(key.clone());
                                             }
                                         }
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.scope(|ui| {
                                             if paint_echo_blade_tab(
                                                 ui,
                                                 if open { "收起" } else { "展开详情" },
@@ -1014,7 +1014,7 @@ pub(super) fn render_jouska_handoff_view(
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(crate::ui_kit::bold_text("接班卡", 22.0, tp.text_primary));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.scope(|ui| {
                     if action_pill_button(
                         ui,
                         Some(IconKind::RefreshSync),
@@ -1247,7 +1247,7 @@ pub(super) fn render_jouska_health_view(
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(crate::ui_kit::bold_text("索引状态", 22.0, tp.text_primary));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.scope(|ui| {
                     if action_pill_button(
                         ui,
                         Some(IconKind::RefreshSync),

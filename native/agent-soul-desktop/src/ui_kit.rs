@@ -49,6 +49,14 @@ pub fn mono_meta(s: impl Into<String>, size: f32, color: Color32) -> RichText {
         .color(color)
 }
 
+/// 非代码的 tabular 元信息：比例字体 + 11.5px 硬地板，避免中文标签被误用等宽体。
+#[allow(dead_code)]
+pub fn tabular_meta(s: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(s.into())
+        .font(FontId::proportional(scaled_px(size.max(type_scale::MICRO))))
+        .color(color)
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // v2.2 统一规范组件（Raycast 键帽 / Warp 对象化卡片 / 唯一徽章 / 唯一芯片 / 唯一页头）
 // ═════════════════════════════════════════════════════════════════════════════
@@ -257,6 +265,15 @@ fn build_themed_control_surface_shapes(
 
     if crate::ion::active(tp) {
         if !active && !hovered && is_nav {
+            // 静息导航不再完全短路：保留一条极淡底轨微光，维持 ION 的方位连续感。
+            let y = rect.bottom() - 1.0;
+            shapes.push(Shape::line_segment(
+                [
+                    pos2(rect.left() + rect.width() * 0.32, y),
+                    pos2(rect.right() - rect.width() * 0.32, y),
+                ],
+                Stroke::new(1.0_f32, palette::with_alpha(tp.specular_rim, 26)),
+            ));
             return shapes;
         }
         let rounded = CornerRadius::same((rect.height() * 0.46).min(16.).round() as u8);
@@ -765,8 +782,11 @@ pub fn block_card(
         hover_pos,
     );
     if crate::ion::active(tp) {
-        style.left_bar_color = Color32::TRANSPARENT;
-        style.left_bar_width = 0.;
+        // ION 克制保留一条细左强调轨（而非全透明短路），让激活卡片仍有方位锚点。
+        style.left_bar_color = left_bar.unwrap_or_else(|| {
+            palette::with_alpha(tp.accent_primary, if tp.is_light { 96 } else { 128 })
+        });
+        style.left_bar_width = 2.0;
         style.shape = soul_gfx::ClipShape::RoundedRect { radius: 18. };
     }
     // 暗色主题去线框牢笼：非悬停容器级描边收敛为低透明 hairline，把高对比留给左强调条与聚焦态
@@ -852,6 +872,9 @@ pub fn block_card(
         && rect.height() >= 46.0
         && active_ov.surface_style.is_none()
         && tp.id != ThemeId::IonTide
+        // 终末地工业遥测仅挂在顶层大容器（>= 420x140），小卡片减负不再刷满刻度。
+        && (tp.id != ThemeId::EndfieldIndustrial
+            || (rect.width() >= 420.0 && rect.height() >= 140.0))
         && (tp.use_chamfer || !matches!(tp.id, ThemeId::P3rReload | ThemeId::ObsidianPrism))
     {
         soul_gfx::stage_widgets::paint_card_theme_ornament(ui.painter(), rect, tp, elapsed);
@@ -1535,7 +1558,7 @@ pub fn clipped_block_card<R>(
     ret
 }
 
-/// 唯一规范语义徽章（全仓替代分散的多套 badge/pill 重复实现，八曜对比度与圆角自适应）。
+/// 唯一规范语义徽章（原子单控件绘制，避免 `horizontal_wrapped` 下被压成竖排文字条；八曜对比度与圆角自适应）。
 #[allow(dead_code)]
 pub fn semantic_badge(ui: &mut Ui, tp: &ThemePalette, label: &str, color: Color32) {
     let bg = palette::mix_color(
@@ -1546,19 +1569,27 @@ pub fn semantic_badge(ui: &mut Ui, tp: &ThemePalette, label: &str, color: Color3
     );
     let border = palette::with_alpha(color, if tp.is_light { 136 } else { 122 });
     let cr = CornerRadius::same(tp.badge_radius());
-    Frame::NONE
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(cr)
-        .inner_margin(Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            let fam = bold_family_for(ui.ctx());
-            ui.label(
-                RichText::new(label)
-                    .font(FontId::new(scaled_px(type_scale::MICRO), fam))
-                    .color(color),
-            );
-        });
+    let fam = bold_family_for(ui.ctx());
+    let font = FontId::new(scaled_px(type_scale::MICRO), fam);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, color);
+    let size = vec2(
+        (galley.size().x + 16.0).ceil(),
+        (galley.size().y + 6.0).max(20.0).ceil(),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, cr, bg);
+        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+        p.galley(
+            pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            color,
+        );
+    }
+    let _ = resp;
 }
 
 /// 唯一规范可交互筛选/切换芯片（统一悬停阻尼、字号缩放自适应与八曜高对比态）。
@@ -1685,7 +1716,7 @@ pub fn workspace_header(
             ui.add_space(4.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                if tp.is_light {
+                if tp.archetype().prefers_serif_headings() {
                     let fam = serif_family_for(ui.ctx());
                     ui.label(
                         RichText::new(title)
@@ -1709,7 +1740,12 @@ pub fn workspace_header(
                 }
             });
 
-            ui.with_layout(Layout::right_to_left(Align::Center), actions);
+            // horizontal_wrapped 内嵌 right_to_left 会破坏换行计算，改用 wrap 感知的分配区。
+            ui.allocate_ui_with_layout(
+                ui.available_size_before_wrap(),
+                Layout::right_to_left(Align::Center),
+                actions,
+            );
         });
     });
 }
@@ -2527,6 +2563,9 @@ fn svg_parse_numbers(s: &str) -> Vec<f32> {
     out
 }
 
+#[cfg(test)]
+#[test]
+    fn svg_hex_parser_rejects_non_ascii_without_panicking() { assert!(svg_parse_color("#é00", Color32::WHITE).is_none()); }
 fn svg_parse_color(raw: &str, current: Color32) -> Option<Option<Color32>> {
     let s = raw.trim();
     if s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("transparent") {
@@ -2536,6 +2575,7 @@ fn svg_parse_color(raw: &str, current: Color32) -> Option<Option<Color32>> {
         return Some(Some(current));
     }
     if let Some(hex) = s.strip_prefix('#') {
+        if !hex.is_ascii() { return None; }
         if hex.len() == 3 {
             let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
             let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
@@ -4432,6 +4472,12 @@ pub fn nav_pill_button(
     let act = ui_motion::animate_bool(ui.ctx(), response.id.with("nav_act"), active, 0.18);
 
     if ui.is_rect_visible(rect) {
+        let rect = visual_press_rect(
+            ui.ctx(),
+            response.id.with("nav_press"),
+            rect,
+            response.is_pointer_button_down_on(),
+        );
         let p = ui.painter();
         paint_themed_control_surface(
             p,
@@ -4443,6 +4489,11 @@ pub fn nav_pill_button(
             response.hovered(),
             None,
         );
+        if response.has_focus() {
+            paint_focus_ring(p, rect, tp.chip_radius() as f32, &tp);
+        }
+        let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+        paint_cursor_gleam(p, rect, accent, hover_pos, hov, tp.is_light);
 
         let icon_mix = (act + 0.58 * hov * (1.0 - act)).clamp(0.0, 1.0);
         let icon_col = palette::mix_color(tp.text_secondary, accent, icon_mix, 255);
@@ -4478,7 +4529,7 @@ pub fn nav_pill_button(
 /// 精确测量单个顶栏弹簧导航胶囊的真实宽度（与 `nav_pill_button_in_tray` 100% 同源公式，零漂移）。
 pub fn measure_nav_pill_in_tray_width(ui: &Ui, label: &str, active: bool, compact: bool) -> f32 {
     let s = font_scale();
-    let font_sz = scaled_px(if compact { 11.2 } else { 12.0 });
+    let font_sz = scaled_px(if compact { 11.5 } else { 12.0 });
     let font = if active {
         FontId::new(font_sz, bold_family_for(ui.ctx()))
     } else {
@@ -4532,7 +4583,7 @@ pub fn nav_pill_button_in_tray(
 ) -> Response {
     let tp = active_palette();
     let s = font_scale();
-    let font_sz = scaled_px(if compact { 11.2 } else { 12.0 });
+    let font_sz = scaled_px(if compact { 11.5 } else { 12.0 });
     let font = if active {
         FontId::new(font_sz, bold_family_for(ui.ctx()))
     } else {
@@ -4562,6 +4613,12 @@ pub fn nav_pill_button_in_tray(
     let act = ui_motion::animate_bool(ui.ctx(), response.id.with("tnav_act"), active, 0.16);
 
     if ui.is_rect_visible(rect) {
+        let rect = visual_press_rect(
+            ui.ctx(),
+            response.id.with("tnav_press"),
+            rect,
+            response.is_pointer_button_down_on(),
+        );
         let p = ui.painter();
         // 非激活态悬停时按七曜主题变形系统绘制悬停指示，激活态由外层弹簧槽统一承托
         if !active && response.hovered() {
@@ -4576,6 +4633,11 @@ pub fn nav_pill_button_in_tray(
                 None,
             );
         }
+        if response.has_focus() {
+            paint_focus_ring(p, rect, tp.chip_radius() as f32, &tp);
+        }
+        let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+        paint_cursor_gleam(p, rect, accent, hover_pos, hov, tp.is_light);
 
         let icon_mix = (act + 0.58 * hov * (1.0 - act)).clamp(0.0, 1.0);
         let icon_col = palette::mix_color(tp.text_secondary, accent, icon_mix, 255);
@@ -5431,6 +5493,16 @@ pub fn micro_pill_button(ui: &mut Ui, label: &str, accent: Color32, primary: boo
     }
     let hov = ui_motion::animate_bool(ui.ctx(), resp.id.with("mpill_hov"), resp.hovered(), 0.12);
     if ui.is_rect_visible(rect) {
+        let rect = if crate::ion::active(&tp) {
+            visual_press_rect(
+                ui.ctx(),
+                resp.id.with("mpill_press"),
+                rect,
+                resp.is_pointer_button_down_on(),
+            )
+        } else {
+            rect
+        };
         let p = ui.painter();
         if crate::theme::is_tide_arc_shell() {
             let tokens = crate::tide_r2::ArcBlueprintTokens::from_palette(
@@ -5523,6 +5595,8 @@ pub fn micro_pill_button(ui: &mut Ui, label: &str, accent: Color32, primary: boo
             resp.hovered(),
             radius_hint,
         );
+        let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+        paint_cursor_gleam(p, rect, accent, hover_pos, hov, tp.is_light);
         let text_col = if primary {
             if tp.is_light {
                 accent
@@ -6623,5 +6697,42 @@ mod ion_phrase_tests {
         assert_eq!(relief.blur_mix, 0.0);
         assert_eq!(relief.refraction_strength, 0.0);
         assert!(relief.shadow_blur <= 3.5);
+    }
+
+    #[test]
+    fn semantic_badge_stays_single_line_in_narrow_horizontal_wrapped() {
+        let ctx = egui::Context::default();
+        let tp = ThemeId::EndfieldIndustrial.palette();
+        let mut badge_heights = Vec::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 400.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            crate::theme::ensure_custom_font_families(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_max_width(220.0);
+                let row_resp = ui.horizontal_wrapped(|ui| {
+                    for label in [
+                        "ECHO-Pulse: 只读待采样 · 屏蔽 0",
+                        "Huanqi 纪元: e#1 · 前缀锁定",
+                        "Durability 1-Hop: 0 活 / 0 撤 (stable:0)",
+                    ] {
+                        let y0 = ui.cursor().top();
+                        let start = ui.next_widget_position();
+                        semantic_badge(ui, &tp, label, tp.semantic_ok);
+                        let end = ui.min_rect().bottom();
+                        let _ = (y0, start);
+                        badge_heights.push(end - ui.max_rect().top());
+                    }
+                });
+                let total_h = row_resp.response.rect.height();
+                assert!(
+                    total_h <= 120.0,
+                    "semantic_badge 集合在 220px 宽内必须干净换行，不能塌陷成竖排长条: total_h={total_h}"
+                );
+            });
+        });
+        assert_eq!(badge_heights.len(), 3);
     }
 }

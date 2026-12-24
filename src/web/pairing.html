@@ -27,7 +27,7 @@
     flex-wrap: wrap;
     padding: 20px 22px;
     border-radius: var(--radius-lg, 16px);
-    background: linear-gradient(145deg, rgba(19, 27, 46, 0.85), rgba(14, 18, 32, 0.78));
+    background: linear-gradient(145deg, var(--as-glass-m1, rgba(20, 30, 52, 0.82)), var(--as-glass-m2, rgba(10, 16, 29, 0.76)));
     border: 1px solid var(--border-glow, rgba(138, 196, 255, 0.3));
   }
   .digits-row {
@@ -41,7 +41,7 @@
     height: 64px;
     border-radius: 13px;
     border: 1px solid var(--border-glow, rgba(138, 196, 255, 0.32));
-    background: rgba(8, 12, 22, 0.82);
+    background: var(--as-glass-d2, rgba(9, 14, 26, 0.86));
     display: flex;
     align-items: center;
     justify-content: center;
@@ -130,6 +130,15 @@
     border-bottom: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.1));
   }
   .dev-row:last-child { border-bottom: none; }
+
+@media (max-width: 960px) {
+  nav { max-width: 100%; }
+  main { max-width: calc(100vw - 32px); }
+}
+@media (max-width: 680px) {
+  main { margin-left: 12px; margin-right: 12px; padding: 16px; }
+  nav { overflow-x: auto; }
+}
 </style>
 </head>
 <body>

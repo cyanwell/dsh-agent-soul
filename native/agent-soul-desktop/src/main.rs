@@ -1,6 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![recursion_limit = "256"]
 
+#[cfg(windows)]
+#[used]
+#[no_mangle]
+pub static NvOptimusEnablement: u32 = 0x00000001;
+#[cfg(windows)]
+#[used]
+#[no_mangle]
+pub static AmdPowerXpressRequestHighPerformance: i32 = 1;
+
 mod affective;
 mod api;
 #[cfg(test)]
@@ -2945,8 +2954,12 @@ impl AgentSoulApp {
     }
 
     fn show_toast(&mut self, text: impl Into<String>, ok: bool) {
+        let text = text.into();
+        let text = if text.contains("missing-or-bad-token") {
+            "?? Core ?????????????????? Core".to_string()
+        } else { text };
         self.toast = Some(Toast {
-            text: text.into(),
+            text,
             ok,
             until: Instant::now() + Duration::from_secs(4),
         });
@@ -5111,9 +5124,16 @@ impl eframe::App for AgentSoulApp {
                     let pt = self.theme_xfade.from_theme;
                     if pt == ThemeId::IonTide {
                         self.live2d_bank.ion_scenery(ctx,true).map(|h|(h.id(),h.size()))
+                    } else if pt == ThemeId::P3rReload {
+                        self.last_p3r_slug.as_deref().and_then(|slug| self.p3r_wallpapers.find_by_slug(slug))
+                            .and_then(|entry| self.v22_tex_cache.load_p3r_wallpaper_full_with_meta(ctx, entry))
+                            .map(|v| (v.tex_id, v.size))
+                            .or_else(|| self.live2d_bank.backdrop_for_theme(pt).map(|h|(h.id(),h.size())))
+                    } else if pt == ThemeId::EndfieldIndustrial {
+                        self.v22_tex_cache.load_theme_backdrop(ctx, &self.v22_assets, pt)
+                            .or_else(|| self.live2d_bank.backdrop_for_theme(pt).map(|h|(h.id(),h.size())))
                     } else {
-                        self.live2d_bank.backdrop_for_theme(pt)
-                            .map(|h| (h.id(), h.size()))
+                        self.live2d_bank.backdrop_for_theme(pt).map(|h| (h.id(), h.size()))
                             .or_else(|| self.v22_tex_cache.load_theme_backdrop(ctx, &self.v22_assets, pt))
                     }
                 } else {
@@ -5319,9 +5339,10 @@ impl eframe::App for AgentSoulApp {
                     } else if self.low_power_lite_mode {
                         bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.surface_0);
                     } else {
-                    let micro_tex_id = self
-                        .v22_tex_cache
-                        .load_theme_micro_texture(ctx, &self.v22_assets, cur_theme);
+                    let micro_tex_id = if overrides.backdrop_mode != BackdropMode::None
+                        && matches!(cur_theme, ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory | ThemeId::WeaveLinenDay | ThemeId::WeaveIndigoNight) {
+                        self.v22_tex_cache.load_theme_micro_texture(ctx, &self.v22_assets, cur_theme)
+                    } else { None };
                     let repeat_x = (panel_full_rect.width() / 512.0).max(1.0);
                     let repeat_y = (panel_full_rect.height() / 512.0).max(1.0);
                     let tile_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(repeat_x, repeat_y));
@@ -5348,12 +5369,6 @@ impl eframe::App for AgentSoulApp {
                         } else {
                             bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
                         }
-                        bg_painter.image(
-                            micro_tex_id,
-                            panel_full_rect,
-                            tile_uv,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 4),
-                        );
                     } else if overrides.backdrop_mode == BackdropMode::Ambient && !is_horizon {
                         bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
                         crate::ui_kit::paint_ambient_panel_backdrop(
@@ -5361,12 +5376,6 @@ impl eframe::App for AgentSoulApp {
                             panel_full_rect,
                             tp.accent_primary,
                             self.elapsed,
-                        );
-                        bg_painter.image(
-                            micro_tex_id,
-                            panel_full_rect,
-                            tile_uv,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 4),
                         );
                     } else {
                         match cur_theme {
@@ -5543,18 +5552,28 @@ impl eframe::App for AgentSoulApp {
                                     ThemeId::GoldenDuskStudy => (136.0_f32 + dense_together_boost * 0.5).min(204.0),
                                     ThemeId::AbyssalBiolume => (142.0_f32 + dense_together_boost * 0.5).min(206.0),
                                     ThemeId::P3rReload => {
-                                        let raw = if p3r_bg_is_portrait {
-                                            let edge_col = p3r_bg_visual
-                                                .and_then(|v| v.edge_bg_color)
-                                                .unwrap_or(tp.bg_void);
-                                            let lum = ui_assets::relative_luminance_srgb(edge_col);
-                                            (62.0 + lum * 92.0).clamp(62.0, 154.0)
-                                        } else if effective_ion_mode == ion::IonWindowMode::Together {
-                                            84.0_f32
+                                        let is_light_p3r = tp.is_light;
+                                        if is_light_p3r {
+                                            let raw = if effective_ion_mode
+                                                == ion::IonWindowMode::Together
+                                            {
+                                                12.0_f32
+                                            } else {
+                                                8.0_f32
+                                            };
+                                            (raw + dense_together_boost * 0.55).min(48.0)
                                         } else {
-                                            68.0_f32
-                                        };
-                                        (raw + dense_together_boost).min(182.0)
+                                            let raw = if p3r_bg_is_portrait {
+                                                58.0_f32
+                                            } else if effective_ion_mode
+                                                == ion::IonWindowMode::Together
+                                            {
+                                                78.0_f32
+                                            } else {
+                                                64.0_f32
+                                            };
+                                            (raw + dense_together_boost).min(150.0)
+                                        }
                                     }
                                     _ => (148.0_f32 + dense_together_boost * 0.5).min(206.0),
                                 };
@@ -5573,17 +5592,38 @@ impl eframe::App for AgentSoulApp {
                                     CornerRadius::ZERO,
                                     palette::with_alpha(tp.bg_void, veil_alpha),
                                 );
+                                if cur_theme == ThemeId::P3rReload
+                                    && self.tab == WorkspaceTab::Chat
+                                    && self.chat.messages.is_empty()
+                                    && effective_bg_src.is_some()
+                                {
+                                    // 5-stop 水平护字渐变纱（左护字右零遮挡，零全屏模糊，右侧人像 100% 锐利）
+                                    let stops: [(f32, f32); 5] = if tp.is_light {
+                                        [(0.0, 152.0), (0.28, 96.0), (0.46, 36.0), (0.60, 0.0), (1.0, 0.0)]
+                                    } else {
+                                        [(0.0, 196.0), (0.28, 132.0), (0.46, 48.0), (0.60, 0.0), (1.0, 0.0)]
+                                    };
+                                    let mut mesh = egui::Mesh::default();
+                                    let w = panel_full_rect.width();
+                                    let x0 = panel_full_rect.left();
+                                    let y0 = panel_full_rect.top();
+                                    let y1 = panel_full_rect.bottom();
+                                    for (t, a) in stops {
+                                        let x = x0 + w * t;
+                                        let c = palette::with_alpha(tp.bg_void, a.round() as u8);
+                                        mesh.colored_vertex(pos2(x, y0), c);
+                                        mesh.colored_vertex(pos2(x, y1), c);
+                                    }
+                                    for i in 0..4u32 {
+                                        let b = i * 2;
+                                        mesh.add_triangle(b, b + 1, b + 2);
+                                        mesh.add_triangle(b + 1, b + 3, b + 2);
+                                    }
+                                    bg_painter.add(egui::Shape::mesh(mesh));
+                                }
                                 }
                                 if ion_reading && use_bg_image {
                                     crate::ion::tide_light(&bg_painter, panel_full_rect, &tp, bg_opacity * xfade_t);
-                                }
-                                if cur_theme != ThemeId::IonTide {
-                                    bg_painter.image(
-                                        micro_tex_id,
-                                        panel_full_rect,
-                                        tile_uv,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 5),
-                                    );
                                 }
                             }
                             ThemeId::ObsidianPrism => {
@@ -5619,12 +5659,7 @@ impl eframe::App for AgentSoulApp {
                                 let _ = w;
                                 // ION Style v3.0: 24px 工业微栅格与十字准星刻度
                                 paint_24px_endfield_microgrid(&bg_painter, panel_full_rect, &tp);
-                                bg_painter.image(
-                                    micro_tex_id,
-                                    panel_full_rect,
-                                    tile_uv,
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 4),
-                                );
+
                             }
                             ThemeId::EndfieldIndustrial => {
                                 // 16 终末纪元 · Endfield：程序化高精工业坐标网底板 + 终末纪元 · P3R 专属海报壁纸（人物脸部黄金避让不裁头 + 高可读性战术暗角框架，严格 0Hz）
@@ -5659,8 +5694,8 @@ impl eframe::App for AgentSoulApp {
                                         let uv = ui_assets::compute_cover_uv(
                                             screen_rect,
                                             bg_sz,
-                                            0.56,
-                                            0.16,
+                                            0.74,
+                                            0.14,
                                         );
                                         let img_a = (255.0 * wp_vis * bg_opacity * xfade_t)
                                             .round()
@@ -5683,12 +5718,7 @@ impl eframe::App for AgentSoulApp {
                                 }
                                 // ION Style v3.0: 24px 工业微栅格与十字准星刻度
                                 paint_24px_endfield_microgrid(&bg_painter, panel_full_rect, &tp);
-                                bg_painter.image(
-                                    micro_tex_id,
-                                    panel_full_rect,
-                                    tile_uv,
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 4),
-                                );
+
                             }
                             ThemeId::WeaveLinenDay | ThemeId::WeaveIndigoNight => {
                                 // 18 暖亚麻昼织 / 19 深海靛夜织：纯净织纸实底 + 极轻纸纹肌理，严保 AAA 阅读对比度
@@ -5697,17 +5727,9 @@ impl eframe::App for AgentSoulApp {
                                     CornerRadius::ZERO,
                                     tp.surface_0,
                                 );
-                                bg_painter.image(
-                                    micro_tex_id,
-                                    panel_full_rect,
-                                    tile_uv,
-                                    Color32::from_rgba_unmultiplied(
-                                        255,
-                                        255,
-                                        255,
-                                        if tp.is_light { 4 } else { 3 },
-                                    ),
-                                );
+                                if let Some(tex_id) = micro_tex_id {
+                                    bg_painter.image(tex_id, panel_full_rect, tile_uv, Color32::from_rgba_unmultiplied(255, 255, 255, if tp.is_light { 4 } else { 3 }));
+                                }
                             }
                             ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => {
                                 // 03 暖宣纸 / 08 奶油纸：全面跟随 tp.surface_0（兼容 5 轴混搭）
@@ -5724,12 +5746,9 @@ impl eframe::App for AgentSoulApp {
                                         Color32::from_rgba_unmultiplied(255, 255, 255, img_a),
                                     );
                                 }
-                                bg_painter.image(
-                                    micro_tex_id,
-                                    panel_full_rect,
-                                    tile_uv,
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-                                );
+                                if let Some(tex_id) = micro_tex_id {
+                                    bg_painter.image(tex_id, panel_full_rect, tile_uv, Color32::from_rgba_unmultiplied(255, 255, 255, 5));
+                                }
                             }
                         }
                     }
@@ -7142,7 +7161,62 @@ pub(crate) fn sync_v452_cross_module_links(
     }
 }
 
+const CRASH_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+fn resolve_crash_log_path(exe: Option<&std::path::Path>, local_app_data: Option<&std::path::Path>) -> Option<PathBuf> {
+    if let Some(path) = exe.and_then(std::path::Path::parent).map(|p| p.join("data").join("logs").join("desktop-crash.log")) { return Some(path); }
+    local_app_data.map(|p| p.join("AgentSoul").join("desktop-crash.log"))
+}
+
+fn crash_log_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    resolve_crash_log_path(exe.as_deref(), local.as_deref())
+}
+
+fn append_crash_log(message: &str) {
+    use std::io::Write;
+    let Some(path) = crash_log_path() else { return; };
+    let Some(parent) = path.parent() else { return; };
+    if std::fs::create_dir_all(parent).is_err() { return; }
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > CRASH_LOG_MAX_BYTES) {
+        let old = path.with_extension("log.old");
+        let _ = std::fs::remove_file(&old);
+        if std::fs::rename(&path, old).is_err() { let _ = std::fs::write(&path, b""); }
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) { let _ = writeln!(file, "{message}"); }
+}
+
+fn install_crash_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload().downcast_ref::<&str>().copied().or_else(|| info.payload().downcast_ref::<String>().map(String::as_str)).unwrap_or("non-string panic payload");
+        let location = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_else(|| "unknown".to_owned());
+        let thread = std::thread::current();
+        let record = format!("
+[panic] unix={:?} version={} thread={} location={} payload={}
+backtrace:
+{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default(), APP_VERSION, thread.name().unwrap_or("unnamed"), location, payload, std::backtrace::Backtrace::force_capture());
+        append_crash_log(&record);
+        previous(info);
+    }));
+}
+
+#[cfg(test)]
+mod crash_log_path_tests {
+    use super::resolve_crash_log_path;
+    #[test]
+    fn executable_directory_path_is_preferred() {
+        assert_eq!(resolve_crash_log_path(Some(std::path::Path::new("C:/app/desktop.exe")), Some(std::path::Path::new("C:/local-fallback"))), Some(std::path::PathBuf::from("C:/app/data/logs/desktop-crash.log")));
+    }
+    #[test]
+    fn local_app_data_is_fallback() {
+        assert_eq!(resolve_crash_log_path(None, Some(std::path::Path::new("C:/local"))), Some(std::path::PathBuf::from("C:/local/AgentSoul/desktop-crash.log")));
+    }
+}
+
 fn main() {
+    install_crash_panic_hook();
     let cfg = match LaunchConfig::from_args_and_env() {
         Ok(c) => c,
         Err(e) => {
@@ -7273,6 +7347,7 @@ fn main() {
         }
     }
     if let Err(e) = run_res {
+        append_crash_log(&format!("[run_native error] unix={:?} version={} error={e}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default(), APP_VERSION));
         #[cfg(windows)]
         attach_parent_console_if_needed();
         eprintln!("启动原生 GPU 窗口失败: {e}");

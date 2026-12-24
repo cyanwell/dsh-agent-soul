@@ -5,7 +5,7 @@
 <style>
 *{box-sizing:border-box}
 html,body{margin:0;background:#0C0B0A;color:#F2EADD;
-  font:13px/1.6 "Microsoft YaHei",system-ui,-apple-system,"Segoe UI",sans-serif}
+  font:13px/1.6 var(--font-sans),system-ui,-apple-system,"Segoe UI",sans-serif}
 :root{--ink:#F2EADD;--ink2:#CBBFAE;--ink3:#A79A88;--ink4:#8C8172;--amber:#F4C87A;
   --sage:#96CFA8;--clay:#E6A05F;--rose:#E88C7A;--slate:#9FB2C6;--violet:#C7A9D8;
   --line:rgba(203,191,174,.18);--line2:rgba(203,191,174,.09)}
@@ -19,9 +19,18 @@ nav a{display:flex;align-items:center;gap:6px;color:var(--ink3);text-decoration:
 nav a:hover{color:var(--ink);background:rgba(244,200,122,.08)}
 nav a.on{color:var(--ink);background:rgba(244,200,122,.14)}
 main{max-width:620px;margin:72px 24px 32px;padding:24px;border-left:2px solid var(--amber);background:rgba(244,200,122,.06)}
-h1{font-size:19px;font-weight:400;margin:0 0 12px;letter-spacing:.06em;font-family:"Lanxi-超粗黑","Microsoft YaHei",sans-serif}
+h1{font-size:19px;font-weight:400;margin:0 0 12px;letter-spacing:.06em;font-family:var(--font-display),var(--font-sans),sans-serif}
 h2{font-size:15px;font-weight:400;margin:0 0 8px;color:var(--amber)}
 p{margin:0;color:var(--ink2)}
+
+@media (max-width: 960px) {
+  nav { max-width: 100%; }
+  main { max-width: calc(100vw - 32px); }
+}
+@media (max-width: 680px) {
+  main { margin-left: 12px; margin-right: 12px; padding: 16px; }
+  nav { overflow-x: auto; }
+}
 </style></head><body>
 <nav><div class="brand">agent<i>·</i>soul<em style="font-style:normal;font-size:11.5px;letter-spacing:.2em;color:var(--ink4);margin-left:8px">CONTEXT</em></div>
 <a href="/"><b></b>星系</a><a href="/organs"><b></b>器官</a><a href="/yantai"><b></b>砚台</a>

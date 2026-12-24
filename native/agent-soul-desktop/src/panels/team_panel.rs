@@ -1685,7 +1685,7 @@ fn render_center_chat_column(
                             .size(type_scale::CAPTION)
                             .color(accent),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.scope(|ui| {
                         if micro_pill_button(ui, "关闭", tp.text_secondary, false).clicked() {
                             swarm_v2.feedback_banner = None;
                         }
@@ -1838,7 +1838,7 @@ fn render_swarm_v2_template_launcher(
                 type_scale::CAPTION,
                 tp.text_primary,
             ));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 if micro_pill_button(ui, "收起", tp.text_secondary, false).clicked() {
                     swarm_v2.show_template_launcher = false;
                 }
@@ -1992,7 +1992,7 @@ fn render_swarm_v2_plan_card(
                 semantic_badge(ui, &tp, tpl, tp.accent_highlight);
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if micro_pill_button(ui, "破僵巡检", tp.semantic_warn, false)
                     .on_hover_text("立即触发 Swarm v2 看门狗巡检 (/stall-check)")
@@ -2787,7 +2787,7 @@ fn render_room_message_feed(
                         type_scale::CAPTION,
                         tp.text_primary,
                     ));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.scope(|ui| {
                         status_beacon(
                             ui,
                             status_label_zh(&it.status),

@@ -64,7 +64,7 @@
     "chamferPx": 0,
     "chamferCorners": [0, 0, 0, 0],
     "doubleRimInsetPx": 0,
-    "noiseAmount": 0.025,
+    "noiseAmount": 0.010,
     "floatingIsland": false
   },
   "backdrop": {

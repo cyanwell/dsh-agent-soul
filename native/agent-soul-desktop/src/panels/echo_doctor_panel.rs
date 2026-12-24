@@ -47,47 +47,49 @@ pub(super) fn render_echo_doctor_subtab(
                         crate::theme::active_palette().semantic_warn,
                         elapsed,
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if action_pill_button(
-                            ui,
-                            Some(IconKind::RefreshSync),
-                            if state.sentinel_busy {
-                                "哨兵探测中…"
-                            } else {
-                                "刷新哨兵"
-                            },
-                            tp.accent_secondary,
-                            false,
-                            elapsed,
-                        )
-                        .clicked()
-                            && !state.sentinel_busy
-                        {
-                            state.sentinel_busy = true;
-                            api.fetch_echo_sentinel(true);
-                        }
-                        if action_pill_button(
-                            ui,
-                            Some(IconKind::DualCoreShield),
-                            if state.doctor_busy {
-                                "体检运行中…"
-                            } else {
-                                "强制重跑体检"
-                            },
-                            crate::theme::active_palette().semantic_warn,
-                            !state.doctor_busy,
-                            elapsed,
-                        )
-                        .clicked()
-                            && !state.doctor_busy
-                        {
-                            state.doctor_busy = true;
-                            state.doctor_error = None;
-                            api.fetch_echo_doctor(true);
-                            state.storage_health_busy = true;
-                            api.fetch_storage_health();
-                        }
-                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::DualCoreShield),
+                        if state.doctor_busy {
+                            "体检运行中…"
+                        } else {
+                            "强制重跑体检"
+                        },
+                        crate::theme::active_palette().semantic_warn,
+                        !state.doctor_busy,
+                        elapsed,
+                    )
+                    .clicked()
+                        && !state.doctor_busy
+                    {
+                        state.doctor_busy = true;
+                        state.doctor_error = None;
+                        api.fetch_echo_doctor(true);
+                        state.storage_health_busy = true;
+                        api.fetch_storage_health();
+                    }
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::RefreshSync),
+                        if state.sentinel_busy {
+                            "哨兵探测中…"
+                        } else {
+                            "刷新哨兵"
+                        },
+                        tp.accent_secondary,
+                        false,
+                        elapsed,
+                    )
+                    .clicked()
+                        && !state.sentinel_busy
+                    {
+                        state.sentinel_busy = true;
+                        api.fetch_echo_sentinel(true);
+                    }
                 });
 
                 if let Some(err) = state.doctor_error.as_deref() {
@@ -222,7 +224,7 @@ pub(super) fn render_echo_doctor_subtab(
                 };
                 themed_glass_card(&mut cols[1], Some(sent_col), |ui| {
                     ui.set_min_height(132.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         render_section_title(
                             ui,
                             IconKind::VitalPulse,
@@ -230,7 +232,7 @@ pub(super) fn render_echo_doctor_subtab(
                             sent_col,
                             elapsed,
                         );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.scope(|ui| {
                             if let Some(s) = sent {
                                 status_beacon(
                                     ui,
@@ -330,32 +332,31 @@ pub(super) fn render_echo_doctor_subtab(
                         tp.accent_secondary,
                         elapsed,
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if filter_chip(
-                            ui,
-                            "仅看告警与异常",
-                            Some((warn_cnt + err_cnt) as u64),
-                            state.doctor_only_issues,
-                            crate::theme::active_palette().semantic_warn,
-                            elapsed,
-                        )
-                        .clicked()
-                        {
-                            state.doctor_only_issues = !state.doctor_only_issues;
-                        }
-                        if filter_chip(
-                            ui,
-                            "全部条目",
-                            Some(total_cnt as u64),
-                            !state.doctor_only_issues,
-                            tp.accent_secondary,
-                            elapsed,
-                        )
-                        .clicked()
-                        {
-                            state.doctor_only_issues = false;
-                        }
-                    });
+                    ui.add_space(6.0);
+                    if filter_chip(
+                        ui,
+                        "全部条目",
+                        Some(total_cnt as u64),
+                        !state.doctor_only_issues,
+                        tp.accent_secondary,
+                        elapsed,
+                    )
+                    .clicked()
+                    {
+                        state.doctor_only_issues = false;
+                    }
+                    if filter_chip(
+                        ui,
+                        "仅看告警与异常",
+                        Some((warn_cnt + err_cnt) as u64),
+                        state.doctor_only_issues,
+                        crate::theme::active_palette().semantic_warn,
+                        elapsed,
+                    )
+                    .clicked()
+                    {
+                        state.doctor_only_issues = !state.doctor_only_issues;
+                    }
                 });
                 ui.add_space(8.0);
 
@@ -405,18 +406,13 @@ pub(super) fn render_echo_doctor_subtab(
                                                 .color(tp.text_muted),
                                         );
                                     }
-                                    ui.with_layout(
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            if let Some(ms) = chk.ms {
-                                                render_chip_badge(
-                                                    ui,
-                                                    &format!("{ms}ms"),
-                                                    tp.text_muted,
-                                                );
-                                            }
-                                        },
-                                    );
+                                    if let Some(ms) = chk.ms {
+                                        render_chip_badge(
+                                            ui,
+                                            &format!("{ms}ms"),
+                                            tp.text_muted,
+                                        );
+                                    }
                                 });
                                 if let Some(msg) =
                                     chk.message.as_deref().filter(|s| !s.trim().is_empty())
@@ -507,48 +503,49 @@ fn render_tiered_storage_health_card(
                     );
                 }
             }
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            if action_pill_button(
+                ui,
+                Some(IconKind::RefreshSync),
+                if state.storage_health_busy {
+                    "体检中…"
+                } else {
+                    "刷新存储健康"
+                },
+                tp.accent_secondary,
+                false,
+                elapsed,
+            )
+            .clicked()
+                && !state.storage_health_busy
+            {
+                state.storage_health_busy = true;
+                state.storage_health_error = None;
+                api.fetch_storage_health();
+            }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if action_pill_button(
-                    ui,
-                    Some(IconKind::Sparkles),
-                    if state.storage_maintain_busy {
-                        "维护执行中…"
-                    } else {
-                        "执行无损库维护 (ANALYZE)"
-                    },
-                    crate::theme::active_palette().semantic_ok,
-                    !state.storage_maintain_busy,
-                    elapsed,
-                )
-                .clicked()
-                    && !state.storage_maintain_busy
-                {
-                    state.storage_maintain_busy = true;
-                    state.storage_health_error = None;
-                    api.run_storage_maintain();
-                }
-
-                if action_pill_button(
-                    ui,
-                    Some(IconKind::RefreshSync),
-                    if state.storage_health_busy {
-                        "体检中…"
-                    } else {
-                        "刷新存储健康"
-                    },
-                    tp.accent_secondary,
-                    false,
-                    elapsed,
-                )
-                .clicked()
-                    && !state.storage_health_busy
-                {
-                    state.storage_health_busy = true;
-                    state.storage_health_error = None;
-                    api.fetch_storage_health();
-                }
-            });
+            if action_pill_button(
+                ui,
+                Some(IconKind::Sparkles),
+                if state.storage_maintain_busy {
+                    "维护执行中…"
+                } else {
+                    "执行无损库维护 (ANALYZE)"
+                },
+                crate::theme::active_palette().semantic_ok,
+                !state.storage_maintain_busy,
+                elapsed,
+            )
+            .clicked()
+                && !state.storage_maintain_busy
+            {
+                state.storage_maintain_busy = true;
+                state.storage_health_error = None;
+                api.run_storage_maintain();
+            }
         });
 
         if let Some(err) = state.storage_health_error.as_deref() {
@@ -653,10 +650,11 @@ fn render_tiered_storage_health_card(
             let gr_b = dom.graph.total_bytes.max(dom.graph.bytes);
             let arc_b = dom.archives.total_bytes;
 
-            ui.columns(4, |cols| {
+            let draw = |ui: &mut Ui, tile_i: usize| match tile_i {
+                0 => {
                 // 域 1: 热库 meta.sqlite
                 render_storage_domain_tile(
-                    &mut cols[0],
+                    ui,
                     "热库 meta.sqlite",
                     &format_bytes_human(hot_b),
                     &format!(
@@ -673,10 +671,11 @@ fn render_tiered_storage_health_card(
                     ),
                     tp.accent_secondary,
                 );
-
+                }
+                1 => {
                 // 域 2: 独立向量库 vectors.sqlite
                 render_storage_domain_tile(
-                    &mut cols[1],
+                    ui,
                     "独立向量库 vectors.sqlite",
                     if dom.vectors.exists {
                         format_bytes_human(vec_b)
@@ -696,7 +695,8 @@ fn render_tiered_storage_health_card(
                     &format!("WAL {}", format_bytes_human(dom.vectors.wal_bytes)),
                     tp.accent_primary,
                 );
-
+                }
+                2 => {
                 // 域 3: 唯一图库 echo-graph.db
                 let legacy_note = h
                     .legacy_graph_health
@@ -714,7 +714,7 @@ fn render_tiered_storage_health_card(
                     })
                     .unwrap_or_else(|| "唯一权威图库".to_string());
                 render_storage_domain_tile(
-                    &mut cols[2],
+                    ui,
                     "唯一图库 echo-graph.db",
                     if dom.graph.exists {
                         format_bytes_human(gr_b)
@@ -734,7 +734,8 @@ fn render_tiered_storage_health_card(
                     &legacy_note,
                     crate::theme::active_palette().semantic_ok,
                 );
-
+                }
+                _ => {
                 // 域 4: 只读季度归档 archive/
                 let shard_preview = if dom.archives.shards.is_empty() {
                     "暂无冷归档分片".to_string()
@@ -748,7 +749,7 @@ fn render_tiered_storage_health_card(
                         .join(" / ")
                 };
                 render_storage_domain_tile(
-                    &mut cols[3],
+                    ui,
                     "只读季度归档 archive/",
                     if dom.archives.exists || dom.archives.shard_count > 0 {
                         format_bytes_human(arc_b)
@@ -764,7 +765,20 @@ fn render_tiered_storage_health_card(
                     &shard_preview,
                     crate::theme::active_palette().semantic_warn,
                 );
-            });
+                }
+            };
+            let cols_n = if ui.available_width() < 580.0 { 2usize } else { 4usize };
+            let mut tile_i = 0usize;
+            while tile_i < 4 {
+                ui.columns(cols_n, |cols| {
+                    for c in 0..cols_n {
+                        if tile_i + c < 4 {
+                            draw(&mut cols[c], tile_i + c);
+                        }
+                    }
+                });
+                tile_i += cols_n;
+            }
         }
 
         ui.add_space(10.0);
@@ -803,12 +817,32 @@ fn render_tiered_storage_health_card(
             None => ("无估算".to_string(), tp.text_muted),
         };
 
-        ui.columns(4, |cols| {
-            render_mini_stat(&mut cols[0], "废弃向量占比", &dep_val, dep_col);
-            render_mini_stat(&mut cols[1], "FTS 形态", &fts_val, fts_col);
-            render_mini_stat(&mut cols[2], "sqlite_stat1 状态", &stat1_val, stat1_col);
-            render_mini_stat(&mut cols[3], "预计安全瘦身空间", &reclaim_val, reclaim_col);
-        });
+        let draw = |ui: &mut Ui, tile_i: usize| match tile_i {
+            0 => {
+            render_mini_stat(ui, "废弃向量占比", &dep_val, dep_col);
+            }
+            1 => {
+            render_mini_stat(ui, "FTS 形态", &fts_val, fts_col);
+            }
+            2 => {
+            render_mini_stat(ui, "sqlite_stat1 状态", &stat1_val, stat1_col);
+            }
+            _ => {
+            render_mini_stat(ui, "预计安全瘦身空间", &reclaim_val, reclaim_col);
+            }
+        };
+        let cols_n = if ui.available_width() < 580.0 { 2usize } else { 4usize };
+        let mut tile_i = 0usize;
+        while tile_i < 4 {
+            ui.columns(cols_n, |cols| {
+                for c in 0..cols_n {
+                    if tile_i + c < 4 {
+                        draw(&mut cols[c], tile_i + c);
+                    }
+                }
+            });
+            tile_i += cols_n;
+        }
 
         // 3. 存储健康建议列表 (recommendations)
         if !h.recommendations.is_empty() {
@@ -1090,7 +1124,7 @@ pub(super) fn render_echo_diary_subtab(
                     code_col,
                 );
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 if action_pill_button(
                     ui,
                     Some(IconKind::RefreshSync),
@@ -1344,7 +1378,7 @@ pub(super) fn render_echo_diary_subtab(
 
                 ui.horizontal_wrapped(|ui| {
                     ui.label(crate::ui_kit::bold_text(title, 16.0, tp.text_primary));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.scope(|ui| {
                         render_chip_badge(
                             ui,
                             &format!("{char_count} 字"),

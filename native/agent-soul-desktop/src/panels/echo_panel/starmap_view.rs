@@ -104,7 +104,7 @@ pub(super) fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut 
                 }
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 if action_pill_button(
                     ui,
                     Some(IconKind::Sparkles),

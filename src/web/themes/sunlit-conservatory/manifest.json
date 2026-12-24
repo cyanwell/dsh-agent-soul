@@ -71,7 +71,7 @@
     "chamferPx": 0,
     "chamferCorners": [0, 0, 0, 0],
     "doubleRimInsetPx": 0,
-    "noiseAmount": 0.034,
+    "noiseAmount": 0.010,
     "floatingIsland": false
   },
   "backdrop": {
@@ -79,7 +79,7 @@
     "image": null,
     "fallbackAsset": null,
     "opacity": 0.22,
-    "scrim": "linear-gradient(180deg, rgba(247, 243, 235, 0.56), rgba(247, 243, 235, 0.80))",
+    "scrim": "linear-gradient(180deg, rgba(247, 243, 235, 0.12), rgba(247, 243, 235, 0.22))",
     "ambient": "radial-gradient(circle at 22% 16%, rgba(77, 139, 113, 0.09), transparent 46%), radial-gradient(circle at 82% 76%, rgba(196, 106, 69, 0.07), transparent 48%)"
   },
   "motion": {

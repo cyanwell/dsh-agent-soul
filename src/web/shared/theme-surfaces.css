@@ -202,7 +202,7 @@
   clip-path: polygon(7px 0%, 100% 0%, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0% 100%, 0% 7px);
 }
 
-/* ── 4. PAPER — 宣纸手作书房（零模糊纯实底护眼 + 内联微纤维纸纹） ───────────────── */
+/* ── 4. PAPER — 宣纸手作书房（零模糊干净纯实底 + 极微投影，无噪点纹理） ───────────────── */
 [data-surface-style="paper"] .as-card,
 [data-surface-style="paper"] .as-drawer,
 [data-surface-style="paper"] .as-modal,
@@ -211,7 +211,6 @@
   -webkit-backdrop-filter: none !important;
   background-color: var(--bg-surface-strong, var(--bg-surface));
   border: var(--surface-border-width, 1px) solid var(--border-default);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120'%3E%3Cfilter id='p'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23p)' opacity='0.045'/%3E%3C/svg%3E");
   box-shadow:
     0 2px 6px rgba(22, 32, 51, 0.045),
     0 12px 26px rgba(22, 32, 51, 0.06),

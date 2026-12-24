@@ -754,7 +754,7 @@ fn rise(ui: &Ui) -> f32 {
     let linear = ((now - start) / 0.72).clamp(0., 1.) as f32;
     if linear < 1. {
         ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(16));
+            .request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
     }
     1. - (1. - linear).powi(3)
 }

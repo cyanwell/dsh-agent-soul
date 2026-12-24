@@ -189,9 +189,10 @@ pub fn render_dejavu_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, e
         _ => (false, "默认待命不自动注入".to_string()),
     };
 
-    ui.columns(4, |cols| {
+    let draw = |ui: &mut Ui, tile_i: usize| match tile_i {
+        0 => {
         render_kpi_glass_tile(
-            &mut cols[0],
+            ui,
             IconKind::EyeDejaVu,
             "活跃认识卡",
             &format!("{active_n}"),
@@ -199,8 +200,10 @@ pub fn render_dejavu_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, e
             crate::theme::active_palette().semantic_ok,
             elapsed,
         );
+        }
+        1 => {
         render_kpi_glass_tile(
-            &mut cols[1],
+            ui,
             IconKind::Sparkles,
             "新会话记忆初始化",
             if armed { "已装填" } else { "待命" },
@@ -212,8 +215,10 @@ pub fn render_dejavu_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, e
             },
             elapsed,
         );
+        }
+        2 => {
         render_kpi_glass_tile(
-            &mut cols[2],
+            ui,
             IconKind::DualCoreShield,
             "本地向量引擎",
             &dev_txt,
@@ -221,8 +226,10 @@ pub fn render_dejavu_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, e
             tp.accent_primary,
             elapsed,
         );
+        }
+        _ => {
         render_kpi_glass_tile(
-            &mut cols[3],
+            ui,
             IconKind::Layers,
             "异步提炼与孵化",
             &worker_txt,
@@ -230,7 +237,20 @@ pub fn render_dejavu_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, e
             crate::theme::active_palette().accent_highlight,
             elapsed,
         );
-    });
+        }
+    };
+    let cols_n = if ui.available_width() < 580.0 { 2usize } else { 4usize };
+    let mut tile_i = 0usize;
+    while tile_i < 4 {
+        ui.columns(cols_n, |cols| {
+            for c in 0..cols_n {
+                if tile_i + c < 4 {
+                    draw(&mut cols[c], tile_i + c);
+                }
+            }
+        });
+        tile_i += cols_n;
+    }
 
     ui.add_space(10.0);
 
@@ -437,7 +457,7 @@ fn render_dejavu_cards_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, e
                         state.dejavu_filter = key.to_string();
                     }
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.scope(|ui| {
                     if action_pill_button(
                         ui,
                         Some(IconKind::Sparkles),
@@ -649,20 +669,35 @@ fn render_dejavu_cards_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, e
 
                         themed_glass_card(&mut cols[idx], Some(accent), |ui| {
                             ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        crate::ui_kit::bold_text(&card.topic, 14.0, tp.text_primary),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} | 确认 {} 次 | 更新 {}",
-                                            card.card_id,
-                                            card.confirm_count,
-                                            short_time(&card.updated_at)
-                                        ))
-                                        .size(12.0)
-                                        .color(tp.text_muted),
-                                    );
+                                let meta_line = format!(
+                                    "{} | 确认 {} 次 | 更新 {}",
+                                    card.card_id,
+                                    card.confirm_count,
+                                    short_time(&card.updated_at)
+                                );
+                                let meta_w = (ui.available_width() - 96.0).max(80.0);
+                                ui.scope(|ui| {
+                                    ui.set_max_width(meta_w);
+                                    ui.vertical(|ui| {
+                                        ui.add(
+                                            egui::Label::new(crate::ui_kit::bold_text(
+                                                &card.topic,
+                                                14.0,
+                                                tp.text_primary,
+                                            ))
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&card.topic);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&meta_line)
+                                                    .size(12.0)
+                                                    .color(tp.text_muted),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&meta_line);
+                                    });
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     render_chip_badge(

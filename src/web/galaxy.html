@@ -60,8 +60,8 @@
     [data-theme="paper"] #stage-root,
     [data-theme="light"] #stage-root {
       background:
-        radial-gradient(960px 620px at 40% 45%, rgba(30, 48, 86, 0.92), #0D1426 76%),
-        #0B101D;
+        radial-gradient(960px 620px at 40% 42%, #F4F8FD 0%, #E6EFF8 55%, #D8E5F2 100%),
+        #E6EFF8;
     }
 
     #galaxy-canvas,
@@ -3850,7 +3850,16 @@
       right: calc(var(--ov-dock-right) + var(--ov-panel-w, 320px) + 12px);
       width: min(352px, max(240px, calc(100vw - var(--ov-dock-right) - var(--ov-panel-w, 320px) - 28px)));
     }
-  </style>
+
+@media (max-width: 960px) {
+  nav { max-width: 100%; }
+  main { max-width: calc(100vw - 32px); }
+}
+@media (max-width: 680px) {
+  main { margin-left: 12px; margin-right: 12px; padding: 16px; }
+  nav { overflow-x: auto; }
+}
+</style>
   <script src="/overview-sidebar.js" data-autostart defer></script>
 </body>
 </html>

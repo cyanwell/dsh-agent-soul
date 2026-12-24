@@ -528,7 +528,7 @@ fn render_plugin_snapshots_timeline(
                                 12.5,
                                 crate::theme::active_palette().semantic_warn,
                             ));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.scope(|ui| {
                                 if action_pill_button(
                                     ui,
                                     Some(IconKind::RefreshSync),
@@ -601,7 +601,7 @@ fn render_compact_empty_strip(
                 ui.label(crate::ui_kit::bold_text(title, 12.5, tp.text_primary));
                 ui.label(RichText::new("·").size(12.0).color(tp.text_muted));
                 ui.label(RichText::new(hint).size(12.0).color(tp.text_secondary));
-                ui.with_layout(Layout::right_to_left(Align::Center), trailing);
+                trailing(ui);
             });
         });
 }
@@ -655,14 +655,27 @@ fn render_plugins_card_grid(
                     ui.set_min_height(148.0);
                     ui.horizontal_wrapped(|ui| {
                         render_icon_disc(ui, IconKind::PluginCube, st_col, 26.0, elapsed);
+                        let plugin_meta = format!("{} · v{} · {}", p.id, p.version, p.source);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.label(crate::ui_kit::bold_text(&p.name, 14.0, tp.text_primary));
-                            ui.label(
-                                RichText::new(format!("{} · v{} · {}", p.id, p.version, p.source))
-                                    .size(12.0)
-                                    .color(tp.text_muted),
-                            );
+                            ui.add(
+                                egui::Label::new(crate::ui_kit::bold_text(
+                                    &p.name,
+                                    14.0,
+                                    tp.text_primary,
+                                ))
+                                .truncate(),
+                            )
+                            .on_hover_text(&p.name);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&plugin_meta)
+                                        .size(12.0)
+                                        .color(tp.text_muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&plugin_meta);
                         });
                         status_beacon(ui, &p.status, st_col, p.status == "active", elapsed);
                     });
@@ -1551,7 +1564,7 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                 );
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 if action_pill_button(
                     ui,
                     Some(IconKind::RefreshSync),
@@ -1870,31 +1883,33 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                                                 tp.text_secondary,
                                             );
                                         }
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                status_beacon(
-                                                    ui,
-                                                    &srv.status,
-                                                    st_col,
-                                                    is_connected,
-                                                    elapsed,
-                                                );
-                                            },
-                                        );
+                                        ui.scope(|ui| {
+                                            status_beacon(
+                                                ui,
+                                                &srv.status,
+                                                st_col,
+                                                is_connected,
+                                                elapsed,
+                                            );
+                                        });
                                     });
                                     ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "ID: {} · 目标: {} · 协议: {}",
-                                            srv.id,
-                                            srv.target.as_deref().unwrap_or("—"),
-                                            srv.protocol_version.as_deref().unwrap_or("—")
-                                        ))
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(tp.text_muted),
+                                    let srv_meta = format!(
+                                        "ID: {} · 目标: {} · 协议: {}",
+                                        srv.id,
+                                        srv.target.as_deref().unwrap_or("—"),
+                                        srv.protocol_version.as_deref().unwrap_or("—")
                                     );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&srv_meta)
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(tp.text_muted),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&srv_meta);
                                     if !srv.tools.is_empty() {
                                         ui.add_space(4.0);
                                         let preview = srv

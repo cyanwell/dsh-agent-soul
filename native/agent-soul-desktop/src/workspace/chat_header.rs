@@ -207,7 +207,11 @@ pub(super) fn render_chat_workspace_header(
                     state.narrow_page = NarrowWorkspacePage::Artifacts;
                 }
 
-                ui.label(mono_meta("·", type_scale::CAPTION, tp.text_muted));
+                ui.label(
+                    RichText::new("·")
+                        .size(crate::theme::scaled_px(type_scale::CAPTION))
+                        .color(tp.text_muted),
+                );
 
                 // 双标 2：发往（主色纯字，点击切换目标组，绝不发错组）
                 let target_lbl = format!("发往：{}", state.sending_target_label());
@@ -226,7 +230,11 @@ pub(super) fn render_chat_workspace_header(
                     } else {
                         "· 生成中".to_string()
                     };
-                    ui.label(mono_meta(&st_lbl, type_scale::CAPTION, tp.semantic_ok));
+                    ui.label(
+                        RichText::new(&st_lbl)
+                            .size(crate::theme::scaled_px(type_scale::CAPTION))
+                            .color(tp.semantic_ok),
+                    );
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

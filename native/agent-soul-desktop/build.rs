@@ -59,6 +59,9 @@ fn main() {
         {
             println!("cargo:rustc-link-arg={}", res_path.display());
         }
+        // 显式写入 PE Export Table，确保双显卡笔记本自动路由至 NVIDIA/AMD 独显 OpenGL 驱动，避开老 Intel 集显 ig9icd64.dll 崩溃
+        println!("cargo:rustc-link-arg-bins=/EXPORT:NvOptimusEnablement,DATA");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:AmdPowerXpressRequestHighPerformance,DATA");
     }
 }
 

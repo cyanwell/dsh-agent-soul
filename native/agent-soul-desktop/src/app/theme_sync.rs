@@ -1054,14 +1054,16 @@ impl crate::AgentSoulApp {
                             .as_deref()
                             .map_or(true, |last| !last.eq_ignore_ascii_case(cast_id));
                         if cast_changed {
-                            overrides.p3r_wallpaper_slug = None;
-                            if let Some(wallpaper) = self.find_p3r_wallpaper_for_cast(cast_id) {
-                                overrides.p3r_wallpaper_slug = Some(wallpaper.slug.clone());
+                            if overrides.p3r_wallpaper_slug.as_deref().is_none_or(|slug| slug.is_empty()) {
+                                overrides.p3r_wallpaper_slug = self.find_p3r_wallpaper_for_cast(cast_id)
+                                    .map(|wallpaper| wallpaper.slug.clone());
                             }
                             self.theme_center.draft_overrides = overrides.clone();
                         }
                     }
                 }
+                self.last_p3r_cast = overrides.p3r_cast_id.clone();
+                self.last_p3r_slug = overrides.p3r_wallpaper_slug.clone();
                 let prev_eff = active_theme_overrides();
                 self.explicit_theme_overrides
                     .record_diff_from(&prev_eff, &overrides);

@@ -395,6 +395,11 @@
     .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .form-grid { grid-template-columns: 1fr; }
   }
+
+  @media (max-width: 680px) {
+    main { padding-left: 14px; padding-right: 14px; }
+    .plugin-grid { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body class="as-theme-workshop">
@@ -1442,7 +1447,7 @@
           <circle cx="${cx}" cy="${cy}" r="34" fill="rgba(118,169,250,0.16)" stroke="#76A9FA" stroke-width="1.8"/>
           <circle cx="${cx}" cy="${cy}" r="24" fill="rgba(167,139,250,0.24)" stroke="#A78BFA" stroke-width="1.2"/>
           <text x="${cx}" y="${cy - 2}" text-anchor="middle" fill="currentColor" font-size="11.5" font-weight="650">AgentSoul</text>
-          <text x="${cx}" y="${cy + 12}" text-anchor="middle" fill="#76A9FA" font-size="9.5" font-family="monospace">CORE HUB</text>
+          <text x="${cx}" y="${cy + 12}" text-anchor="middle" fill="#76A9FA" font-size="11.5" font-family="monospace">CORE HUB</text>
         </g>
       `;
 
@@ -1455,9 +1460,9 @@
           <g class="mesh-node" data-peer="${escapeHtml(n.id)}">
             <circle class="ring" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${sel ? 25 : 21}" fill="rgba(12,18,34,0.82)" stroke="${sel ? '#EEF3FF' : c}" stroke-width="${sel ? 2.4 : 1.5}"/>
             <circle cx="${(p.x + 15).toFixed(1)}" cy="${(p.y - 15).toFixed(1)}" r="4.5" fill="${c}"/>
-            ${unread > 0 ? `<circle cx="${(p.x - 16).toFixed(1)}" cy="${(p.y - 14).toFixed(1)}" r="8" fill="#F5B841"/><text x="${(p.x - 16).toFixed(1)}" y="${(p.y - 11).toFixed(1)}" text-anchor="middle" fill="#0B1020" font-size="9" font-weight="700">${unread > 9 ? '9+' : unread}</text>` : ''}
-            <text x="${p.x.toFixed(1)}" y="${(p.y + 4).toFixed(1)}" text-anchor="middle" fill="#EEF3FF" font-size="10.5" font-weight="600">${escapeHtml(String(n.id).slice(0, 12))}</text>
-            <text x="${p.x.toFixed(1)}" y="${(p.y + 34).toFixed(1)}" text-anchor="middle" fill="currentColor" opacity="0.72" font-size="10">${escapeHtml(n.status || 'offline')}</text>
+            ${unread > 0 ? `<circle cx="${(p.x - 16).toFixed(1)}" cy="${(p.y - 14).toFixed(1)}" r="11" fill="#F5B841"/><text x="${(p.x - 16).toFixed(1)}" y="${(p.y - 10).toFixed(1)}" text-anchor="middle" fill="#0B1020" font-size="11.5" font-weight="700">${unread > 9 ? '9+' : unread}</text>` : ''}
+            <text x="${p.x.toFixed(1)}" y="${(p.y + 4).toFixed(1)}" text-anchor="middle" fill="#EEF3FF" font-size="11.5" font-weight="600">${escapeHtml(String(n.id).slice(0, 12))}</text>
+            <text x="${p.x.toFixed(1)}" y="${(p.y + 34).toFixed(1)}" text-anchor="middle" fill="currentColor" opacity="0.72" font-size="11.5">${escapeHtml(n.status || 'offline')}</text>
           </g>
         `;
       }).join('');

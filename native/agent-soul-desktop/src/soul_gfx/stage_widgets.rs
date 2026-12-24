@@ -580,8 +580,33 @@ pub fn paint_surface_style_craft_overlay_with_expand(
             }
         }
         SurfaceStyleOverride::LiquidGlass if tp.id == crate::theme::ThemeId::IonTide => {
-            // The ION optical edge already lives in the SDF fill; leave the
-            // corner free for disclosure buttons, metadata and text.
+            // ION 克制微饰：顶部 1px 迎光细丝 + 右上单点微光轨，
+            // 避开披露按钮与元信息，不引入满幅噪点。
+            if rect.width() >= 72.0 {
+                let inset = 14.0_f32.min(rect.width() * 0.18);
+                let eff_t = effective_elapsed(elapsed);
+                let glint = if active_motion_mode() == MotionMode::Off {
+                    0.8
+                } else {
+                    0.55 + 0.45 * (eff_t * 1.2).sin().abs()
+                };
+                clipped.line_segment(
+                    [
+                        pos2(rect.left() + inset, rect.top() + 1.0),
+                        pos2(rect.right() - inset, rect.top() + 1.0),
+                    ],
+                    Stroke::new(
+                        0.9_f32,
+                        palette::with_alpha(tp.specular_rim, (108.0 * glint) as u8),
+                    ),
+                );
+                let dot = pos2(rect.right() - 12.0, rect.top() + 12.0);
+                clipped.circle_filled(
+                    dot,
+                    1.4,
+                    palette::with_alpha(tp.accent_secondary, (135.0 * glint) as u8),
+                );
+            }
         }
         SurfaceStyleOverride::LiquidGlass => {
             // 顶棱液态镜面折射高光焦散带 + 右上角 1px 镜面微弧

@@ -3,7 +3,7 @@ use super::{format_token_shorthand, SettingsPanelState, SoulMechanismsDraft};
 use crate::api::ApiHub;
 use crate::theme::{active_palette, type_scale};
 use crate::ui_kit::{action_pill_button, toggle_pill_switch, IconKind};
-use egui::{vec2, Align, Color32, Frame, Layout, Margin, RichText, Stroke, Ui};
+use egui::{vec2, Color32, Frame, Margin, RichText, Stroke, Ui};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -24,7 +24,7 @@ pub(super) fn render_soul_mechanisms_tab(
                 tp.text_primary,
             ));
             crate::ui_kit::semantic_badge(ui, &tp, "核心安全网 · 全参数可控", tp.semantic_ok);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 if action_pill_button(
                     ui,
                     Some(IconKind::Check),
@@ -85,7 +85,7 @@ pub(super) fn render_soul_mechanisms_tab(
                 type_scale::BODY,
                 tp.text_primary,
             ));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 if mini_chip(
                     ui,
                     if state.soul_mech.show_adv_huanqi {
@@ -271,7 +271,7 @@ pub(super) fn render_soul_mechanisms_tab(
                 type_scale::BODY,
                 tp.text_primary,
             ));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 if mini_chip(
                     ui,
                     if state.soul_mech.show_adv_degradation {
@@ -366,7 +366,7 @@ pub(super) fn render_soul_mechanisms_tab(
                 type_scale::BODY,
                 tp.text_primary,
             ));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 if mini_chip(
                     ui,
                     if state.soul_mech.show_adv_autonomy {
@@ -472,6 +472,7 @@ pub(super) fn render_soul_mechanisms_tab(
                     .corner_radius(tp.badge_radius())
                     .inner_margin(Margin::symmetric(7, 3))
                     .show(ui, |ui| {
+                        ui.set_min_width(156.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut state.soul_mech.autonomy_quiet_hours)
                                 .id(qh_id)
@@ -496,7 +497,7 @@ pub(super) fn render_soul_mechanisms_tab(
                 type_scale::BODY,
                 tp.text_primary,
             ));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 if mini_chip(
                     ui,
                     if state.soul_mech.show_adv_memory {

@@ -125,7 +125,7 @@
       }
       .as-uc-badge.stable { color: var(--status-ok, #34d399); background: rgba(52, 211, 153, 0.12); }
       .as-uc-badge.preview { color: var(--status-warn, #f5b971); background: rgba(245, 185, 113, 0.14); }
-      .as-uc-badge.version { color: var(--accent-secondary, #7dd3fc); background: rgba(125, 211, 252, 0.12); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .as-uc-badge.version { color: var(--accent-secondary, #7dd3fc); background: rgba(125, 211, 252, 0.12); font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); }
       .as-uc-sub {
         font-size: 12px;
         color: var(--text-secondary, #94a3b8);

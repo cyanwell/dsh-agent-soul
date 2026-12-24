@@ -1857,9 +1857,10 @@ pub fn apply_loaded_fonts_to_definitions(
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    defs.families
-        .entry(FontFamily::Name(FONT_FAMILY_DISPLAY.into()))
-        .or_insert_with(|| prop_fallback);
+    for family_name in [crate::theme::FONT_FAMILY_BOLD, crate::theme::FONT_FAMILY_SERIF, FONT_FAMILY_DISPLAY] {
+        let chain = defs.families.entry(FontFamily::Name(family_name.into())).or_default();
+        if chain.is_empty() { *chain = prop_fallback.clone(); }
+    }
 
     for face in loaded {
         if validate_sfnt_font_bytes(&face.bytes).is_err() {
@@ -2792,9 +2793,13 @@ fn parse_motion_mode(raw: &str) -> MotionMode {
 }
 
 /// Unified color parser supporting `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, `rgb(...)`, and `rgba(...)`.
+#[cfg(test)]
+#[test]
+    fn color_parser_rejects_non_ascii_hex_without_panicking() { assert!(parse_color_str("#é00000").is_none()); }
 pub fn parse_color_str(raw: &str) -> Option<Color32> {
     let s = raw.trim();
     if let Some(hex) = s.strip_prefix('#') {
+        if !hex.is_ascii() { return None; }
         return match hex.len() {
             6 => {
                 let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -3373,6 +3378,13 @@ mod tests {
             .get(&FontFamily::Name(FONT_FAMILY_DISPLAY.into()))
             .expect("Display family registered");
         assert_eq!(display_chain.first(), Some(&loaded[0].key));
+        for family in [
+            FontFamily::Name(crate::theme::FONT_FAMILY_BOLD.into()),
+            FontFamily::Name(crate::theme::FONT_FAMILY_SERIF.into()),
+            FontFamily::Name(FONT_FAMILY_DISPLAY.into()),
+        ] {
+            assert!(defs.families.get(&family).is_some_and(|chain| !chain.is_empty()));
+        }
     }
 
     #[test]

@@ -85,7 +85,7 @@
     "image": null,
     "fallbackAsset": null,
     "opacity": 0.18,
-    "scrim": "linear-gradient(180deg, rgba(247, 242, 232, 0.56), rgba(239, 232, 219, 0.82))",
+    "scrim": "linear-gradient(180deg, rgba(247, 242, 232, 0.12), rgba(239, 232, 219, 0.22))",
     "ambient": "radial-gradient(circle at 18% 16%, rgba(35, 75, 122, 0.08), transparent 46%), radial-gradient(circle at 84% 80%, rgba(166, 58, 50, 0.05), transparent 48%)"
   },
   "motion": {

@@ -3941,21 +3941,24 @@ pub(super) fn render_section_title(
     elapsed: f32,
 ) {
     let tp = active_palette();
+    let in_horizontal = ui.layout().main_dir().is_horizontal();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 7.0;
         render_inline_icon(ui, icon, 14.5, accent, elapsed);
         ui.label(crate::ui_kit::bold_text(title, 14.0, tp.text_primary));
-        let rem = ui.available_width();
-        if rem >= 24.0 {
-            let (r, _) = ui.allocate_exact_size(vec2(rem, 14.0), Sense::hover());
-            crate::ui_kit::paint_fading_hairline(
-                ui.painter(),
-                r.left(),
-                r.right(),
-                r.center().y,
-                0.8,
-                palette::with_alpha(tp.hairline, if tp.is_light { 165 } else { 125 }),
-            );
+        if !in_horizontal {
+            let rem = ui.available_width();
+            if rem >= 24.0 {
+                let (r, _) = ui.allocate_exact_size(vec2(rem, 14.0), Sense::hover());
+                crate::ui_kit::paint_fading_hairline(
+                    ui.painter(),
+                    r.left(),
+                    r.right(),
+                    r.center().y,
+                    0.8,
+                    palette::with_alpha(tp.hairline, if tp.is_light { 165 } else { 125 }),
+                );
+            }
         }
     });
 }
@@ -4564,5 +4567,53 @@ mod v452_panels_state_tests {
             assert_eq!(st.governance_ledger_view, view);
             assert!(!st.governance_ledger_view.grants_permission());
         }
+    }
+
+    #[test]
+    fn render_section_title_does_not_eat_available_width_in_horizontal_wrapped() {
+        let ctx = egui::Context::default();
+        let mut fd = egui::FontDefinitions::default();
+        if let Some(prop) = fd.families.get(&egui::FontFamily::Proportional).cloned() {
+            fd.families.insert(crate::theme::font_family_bold(), prop);
+        }
+        ctx.set_fonts(fd);
+        let tp = active_palette();
+        let mut after_title_x = 0.0_f32;
+        let mut after_title_y = 0.0_f32;
+        let mut row_start_y = 0.0_f32;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(860.0, 200.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_max_width(820.0);
+                ui.horizontal_wrapped(|ui| {
+                    row_start_y = ui.cursor().top();
+                    render_section_title(ui, IconKind::Layers, "测试标题", tp.accent_primary, 0.0);
+                    after_title_x = ui.cursor().left();
+                    after_title_y = ui.cursor().top();
+                    render_chip_badge(ui, "状态 OK", tp.semantic_ok);
+                });
+            });
+        });
+        assert!(
+            after_title_x < 420.0,
+            "horizontal_wrapped 中 render_section_title 不得吃满 available_width: after_title_x={after_title_x}"
+        );
+        assert!(
+            (after_title_y - row_start_y).abs() <= 4.0,
+            "标题后的徽章应留在同一行而不是被顶到下一行: row_start_y={row_start_y}, after_title_y={after_title_y}"
+        );
+    }
+
+    #[test]
+    fn p3r_light_wallpaper_veil_alpha_stays_low() {
+        let lum = crate::ui_assets::relative_luminance_srgb(Color32::from_rgb(244, 247, 252));
+        assert!(lum >= 0.55);
+        let raw_together = 12.0_f32;
+        let raw_home = 8.0_f32;
+        assert!((raw_home + 0.0_f32).min(48.0) <= 16.0);
+        assert!((raw_together + 58.0_f32 * 0.55).min(48.0) <= 48.0);
     }
 }

@@ -808,7 +808,7 @@ pub fn render_workshop_drawer(
                     state.toggle_workshop(m, api);
                 }
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 if micro_pill_button(ui, "收起", tp.text_secondary, false).clicked() {
                     state.workshop_mode = None;
                 }
@@ -1679,7 +1679,7 @@ fn render_codex_bubble_header(
             ));
         }
 
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.scope(|ui| {
             if show_live_beacon {
                 let st_lbl = codex_status_label_zh(&agent.status, &agent.phase);
                 status_beacon(ui, &st_lbl, st_col, agent.is_running(), elapsed);
@@ -2382,7 +2382,7 @@ pub fn render_codex_member_control_card(
                     tp.text_primary,
                 ));
                 semantic_badge(ui, &tp, provider_label_zh(&agent.provider), p_col);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.scope(|ui| {
                     status_beacon(
                         ui,
                         &codex_status_label_zh(&agent.status, &agent.phase),

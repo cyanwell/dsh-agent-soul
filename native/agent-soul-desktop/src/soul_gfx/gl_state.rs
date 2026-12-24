@@ -9,12 +9,15 @@ static GL_BACKEND_PRESENT: AtomicBool = AtomicBool::new(false);
 static GL_PIPELINE_FAILED: AtomicBool = AtomicBool::new(false);
 /// 硬件 Stencil 位数单次探测三态缓存：`0` = 尚未探测，`1` = `>= 8 bits`，`-1` = `< 8 bits`。
 static STENCIL_8BIT_CAP: AtomicI8 = AtomicI8::new(0);
+/// Default framebuffer sample count cache: 0 unknown, -1 unavailable/single-sample, positive count.
+static DEFAULT_FBO_SAMPLES: AtomicI8 = AtomicI8::new(0);
 
 #[inline]
 pub fn set_gl_backend_present(present: bool) {
     GL_PIPELINE_FAILED.store(false, Ordering::Relaxed);
     if !present {
         STENCIL_8BIT_CAP.store(0, Ordering::Relaxed);
+        DEFAULT_FBO_SAMPLES.store(0, Ordering::Relaxed);
     }
     GL_BACKEND_PRESENT.store(present, Ordering::Relaxed);
 }
@@ -99,4 +102,16 @@ impl Drop for FastCallbackGuard<'_> {
             self.gl.bind_vertex_array(None);
         }
     }
+}
+
+/// Probe default framebuffer MSAA once per active GL backend. Does not alter framebuffer bindings.
+/// Returns `None` when the query fails, `Some(0|1)` for single-sample, or the sample count.
+pub unsafe fn probe_default_fbo_samples_once(gl: &glow::Context) -> Option<i32> {
+    let cached = DEFAULT_FBO_SAMPLES.load(Ordering::Relaxed);
+    if cached != 0 { return Some(cached.max(0) as i32); }
+    let _ = gl.get_error();
+    let samples = gl.get_parameter_i32(glow::SAMPLES);
+    let ok = gl.get_error() == glow::NO_ERROR && samples >= 0;
+    DEFAULT_FBO_SAMPLES.store(if ok && samples > 1 { samples.clamp(2, i8::MAX as i32) as i8 } else { -1 }, Ordering::Relaxed);
+    if ok { Some(samples) } else { None }
 }

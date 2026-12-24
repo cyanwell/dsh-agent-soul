@@ -82,7 +82,7 @@
       12
     ],
     "doubleRimInsetPx": 0,
-    "noiseAmount": 0.02,
+    "noiseAmount": 0.01,
     "floatingIsland": false
   },
   "backdrop": {
@@ -92,7 +92,7 @@
     "negativeSpaceColor": "#C2D1ED",
     "fallbackAsset": "/assets/bg-whale-abyss.jpg",
     "opacity": 0.22,
-    "scrim": "linear-gradient(180deg, rgba(235, 240, 250, 0.72) 0%, rgba(235, 240, 250, 0.88) 100%)",
+    "scrim": "linear-gradient(180deg, rgba(235, 240, 250, 0.12) 0%, rgba(235, 240, 250, 0.22) 100%)",
     "ambient": "radial-gradient(circle at 20% 18%, rgba(56, 74, 212, 0.28), transparent 48%)"
   },
   "motion": {

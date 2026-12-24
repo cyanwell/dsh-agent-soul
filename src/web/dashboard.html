@@ -10,11 +10,11 @@
    body 一旦有不透明底，极光整层被盖死（/status 已由独立验收实证；本页原先同样被盖）。
    ★ 只动这一处：main 的 --as-scrim-* 遮罩与玻璃档位一个字都没改，密度取舍保持原样。 */
 html{background:var(--bg)}
-body{background:transparent;color:var(--ink);font-family:var(--as-font-mono);font-size:13.5px;line-height:1.75;display:grid;grid-template-columns:176px 1fr;grid-template-rows:1fr 32px;height:100vh;overflow:hidden}
+body{background:transparent;color:var(--ink);font-family:var(--font-sans);font-size:13.5px;line-height:1.75;display:grid;grid-template-columns:176px 1fr;grid-template-rows:1fr 32px;height:100vh;overflow:hidden}
 nav{background:var(--panel);border-right:1px solid var(--line);padding:20px 0;display:flex;flex-direction:column}
-nav .brand{padding:0 16px 22px;font-family:'Lanxi-超粗黑',sans-serif;font-size:15px;letter-spacing:.04em}
+nav .brand{padding:0 16px 22px;font-family:var(--font-display),sans-serif;font-size:15px;letter-spacing:.04em}
 nav .brand i{font-style:normal;color:var(--amber)}
-nav .brand em{display:block;font-style:normal;font-family:'Lanxi-叮叮',monospace;font-size:11.5px;color:var(--dim);letter-spacing:.18em;margin-top:4px}
+nav .brand em{display:block;font-style:normal;font-family:var(--font-mono),monospace;font-size:11.5px;color:var(--dim);letter-spacing:.18em;margin-top:4px}
 nav a{display:flex;align-items:center;gap:8px;padding:9px 16px;color:var(--dim);text-decoration:none;font-size:12.5px;border-left:2px solid transparent;transition:color .12s}
 nav a.on{color:var(--ink);border-left-color:var(--amber);background:var(--panel2)}
 nav a:hover{color:var(--ink)}
@@ -24,7 +24,7 @@ nav .sp{flex:1}
 nav .ver{padding:0 16px;font-size:11.5px;color:var(--dim);letter-spacing:.1em}
 main{padding:24px 26px 30px;overflow-y:auto}
 header{display:flex;align-items:flex-end;gap:12px;margin-bottom:5px}
-h1{font-family:'Lanxi-超粗黑',sans-serif;font-size:21px;font-weight:400}
+h1{font-family:var(--font-display),sans-serif;font-size:21px;font-weight:400}
 header .t{font-size:11.5px;color:var(--dim);margin-bottom:3px}
 .sub{color:var(--dim);font-size:13px;margin-bottom:22px;line-height:1.7}
 .sub b{color:var(--ink);font-weight:400}
@@ -39,7 +39,7 @@ h2:after{content:'';flex:1;height:1px;background:var(--line)}
 .g3{grid-template-columns:repeat(3,1fr)}
 .card{background:var(--panel);border:1px solid var(--line);padding:13px 14px;position:relative;overflow:hidden}
 .card .k{font-size:11.5px;letter-spacing:.14em;color:var(--dim2);margin-bottom:8px}
-.card .v{font-family:'Lanxi-超粗黑',sans-serif;font-size:23px;line-height:1.05;letter-spacing:-.01em}
+.card .v{font-family:var(--font-display),sans-serif;font-size:23px;line-height:1.05;letter-spacing:-.01em}
 .card .v i{font-style:normal;font-size:11.5px;color:var(--dim);margin-left:3px;letter-spacing:0}
 .card .n{font-size:11.5px;color:var(--dim2);margin-top:6px;line-height:1.5}
 .card.ok .v{color:var(--ink)}
@@ -95,6 +95,24 @@ h1,h2{text-shadow:var(--as-text-shadow)}
 .lumendir{margin:2px 0 12px;font-size:11.5px}
 .lumendir a{color:#8FA3BA;text-decoration:none;border-bottom:1px dashed rgba(150,200,255,.22);padding-bottom:1px}
 .lumendir a:hover{color:#F6FAFF;border-bottom-color:rgba(150,200,255,.55)}
+
+@media (max-width:960px){
+body{grid-template-columns:1fr;grid-template-rows:auto 1fr auto;height:auto;min-height:100vh;overflow:visible}
+nav{flex-direction:row;flex-wrap:wrap;align-items:center;border-right:none;border-bottom:1px solid var(--line);padding:10px 12px}
+nav .brand{padding:0 12px 6px 0}
+nav .sp,nav .ver{display:none}
+nav a{padding:7px 10px;border-left:none;border-bottom:2px solid transparent}
+nav a.on{border-left:none;border-bottom-color:var(--amber)}
+.g7,.g6,.g5,.g4,.g3,.ogrid{grid-template-columns:repeat(2,1fr)}
+.dwrap{grid-template-columns:1fr;height:auto}
+.cols,.wg{grid-template-columns:1fr}
+main{overflow:visible}
+}
+@media (max-width:680px){
+.g7,.g6,.g5,.g4,.g3,.ogrid,.mini{grid-template-columns:1fr}
+body{font-size:13px}
+main{padding:16px 14px 22px}
+}
 </style></head><body>
 <nav><div class='brand'>agent<i>·</i>soul<em>CONSOLE</em></div>
 <a href='/' class='on'><b></b>星系</a><a href='/chat'><b></b>调度 LLM</a><a href='/organs'><b></b>器官</a><a href='/'><b></b>星系</a><a href='/diary'><b></b>日记</a><a href='/yantai'><b></b>砚台</a><a href='/settings'><b></b>设置</a>

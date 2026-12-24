@@ -10,11 +10,11 @@
    body 一旦有不透明底，极光整层被盖死（/status 已由独立验收实证；本页原先同样被盖）。
    ★ 只动这一处：main 的 --as-scrim-* 遮罩与玻璃档位一个字都没改，密度取舍保持原样。 */
 html{background:var(--bg)}
-body{background:transparent;color:var(--ink);font-family:var(--as-font-mono);font-size:13.5px;line-height:1.75;display:grid;grid-template-columns:176px 1fr;grid-template-rows:1fr 32px;height:100vh;overflow:hidden}
+body{background:transparent;color:var(--ink);font-family:var(--font-sans);font-size:13.5px;line-height:1.75;display:grid;grid-template-columns:176px 1fr;grid-template-rows:1fr 32px;height:100vh;overflow:hidden}
 nav{background:var(--panel);border-right:1px solid var(--line);padding:20px 0;display:flex;flex-direction:column}
-nav .brand{padding:0 16px 22px;font-family:'Lanxi-超粗黑',sans-serif;font-size:15px;letter-spacing:.04em}
+nav .brand{padding:0 16px 22px;font-family:var(--font-display),sans-serif;font-size:15px;letter-spacing:.04em}
 nav .brand i{font-style:normal;color:var(--amber)}
-nav .brand em{display:block;font-style:normal;font-family:'Lanxi-叮叮',monospace;font-size:11.5px;color:var(--dim);letter-spacing:.18em;margin-top:4px}
+nav .brand em{display:block;font-style:normal;font-family:var(--font-mono),monospace;font-size:11.5px;color:var(--dim);letter-spacing:.18em;margin-top:4px}
 nav a{display:flex;align-items:center;gap:8px;padding:9px 16px;color:var(--dim);text-decoration:none;font-size:12.5px;border-left:2px solid transparent}
 nav a.on{color:var(--ink);border-left-color:var(--amber);background:var(--panel2)}
 nav a:hover{color:var(--ink)}
@@ -24,7 +24,7 @@ nav .sp{flex:1}
 nav .ver{padding:0 16px;font-size:11.5px;color:var(--dim);letter-spacing:.1em}
 main{padding:22px 26px 30px;overflow-y:auto}
 header{display:flex;align-items:flex-end;gap:12px;margin-bottom:5px}
-h1{font-family:'Lanxi-超粗黑',sans-serif;font-size:21px;font-weight:400}
+h1{font-family:var(--font-display),sans-serif;font-size:21px;font-weight:400}
 header .t{font-size:11.5px;color:var(--dim);margin-bottom:3px}
 .sub{color:var(--dim);font-size:13px;margin-bottom:16px;line-height:1.75}
 .sub b{color:var(--ink);font-weight:400}
@@ -43,7 +43,7 @@ h2 .gcnt{margin-left:auto;letter-spacing:.05em;font-size:11.5px;color:var(--dim)
 .card{background:var(--panel);border:1px solid var(--line)}
 .stats{display:flex;gap:10px;margin-bottom:18px}
 .stat{background:var(--panel);border:1px solid var(--line);padding:9px 14px;min-width:132px}
-.stat b{display:block;font-family:'Lanxi-超粗黑',sans-serif;font-size:19px;font-weight:400;line-height:1.25}
+.stat b{display:block;font-family:var(--font-display),sans-serif;font-size:19px;font-weight:400;line-height:1.25}
 .stat span{font-size:11.5px;color:var(--dim2);letter-spacing:.1em}
 .stat.warn b{color:var(--amber)}
 .stat.bad b{color:var(--red)}
@@ -55,10 +55,10 @@ h2 .gcnt{margin-left:auto;letter-spacing:.05em;font-size:11.5px;color:var(--dim)
 .badge.hot{color:var(--amber);border-color:var(--as-edge-warn)}
 .badge.off{color:var(--red);border-color:var(--as-edge-err)}
 .motto{background:var(--panel);border:1px solid var(--line);border-left:2px solid var(--amber);padding:11px 14px;margin:0 0 16px;font-size:12.5px;line-height:1.8}
-.motto b{font-family:'Lanxi-超粗黑',sans-serif;font-weight:400;color:var(--amber);letter-spacing:.02em}
+.motto b{font-family:var(--font-display),sans-serif;font-weight:400;color:var(--amber);letter-spacing:.02em}
 .motto em{display:block;font-style:normal;color:var(--dim2);font-size:11.5px;margin-top:5px}
 .wg{display:grid;grid-template-columns:216px 1fr;gap:20px;padding:14px}
-.wnum b{font-family:'Lanxi-超粗黑',sans-serif;font-size:32px;font-weight:400;line-height:1.15;display:block}
+.wnum b{font-family:var(--font-display),sans-serif;font-size:32px;font-weight:400;line-height:1.15;display:block}
 .wnum span{font-size:11.5px;color:var(--dim2);letter-spacing:.12em}
 .wnum .s2{color:var(--dim);font-size:11.5px;margin-top:5px;letter-spacing:0;line-height:1.6}
 .bar{height:4px;background:var(--panel2);margin:10px 0 4px}
@@ -103,6 +103,24 @@ nav,footer,.bar{background:var(--as-nav)}
 .card .v,.stat b,.ocard .v,.mcard .v,.wnum b,.bar span{font-variant-numeric:tabular-nums}
 h1,h2{text-shadow:var(--as-text-shadow)}
 :focus-visible{outline:2px solid var(--as-pend);outline-offset:2px}
+
+@media (max-width:960px){
+body{grid-template-columns:1fr;grid-template-rows:auto 1fr auto;height:auto;min-height:100vh;overflow:visible}
+nav{flex-direction:row;flex-wrap:wrap;align-items:center;border-right:none;border-bottom:1px solid var(--line);padding:10px 12px}
+nav .brand{padding:0 12px 6px 0}
+nav .sp,nav .ver{display:none}
+nav a{padding:7px 10px;border-left:none;border-bottom:2px solid transparent}
+nav a.on{border-left:none;border-bottom-color:var(--amber)}
+.g7,.g6,.g5,.g4,.g3,.ogrid{grid-template-columns:repeat(2,1fr)}
+.dwrap{grid-template-columns:1fr;height:auto}
+.cols,.wg{grid-template-columns:1fr}
+main{overflow:visible}
+}
+@media (max-width:680px){
+.g7,.g6,.g5,.g4,.g3,.ogrid,.mini{grid-template-columns:1fr}
+body{font-size:13px}
+main{padding:16px 14px 22px}
+}
 </style></head><body>
 <nav><div class='brand'>agent<i>·</i>soul<em>CONSOLE</em></div>
 <a href='/chat'><b></b>对话</a><a href='/'><b></b>星系</a><a href='/organs'><b></b>器官</a><a href='/yantai' class='on'><b></b>砚台</a><a href='/diary'><b></b>日记</a><a href='/settings'><b></b>设置</a>

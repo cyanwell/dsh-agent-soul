@@ -3,7 +3,7 @@ use super::{is_clean_model_id, ModelProfileEditorDraft, SettingsPanelState};
 use crate::api::ApiHub;
 use crate::theme::{active_palette, palette, type_scale};
 use crate::ui_kit::{action_pill_button, toggle_pill_switch, IconKind};
-use egui::{vec2, Align, Frame, Layout, Margin, RichText, Stroke, Ui};
+use egui::{vec2, Frame, Margin, RichText, Stroke, Ui};
 
 const CTX_WINDOW_PRESETS: &[(&str, &str)] = &[
     ("64K", "64K"),
@@ -57,7 +57,7 @@ pub(super) fn render_provider_model_profiles_editor(
             tp.text_primary,
         ));
         crate::ui_kit::semantic_badge(ui, &tp, "热生效", tp.semantic_ok);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.scope(|ui| {
             if action_pill_button(
                 ui,
                 Some(IconKind::Check),
@@ -97,6 +97,8 @@ pub(super) fn render_provider_model_profiles_editor(
             .corner_radius(tp.badge_radius())
             .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
+                // 防止 horizontal_wrapped 行尾可用宽度过窄时输入框被挤压，放不下则整框换行。
+                ui.set_min_width(240.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut state.model_profile_search)
                         .frame(false)
@@ -185,8 +187,11 @@ pub(super) fn render_provider_model_profiles_editor(
                 .corner_radius(tp.chip_radius())
                 .inner_margin(Margin::symmetric(10, 7))
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     let (vision_on, ctx_txt, max_txt, reasoning_on, has_ov) = {
-                        let d = state.model_profile_drafts.get(mid).unwrap();
+                        let Some(d) = state.model_profile_drafts.get(mid) else {
+                            return;
+                        };
                         (
                             d.supports_vision,
                             d.context_window_text.clone(),
@@ -237,7 +242,7 @@ pub(super) fn render_provider_model_profiles_editor(
                         if has_ov {
                             crate::ui_kit::semantic_badge(ui, &tp, "已覆写", tp.semantic_info);
                         }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.scope(|ui| {
                             if mini_chip(
                                 ui,
                                 if is_expanded { "收起" } else { "配置" },
@@ -321,6 +326,7 @@ pub(super) fn render_provider_model_profiles_editor(
                                     .corner_radius(tp.badge_radius())
                                     .inner_margin(Margin::symmetric(7, 3))
                                     .show(ui, |ui| {
+                                        ui.set_min_width(92.0);
                                         if ui
                                             .add(
                                                 egui::TextEdit::singleline(
@@ -373,6 +379,7 @@ pub(super) fn render_provider_model_profiles_editor(
                                     .corner_radius(tp.badge_radius())
                                     .inner_margin(Margin::symmetric(7, 3))
                                     .show(ui, |ui| {
+                                        ui.set_min_width(82.0);
                                         if ui
                                             .add(
                                                 egui::TextEdit::singleline(

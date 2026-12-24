@@ -306,9 +306,9 @@
   --as-glow: var(--shadow-glow-ice);
   --as-text-shadow: none;
   --as-nav: linear-gradient(180deg, rgba(255, 253, 248, 0.96), rgba(248, 244, 236, 0.92));
-  --as-scrim-soft: linear-gradient(180deg, rgba(243, 239, 230, 0.65), rgba(250, 247, 240, 0.92));
-  --as-scrim-mid: linear-gradient(180deg, rgba(243, 239, 230, 0.78), rgba(250, 247, 240, 0.96));
-  --as-scrim-dense: linear-gradient(180deg, rgba(243, 239, 230, 0.88), rgba(250, 247, 240, 0.99));
+  --as-scrim-soft: linear-gradient(180deg, rgba(243, 239, 230, 0.18), rgba(250, 247, 240, 0.30));
+  --as-scrim-mid: linear-gradient(180deg, rgba(243, 239, 230, 0.24), rgba(250, 247, 240, 0.38));
+  --as-scrim-dense: linear-gradient(180deg, rgba(243, 239, 230, 0.30), rgba(250, 247, 240, 0.45));
   --stroke-strong: #7D857E;
 }
 

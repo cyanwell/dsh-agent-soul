@@ -2622,7 +2622,7 @@ pub fn render_live2d_stage_v24(
                     theme_ease,
                 );
                 let lum = crate::ui_assets::relative_luminance_srgb(edge_col);
-                let veil_a = ((18.0 + lum * 70.0) * theme_ease).round().clamp(0.0, 96.0) as u8;
+                let veil_a = ((18.0 + lum * 18.0) * theme_ease).round().clamp(0.0, 36.0) as u8;
                 if veil_a > 0 {
                     painter.rect_filled(rect, CornerRadius::ZERO, with_alpha(tp.bg_void, veil_a));
                 }

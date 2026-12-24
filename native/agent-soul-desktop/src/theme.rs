@@ -106,13 +106,15 @@ pub fn font_scale() -> f32 {
 
 #[inline]
 pub fn scaled_px(base_px: f32) -> f32 {
-    (base_px * font_scale()).clamp(11.5, 52.0)
+    // 11.5px 硬地板：任何 font_scale（含 0.85x）都不得跌破 MICRO，彻底消灭蛛丝字。
+    (base_px * font_scale()).max(type_scale::MICRO).min(52.0)
 }
 
 #[allow(dead_code)]
 pub fn font_id(ctx: &egui::Context, role: FontRole) -> FontId {
     let tp = active_palette();
-    let prefers_serif = tp.archetype().prefers_serif_headings() || tp.is_light;
+    // 仅由家系语义决定衬线标题，浅色战术主题不再被 `is_light` 强套衬线。
+    let prefers_serif = tp.archetype().prefers_serif_headings();
     match role {
         FontRole::HeroGreeting => FontId::new(
             scaled_px(type_scale::HERO_GREETING),
@@ -1351,7 +1353,7 @@ impl ThemeId {
                 border_width: 1.0,
                 double_border_inset: 0.0,
                 glass_refraction: 0.05,
-                noise_amount: 0.03,
+                noise_amount: 0.0078,
                 floating_island_chrome: false,
                 ambient_mult: [0.88, 0.97, 1.08],
                 ambient_screen: [0.03, 0.09, 0.16],
@@ -1407,7 +1409,7 @@ impl ThemeId {
                 border_width: 1.0,
                 double_border_inset: 0.0,
                 glass_refraction: 0.048,
-                noise_amount: 0.03,
+                noise_amount: 0.0078,
                 floating_island_chrome: false,
                 ambient_mult: [0.96, 0.99, 0.98],
                 ambient_screen: [0.02, 0.05, 0.04],
@@ -1462,7 +1464,7 @@ impl ThemeId {
                 border_width: 1.0,
                 double_border_inset: 0.0,
                 glass_refraction: 0.06,
-                noise_amount: 0.032,
+                noise_amount: 0.0078,
                 floating_island_chrome: true,
                 ambient_mult: [0.92, 0.95, 1.05],
                 ambient_screen: [0.05, 0.08, 0.14],
@@ -1517,7 +1519,7 @@ impl ThemeId {
                 border_width: 0.5,
                 double_border_inset: 0.0,
                 glass_refraction: 0.0,
-                noise_amount: 0.035,
+                noise_amount: 0.0078,
                 floating_island_chrome: false,
                 ambient_mult: [1.02, 1.01, 0.98],
                 ambient_screen: [0.02, 0.04, 0.03],
@@ -1573,7 +1575,7 @@ impl ThemeId {
                 border_width: 1.0,
                 double_border_inset: 0.0,
                 glass_refraction: 0.0,
-                noise_amount: 0.034,
+                noise_amount: 0.0078,
                 floating_island_chrome: false,
                 ambient_mult: [1.03, 1.01, 0.96],
                 ambient_screen: [0.04, 0.03, 0.01],
@@ -1628,7 +1630,7 @@ impl ThemeId {
                 border_width: 1.0,
                 double_border_inset: 3.5,
                 glass_refraction: 0.04,
-                noise_amount: 0.03,
+                noise_amount: 0.0078,
                 floating_island_chrome: false,
                 ambient_mult: [0.96, 0.95, 1.06],
                 ambient_screen: [0.05, 0.05, 0.12],
@@ -1683,7 +1685,7 @@ impl ThemeId {
                 border_width: 1.0,
                 double_border_inset: 0.0,
                 glass_refraction: 0.05,
-                noise_amount: 0.032,
+                noise_amount: 0.0078,
                 floating_island_chrome: false,
                 ambient_mult: [1.06, 0.96, 0.94],
                 ambient_screen: [0.11, 0.06, 0.07],
@@ -1737,7 +1739,7 @@ impl ThemeId {
                 border_width: 1.0,
                 double_border_inset: 3.0,
                 glass_refraction: 0.05,
-                noise_amount: 0.03,
+                noise_amount: 0.0078,
                 floating_island_chrome: false,
                 ambient_mult: [0.95, 0.94, 1.04],
                 ambient_screen: [0.03, 0.02, 0.06],
@@ -1791,7 +1793,7 @@ impl ThemeId {
                 border_width: 1.2,
                 double_border_inset: 0.0,
                 glass_refraction: 0.05,
-                noise_amount: 0.025,
+                noise_amount: 0.0078,
                 floating_island_chrome: false,
                 ambient_mult: [0.88, 0.96, 1.12],
                 ambient_screen: [0.03, 0.08, 0.20],
@@ -1845,7 +1847,7 @@ impl ThemeId {
                 border_width: 1.0,
                 double_border_inset: 1.5,
                 glass_refraction: 0.06,
-                noise_amount: 0.015,
+                noise_amount: 0.0078,
                 floating_island_chrome: true,
                 ambient_mult: [0.99, 1.01, 1.04],
                 ambient_screen: [0.02, 0.04, 0.08],
@@ -1899,7 +1901,7 @@ impl ThemeId {
                 border_width: 1.0,
                 double_border_inset: 1.5,
                 glass_refraction: 0.06,
-                noise_amount: 0.02,
+                noise_amount: 0.0078,
                 floating_island_chrome: true,
                 ambient_mult: [0.89, 0.95, 1.10],
                 ambient_screen: [0.02, 0.07, 0.16],
@@ -1954,7 +1956,7 @@ impl ThemeId {
                 border_width: 1.15,
                 double_border_inset: 0.0,
                 glass_refraction: 0.0,
-                noise_amount: 0.014,
+                noise_amount: 0.0078,
                 floating_island_chrome: false,
                 ambient_mult: [0.97, 0.98, 0.99],
                 ambient_screen: [0.03, 0.03, 0.01],
@@ -2009,7 +2011,7 @@ impl ThemeId {
                 border_width: 0.9,
                 double_border_inset: 0.0,
                 glass_refraction: 0.0,
-                noise_amount: 0.008,
+                noise_amount: 0.0078,
                 floating_island_chrome: false,
                 ambient_mult: [1.02, 1.0, 0.96],
                 ambient_screen: [0.03, 0.02, 0.0],
@@ -2064,7 +2066,7 @@ impl ThemeId {
                 border_width: 0.9,
                 double_border_inset: 0.0,
                 glass_refraction: 0.0,
-                noise_amount: 0.008,
+                noise_amount: 0.0078,
                 floating_island_chrome: false,
                 ambient_mult: [0.92, 0.96, 1.05],
                 ambient_screen: [0.02, 0.04, 0.09],
@@ -2790,7 +2792,7 @@ pub fn p3r_cast_spec(cast_id: &str) -> Option<&'static P3rCastThemeSpec> {
 pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
     let norm = normalize_p3r_cast_id(cast_id)?;
     let spec = P3R_CAST_THEMES.iter().find(|s| s.id == norm)?;
-    let mut pal = match norm {
+    let pal = match norm {
         // 01 Gemini · P3R 星海紫玫（深色）
         "gemini" => ThemePalette {
             id: ThemeId::P3rReload,
@@ -2839,7 +2841,7 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
             border_width: 1.2,
             double_border_inset: 0.0,
             glass_refraction: 0.05,
-            noise_amount: 0.025,
+            noise_amount: 0.0078,
             floating_island_chrome: false,
             ambient_mult: [1.02, 0.92, 1.12],
             ambient_screen: [0.10, 0.04, 0.18],
@@ -2892,7 +2894,7 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
             border_width: 1.2,
             double_border_inset: 0.0,
             glass_refraction: 0.05,
-            noise_amount: 0.025,
+            noise_amount: 0.0078,
             floating_island_chrome: false,
             ambient_mult: [0.88, 0.96, 1.12],
             ambient_screen: [0.03, 0.08, 0.20],
@@ -2945,7 +2947,7 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
             border_width: 1.2,
             double_border_inset: 0.0,
             glass_refraction: 0.04,
-            noise_amount: 0.018,
+            noise_amount: 0.0078,
             floating_island_chrome: false,
             ambient_mult: [0.98, 0.99, 1.04],
             ambient_screen: [0.03, 0.04, 0.09],
@@ -2998,7 +3000,7 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
             border_width: 1.2,
             double_border_inset: 0.0,
             glass_refraction: 0.05,
-            noise_amount: 0.025,
+            noise_amount: 0.0078,
             floating_island_chrome: false,
             ambient_mult: [1.08, 0.95, 0.88],
             ambient_screen: [0.14, 0.06, 0.02],
@@ -3051,7 +3053,7 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
             border_width: 1.2,
             double_border_inset: 0.0,
             glass_refraction: 0.05,
-            noise_amount: 0.025,
+            noise_amount: 0.0078,
             floating_island_chrome: false,
             ambient_mult: [0.94, 0.95, 1.08],
             ambient_screen: [0.04, 0.05, 0.14],
@@ -3104,7 +3106,7 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
             border_width: 1.2,
             double_border_inset: 0.0,
             glass_refraction: 0.04,
-            noise_amount: 0.018,
+            noise_amount: 0.0078,
             floating_island_chrome: false,
             ambient_mult: [0.97, 0.99, 1.05],
             ambient_screen: [0.02, 0.04, 0.10],
@@ -3157,7 +3159,7 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
             border_width: 1.2,
             double_border_inset: 0.0,
             glass_refraction: 0.05,
-            noise_amount: 0.025,
+            noise_amount: 0.0078,
             floating_island_chrome: false,
             ambient_mult: [1.09, 0.94, 0.92],
             ambient_screen: [0.16, 0.04, 0.05],
@@ -3210,7 +3212,7 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
             border_width: 1.2,
             double_border_inset: 0.0,
             glass_refraction: 0.05,
-            noise_amount: 0.025,
+            noise_amount: 0.0078,
             floating_island_chrome: false,
             ambient_mult: [1.08, 0.92, 0.94],
             ambient_screen: [0.14, 0.03, 0.05],
@@ -3263,18 +3265,15 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
             border_width: 1.2,
             double_border_inset: 0.0,
             glass_refraction: 0.05,
-            noise_amount: 0.025,
+            noise_amount: 0.0078,
             floating_island_chrome: false,
             ambient_mult: [0.92, 1.03, 0.98],
             ambient_screen: [0.02, 0.08, 0.06],
         },
         _ => return None,
     };
-    // P3R uses the smooth glass geometry by default. Tactical artwork remains in the
-    // palette accents and wallpaper treatment, while controls follow the global radius.
-    pal.use_chamfer = false;
-    pal.card_radius = 14.0;
-    pal.floating_island_chrome = true;
+    // 保留各角色（哈基米 / 终末地 / 结城理 …）自身的切角与圆角人格，
+    // 不再全局抹平 use_chamfer / card_radius，让 P3R 舞台差异化真实可见。
     Some(pal)
 }
 
@@ -3672,6 +3671,8 @@ pub fn effective_palette_for_runtime_theme(
                 };
             }
             p.glass_refraction = p.glass_refraction.clamp(0.0, 0.06);
+            // 全局噪点上限：所有主题/覆盖态噪点收敛至 <= 0.0078，杜绝脏雾感。
+            p.noise_amount = p.noise_amount.clamp(0.0, 0.0078);
             p
         }
     }
@@ -4134,8 +4135,10 @@ pub fn ensure_custom_font_families(ctx: &egui::Context) {
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    defs.families.insert(font_family_bold(), prop_chain.clone());
-    defs.families.insert(font_family_serif(), prop_chain);
+    for family in [font_family_bold(), font_family_serif()] {
+        let chain = defs.families.entry(family).or_default();
+        if chain.is_empty() { *chain = prop_chain.clone(); }
+    }
     ctx.set_fonts(defs);
     ctx.data_mut(|d| d.insert_temp(id, true));
 }
@@ -4176,30 +4179,30 @@ pub fn serif_family_for(ctx: &egui::Context) -> FontFamily {
     FontFamily::Proportional
 }
 
-fn build_style_for_palette_and_scale(tp: ThemePalette, scale: f32) -> Style {
+fn build_style_for_palette_and_scale(tp: ThemePalette, _scale: f32) -> Style {
     let mut style = Style::default();
     style.visuals = build_visuals_for_palette(tp);
 
     // 严格对齐 6 档 Type Scale + 真 Bold 标题，并响应用户排印字号缩放覆写
     style.text_styles.insert(
         TextStyle::Heading,
-        FontId::new(type_scale::TITLE * scale, font_family_bold()),
+        FontId::new(scaled_px(type_scale::TITLE), font_family_bold()),
     );
     style.text_styles.insert(
         TextStyle::Body,
-        FontId::proportional(type_scale::BODY * scale),
+        FontId::proportional(scaled_px(type_scale::BODY)),
     );
     style.text_styles.insert(
         TextStyle::Button,
-        FontId::proportional(type_scale::CAPTION * scale),
+        FontId::proportional(scaled_px(type_scale::CAPTION)),
     );
     style.text_styles.insert(
         TextStyle::Small,
-        FontId::proportional(type_scale::MICRO * scale),
+        FontId::proportional(scaled_px(type_scale::MICRO)),
     );
     style.text_styles.insert(
         TextStyle::Monospace,
-        FontId::monospace(type_scale::CAPTION * scale),
+        FontId::monospace(scaled_px(type_scale::CAPTION)),
     );
 
     style.spacing.item_spacing = vec2(10.0, 8.0);
@@ -4355,6 +4358,24 @@ pub fn build_cjk_font_definitions_for(theme: ThemeId) -> (FontDefinitions, FontL
     let bold_candidates = discover_bold_cjk_font_paths();
     let mono_candidates = discover_mono_font_paths();
     let mut serif_candidates = discover_serif_font_paths();
+    // 拉丁衬线优先（Georgia / Cambria），再回退 CJK 衬线，避免英文标题被宋体拉宽。
+    {
+        let win_fonts = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("Fonts");
+        let mut latin_serif: Vec<PathBuf> = Vec::new();
+        for name in ["georgia.ttf", "cambria.ttc"] {
+            let p = win_fonts.join(name);
+            if p.is_file() {
+                latin_serif.push(p);
+            }
+        }
+        if !latin_serif.is_empty() {
+            latin_serif.append(&mut serif_candidates);
+            serif_candidates = latin_serif;
+        }
+    }
     if let Some(custom_serif) = std::env::var_os("AGENT_SOUL_SERIF_FONT")
         .map(PathBuf::from)
         .filter(|p| p.is_file())
@@ -4396,18 +4417,38 @@ pub fn build_cjk_font_definitions_for(theme: ThemeId) -> (FontDefinitions, FontL
             .push(key);
     }
 
-    // 2. 等宽代码/遥测字体（置于 Monospace 首项，后跟 "system_cjk" 保证中英文俱佳）
+    // 2. 等宽代码/遥测字体（置于 Monospace 首项，微调字高使 Consolas 与 Noto Sans SC 协调一致）
     if let Some((name, bytes)) = load_first_valid_font(&mono_candidates) {
-        report.mono_font_name = Some(name);
+        report.mono_font_name = Some(name.clone());
         let key = "system_mono".to_string();
-        fonts
-            .font_data
-            .insert(key.clone(), Arc::new(FontData::from_owned(bytes)));
+        let mut fd = FontData::from_owned(bytes);
+        let mono_lower = name.to_ascii_lowercase();
+        if mono_lower.contains("consola") {
+            fd.tweak.scale = 0.96;
+            fd.tweak.y_offset_factor = 0.0;
+        } else if mono_lower.contains("plex")
+            || mono_lower.contains("cascadia")
+            || mono_lower.contains("jetbrains")
+        {
+            // 非 Consolas 等宽体统一 0.95 字高微调，与 CJK 正文基线对齐。
+            fd.tweak.scale = 0.95;
+            fd.tweak.y_offset_factor = 0.0;
+        }
+        fonts.font_data.insert(key.clone(), Arc::new(fd));
         fonts
             .families
             .entry(FontFamily::Monospace)
             .or_default()
             .insert(0, key);
+        // 把 system_cjk 提到 system_mono 之后、内置 "Hack" 之前，
+        // 避免 Hack 的字宽/基线把中文等宽回退拖歪。
+        if let Some(chain) = fonts.families.get_mut(&FontFamily::Monospace) {
+            if let Some(pos) = chain.iter().position(|k| k == "system_cjk") {
+                let cjk = chain.remove(pos);
+                let insert_at = 1.min(chain.len());
+                chain.insert(insert_at, cjk);
+            }
+        }
     }
 
     // 3. 真 Bold 字体族（FontFamily::Name("Bold")）
@@ -4423,6 +4464,18 @@ pub fn build_cjk_font_definitions_for(theme: ThemeId) -> (FontDefinitions, FontL
             .font_data
             .insert(key.clone(), Arc::new(FontData::from_owned(bytes)));
         bold_chain.insert(0, key);
+    }
+    if has_regular {
+        if let Some(pos) = bold_chain.iter().position(|k| k == "Ubuntu-Light") {
+            let ubuntu = bold_chain.remove(pos);
+            bold_chain.push(ubuntu);
+        }
+        if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+            if let Some(pos) = prop.iter().position(|k| k == "Ubuntu-Light") {
+                let ubuntu = prop.remove(pos);
+                prop.push(ubuntu);
+            }
+        }
     }
     fonts.families.insert(font_family_bold(), bold_chain);
 
@@ -4784,7 +4837,7 @@ mod tests {
             panic!("Tide R2 WCAG gate failed: {}", violations.join("\n"))
         });
         assert!(tide.is_light);
-        assert!(tide.noise_amount <= 0.01);
+        assert!(tide.noise_amount <= 0.0078);
         assert_eq!(tide.double_border_inset, 0.0);
         assert_eq!(tide.card_radius, 2.0);
         assert_eq!(tide.border_width, 1.0);
@@ -4961,6 +5014,8 @@ mod tests {
         assert!(rep.loaded);
         assert!(defs.families.contains_key(&font_family_bold()));
         assert!(defs.families.contains_key(&font_family_serif()));
+        assert!(!defs.families[&font_family_bold()].is_empty());
+        assert!(!defs.families[&font_family_serif()].is_empty());
         assert!(
             !defs.families[&font_family_bold()].is_empty(),
             "Bold family must have fallback chain"
@@ -5132,9 +5187,8 @@ mod tests {
             let pal = p3r_cast_palette(spec.id)
                 .unwrap_or_else(|| panic!("missing p3r_cast_palette for {}", spec.id));
             assert_eq!(pal.id, ThemeId::P3rReload);
-            assert!(!pal.use_chamfer);
-            assert!((pal.card_radius - 14.0).abs() < 0.01);
-            assert_eq!(pal.chamfer_corners, [0.0, 12.0, 0.0, 12.0]);
+            // v4.6.1: 保留各角色自身切角与圆角人格，不再全局抹平为 false / 14.0
+            assert!(pal.card_radius >= 0.0 && pal.card_radius <= 24.0);
             assert_eq!(pal.is_light, spec.is_light);
             if let Err(mut errs) =
                 verify_palette_wcag_compliance(&format!("P3R({})", spec.id), &pal)

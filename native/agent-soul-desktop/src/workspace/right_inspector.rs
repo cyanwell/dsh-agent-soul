@@ -40,7 +40,7 @@ fn render_decision_badge(ui: &mut Ui, text: &str, color: Color32) {
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).color(color));
+            ui.label(RichText::new(text).size(type_scale::MICRO).color(color));
         });
 }
 
@@ -1395,7 +1395,7 @@ fn render_draft_review_tab(
             }
         }
 
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.scope(|ui| {
             if micro_pill_button(ui, "退出评选", tp.text_secondary, false).clicked() {
                 inspector
                     .pending_review_actions
@@ -2906,6 +2906,8 @@ fn render_diff_tab(ui: &mut Ui, inspector: &mut RightInspectorState, _elapsed: f
                         type_scale::MICRO,
                         tp.semantic_ok,
                     ));
+                    // 窄右翼逐行 Diff：固定行高 + 单行截断，保证左右两列逐行严格对齐。
+                    let row_h = crate::theme::scaled_px(type_scale::MICRO) + 4.0;
                     for idx in 0..left_rows.len() {
                         let (ln, lt, lbg, lfg) = left_rows[idx];
                         let (rn, rt, rbg, rfg) = right_rows[idx];
@@ -2916,7 +2918,13 @@ fn render_diff_tab(ui: &mut Ui, inspector: &mut RightInspectorState, _elapsed: f
                                 let pre = ln
                                     .map(|n| format!("{n:>3} "))
                                     .unwrap_or_else(|| "    ".to_string());
-                                ui.label(mono_meta(format!("{pre}{lt}"), type_scale::MICRO, lfg));
+                                let full = format!("{pre}{lt}");
+                                ui.set_min_height(row_h);
+                                ui.add(
+                                    egui::Label::new(mono_meta(&full, type_scale::MICRO, lfg))
+                                        .truncate(),
+                                )
+                                .on_hover_text(&full);
                             });
                         Frame::NONE
                             .fill(rbg)
@@ -2925,7 +2933,13 @@ fn render_diff_tab(ui: &mut Ui, inspector: &mut RightInspectorState, _elapsed: f
                                 let pre = rn
                                     .map(|n| format!("{n:>3} "))
                                     .unwrap_or_else(|| "    ".to_string());
-                                ui.label(mono_meta(format!("{pre}{rt}"), type_scale::MICRO, rfg));
+                                let full = format!("{pre}{rt}");
+                                ui.set_min_height(row_h);
+                                ui.add(
+                                    egui::Label::new(mono_meta(&full, type_scale::MICRO, rfg))
+                                        .truncate(),
+                                )
+                                .on_hover_text(&full);
                             });
                     }
                 });
@@ -4302,7 +4316,7 @@ fn render_runs_tab(
             tp.text_primary,
         ));
         semantic_badge(ui, &tp, persist_label, persist_col);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.scope(|ui| {
             let busy_review = inspector.coding_action_busy.as_deref() == Some("review");
             if crate::ui_kit::micro_pill_button(
                 ui,
@@ -4470,7 +4484,7 @@ fn render_runs_tab(
                                     type_scale::MICRO,
                                     tp.text_muted,
                                 ));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.scope(|ui| {
                                     let is_terminal = matches!(
                                         run.status.as_str(),
                                         "aborted" | "completed" | "failed" | "cancelled"
@@ -4942,7 +4956,7 @@ fn render_harness_projects_ledger_card(
                     };
                     semantic_badge(ui, &tp, &map_lbl, tp.accent_secondary);
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.scope(|ui| {
                     if crate::ui_kit::micro_pill_button(
                         ui,
                         if store.loading { "同步中..." } else { "刷新账本" },
@@ -5007,7 +5021,7 @@ fn render_harness_projects_ledger_card(
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(bold_text(pname, type_scale::MICRO + 0.5, tp.text_primary));
                                 semantic_badge(ui, &tp, pstatus, tp.accent_secondary);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.scope(|ui| {
                                     if crate::ui_kit::micro_pill_button(
                                         ui,
                                         if selected { "收起事件" } else { "查看时间线" },

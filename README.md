@@ -1,6 +1,6 @@
 # AgentSoul
 
-**v4.6.0 · 记得下一步，也能核对上一步**　[本版说明](https://github.com/cyanwell/dsh-agent-soul/blob/v4.6.0/docs/releases/release-notes-4.6.0.md) · [下载 4.6.0 稳定版](https://github.com/cyanwell/dsh-agent-soul/releases/tag/v4.6.0) · [AgentSoul 官网](https://agentsoul.ink/)
+**v4.6.1 · 干净 UI 全栈打磨与独显稳帧**　[本版说明](https://github.com/cyanwell/dsh-agent-soul/blob/v4.6.1/docs/releases/release-notes-4.6.1.md) · [下载 4.6.1 稳定版](https://github.com/cyanwell/dsh-agent-soul/releases/tag/v4.6.1) · [AgentSoul 官网](https://agentsoul.ink/)
 
 在「记忆 → 记忆观测台」输入问题，查看命中的原件和待核实的关系。例如，问开业年份时，关闭年份不能直接拿来作答。图脉冲可核对待办、草稿与反馈，换气后仍能沿来源查回受保护的原句。4.4 默认保留可读原文，对有疑点的关系给出核实提示。强制拦截仅供隔离研究。
 

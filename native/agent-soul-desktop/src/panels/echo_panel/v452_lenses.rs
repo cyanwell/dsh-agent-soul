@@ -1106,11 +1106,19 @@ pub(super) fn render_v452_echo_pulse_and_huanqi_lenses(
                 }
             });
             if !atlas.spillover_review_ids.is_empty() {
-                ui.label(crate::ui_kit::mono_meta(
-                    format!("spilloverReviewIds: {}", atlas.spillover_review_ids.join(", ")),
-                    font_px,
-                    tp.semantic_warn,
-                ));
+                let spill_line = format!(
+                    "spilloverReviewIds: {}",
+                    atlas.spillover_review_ids.join(", ")
+                );
+                ui.add(
+                    egui::Label::new(crate::ui_kit::mono_meta(
+                        &spill_line,
+                        font_px,
+                        tp.semantic_warn,
+                    ))
+                    .truncate(),
+                )
+                .on_hover_text(&spill_line);
             }
         });
 

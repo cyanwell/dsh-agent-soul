@@ -88,7 +88,7 @@ pub(super) fn render_echo_ledger_subtab(ui: &mut Ui, api: &ApiHub, state: &mut P
                     ui.label(RichText::new(span_txt).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_muted));
                 });
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.scope(|ui| {
                     if action_pill_button(
                         ui,
                         Some(IconKind::RefreshSync),
@@ -481,7 +481,7 @@ fn render_ledger_items_list(
                         if let Some(t) = item.t.as_deref() {
                             ui.label(RichText::new(t).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_muted));
                         }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.scope(|ui| {
                             if item.r#ref.as_deref().is_some_and(|s| !s.trim().is_empty()) {
                                 if action_pill_button(
                                     ui,

@@ -1,3 +1,20 @@
+## [4.6.1] — 2026-12-24
+
+AgentSoul v4.6.1（干净 UI 全面打磨 + 双显卡独显 PE 导出与闪退根治 + Web 25 页门禁加固版）：
+
+- **双显卡独显路由与闪退根治**：
+  - `native/agent-soul-desktop/src/main.rs` 与 `build.rs` 新增 `#[used] #[no_mangle] pub static NvOptimusEnablement = 1`、`AmdPowerXpressRequestHighPerformance = 1`，并在 MSVC 链接参数显式写入 `/EXPORT:...,DATA`，根治双显卡笔记本误落到 2019 年老 Intel UHD 630 集显驱动 `ig9icd64.dll` 导致 `0xC0000005` 闪退的问题（PE 导出表实测双符号 `FOUND`）。
+  - `main.rs` 启动首行安装全局 `std::panic::set_hook` 写入 `data/logs/desktop-crash.log`（兜底 `%LOCALAPPDATA%\AgentSoul\desktop-crash.log`，2MB 自动轮转 `.log.old`），`run_native` 错误同样落盘，零环境变量与令牌泄露。
+  - `soul_gfx/gl_state.rs` 新增一次性 `DEFAULT_FBO_SAMPLES` 缓存；`soul_gfx/blur_cache.rs` 增加 `<2px` 早退并在默认 FBO 多采样/未知时统一走 1:1 `NEAREST` resolve（弃用危险的跨尺寸 `LINEAR` blit 试错路径）；`soul_gfx/stencil.rs` 与 `soul_gfx/aesthetics.rs` 增加 `vp`/`clip` 零/负尺寸早退。
+  - `settings_panel/model_profiles.rs` 消除生产无条件 `.unwrap()`；`ui_kit.rs`、`theme_center.rs`、`theme_runtime_v11.rs` 在 hex 切片前校验 `!hex.is_ascii()`；`theme.rs` 与 `theme_runtime_v11.rs` 为 `Bold`/`Serif`/`Display` 空链补齐 `Proportional` 回退保底；`api.rs` 恢复只读 GET/HEAD 走 `cfg.current_token()` 安全边界。
+- **桌面端干净 UI 全面打磨（保 144Hz / 0Hz）**：
+  - `ui_assets.rs` 首页 `ZenWallpaper` 智能右移让位至 `(0.94, 0.685)`，避免遮挡左侧问候文字与人物面部/猫耳；`theme_center.rs` 移除外层双层斜切重复绘制，`p3r_wipe_duration` 遵循 `MotionMode`，并补充 Endfield 壁纸回退。
+  - `soul_gfx/mod.rs` 恢复内层卡片默认不启用二次 L1 模糊（守住 144Hz 带宽），并去除 `Paper`/`DoubleRim` 多余内缩双细线与粗糙噪点；15 个业务面板完成窄屏 4→2 列响应式退让与 `<11.5px` 硬编码字号收尾；`theme.rs` 保留 P3R 九角色自身切角/圆角人格差异。
+- **Web 端 25 页洁净 UI 与 5 条新设计门禁**：
+  - `src/web/shared/theme-surfaces.css` 移除 `feTurbulence` 噪点；`src/web/shared/tokens.css` 浅色 `--as-scrim-*` alpha 降至 `<= 0.50`；`onyx.css`、`public/update-center.js`、`shared/theme-studio.js` 收敛至共享字体变量；14 个旧 HTML 页清除 `'Lanxi-'` 与 body `monospace` 并补齐 `960px`/`680px` 响应式断点（修正 `waker.html` 无效 `--amber` 引用）。
+  - `tools/ui-design-gate.mjs` 新增 5 条门禁规则：`WEB-NO-FE-TURBULENCE`、`WEB-NO-LANXI-FONT`、`WEB-NO-BODY-MONOSPACE`、`WEB-LIGHT-SCRIM-ALPHA`、`WEB-LEGACY-RESPONSIVE`。
+- 完整升级说明见 [docs/releases/release-notes-4.6.1.md](docs/releases/release-notes-4.6.1.md)。
+
 ## [4.6.0] — 2026-12-24
 
 AgentSoul v4.6.0（Phase 3 Wave C 收官版本：ION Style v3.0 四大家族全量分化、Web Shell 五项交互对等、巨型文件渐进拆分、`144Hz`/`0Hz` 性能剖析探针、全量遗产口吻清理与 Unified Benchmark v4.0 同步验证）：

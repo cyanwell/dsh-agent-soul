@@ -93,7 +93,7 @@ impl crate::AgentSoulApp {
         };
 
         let top_overrides = active_theme_overrides();
-        let top_bg_opacity = (top_overrides.backdrop_opacity.clamp(0.0, 1.0) * ion_backdrop_scale)
+        let top_bg_opacity = (top_overrides.effective_backdrop_opacity(false) * ion_backdrop_scale)
             .clamp(0.0, 1.0);
         let is_ion = cur_theme == ThemeId::IonTide;
         let (astral_bg_src, top_p3r_visual) = if is_astral_island
@@ -203,7 +203,11 @@ impl crate::AgentSoulApp {
                                     top_bg_opacity,
                                 );
                             } else {
-                                let uv = ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.5, 0.5);
+                                let uv = if is_p3r {
+                                    ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.74, 0.14)
+                                } else {
+                                    ui_assets::compute_backdrop_cover_uv(screen_rect, bg_sz, false)
+                                };
                                 let img_a =
                                     (255.0 * top_bg_opacity).round().clamp(0.0, 255.0) as u8;
                                 p.image(
@@ -216,7 +220,15 @@ impl crate::AgentSoulApp {
                             let veil_a = if self.tab == WorkspaceTab::Stage {
                                 20
                             } else if is_p3r {
-                                74
+                                if tp.is_light {
+                                    if effective_ion_mode == ion::IonWindowMode::Together { 12 } else { 8 }
+                                } else if is_portrait {
+                                    58
+                                } else if effective_ion_mode == ion::IonWindowMode::Together {
+                                    78
+                                } else {
+                                    64
+                                }
                             } else {
                                 128
                             };
@@ -559,7 +571,10 @@ impl crate::AgentSoulApp {
                                     // Core 延迟呼吸点（点击开启 L2 双光轨内核诊断窗）
                                     let c_galley = ui.painter().layout_no_wrap(
                                         astral_labels.core_text.clone(),
-                                        FontId::monospace(11.0),
+                                        FontId::new(
+                                            crate::theme::scaled_px(11.5),
+                                            crate::theme::bold_family_for(ctx),
+                                        ),
                                         tp.text_primary,
                                     );
                                     let cw = island_core_width(
@@ -2367,7 +2382,7 @@ impl crate::AgentSoulApp {
                         };
                         ui.label(
                             RichText::new(sys_txt)
-                                .font(FontId::monospace(11.0))
+                                .font(FontId::proportional(crate::theme::scaled_px(11.5)))
                                 .color(tp.text_secondary),
                         );
                         if !narrow_bar {
@@ -2386,7 +2401,7 @@ impl crate::AgentSoulApp {
                                 .unwrap_or_else(|| self.lifecycle.status_label());
                             ui.label(
                                 RichText::new(uptime_txt)
-                                    .font(FontId::monospace(11.0))
+                                    .font(FontId::proportional(crate::theme::scaled_px(11.5)))
                                     .color(tp.text_muted),
                             );
                         }

@@ -16,7 +16,7 @@ use crate::ui_kit::{
     IconKind,
 };
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Layout,
+    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id,
     Margin, RichText, ScrollArea, Sense, Shape, Stroke, TextEdit, Ui,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -514,7 +514,7 @@ pub fn render_tool_group_card(
                             semantic_badge(ui, &tp, &kb_lbl, tp.accent_secondary);
                         }
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.scope(|ui| {
                             let toggle_lbl = if *expanded {
                                 "收起详情"
                             } else {

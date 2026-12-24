@@ -10,7 +10,7 @@ use crate::models::{HmmPushedItem, HmmTraceStep};
 use crate::theme::{active_palette, palette};
 use crate::ui_kit::{action_pill_button, status_beacon, IconKind};
 use egui::{
-    pos2, vec2, Align, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui,
+    pos2, vec2, CornerRadius, Frame, Margin, RichText, ScrollArea, Sense, Stroke, Ui,
 };
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -165,7 +165,7 @@ pub(super) fn render_echo_hmm_subtab(
                     tp.accent_secondary
                 };
                 themed_glass_card(&mut cols[1], Some(cont_col), |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         render_section_title(
                             ui,
                             IconKind::VitalPulse,
@@ -173,7 +173,7 @@ pub(super) fn render_echo_hmm_subtab(
                             cont_col,
                             elapsed,
                         );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.scope(|ui| {
                             if let Some(o) = obs {
                                 status_beacon(
                                     ui,
@@ -191,13 +191,13 @@ pub(super) fn render_echo_hmm_subtab(
                     });
                     ui.add_space(8.0);
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new("实时话题连贯度")
                                 .size(12.0)
                                 .color(tp.text_secondary),
                         );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.scope(|ui| {
                             ui.label(
                                 crate::ui_kit::bold_text(format!(
                                     "{:.0}%",
@@ -326,6 +326,7 @@ pub(super) fn render_echo_hmm_subtab(
 
             ui.columns(2, |cols| {
                 themed_glass_card(&mut cols[0], Some(tp.accent_secondary), |ui| {
+                    ui.set_min_width(ui.available_width());
                     render_section_title(
                         ui,
                         IconKind::Layers,
@@ -352,15 +353,20 @@ pub(super) fn render_echo_hmm_subtab(
                             } else {
                                 tp.accent_secondary
                             };
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 render_chip_badge(ui, &format!("#{}", idx + 1), col);
-                                ui.label(
-                                    RichText::new(c.ptr.as_deref().unwrap_or(&c.node_id))
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(tp.text_primary),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let ptr_txt = c.ptr.as_deref().unwrap_or(&c.node_id).to_string();
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&ptr_txt)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(tp.text_primary),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&ptr_txt);
+                                ui.scope(|ui| {
                                     ui.label(
                                         RichText::new(format!(
                                             "w={:.3} · {} 轮",
@@ -379,6 +385,7 @@ pub(super) fn render_echo_hmm_subtab(
                 });
 
                 themed_glass_card(&mut cols[1], Some(crate::theme::active_palette().accent_highlight), |ui| {
+                    ui.set_min_width(ui.available_width());
                     render_section_title(
                         ui,
                         IconKind::FederationMesh,
@@ -427,9 +434,22 @@ pub(super) fn render_echo_hmm_subtab(
                                 .inner_margin(Margin::symmetric(10, 7))
                                 .show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            crate::ui_kit::mono_meta(&sess.session_id, 12.5, tp.text_primary),
-                                        );
+                                        let short_sid = if sess.session_id.chars().count() > 22 {
+                                            let prefix: String =
+                                                sess.session_id.chars().take(18).collect();
+                                            format!("{prefix}…")
+                                        } else {
+                                            sess.session_id.clone()
+                                        };
+                                        ui.add(
+                                            egui::Label::new(crate::ui_kit::mono_meta(
+                                                &short_sid,
+                                                12.0,
+                                                tp.text_primary,
+                                            ))
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&sess.session_id);
                                         render_chip_badge(
                                             ui,
                                             win_phase.label_zh(),
@@ -445,26 +465,21 @@ pub(super) fn render_echo_hmm_subtab(
                                             &format!("T{}", sess.turn),
                                             tp.accent_secondary,
                                         );
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if action_pill_button(
-                                                    ui,
-                                                    Some(IconKind::ChevronRight),
-                                                    if is_cur { "当前" } else { "观察" },
-                                                    crate::theme::active_palette().accent_highlight,
-                                                    is_cur,
-                                                    elapsed,
-                                                )
-                                                .clicked()
-                                                {
-                                                    state.hmm_session_id = sess.session_id.clone();
-                                                    api.fetch_hmm_state(Some(
-                                                        sess.session_id.clone(),
-                                                    ));
-                                                }
-                                            },
-                                        );
+                                        if action_pill_button(
+                                            ui,
+                                            Some(IconKind::ChevronRight),
+                                            if is_cur { "当前" } else { "观察" },
+                                            crate::theme::active_palette().accent_highlight,
+                                            is_cur,
+                                            elapsed,
+                                        )
+                                        .clicked()
+                                        {
+                                            state.hmm_session_id = sess.session_id.clone();
+                                            api.fetch_hmm_state(Some(
+                                                sess.session_id.clone(),
+                                            ));
+                                        }
                                     });
                                     if let Some(ptr) = sess.last_pushed_ptr.as_deref() {
                                         ui.label(
@@ -567,7 +582,7 @@ fn render_hmm_candidates_queue_card(
                     state.hmm_candidate_show_all = true;
                 }
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.scope(|ui| {
                     if action_pill_button(
                         ui,
                         Some(IconKind::RefreshSync),
@@ -753,7 +768,7 @@ fn render_hmm_candidates_queue_card(
                             );
                         }
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.scope(|ui| {
                             if is_pending {
                                 if action_pill_button(
                                     ui,
@@ -885,17 +900,19 @@ fn render_hmm_session_windows_board(
                 tp.accent_primary,
                 elapsed,
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                for phase in [
-                    HmmWindowPhase::Unloaded,
-                    HmmWindowPhase::Updated,
-                    HmmWindowPhase::Held,
-                    HmmWindowPhase::Loaded,
-                    HmmWindowPhase::Observing,
-                ] {
-                    render_chip_badge(ui, phase.label_zh(), phase.color());
-                }
-            });
+        });
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            for phase in [
+                HmmWindowPhase::Observing,
+                HmmWindowPhase::Loaded,
+                HmmWindowPhase::Held,
+                HmmWindowPhase::Updated,
+                HmmWindowPhase::Unloaded,
+            ] {
+                render_chip_badge(ui, phase.label_zh(), phase.color());
+            }
         });
         ui.add_space(8.0);
 
@@ -916,11 +933,15 @@ fn render_hmm_session_windows_board(
             render_semantic_accent_card(ui, phase_col, is_cur, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     render_hmm_phase_glow_badge(ui, win.phase, elapsed);
-                    ui.label(crate::ui_kit::mono_meta(
-                        &win.session_id,
-                        12.5,
-                        tp.text_primary,
-                    ));
+                    ui.add(
+                        egui::Label::new(crate::ui_kit::mono_meta(
+                            &win.session_id,
+                            12.0,
+                            tp.text_primary,
+                        ))
+                        .truncate(),
+                    )
+                    .on_hover_text(&win.session_id);
                     render_chip_badge(
                         ui,
                         &format!("stageVersion v{}", win.stage_version),
@@ -943,35 +964,33 @@ fn render_hmm_session_windows_board(
                         tp.text_secondary,
                     );
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !is_cur
-                            && action_pill_button(
-                                ui,
-                                Some(IconKind::ChevronRight),
-                                "聚焦此会话",
-                                phase_col,
-                                false,
-                                elapsed,
-                            )
-                            .clicked()
+                    if let Some(ptr) = win.active_ptr.as_deref() {
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::Layers),
+                            "展开一手原文",
+                            crate::theme::active_palette().semantic_ok,
+                            false,
+                            elapsed,
+                        )
+                        .clicked()
                         {
-                            focus_sid_req = Some(win.session_id.clone());
+                            open_ptr_req = Some(ptr.to_string());
                         }
-                        if let Some(ptr) = win.active_ptr.as_deref() {
-                            if action_pill_button(
-                                ui,
-                                Some(IconKind::Layers),
-                                "展开一手原文",
-                                crate::theme::active_palette().semantic_ok,
-                                false,
-                                elapsed,
-                            )
-                            .clicked()
-                            {
-                                open_ptr_req = Some(ptr.to_string());
-                            }
-                        }
-                    });
+                    }
+                    if !is_cur
+                        && action_pill_button(
+                            ui,
+                            Some(IconKind::ChevronRight),
+                            "聚焦此会话",
+                            phase_col,
+                            false,
+                            elapsed,
+                        )
+                        .clicked()
+                    {
+                        focus_sid_req = Some(win.session_id.clone());
+                    }
                 });
 
                 ui.add_space(6.0);
@@ -1006,15 +1025,20 @@ fn render_hmm_session_windows_board(
                             ui.add_space(5.0);
 
                             if let Some(ptr) = win.active_ptr.as_deref() {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "锚点门牌: {ptr} ({})",
-                                        win.active_node_id.as_deref().unwrap_or("node")
-                                    ))
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(tp.accent_secondary),
+                                let anchor_line = format!(
+                                    "锚点门牌: {ptr} ({})",
+                                    win.active_node_id.as_deref().unwrap_or("node")
                                 );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&anchor_line)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(tp.accent_secondary),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&anchor_line);
                                 if let Some(snip) = win.active_snippet.as_deref() {
                                     ui.add_space(3.0);
                                     ui.label(
@@ -1124,21 +1148,30 @@ fn render_hmm_session_windows_board(
                                             rec.phase.color(),
                                         );
                                         if let Some(p) = rec.ptr.as_deref() {
-                                            ui.label(
-                                                RichText::new(truncate_chars(p, 26))
-                                                    .monospace()
-                                                    .size(12.0)
-                                                    .color(
-                                                        crate::theme::active_palette().semantic_ok,
-                                                    ),
-                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(truncate_chars(p, 26))
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(
+                                                            crate::theme::active_palette()
+                                                                .semantic_ok,
+                                                        ),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(p);
                                         } else if let Some(nid) = rec.node_id.as_deref() {
-                                            ui.label(
-                                                RichText::new(nid)
-                                                    .monospace()
-                                                    .size(12.0)
-                                                    .color(tp.accent_secondary),
-                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(nid)
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(tp.accent_secondary),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(nid);
                                         }
                                         if let Some(w) = rec.weight {
                                             render_chip_badge(
@@ -1238,7 +1271,7 @@ fn render_hmm_top1_push_card(
                 );
             });
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 if pushed.acknowledged {
                     status_beacon(
                         ui,
@@ -1444,7 +1477,7 @@ pub(super) fn render_echo_index_sync_subtab(
                         crate::theme::active_palette().semantic_ok,
                         elapsed,
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.scope(|ui| {
                         if action_pill_button(
                             ui,
                             Some(IconKind::RefreshSync),
@@ -1534,14 +1567,15 @@ pub(super) fn render_echo_index_sync_subtab(
             let idx_st = state.index_status.as_ref();
             let live_st = state.echo_live.as_ref();
 
-            ui.columns(4, |cols| {
+            let draw = |ui: &mut Ui, tile_i: usize| match tile_i {
+                0 => {
                 let (align_val, align_col) = match aligned_opt {
                     Some(true) => ("FTS 已对齐", crate::theme::active_palette().semantic_ok),
                     Some(false) => ("待对齐", crate::theme::active_palette().semantic_warn),
                     None => ("待同步", tp.text_muted),
                 };
                 render_kpi_glass_tile(
-                    &mut cols[0],
+                    ui,
                     IconKind::Check,
                     "权威源与 FTS 对齐",
                     align_val,
@@ -1549,7 +1583,8 @@ pub(super) fn render_echo_index_sync_subtab(
                     align_col,
                     elapsed,
                 );
-
+                }
+                1 => {
                 let sched_val = match idx_st {
                     Some(s) if s.running => "正在同步",
                     Some(s) if s.enabled => "自动守护开启",
@@ -1568,7 +1603,7 @@ pub(super) fn render_echo_index_sync_subtab(
                     None => "GET /api/index/status".to_string(),
                 };
                 render_kpi_glass_tile(
-                    &mut cols[1],
+                    ui,
                     IconKind::RefreshSync,
                     "自动索引守护",
                     sched_val,
@@ -1576,7 +1611,8 @@ pub(super) fn render_echo_index_sync_subtab(
                     tp.accent_secondary,
                     elapsed,
                 );
-
+                }
+                2 => {
                 let db_val = idx_st
                     .map(|s| {
                         if s.db_exists {
@@ -1598,7 +1634,7 @@ pub(super) fn render_echo_index_sync_subtab(
                     None => "等待读锁状态".to_string(),
                 };
                 render_kpi_glass_tile(
-                    &mut cols[2],
+                    ui,
                     IconKind::Lock,
                     "meta.sqlite 体积与锁",
                     &db_val,
@@ -1606,7 +1642,8 @@ pub(super) fn render_echo_index_sync_subtab(
                     tp.accent_primary,
                     elapsed,
                 );
-
+                }
+                _ => {
                 let live_val = match live_st {
                     Some(l) if l.running == Some(true) => "增量运行中",
                     Some(l) if l.enabled == Some(true) => "实时监听就绪",
@@ -1623,7 +1660,7 @@ pub(super) fn render_echo_index_sync_subtab(
                     None => "GET /api/echo-live".to_string(),
                 };
                 render_kpi_glass_tile(
-                    &mut cols[3],
+                    ui,
                     IconKind::Sparkles,
                     "实时增量 echo-live",
                     live_val,
@@ -1631,12 +1668,26 @@ pub(super) fn render_echo_index_sync_subtab(
                     crate::theme::active_palette().accent_highlight,
                     elapsed,
                 );
-            });
+                }
+            };
+            let cols_n = if ui.available_width() < 580.0 { 2usize } else { 4usize };
+            let mut tile_i = 0usize;
+            while tile_i < 4 {
+                ui.columns(cols_n, |cols| {
+                    for c in 0..cols_n {
+                        if tile_i + c < 4 {
+                            draw(&mut cols[c], tile_i + c);
+                        }
+                    }
+                });
+                tile_i += cols_n;
+            }
 
             ui.add_space(12.0);
 
             ui.columns(2, |cols| {
                 themed_glass_card(&mut cols[0], Some(tp.accent_secondary), |ui| {
+                    ui.set_min_width(ui.available_width());
                     render_section_title(
                         ui,
                         IconKind::Layers,
@@ -1706,22 +1757,19 @@ pub(super) fn render_echo_index_sync_subtab(
                                                 crate::theme::active_palette().accent_highlight,
                                             );
                                         }
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                status_beacon(
-                                                    ui,
-                                                    if is_aligned {
-                                                        "FTS 已对齐"
-                                                    } else {
-                                                        "FTS 未对齐"
-                                                    },
-                                                    col,
-                                                    is_aligned,
-                                                    elapsed,
-                                                );
-                                            },
-                                        );
+                                        ui.scope(|ui| {
+                                            status_beacon(
+                                                ui,
+                                                if is_aligned {
+                                                    "FTS 已对齐"
+                                                } else {
+                                                    "FTS 未对齐"
+                                                },
+                                                col,
+                                                is_aligned,
+                                                elapsed,
+                                            );
+                                        });
                                     });
                                     ui.add_space(6.0);
                                     ui.columns(3, |c| {
@@ -1766,6 +1814,7 @@ pub(super) fn render_echo_index_sync_subtab(
                 });
 
                 themed_glass_card(&mut cols[1], Some(crate::theme::active_palette().accent_highlight), |ui| {
+                    ui.set_min_width(ui.available_width());
                     render_section_title(
                         ui,
                         IconKind::VitalPulse,

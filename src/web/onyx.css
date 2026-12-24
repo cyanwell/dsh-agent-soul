@@ -10,9 +10,9 @@
 .onyx {
   color-scheme: dark;
 
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
-    "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-sans: 'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif;
+  --font-display: var(--font-sans);
+  --font-mono: 'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace;
 
   /* —— 三阶冷紫灰明度梯 + 1px 细骨架 —— */
   --background: #050507;

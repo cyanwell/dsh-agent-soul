@@ -202,7 +202,7 @@ void main() {
 
         // 3% 屏幕空间高频微颗粒噪声（消除渐变色带，赋予宣纸/磨砂玻璃光学质感）
         if (u_noise_amt > 0.001) {
-            float grain = (hash12(gl_FragCoord.xy) - 0.5) * u_noise_amt;
+            float grain = (hash12(gl_FragCoord.xy) - 0.5) * min(u_noise_amt, 0.0078);
             body_rgb = clamp(body_rgb + vec3(grain), 0.0, 1.0);
         }
 
@@ -722,7 +722,7 @@ void main() {
     col = mix(col, u_accent_primary, clamp(g1 * amp, 0.0, 0.34));
     col = mix(col, u_accent_secondary, clamp(g2 * amp * 0.92, 0.0, 0.32));
     col = mix(col, u_accent_warm, clamp(g3 * amp * 0.62, 0.0, 0.22));
-    float grain = (neb_hash(gl_FragCoord.xy) - 0.5) * 0.016;
+    float grain = (neb_hash(gl_FragCoord.xy) - 0.5) * 0.0078;
     frag_color = vec4(clamp(col + vec3(grain), 0.0, 1.0), 1.0);
 }
 "#;

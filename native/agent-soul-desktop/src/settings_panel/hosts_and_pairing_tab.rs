@@ -55,7 +55,7 @@ pub(super) fn render_hosts_workspaces_tab(
                     crate::theme::active_palette().semantic_ok,
                 );
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 if action_pill_button(
                     ui,
                     Some(IconKind::RefreshSync),
@@ -236,7 +236,7 @@ pub(super) fn render_hosts_workspaces_tab(
                 }
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 if action_pill_button(
                     ui,
                     Some(IconKind::RefreshSync),
@@ -654,7 +654,7 @@ pub(super) fn render_mobile_pairing_tab(
                 is_running,
                 elapsed,
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 if action_pill_button(
                     ui,
                     Some(IconKind::RefreshSync),

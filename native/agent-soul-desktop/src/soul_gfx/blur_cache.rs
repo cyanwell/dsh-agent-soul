@@ -183,6 +183,20 @@ pub struct BlurPyramid {
     msaa_resolve: Option<PyramidLevel>,
 }
 
+#[inline]
+fn capture_dimensions_valid(width: u32, height: u32) -> bool { width >= 2 && height >= 2 }
+
+#[cfg(test)]
+mod capture_dimension_tests {
+    #[test]
+    fn rejects_zero_and_one_pixel_dimensions() {
+        assert!(!super::capture_dimensions_valid(0, 200));
+        assert!(!super::capture_dimensions_valid(200, 0));
+        assert!(!super::capture_dimensions_valid(1, 1));
+        assert!(super::capture_dimensions_valid(2, 2));
+    }
+}
+
 impl BlurPyramid {
     pub unsafe fn ensure_allocated(
         &mut self,
@@ -353,6 +367,7 @@ impl BlurPyramid {
         quad: &SharedQuadGeometry,
         blur_offset: f32,
     ) -> Option<glow::Texture> {
+        if !capture_dimensions_valid(screen_w, screen_h) { return None; }
         self.ensure_allocated(gl, screen_w, screen_h).ok()?;
         let l0_fbo = self.levels[0].as_ref()?.fbo;
         let l0_w = self.levels[0].as_ref()?.w;
@@ -363,48 +378,27 @@ impl BlurPyramid {
 
         // 优先尝试直接 Blit 到 W/2；若主屏开启了 MSAA 4x 导致跨尺寸 Blit 返回 INVALID_OPERATION，
         // 自动惰性启用 1:1 单采样 Resolve FBO 中转，100% 兼容 NVIDIA / AMD / Intel 全系驱动！
-        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, read_fbo);
-        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(l0_fbo));
-        gl.blit_framebuffer(
-            0,
-            0,
-            screen_w as i32,
-            screen_h as i32,
-            0,
-            0,
-            l0_w as i32,
-            l0_h as i32,
-            glow::COLOR_BUFFER_BIT,
-            glow::LINEAR,
-        );
-
-        let src_for_kawase = if gl.get_error() != glow::NO_ERROR {
-            let sw = screen_w.clamp(16, 4096);
-            let sh = screen_h.clamp(16, 4096);
+        // Probe before binding either target so the sample query cannot disturb READ/DRAW bindings.
+        let samples = super::gl_state::probe_default_fbo_samples_once(gl);
+        let must_resolve = read_fbo.is_none() && samples != Some(0) && samples != Some(1);
+        let src_for_kawase = if must_resolve {
+            let sw = screen_w;
+            let sh = screen_h;
             match &mut self.msaa_resolve {
                 Some(res) => res.resize(gl, sw, sh),
-                None => {
-                    self.msaa_resolve = PyramidLevel::create(gl, sw, sh).ok();
-                }
+                None => self.msaa_resolve = PyramidLevel::create(gl, sw, sh).ok(),
             }
             let res = self.msaa_resolve.as_ref()?;
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, read_fbo);
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(res.fbo));
-            gl.blit_framebuffer(
-                0,
-                0,
-                screen_w as i32,
-                screen_h as i32,
-                0,
-                0,
-                sw as i32,
-                sh as i32,
-                glow::COLOR_BUFFER_BIT,
-                glow::NEAREST,
-            );
-            let _ = gl.get_error();
+            gl.blit_framebuffer(0, 0, screen_w as i32, screen_h as i32, 0, 0, sw as i32, sh as i32, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+            if gl.get_error() != glow::NO_ERROR { return None; }
             res.tex
         } else {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, read_fbo);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(l0_fbo));
+            gl.blit_framebuffer(0, 0, screen_w as i32, screen_h as i32, 0, 0, l0_w as i32, l0_h as i32, glow::COLOR_BUFFER_BIT, glow::LINEAR);
+            if gl.get_error() != glow::NO_ERROR { return None; }
             self.levels[0].as_ref()?.tex
         };
 
@@ -654,6 +648,9 @@ pub fn ensure_l1_stage_backdrop_blur(
             move |info, gl_painter| {
                 let gl = gl_painter.gl();
                 let restore_fbo = gl_painter.intermediate_fbo();
+                let vp = info.viewport_in_pixels();
+                let clip = info.clip_rect_in_pixels();
+                if vp.width_px <= 0 || vp.height_px <= 0 || clip.width_px <= 0 || clip.height_px <= 0 { return; }
                 let src_native = bg_tex_id.and_then(|id| gl_painter.texture(id));
                 let [px_w, px_h] = info.screen_size_px;
                 if px_w < 16 || px_h < 16 {
@@ -712,9 +709,12 @@ pub fn purge_gl_blur_caches_on_next_frame(painter: &Painter, anchor: Rect) {
     let cb = egui::PaintCallback {
         rect: tiny_rect,
         callback: Arc::new(eframe::egui_glow::CallbackFn::new(
-            move |_info, gl_painter| {
+            move |info, gl_painter| {
                 let gl = gl_painter.gl();
                 let restore_fbo = gl_painter.intermediate_fbo();
+                let vp = info.viewport_in_pixels();
+                let clip = info.clip_rect_in_pixels();
+                if vp.width_px <= 0 || vp.height_px <= 0 || clip.width_px <= 0 || clip.height_px <= 0 { return; }
                 unsafe {
                     let _guard = FastCallbackGuard::new(gl, restore_fbo);
                     with_global_gl_engine(gl, |eng| {
@@ -786,6 +786,9 @@ pub fn paint_rack_focus_backdrop_alpha(
             move |info, gl_painter| {
                 let gl = gl_painter.gl();
                 let restore_fbo = gl_painter.intermediate_fbo();
+                let vp = info.viewport_in_pixels();
+                let clip = info.clip_rect_in_pixels();
+                if vp.width_px <= 0 || vp.height_px <= 0 || clip.width_px <= 0 || clip.height_px <= 0 { return; }
                 let [sw, sh] = info.screen_size_px;
                 if sw < 16 || sh < 16 {
                     return;

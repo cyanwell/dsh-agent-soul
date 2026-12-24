@@ -188,7 +188,7 @@
         "borderWidth": 1,
         "doubleBorderInset": 0,
         "glassRefraction": 0.048,
-        "noiseAmount": 0.03,
+        "noiseAmount": 0.01,
         "floatingIslandChrome": false
       }
     },
@@ -241,7 +241,7 @@
         "borderWidth": 1,
         "doubleBorderInset": 0,
         "glassRefraction": 0.06,
-        "noiseAmount": 0.032,
+        "noiseAmount": 0.01,
         "floatingIslandChrome": true
       }
     },
@@ -294,7 +294,7 @@
         "borderWidth": 0.65,
         "doubleBorderInset": 0,
         "glassRefraction": 0.03,
-        "noiseAmount": 0.035,
+        "noiseAmount": 0.01,
         "floatingIslandChrome": false
       }
     },
@@ -347,7 +347,7 @@
         "borderWidth": 1,
         "doubleBorderInset": 0,
         "glassRefraction": 0.05,
-        "noiseAmount": 0.03,
+        "noiseAmount": 0.01,
         "floatingIslandChrome": false
       }
     },
@@ -400,7 +400,7 @@
         "borderWidth": 1,
         "doubleBorderInset": 0,
         "glassRefraction": 0.03,
-        "noiseAmount": 0.034,
+        "noiseAmount": 0.01,
         "floatingIslandChrome": false
       }
     },
@@ -453,7 +453,7 @@
         "borderWidth": 1,
         "doubleBorderInset": 3.5,
         "glassRefraction": 0.04,
-        "noiseAmount": 0.03,
+        "noiseAmount": 0.01,
         "floatingIslandChrome": false
       }
     },
@@ -506,7 +506,7 @@
         "borderWidth": 1,
         "doubleBorderInset": 0,
         "glassRefraction": 0.05,
-        "noiseAmount": 0.032,
+        "noiseAmount": 0.01,
         "floatingIslandChrome": false
       }
     },
@@ -559,7 +559,7 @@
         "borderWidth": 1,
         "doubleBorderInset": 3,
         "glassRefraction": 0.05,
-        "noiseAmount": 0.03,
+        "noiseAmount": 0.01,
         "floatingIslandChrome": false
       }
     },
@@ -612,7 +612,7 @@
         "borderWidth": 1.2,
         "doubleBorderInset": 0,
         "glassRefraction": 0.05,
-        "noiseAmount": 0.025,
+        "noiseAmount": 0.01,
         "floatingIslandChrome": false
       }
     },
@@ -665,7 +665,7 @@
         "borderWidth": 1,
         "doubleBorderInset": 1.5,
         "glassRefraction": 0.06,
-        "noiseAmount": 0.015,
+        "noiseAmount": 0.01,
         "floatingIslandChrome": true
       }
     },
@@ -718,7 +718,7 @@
         "borderWidth": 1,
         "doubleBorderInset": 1.5,
         "glassRefraction": 0.06,
-        "noiseAmount": 0.02,
+        "noiseAmount": 0.01,
         "floatingIslandChrome": true
       }
     },
@@ -824,7 +824,7 @@
         "borderWidth": 1.15,
         "doubleBorderInset": 0,
         "glassRefraction": 0,
-        "noiseAmount": 0.014,
+        "noiseAmount": 0.01,
         "floatingIslandChrome": false
       }
     },

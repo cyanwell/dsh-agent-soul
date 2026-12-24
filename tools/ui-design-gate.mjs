@@ -44,6 +44,12 @@ const CDN_URL_RE = /https?:\/\/(?:cdn\.jsdelivr\.net|unpkg\.com|cdnjs\.cloudflar
 
 // G-012: 假暗夜 CSS filter: invert(...) 反相 hack
 const FILTER_INVERT_RE = /filter\s*:\s*[^;{}]*invert\s*\(/gi;
+const FE_TURBULENCE_RE = /\bfeTurbulence\b/gi;
+const LANXI_FONT_RE = /Lanxi-/gi;
+const LEGACY_RESPONSIVE_PAGES = [
+  'context.html', 'dashboard.html', 'diary.html', 'galaxy-lab.html', 'galaxy.html', 'lumen.html',
+  'organs.html', 'pairing.html', 'params.html', 'plugins.html', 'sphere.html', 'status.html', 'waker.html', 'yantai.html',
+];
 
 // G-012: 主舞台 / 画布使用 object-fit: cover 裁切构图
 const STAGE_OBJECT_FIT_COVER_RE = /(#world|canvas|\.stage)[^{]*\{[^}]*object-fit\s*:\s*cover[^}]*\}/gis;
@@ -96,6 +102,19 @@ function lineNumberAt(text, index) {
     if (text.charCodeAt(i) === 10) line += 1;
   }
   return line;
+}
+
+function findBodyMonospaceRules(cssText) {
+  const hits = [];
+  const ruleRe = /([^{}]+)\{([^{}]*)\}/g;
+  let match;
+  while ((match = ruleRe.exec(cssText)) !== null) {
+    if (!/(?:^|[,\s])body(?:$|[.#:[\s])/i.test(match[1])) continue;
+    if (/font(?:-family)?\s*:[^;}]*monospace/i.test(match[2])) {
+      hits.push(match.index);
+    }
+  }
+  return hits;
 }
 
 function stripCssCommentsPreserveLines(cssText) {
@@ -347,6 +366,25 @@ export function runUiDesignGate({ rootDir = DEFAULT_ROOT, rootFontPx: explicitRo
 
     scanWebCommon(fp, rel, ext, content);
 
+    if (ext === '.css' || ext === '.js' || ext === '.mjs' || ext === '.html' || ext === '.htm' || ext === '.svg') {
+      FE_TURBULENCE_RE.lastIndex = 0;
+      let noiseMatch;
+      while ((noiseMatch = FE_TURBULENCE_RE.exec(content)) !== null) {
+        addFail('WEB-NO-FE-TURBULENCE', rel, lineNumberAt(content, noiseMatch.index), 'feTurbulence noise filters are prohibited in theme surfaces');
+      }
+      LANXI_FONT_RE.lastIndex = 0;
+      let lanxiMatch;
+      while ((lanxiMatch = LANXI_FONT_RE.exec(content)) !== null) {
+        addFail('WEB-NO-LANXI-FONT', rel, lineNumberAt(content, lanxiMatch.index), 'Lanxi- font-family references are prohibited');
+      }
+      if (ext === '.css' || ext === '.html' || ext === '.htm') {
+        const cssForBodyCheck = stripCssCommentsPreserveLines(content);
+        for (const bodyRuleIndex of findBodyMonospaceRules(cssForBodyCheck)) {
+          addFail('WEB-NO-BODY-MONOSPACE', rel, lineNumberAt(cssForBodyCheck, bodyRuleIndex), 'body-level monospace hard-coding is prohibited');
+        }
+      }
+    }
+
     // 柔和提示：HTML 可见区域未清理占位文案
     if (ext === '.html' || ext === '.htm') {
       const visibleHtml = content
@@ -366,6 +404,28 @@ export function runUiDesignGate({ rootDir = DEFAULT_ROOT, rootFontPx: explicitRo
   }
 
   // ── Check 2.6：扫描 plugins/*/ui/（覆盖 .html / .htm / .css / .js / .mjs） ──
+  if (hasTokensCss) {
+    const tokensText = stripCssCommentsPreserveLines(fs.readFileSync(tokensCssPath, 'utf8'));
+    const scrimDeclarations = [...tokensText.matchAll(/--as-scrim-[a-z0-9-]+\s*:\s*([^;]+);/gi)];
+    for (const match of scrimDeclarations.slice(-3)) {
+      const alphas = [...match[1].matchAll(/rgba?\(\s*[^,()]+\s*,\s*[^,()]+\s*,\s*[^,()]+\s*,\s*([0-9]*\.?[0-9]+)\s*\)/gi)].map((m) => Number(m[1]));
+      if (alphas.length === 0 || alphas.some((alpha) => alpha > 0.5)) {
+        addFail('WEB-LIGHT-SCRIM-ALPHA', 'src/web/shared/tokens.css', lineNumberAt(tokensText, match.index), `light scrim alpha must be <= 0.50 (${alphas.length ? Math.max(...alphas).toFixed(2) : 'unparseable'})`);
+      }
+    }
+  }
+  for (const pageName of LEGACY_RESPONSIVE_PAGES) {
+    const pagePath = path.join(webDir, pageName);
+    if (!fs.existsSync(pagePath)) continue;
+    const pageText = stripCssCommentsPreserveLines(fs.readFileSync(pagePath, 'utf8'));
+    for (const width of ['960px', '680px']) {
+      const breakpointRe = new RegExp(String.raw`@media\s*\([^)]*max-width\s*:\s*${width}\s*\)`, 'i');
+      if (!breakpointRe.test(pageText)) {
+        addFail('WEB-LEGACY-RESPONSIVE', toRel(absRoot, pagePath), null, `legacy HTML page is missing @media max-width: ${width}`);
+      }
+    }
+  }
+
   const pluginUiFiles = [];
   if (fs.existsSync(pluginsDir)) {
     for (const ent of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
@@ -768,6 +828,11 @@ export function runUiDesignGate({ rootDir = DEFAULT_ROOT, rootFontPx: explicitRo
 
   const ruleCount = (prefix) => failures.filter((f) => f.rule.startsWith(prefix)).length;
   const checks = {
+    noFeTurbulence: { pass: ruleCount('WEB-NO-FE-TURBULENCE') === 0, failCount: ruleCount('WEB-NO-FE-TURBULENCE') },
+    noLanxiFonts: { pass: ruleCount('WEB-NO-LANXI-FONT') === 0, failCount: ruleCount('WEB-NO-LANXI-FONT') },
+    noBodyMonospace: { pass: ruleCount('WEB-NO-BODY-MONOSPACE') === 0, failCount: ruleCount('WEB-NO-BODY-MONOSPACE') },
+    lightScrimAlpha: { pass: ruleCount('WEB-LIGHT-SCRIM-ALPHA') === 0, failCount: ruleCount('WEB-LIGHT-SCRIM-ALPHA') },
+    legacyResponsive: { pass: ruleCount('WEB-LEGACY-RESPONSIVE') === 0, failCount: ruleCount('WEB-LEGACY-RESPONSIVE') },
     noExternalCdn: { pass: ruleCount('G-014-NO-CDN') === 0, failCount: ruleCount('G-014-NO-CDN') },
     noFilterInvert: { pass: ruleCount('G-012-NO-FILTER-INVERT') === 0, failCount: ruleCount('G-012-NO-FILTER-INVERT') },
     noStageCoverCrop: { pass: ruleCount('G-012-STAGE-CONTAIN') === 0, failCount: ruleCount('G-012-STAGE-CONTAIN') },
@@ -831,6 +896,11 @@ if (isDirectRun()) {
     console.log(`Root   : ${report.root}`);
     console.log(`Scanned: ${report.stats.webFilesScanned} web files, ${report.stats.pluginUiFilesScanned} plugin UI files, ${report.stats.nativeFilesScanned} Rust UI files, ${report.stats.themesScanned} theme packs (rootFont=${report.stats.rootFontPx}px)`);
     console.log(`Checks :`);
+    console.log(`  [${report.checks.noFeTurbulence.pass ? 'PASS' : 'FAIL'}] Zero feTurbulence theme-surface noise`);
+    console.log(`  [${report.checks.noLanxiFonts.pass ? 'PASS' : 'FAIL'}] Zero Lanxi- font references`);
+    console.log(`  [${report.checks.noBodyMonospace.pass ? 'PASS' : 'FAIL'}] Zero body-level monospace hard-coding`);
+    console.log(`  [${report.checks.lightScrimAlpha.pass ? 'PASS' : 'FAIL'}] Light scrim alpha <= 0.50`);
+    console.log(`  [${report.checks.legacyResponsive.pass ? 'PASS' : 'FAIL'}] Legacy pages include 960px and 680px breakpoints`);
     console.log(`  [${report.checks.noExternalCdn.pass ? 'PASS' : 'FAIL'}] Zero external CDN scripts/fonts (G-014)`);
     console.log(`  [${report.checks.noFilterInvert.pass ? 'PASS' : 'FAIL'}] Zero filter: invert() fake dark-mode hacks (G-012)`);
     console.log(`  [${report.checks.noStageCoverCrop.pass ? 'PASS' : 'FAIL'}] Zero main-stage object-fit: cover cropping (G-012)`);

@@ -22,7 +22,8 @@
 use crate::panels::EchoSubTab;
 use crate::theme::{
     active_motion_mode, active_palette, bold_family_for, contrast_on, is_low_power_lite_mode,
-    palette, serif_family_for, wcag_contrast_ratio, MotionMode, ThemeId, ThemePalette,
+    palette, scaled_px, serif_family_for, type_scale, wcag_contrast_ratio, MotionMode, ThemeId,
+    ThemePalette,
 };
 use crate::ui_kit::bold_text;
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
@@ -4412,72 +4413,395 @@ pub fn render_ui_preset_showcase_cards(
             }
             match idx {
                 0 => {
-                    // ORIGINAL classic workbench schematic (top bar + left rail + two cards)
-                    p.rect_filled(
-                        Rect::from_min_size(preview_rect.left_top(), vec2(preview_rect.width(), 10.0)),
-                        CornerRadius::ZERO,
-                        palette::with_alpha(tokens.steel_decor, 110),
+                    // 01 经典工作台：顶栏窗口点 + 左侧导航轨 + 双卡工作区 + 右侧检视栏
+                    let top_h = 10.0_f32;
+                    let top_r = Rect::from_min_size(
+                        preview_rect.left_top(),
+                        vec2(preview_rect.width(), top_h),
                     );
                     p.rect_filled(
-                        Rect::from_min_size(
-                            pos2(preview_rect.left() + 4.0, preview_rect.top() + 14.0),
-                            vec2(26.0, preview_rect.height() - 18.0),
-                        ),
+                        top_r,
                         CornerRadius::ZERO,
-                        palette::with_alpha(tokens.steel_decor, 75),
+                        palette::with_alpha(tokens.steel_decor, 108),
+                    );
+                    for i in 0..3 {
+                        p.circle_filled(
+                            pos2(top_r.left() + 6.0 + i as f32 * 5.0, top_r.center().y),
+                            1.3,
+                            palette::with_alpha(tokens.ink_secondary, 150),
+                        );
+                    }
+                    // 左侧导航轨 + 三枚导航点
+                    let rail_r = Rect::from_min_size(
+                        pos2(preview_rect.left() + 4.0, preview_rect.top() + top_h + 4.0),
+                        vec2(22.0, preview_rect.height() - top_h - 8.0),
+                    );
+                    p.rect_filled(
+                        rail_r,
+                        CornerRadius::same(2),
+                        palette::with_alpha(tokens.steel_decor, 66),
+                    );
+                    for i in 0..3 {
+                        let pip = Rect::from_min_size(
+                            pos2(rail_r.left() + 5.0, rail_r.top() + 5.0 + i as f32 * 8.0),
+                            vec2(12.0, 2.4),
+                        );
+                        p.rect_filled(
+                            pip,
+                            CornerRadius::same(1),
+                            if i == 0 {
+                                tokens.accent
+                            } else {
+                                palette::with_alpha(tokens.steel_decor, 150)
+                            },
+                        );
+                    }
+                    // 主工作区：两张堆叠卡片 + 右侧检视栏
+                    let main_l = preview_rect.left() + 30.0;
+                    let main_r = preview_rect.right() - 20.0;
+                    let main_t = preview_rect.top() + top_h + 5.0;
+                    let main_b = preview_rect.bottom() - 6.0;
+                    let card_w = ((main_r - main_l) * 0.60).max(20.0);
+                    for k in 0..2 {
+                        let cy = main_t + 2.0 + k as f32 * ((main_b - main_t) * 0.46);
+                        let card = Rect::from_min_size(
+                            pos2(main_l, cy),
+                            vec2(card_w, (main_b - main_t) * 0.40),
+                        );
+                        p.rect_filled(
+                            card,
+                            CornerRadius::same(2),
+                            palette::with_alpha(
+                                tokens.surface_clean,
+                                if tokens.is_light { 210 } else { 170 },
+                            ),
+                        );
+                        p.rect_stroke(
+                            card,
+                            CornerRadius::same(2),
+                            Stroke::new(0.75_f32, palette::with_alpha(tokens.hairline_muted, 175)),
+                            StrokeKind::Inside,
+                        );
+                        p.rect_filled(
+                            Rect::from_min_size(
+                                pos2(card.left() + 4.0, card.top() + 3.5),
+                                vec2((card.width() * 0.44).max(10.0), 2.0),
+                            ),
+                            CornerRadius::same(1),
+                            palette::with_alpha(tokens.accent, if k == 0 { 200 } else { 150 }),
+                        );
+                        for line in 0..2 {
+                            p.rect_filled(
+                                Rect::from_min_size(
+                                    pos2(card.left() + 4.0, card.top() + 8.5 + line as f32 * 4.0),
+                                    vec2((card.width() * (0.78 - line as f32 * 0.18)).max(8.0), 1.6),
+                                ),
+                                CornerRadius::same(1),
+                                palette::with_alpha(tokens.steel_decor, 140),
+                            );
+                        }
+                    }
+                    // 右侧检视栏（细描边 + 三行刻度）
+                    let insp = Rect::from_min_max(
+                        pos2(main_l + card_w + 5.0, main_t + 2.0),
+                        pos2(main_r, main_b),
                     );
                     p.rect_stroke(
-                        Rect::from_min_size(
-                            pos2(preview_rect.left() + 36.0, preview_rect.top() + 16.0),
-                            vec2(preview_rect.width() - 42.0, preview_rect.height() - 22.0),
-                        ),
+                        insp,
                         CornerRadius::same(2),
-                        Stroke::new(0.8_f32, tokens.steel_decor),
+                        Stroke::new(0.7_f32, palette::with_alpha(tokens.steel_decor, 140)),
                         StrokeKind::Inside,
+                    );
+                    for line in 0..3 {
+                        p.rect_filled(
+                            Rect::from_min_size(
+                                pos2(insp.left() + 4.0, insp.top() + 4.0 + line as f32 * 4.5),
+                                vec2(
+                                    (insp.width() - 8.0).max(6.0) * (0.9 - line as f32 * 0.2),
+                                    1.4,
+                                ),
+                            ),
+                            CornerRadius::same(1),
+                            palette::with_alpha(tokens.ink_secondary, 120),
+                        );
+                    }
+                    // 底部状态线
+                    p.line_segment(
+                        [
+                            pos2(preview_rect.left() + 8.0, preview_rect.bottom() - 3.0),
+                            pos2(preview_rect.right() - 8.0, preview_rect.bottom() - 3.0),
+                        ],
+                        Stroke::new(0.7_f32, palette::with_alpha(tokens.hairline_muted, 140)),
                     );
                 }
                 1 => {
-                    // TIDAL LETTERS arc schematic
-                    let ac = pos2(preview_rect.left() + preview_rect.width() * 0.44, preview_rect.top() + 14.0);
-                    paint_blueprint_dial_arc(&p, ac, 38.0, 5.0, 82.0, tokens.accent, 8);
+                    // 02 潮汐来信：大弧潮汐刻度 + 信封卡（折线 / 邮戳 / 波纹）
+                    let ac = pos2(
+                        preview_rect.left() + preview_rect.width() * 0.36,
+                        preview_rect.top() + 20.0,
+                    );
+                    paint_blueprint_dial_arc(&p, ac, 30.0, 200.0, 340.0, tokens.accent, 12);
+                    paint_blueprint_dial_arc(
+                        &p,
+                        ac,
+                        22.0,
+                        205.0,
+                        335.0,
+                        palette::with_alpha(tokens.accent, 150),
+                        10,
+                    );
+                    p.circle_filled(ac, 2.0, tokens.accent);
+                    // 信封主体
+                    let env = Rect::from_min_size(
+                        pos2(
+                            preview_rect.left() + preview_rect.width() * 0.40,
+                            preview_rect.top() + 10.0,
+                        ),
+                        vec2(
+                            (preview_rect.width() * 0.48).max(34.0),
+                            preview_rect.height() - 22.0,
+                        ),
+                    );
+                    p.rect_filled(
+                        env,
+                        CornerRadius::same(3),
+                        palette::with_alpha(
+                            tokens.surface_clean,
+                            if tokens.is_light { 224 } else { 188 },
+                        ),
+                    );
+                    p.rect_stroke(
+                        env,
+                        CornerRadius::same(3),
+                        Stroke::new(0.8_f32, palette::with_alpha(tokens.accent, 170)),
+                        StrokeKind::Inside,
+                    );
+                    // 信封折线（V 形翻盖）
+                    p.line_segment(
+                        [
+                            env.left_top(),
+                            pos2(env.center().x, env.top() + env.height() * 0.42),
+                        ],
+                        Stroke::new(0.75_f32, palette::with_alpha(tokens.accent, 150)),
+                    );
+                    p.line_segment(
+                        [
+                            env.right_top(),
+                            pos2(env.center().x, env.top() + env.height() * 0.42),
+                        ],
+                        Stroke::new(0.75_f32, palette::with_alpha(tokens.accent, 150)),
+                    );
+                    // 右上邮戳方框
+                    let stamp = Rect::from_min_size(
+                        pos2(env.right() - 13.0, env.top() + 3.5),
+                        vec2(9.0, 9.0),
+                    );
+                    p.rect_stroke(
+                        stamp,
+                        CornerRadius::same(1),
+                        Stroke::new(0.8_f32, tokens.accent),
+                        StrokeKind::Inside,
+                    );
+                    p.circle_filled(stamp.center(), 1.4, tokens.accent);
+                    // 底部三道潮汐波纹
+                    for i in 0..3 {
+                        let yy = env.bottom() - 4.0 - i as f32 * 2.6;
+                        p.line_segment(
+                            [
+                                pos2(env.left() + 5.0, yy),
+                                pos2(env.right() - 5.0, yy),
+                            ],
+                            Stroke::new(
+                                0.7_f32,
+                                palette::with_alpha(tokens.wave_primary, 140u8.saturating_sub(i as u8 * 30)),
+                            ),
+                        );
+                    }
+                    // 左上主题色条
                     p.rect_filled(
                         Rect::from_min_size(
                             pos2(preview_rect.left() + 8.0, preview_rect.top() + 8.0),
-                            vec2(26.0, 8.0),
+                            vec2(20.0, 3.0),
                         ),
-                        CornerRadius::ZERO,
+                        CornerRadius::same(1),
                         tokens.accent,
                     );
                 }
                 _ => {
-                    // CUSTOM / ISLAND preset schematic
-                    paint_arc_domain_icon(
+                    // 03 / ASTRAL / ISLAND 悬浮液璃灵动岛 + 全景角色舞台精致建筑示意图
+                    let island_w = (preview_rect.width() * 0.56).clamp(72.0, 148.0);
+                    let island_h = 11.5_f32;
+                    let island_r = Rect::from_center_size(
+                        pos2(preview_rect.center().x, preview_rect.top() + 11.0),
+                        vec2(island_w, island_h),
+                    );
+                    p.rect_filled(
+                        island_r,
+                        CornerRadius::same(6),
+                        palette::with_alpha(tokens.surface_clean, if tokens.is_light { 228 } else { 210 }),
+                    );
+                    p.rect_stroke(
+                        island_r,
+                        CornerRadius::same(6),
+                        Stroke::new(0.95_f32, palette::with_alpha(tokens.accent, 210)),
+                        StrokeKind::Inside,
+                    );
+                    // 灵动岛内部导航胶囊微点 + 在线状态指示点
+                    let pill_w = 10.0_f32;
+                    let start_x = island_r.left() + 10.0;
+                    for i in 0..3 {
+                        let px = start_x + (i as f32) * (pill_w + 5.0);
+                        if px + pill_w > island_r.right() - 18.0 {
+                            break;
+                        }
+                        let is_sel = i == 0;
+                        p.rect_filled(
+                            Rect::from_min_size(
+                                pos2(px, island_r.center().y - 1.5),
+                                vec2(pill_w, 3.0),
+                            ),
+                            CornerRadius::same(1),
+                            if is_sel {
+                                tokens.accent
+                            } else {
+                                palette::with_alpha(tokens.steel_decor, 175)
+                            },
+                        );
+                    }
+                    p.circle_filled(
+                        pos2(island_r.right() - 9.0, island_r.center().y),
+                        2.3,
+                        tp.semantic_ok,
+                    );
+
+                    // 右侧全景角色舞台：双层星轨弧线 + 抽象人物剪影与四角星芒
+                    let stage_cx = preview_rect.left() + preview_rect.width() * 0.72;
+                    let stage_cy = preview_rect.top() + preview_rect.height() * 0.62;
+                    paint_blueprint_dial_arc(
                         &p,
-                        preview_rect.center(),
-                        30.0,
-                        ArcDomainIcon::Plugins,
-                        tokens.ink_secondary,
+                        pos2(stage_cx, stage_cy + 14.0),
+                        34.0,
+                        180.0,
+                        335.0,
+                        palette::with_alpha(tokens.accent, 130),
+                        10,
+                    );
+                    p.circle_stroke(
+                        pos2(stage_cx, stage_cy - 10.0),
+                        5.2,
+                        Stroke::new(0.95_f32, palette::with_alpha(tokens.ink_secondary, 190)),
+                    );
+                    let shoulder = vec![
+                        pos2(stage_cx - 12.0, preview_rect.bottom() - 8.0),
+                        pos2(stage_cx - 7.5, stage_cy - 2.0),
+                        pos2(stage_cx + 7.5, stage_cy - 2.0),
+                        pos2(stage_cx + 12.0, preview_rect.bottom() - 8.0),
+                    ];
+                    p.add(Shape::convex_polygon(
+                        shoulder,
+                        palette::with_alpha(tokens.accent, 42),
+                        Stroke::new(0.85_f32, palette::with_alpha(tokens.accent, 165)),
+                    ));
+                    let star_c = pos2(stage_cx + 16.0, stage_cy - 14.0);
+                    let sr = 3.5_f32;
+                    p.line_segment(
+                        [pos2(star_c.x - sr, star_c.y), pos2(star_c.x + sr, star_c.y)],
+                        Stroke::new(1.0_f32, tokens.accent),
+                    );
+                    p.line_segment(
+                        [pos2(star_c.x, star_c.y - sr), pos2(star_c.x, star_c.y + sr)],
+                        Stroke::new(1.0_f32, tokens.accent),
+                    );
+
+                    // 左下悬浮对话输入舱轮廓（圆角 + 斜角强调线 + 简笔占位文字）
+                    let dock_w = (preview_rect.width() * 0.48).max(52.0);
+                    let dock_r = Rect::from_min_size(
+                        pos2(preview_rect.left() + 8.0, preview_rect.bottom() - 25.0),
+                        vec2(dock_w, 16.0),
+                    );
+                    p.rect_filled(
+                        dock_r,
+                        CornerRadius::same(4),
+                        palette::with_alpha(tokens.surface_clean, if tokens.is_light { 220 } else { 196 }),
+                    );
+                    p.rect_stroke(
+                        dock_r,
+                        CornerRadius::same(4),
+                        Stroke::new(0.85_f32, palette::with_alpha(tokens.accent, 155)),
+                        StrokeKind::Inside,
+                    );
+                    p.rect_filled(
+                        Rect::from_min_size(
+                            pos2(dock_r.left() + 6.0, dock_r.center().y - 1.2),
+                            vec2((dock_w * 0.46).max(16.0), 2.4),
+                        ),
+                        CornerRadius::same(1),
+                        palette::with_alpha(tokens.steel_decor, 160),
+                    );
+                    p.circle_filled(
+                        pos2(dock_r.right() - 7.0, dock_r.center().y),
+                        2.5,
                         tokens.accent,
+                    );
+
+                    // 左上两道极轻的问候标题线
+                    p.rect_filled(
+                        Rect::from_min_size(
+                            pos2(preview_rect.left() + 10.0, preview_rect.top() + 24.0),
+                            vec2((preview_rect.width() * 0.30).max(26.0), 3.0),
+                        ),
+                        CornerRadius::same(1),
+                        palette::with_alpha(tokens.ink_secondary, 130),
+                    );
+                    p.rect_filled(
+                        Rect::from_min_size(
+                            pos2(preview_rect.left() + 10.0, preview_rect.top() + 30.0),
+                            vec2((preview_rect.width() * 0.20).max(18.0), 2.0),
+                        ),
+                        CornerRadius::same(1),
+                        palette::with_alpha(tokens.steel_decor, 120),
+                    );
+
+                    // 底部极细悬浮状态线
+                    p.line_segment(
+                        [
+                            pos2(preview_rect.left() + 8.0, preview_rect.bottom() - 4.0),
+                            pos2(preview_rect.right() - 8.0, preview_rect.bottom() - 4.0),
+                        ],
+                        Stroke::new(0.75_f32, palette::with_alpha(tokens.hairline_muted, 150)),
                     );
                 }
             }
 
             // Text stack
             let ty = preview_rect.bottom() + 12.0;
-            p.text(
-                pos2(rect.left() + 12.0, ty),
-                Align2::LEFT_CENTER,
-                if card.active && card_w < 218.0 {
-                    card.code.to_owned()
-                } else {
-                    format!("{}  /  {}", card.code, card.en_label)
-                },
-                FontId::monospace(11.0),
-                if card.active {
-                    tokens.accent
-                } else {
-                    tokens.steel_decor
-                },
+            let code_label = if card.active && card_w < 218.0 {
+                card.code.to_owned()
+            } else {
+                format!("{}  /  {}", card.code, card.en_label)
+            };
+            let code_col = if card.active {
+                tokens.accent
+            } else {
+                tokens.steel_decor
+            };
+            // 「当前启用」徽章预留右侧 66px，长标题在徽章前裁切，绝不遮挡。
+            let code_clip = Rect::from_min_max(
+                pos2(rect.left() + 12.0, ty - 9.0),
+                pos2(
+                    rect.right() - if card.active { 66.0 } else { 12.0 },
+                    ty + 9.0,
+                ),
+            );
+            let code_galley = p.layout_no_wrap(
+                code_label,
+                FontId::monospace(scaled_px(type_scale::MICRO)),
+                code_col,
+            );
+            p.with_clip_rect(code_clip).galley(
+                pos2(rect.left() + 12.0, ty - code_galley.size().y * 0.5),
+                code_galley,
+                code_col,
             );
             p.text(
                 pos2(rect.left() + 12.0, ty + 20.0),
@@ -4517,7 +4841,7 @@ pub fn render_ui_preset_showcase_cards(
                     tag.center(),
                     Align2::CENTER_CENTER,
                     "当前启用",
-                    FontId::proportional(11.0),
+                    FontId::proportional(scaled_px(type_scale::MICRO)),
                     tokens.on_accent,
                 );
             }

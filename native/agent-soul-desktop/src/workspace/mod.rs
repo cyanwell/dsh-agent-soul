@@ -6250,7 +6250,7 @@ fn render_center_column(
         let cw = (center_w * 0.88).clamp(tw, 840.0).min((center_w - 24.0).max(260.0));
         (cw, tw, ((center_w - cw) * 0.5).max(8.0))
     } else if is_home_empty && cur_theme != ThemeId::TideLetterR2 && center_w >= 760.0 {
-        let cw = (center_w * 0.54).clamp(360.0, 660.0).min((center_w - 48.0).max(320.0));
+        let cw = (center_w * 0.42).clamp(320.0, 440.0).min((center_w - 48.0).max(320.0));
         let pad = (center_w * 0.045).clamp(28.0, 96.0);
         (cw, cw, pad)
     } else {
@@ -6335,6 +6335,7 @@ fn render_center_column(
                         if state.messages.is_empty() && !state.frames_loading {
                             render_welcome_hero(
                                 ui, api, state, health, text_col_w, scroll_h, elapsed,
+                                crate::active_theme_overrides().backdrop_mode == crate::theme::BackdropMode::Image,
                             );
                         } else {
                             let mut open_img_req: Option<(u64, [usize; 2])> = None;

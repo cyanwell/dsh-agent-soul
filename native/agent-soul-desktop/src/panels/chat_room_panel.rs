@@ -8,7 +8,7 @@ use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, Ri
 use serde_json::{json, Value};
 
 use crate::api::ApiHub;
-use crate::theme::active_palette;
+use crate::theme::{active_palette, type_scale};
 
 #[derive(Debug, Clone)]
 pub struct ChatRoomPanelState {
@@ -315,7 +315,7 @@ pub fn render_chat_room_panel(
                                 });
                             });
                             if state.discovered_agents.is_empty() {
-                                ui.label(RichText::new("正在检测已连接的 MCP 智能体…").size(11.0).color(tp.text_muted));
+                                ui.label(RichText::new("正在检测已连接的 MCP 智能体…").size(type_scale::MICRO).color(tp.text_muted));
                             } else {
                                 for ag in state.discovered_agents.clone() {
                                     let aid = ag.get("id").and_then(|s| s.as_str()).unwrap_or("");
@@ -432,14 +432,14 @@ pub fn render_chat_room_panel(
                                                     api.fetch_chat_room_detail(rid.to_string());
                                                 }
                                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                    ui.label(RichText::new(badge).size(11.0).color(bcol));
+                                                    ui.label(RichText::new(badge).size(type_scale::MICRO).color(bcol));
                                                 });
                                             });
                                             let budget_txt = match limit {
                                                 Some(l) => format!("{mcount} 人 · 总 {consumed}/{l} · 单次 {burst_limit}"),
                                                 None => format!("{mcount} 人 · 总 {consumed}/∞ · 单次 {burst_limit}"),
                                             };
-                                            ui.label(RichText::new(budget_txt).size(11.0).color(tp.text_muted));
+                                            ui.label(RichText::new(budget_txt).size(type_scale::MICRO).color(tp.text_muted));
                                             ui.add_space(4.0);
                                             ui.horizontal(|ui| {
                                                 let pin_lbl = if pinned { "取消置顶" } else { "置顶" };
@@ -464,12 +464,12 @@ pub fn render_chat_room_panel(
                                                 ui.add_space(6.0);
                                                 ui.separator();
                                                 ui.add_space(4.0);
-                                                ui.label(RichText::new("群名").size(11.0).color(tp.text_muted));
+                                                ui.label(RichText::new("群名").size(type_scale::MICRO).color(tp.text_muted));
                                                 ui.text_edit_singleline(&mut state.edit_title);
                                                 ui.horizontal(|ui| {
-                                                    ui.label(RichText::new("总回合").size(11.0).color(tp.text_muted));
+                                                    ui.label(RichText::new("总回合").size(type_scale::MICRO).color(tp.text_muted));
                                                     ui.add(egui::TextEdit::singleline(&mut state.edit_turn_limit).desired_width(48.0));
-                                                    ui.label(RichText::new("单次").size(11.0).color(tp.text_muted));
+                                                    ui.label(RichText::new("单次").size(type_scale::MICRO).color(tp.text_muted));
                                                     ui.add(egui::TextEdit::singleline(&mut state.edit_burst_limit).desired_width(40.0));
                                                 });
                                                 ui.add_space(4.0);
@@ -588,7 +588,7 @@ pub fn render_chat_room_panel(
                             };
                             ui.label(RichText::new(btxt).size(12.0).color(tp.text_muted));
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.scope(|ui| {
                                 if ui.button("刷新").clicked() {
                                     api.fetch_chat_room_detail(rid.clone());
                                 }
@@ -685,7 +685,7 @@ pub fn render_chat_room_panel(
                                                     display_name_of(agent),
                                                     seq
                                                 ))
-                                                .size(11.0)
+                                                .size(type_scale::MICRO)
                                                 .color(tp.text_muted),
                                             );
                                             Frame::new()
@@ -902,7 +902,7 @@ pub fn render_chat_room_panel(
                                             ui.horizontal(|ui| {
                                                 ui.label(RichText::new(dname).size(12.5).color(tp.text_primary));
                                                 if speaking {
-                                                    ui.label(RichText::new("发言中").size(11.0).color(tp.accent_primary));
+                                                    ui.label(RichText::new("发言中").size(type_scale::MICRO).color(tp.accent_primary));
                                                 }
                                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                     if ui.button("改名").clicked() {
@@ -937,7 +937,7 @@ pub fn render_chat_room_panel(
                                                     "{host} · {}",
                                                     if mode == "manual" { "手动接力" } else { "自动" }
                                                 ))
-                                                .size(11.0)
+                                                .size(type_scale::MICRO)
                                                 .color(tp.text_muted),
                                             );
                                         });

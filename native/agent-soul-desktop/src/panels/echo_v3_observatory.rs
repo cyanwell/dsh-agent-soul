@@ -225,7 +225,7 @@ pub fn render_echo_v3_observatory_subtab(
                                 .color(tp.text_secondary),
                         );
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.scope(|ui| {
                         let any_loading = state.echo_v3.loading
                             || state.echo_v3.v31_loading
                             || state.echo_v3.embedder_loading
@@ -489,7 +489,20 @@ pub fn render_echo_v3_observatory_subtab(
                             let fval = it.get("fitness").and_then(Value::as_f64).unwrap_or(0.0);
                             let wins = it.get("wins").and_then(Value::as_u64).unwrap_or(0);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("{id}  (f={fval:.2}, 胜={wins})")).size(crate::theme::scaled_px(type_scale::CAPTION)).color(tp.text_primary));
+                                let id_line = format!("{id}  (f={fval:.2}, 胜={wins})");
+                                let id_w = (ui.available_width() - 72.0).max(56.0);
+                                ui.scope(|ui| {
+                                    ui.set_max_width(id_w);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&id_line)
+                                                .size(crate::theme::scaled_px(type_scale::CAPTION))
+                                                .color(tp.text_primary),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&id_line);
+                                });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if micro_pill_button(ui, "休眠", tp.text_muted, false).clicked()
                                         && !state.echo_v3.action_busy
@@ -514,7 +527,20 @@ pub fn render_echo_v3_observatory_subtab(
                             let fval = it.get("fitness").and_then(Value::as_f64).unwrap_or(0.0);
                             let miss = it.get("missStreak").and_then(Value::as_u64).unwrap_or(0);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("{id}  (f={fval:.2}, 忽略={miss})")).size(crate::theme::scaled_px(type_scale::CAPTION)).color(tp.text_primary));
+                                let id_line = format!("{id}  (f={fval:.2}, 忽略={miss})");
+                                let id_w = (ui.available_width() - 92.0).max(56.0);
+                                ui.scope(|ui| {
+                                    ui.set_max_width(id_w);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&id_line)
+                                                .size(crate::theme::scaled_px(type_scale::CAPTION))
+                                                .color(tp.text_primary),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&id_line);
+                                });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if micro_pill_button(ui, "一键唤醒", tp.semantic_ok, false).clicked()
                                         && !state.echo_v3.action_busy
@@ -1242,6 +1268,7 @@ fn render_echo_v31_governance_cards(
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::symmetric(8, 6))
                         .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(format!(
@@ -1311,6 +1338,7 @@ fn render_echo_v31_governance_cards(
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::symmetric(8, 6))
                         .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
                                     ui.horizontal_wrapped(|ui| {
@@ -2342,7 +2370,7 @@ fn render_vault_proposals_section(
             tp.text_primary,
         ));
         render_chip_badge(ui, "只读透视 · 签认需人工二次确认", tp.accent_secondary);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.scope(|ui| {
             if micro_pill_button(
                 ui,
                 if store.loading { "同步中..." } else { "刷新提案" },
@@ -2414,6 +2442,7 @@ fn render_vault_proposals_section(
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(9, 6))
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(vid)
@@ -2433,7 +2462,7 @@ fn render_vault_proposals_section(
                                 },
                             );
                         }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.scope(|ui| {
                             if !readonly
                                 && micro_pill_button(
                                     ui,

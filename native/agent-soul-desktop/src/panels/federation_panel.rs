@@ -287,7 +287,7 @@ fn render_federation_nodes_column(
                             .color(tp.text_muted),
                         );
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.scope(|ui| {
                         if action_pill_button(
                             ui,
                             Some(IconKind::ChevronRight),
@@ -734,48 +734,45 @@ fn render_federation_dispatch_and_inbox(
                                             .color(tp.text_muted),
                                     );
                                     if !m.id.is_empty() {
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if micro_pill_button(
+                                        ui.scope(|ui| {
+                                            if micro_pill_button(
+                                                ui,
+                                                if replying_this { "收起回复" } else { "快捷回复" },
+                                                tp.accent_secondary,
+                                                replying_this,
+                                            )
+                                            .clicked()
+                                            {
+                                                if replying_this {
+                                                    fed_extra.reply_target_id = None;
+                                                } else {
+                                                    fed_extra.reply_target_id =
+                                                        Some(m.id.clone());
+                                                    fed_extra.reply_draft.clear();
+                                                }
+                                            }
+                                            if !is_acked
+                                                && micro_pill_button(
                                                     ui,
-                                                    if replying_this { "收起回复" } else { "快捷回复" },
-                                                    tp.accent_secondary,
-                                                    replying_this,
+                                                    "已读签收",
+                                                    crate::theme::active_palette().semantic_ok,
+                                                    false,
                                                 )
                                                 .clicked()
+                                            {
+                                                let peer_for_ack = if m.to_peer.is_empty()
+                                                    || m.to_peer == "all"
                                                 {
-                                                    if replying_this {
-                                                        fed_extra.reply_target_id = None;
-                                                    } else {
-                                                        fed_extra.reply_target_id =
-                                                            Some(m.id.clone());
-                                                        fed_extra.reply_draft.clear();
-                                                    }
-                                                }
-                                                if !is_acked
-                                                    && micro_pill_button(
-                                                        ui,
-                                                        "已读签收",
-                                                        crate::theme::active_palette().semantic_ok,
-                                                        false,
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    let peer_for_ack = if m.to_peer.is_empty()
-                                                        || m.to_peer == "all"
-                                                    {
-                                                        active_peer.clone()
-                                                    } else {
-                                                        m.to_peer.clone()
-                                                    };
-                                                    api.ack_federation_message(
-                                                        peer_for_ack,
-                                                        m.id.clone(),
-                                                    );
-                                                }
-                                            },
-                                        );
+                                                    active_peer.clone()
+                                                } else {
+                                                    m.to_peer.clone()
+                                                };
+                                                api.ack_federation_message(
+                                                    peer_for_ack,
+                                                    m.id.clone(),
+                                                );
+                                            }
+                                        });
                                     }
                                 });
                                 if !m.title.is_empty() {

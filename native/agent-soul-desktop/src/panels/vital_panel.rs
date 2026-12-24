@@ -726,7 +726,7 @@ fn render_vital_huanqi_subtab(
                     crate::theme::active_palette().semantic_warn,
                     elapsed,
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.scope(|ui| {
                     if action_pill_button(
                         ui,
                         Some(IconKind::RefreshSync),
@@ -960,7 +960,8 @@ fn render_vital_huanqi_subtab(
 
         if let Some(vt) = &state.vitals {
             ui.add_space(10.0);
-            ui.columns(4, |cols| {
+            let draw = |ui: &mut Ui, tile_i: usize| match tile_i {
+                0 => {
                 let mem_val = vt
                     .mem_mb
                     .map(|m| format!("{m:.0} MB"))
@@ -970,18 +971,19 @@ fn render_vital_huanqi_subtab(
                     .map(|h| format!("Heap {h:.0} MB"))
                     .unwrap_or_else(|| "—".to_string());
                 render_mini_stat(
-                    &mut cols[0],
+                    ui,
                     &format!("Core 内存 ({heap_sub})"),
                     &mem_val,
                     tp.accent_secondary,
                 );
-
+                }
+                1 => {
                 let krss = vt
                     .kernel_rss_mb
                     .map(|k| format!("{k:.1} MB"))
                     .unwrap_or_else(|| "无读数".to_string());
                 render_mini_stat(
-                    &mut cols[1],
+                    ui,
                     if vt.kernel_ready {
                         "Rust Kernel RSS (就绪)"
                     } else {
@@ -994,7 +996,8 @@ fn render_vital_huanqi_subtab(
                         crate::theme::active_palette().semantic_warn
                     },
                 );
-
+                }
+                2 => {
                 let persona_txt = match &vt.persona {
                     Some(p) if p.budget > 0 => format!(
                         "{:.1}% ({}/{})",
@@ -1006,12 +1009,13 @@ fn render_vital_huanqi_subtab(
                     None => "无读数".to_string(),
                 };
                 render_mini_stat(
-                    &mut cols[2],
+                    ui,
                     "人格预算占比",
                     &persona_txt,
                     tp.accent_primary,
                 );
-
+                }
+                _ => {
                 let ctx_txt = match &vt.context {
                     Some(c) => format!(
                         "保留 {} / 折叠 {}",
@@ -1023,12 +1027,25 @@ fn render_vital_huanqi_subtab(
                     None => format!("会话 {} · 待答 {}", vt.sessions, vt.open_questions),
                 };
                 render_mini_stat(
-                    &mut cols[3],
+                    ui,
                     "上下文折叠与待答",
                     &ctx_txt,
                     crate::theme::active_palette().accent_highlight,
                 );
-            });
+                }
+            };
+            let cols_n = if ui.available_width() < 580.0 { 2usize } else { 4usize };
+            let mut tile_i = 0usize;
+            while tile_i < 4 {
+                ui.columns(cols_n, |cols| {
+                    for c in 0..cols_n {
+                        if tile_i + c < 4 {
+                            draw(&mut cols[c], tile_i + c);
+                        }
+                    }
+                });
+                tile_i += cols_n;
+            }
         }
     });
 
@@ -1114,24 +1131,21 @@ fn render_vital_huanqi_subtab(
                                             11.0,
                                             tp.text_primary,
                                         ));
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if action_pill_button(
-                                                    ui,
-                                                    Some(IconKind::Play),
-                                                    "试跑干预",
-                                                    tp.accent_secondary,
-                                                    false,
-                                                    elapsed,
-                                                )
-                                                .clicked()
-                                                    && !state.huanqi_busy
-                                                {
-                                                    intervene_sid = Some(s.session_id.clone());
-                                                }
-                                            },
-                                        );
+                                        ui.scope(|ui| {
+                                            if action_pill_button(
+                                                ui,
+                                                Some(IconKind::Play),
+                                                "试跑干预",
+                                                tp.accent_secondary,
+                                                false,
+                                                elapsed,
+                                            )
+                                            .clicked()
+                                                && !state.huanqi_busy
+                                            {
+                                                intervene_sid = Some(s.session_id.clone());
+                                            }
+                                        });
                                     });
                                     let med = s
                                         .median
@@ -1379,7 +1393,7 @@ fn render_vital_autonomy_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
                 crate::theme::active_palette().semantic_ok,
                 elapsed,
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 if action_pill_button(
                     ui,
                     Some(IconKind::RefreshSync),
@@ -1446,7 +1460,7 @@ fn render_vital_autonomy_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
                 if let Some(ts) = au.target_session.as_deref() {
                     render_chip_badge(
                         ui,
-                        &format!("目标会话 {ts}"),
+                        &format!("目标会话 {}", truncate_chars(ts, 22)),
                         crate::theme::active_palette().accent_highlight,
                     );
                 }
@@ -1481,22 +1495,42 @@ fn render_vital_autonomy_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
             .or_else(|| au.reason.clone())
             .unwrap_or_else(|| "等待静默阈值与主导任务判定".to_string());
 
-            ui.columns(4, |cols| {
-                render_mini_stat(&mut cols[0], "自主运行开关", &enabled_val, phase_col);
+            let draw = |ui: &mut Ui, tile_i: usize| match tile_i {
+                0 => {
+                render_mini_stat(ui, "自主运行开关", &enabled_val, phase_col);
+                }
+                1 => {
                 render_mini_stat(
-                    &mut cols[1],
+                    ui,
                     "静默/触发阈值",
                     &threshold_val,
                     tp.accent_secondary,
                 );
-                render_mini_stat(&mut cols[2], "日预算与次数", &budget_val, tp.accent_primary);
+                }
+                2 => {
+                render_mini_stat(ui, "日预算与次数", &budget_val, tp.accent_primary);
+                }
+                _ => {
                 render_mini_stat(
-                    &mut cols[3],
+                    ui,
                     "最近判定/动作",
                     &truncate_chars(&recent_action, 26),
                     crate::theme::active_palette().accent_highlight,
                 );
-            });
+                }
+            };
+            let cols_n = if ui.available_width() < 580.0 { 2usize } else { 4usize };
+            let mut tile_i = 0usize;
+            while tile_i < 4 {
+                ui.columns(cols_n, |cols| {
+                    for c in 0..cols_n {
+                        if tile_i + c < 4 {
+                            draw(&mut cols[c], tile_i + c);
+                        }
+                    }
+                });
+                tile_i += cols_n;
+            }
 
             if let Some(reason) = au.reason.as_deref().filter(|s| !s.trim().is_empty()) {
                 ui.add_space(6.0);
@@ -1564,7 +1598,7 @@ fn render_vital_autonomy_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
                         let col = organ_level_color(lvl);
                         themed_glass_card(&mut cols[idx], Some(col), |ui| {
                             ui.set_min_height(112.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 let (bar_r, _) =
                                     ui.allocate_exact_size(vec2(3.0, 22.0), Sense::hover());
                                 ui.painter().rect_filled(bar_r, CornerRadius::same(2), col);
@@ -1576,7 +1610,7 @@ fn render_vital_autonomy_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSta
                                 if let Some(k) = card.key.as_deref() {
                                     render_chip_badge(ui, k, tp.text_secondary);
                                 }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.scope(|ui| {
                                     status_beacon(
                                         ui,
                                         organ_level_label(lvl),

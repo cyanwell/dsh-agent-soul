@@ -536,7 +536,7 @@ export const FALLBACK_THEMES = Object.freeze([
       ],
       "glassBlurPx": 16,
       "glassSaturatePct": 148,
-      "noiseOpacity": 0.03,
+      "noiseOpacity": 0.01,
       "floatingIsland": false
     },
     "backdrop": {
@@ -694,7 +694,7 @@ export const FALLBACK_THEMES = Object.freeze([
       ],
       "glassBlurPx": 0,
       "glassSaturatePct": 100,
-      "noiseOpacity": 0.035,
+      "noiseOpacity": 0.01,
       "floatingIsland": false
     },
     "backdrop": {
@@ -707,7 +707,7 @@ export const FALLBACK_THEMES = Object.freeze([
         "radial-gradient(960px 520px at 14% -8%, rgba(32, 98, 91, 0.07), transparent 62%)",
         "radial-gradient(840px 480px at 86% 6%, rgba(47, 80, 112, 0.055), transparent 60%)"
       ],
-      "scrim": "linear-gradient(180deg, rgba(244, 241, 234, 0.72) 0%, rgba(244, 241, 234, 0.92) 100%)",
+      "scrim": "linear-gradient(180deg, rgba(244, 241, 234, 0.10) 0%, rgba(244, 241, 234, 0.06) 46%, rgba(244, 241, 234, 0.22) 100%)",
       "starfield": false
     },
     "motion": {
@@ -852,7 +852,7 @@ export const FALLBACK_THEMES = Object.freeze([
       ],
       "glassBlurPx": 16,
       "glassSaturatePct": 148,
-      "noiseOpacity": 0.032,
+      "noiseOpacity": 0.01,
       "floatingIsland": true
     },
     "backdrop": {
@@ -1008,7 +1008,7 @@ export const FALLBACK_THEMES = Object.freeze([
       ],
       "glassBlurPx": 16,
       "glassSaturatePct": 148,
-      "noiseOpacity": 0.03,
+      "noiseOpacity": 0.01,
       "floatingIsland": false
     },
     "backdrop": {
@@ -1162,7 +1162,7 @@ export const FALLBACK_THEMES = Object.freeze([
       ],
       "glassBlurPx": 16,
       "glassSaturatePct": 148,
-      "noiseOpacity": 0.034,
+      "noiseOpacity": 0.01,
       "floatingIsland": false
     },
     "backdrop": {
@@ -1175,7 +1175,7 @@ export const FALLBACK_THEMES = Object.freeze([
         "radial-gradient(960px 520px at 14% -8%, rgba(36, 95, 74, 0.07), transparent 62%)",
         "radial-gradient(840px 480px at 86% 6%, rgba(110, 71, 38, 0.055), transparent 60%)"
       ],
-      "scrim": "linear-gradient(180deg, rgba(247, 243, 235, 0.72) 0%, rgba(247, 243, 235, 0.92) 100%)",
+      "scrim": "linear-gradient(180deg, rgba(247, 243, 235, 0.10) 0%, rgba(247, 243, 235, 0.06) 46%, rgba(247, 243, 235, 0.22) 100%)",
       "starfield": false
     },
     "motion": {
@@ -1316,7 +1316,7 @@ export const FALLBACK_THEMES = Object.freeze([
       ],
       "glassBlurPx": 16,
       "glassSaturatePct": 148,
-      "noiseOpacity": 0.03,
+      "noiseOpacity": 0.01,
       "floatingIsland": false
     },
     "backdrop": {
@@ -1469,7 +1469,7 @@ export const FALLBACK_THEMES = Object.freeze([
       ],
       "glassBlurPx": 16,
       "glassSaturatePct": 148,
-      "noiseOpacity": 0.032,
+      "noiseOpacity": 0.01,
       "floatingIsland": false
     },
     "backdrop": {
@@ -1625,7 +1625,7 @@ export const FALLBACK_THEMES = Object.freeze([
       ],
       "glassBlurPx": 16,
       "glassSaturatePct": 148,
-      "noiseOpacity": 0.03,
+      "noiseOpacity": 0.01,
       "floatingIsland": false
     },
     "backdrop": {
@@ -1784,7 +1784,7 @@ export const FALLBACK_THEMES = Object.freeze([
       ],
       "glassBlurPx": 16,
       "glassSaturatePct": 148,
-      "noiseOpacity": 0.025,
+      "noiseOpacity": 0.01,
       "floatingIsland": false
     },
     "backdrop": {
@@ -1941,7 +1941,7 @@ export const FALLBACK_THEMES = Object.freeze([
       ],
       "glassBlurPx": 16,
       "glassSaturatePct": 148,
-      "noiseOpacity": 0.015,
+      "noiseOpacity": 0.01,
       "floatingIsland": true
     },
     "backdrop": {
@@ -1955,7 +1955,7 @@ export const FALLBACK_THEMES = Object.freeze([
         "radial-gradient(960px 520px at 14% -8%, rgba(22, 70, 204, 0.07), transparent 62%)",
         "radial-gradient(840px 480px at 86% 6%, rgba(3, 94, 145, 0.055), transparent 60%)"
       ],
-      "scrim": "linear-gradient(180deg, rgba(230, 239, 250, 0.72) 0%, rgba(243, 247, 253, 0.92) 100%)",
+      "scrim": "linear-gradient(180deg, rgba(230, 239, 250, 0.10) 0%, rgba(230, 239, 250, 0.06) 46%, rgba(230, 239, 250, 0.22) 100%)",
       "starfield": false
     },
     "motion": {
@@ -2099,7 +2099,7 @@ export const FALLBACK_THEMES = Object.freeze([
       ],
       "glassBlurPx": 16,
       "glassSaturatePct": 148,
-      "noiseOpacity": 0.02,
+      "noiseOpacity": 0.01,
       "floatingIsland": true
     },
     "backdrop": {
@@ -2268,7 +2268,7 @@ export const FALLBACK_THEMES = Object.freeze([
         "radial-gradient(960px 520px at 14% -8%, rgba(0, 47, 167, 0.07), transparent 62%)",
         "radial-gradient(840px 480px at 86% 6%, rgba(58, 91, 121, 0.055), transparent 60%)"
       ],
-      "scrim": "linear-gradient(180deg, rgba(236, 241, 243, 0.72) 0%, rgba(236, 241, 243, 0.92) 100%)",
+      "scrim": "linear-gradient(180deg, rgba(236, 241, 243, 0.10) 0%, rgba(236, 241, 243, 0.06) 46%, rgba(236, 241, 243, 0.22) 100%)",
       "starfield": false
     },
     "motion": {
@@ -2410,7 +2410,7 @@ export const FALLBACK_THEMES = Object.freeze([
       ],
       "glassBlurPx": 0,
       "glassSaturatePct": 100,
-      "noiseOpacity": 0.014,
+      "noiseOpacity": 0.01,
       "floatingIsland": false
     },
     "backdrop": {
@@ -2579,7 +2579,7 @@ export const FALLBACK_THEMES = Object.freeze([
         "radial-gradient(960px 520px at 14% -8%, rgba(35, 75, 122, 0.07), transparent 62%)",
         "radial-gradient(840px 480px at 86% 6%, rgba(140, 78, 18, 0.055), transparent 60%)"
       ],
-      "scrim": "linear-gradient(180deg, rgba(247, 242, 232, 0.72) 0%, rgba(247, 242, 232, 0.92) 100%)",
+      "scrim": "linear-gradient(180deg, rgba(247, 242, 232, 0.10) 0%, rgba(247, 242, 232, 0.06) 46%, rgba(247, 242, 232, 0.22) 100%)",
       "starfield": false
     },
     "motion": {
@@ -3107,7 +3107,7 @@ export function compileThemeCss(rawTheme, rawOverrides = {}, runtimeMeta = {}) {
   const radiusLg = clamp(sf.radiusLg ?? 20, 0, 36);
   const borderWidth = clamp(sf.borderWidth ?? 1, 0.5, 4);
   const doubleBorderInset = clamp(sf.doubleBorderInset ?? 5, 0, 12);
-  const noiseOpacity = clamp(sf.noiseOpacity ?? 0.03, 0, 0.2);
+  const noiseOpacity = clamp(sf.noiseOpacity ?? 0.008, 0, 0.012);
   const fontScale = ov.fontScale !== undefined ? ov.fontScale : clamp(ty.scale ?? 1, 0.85, 1.35);
 
   const cacheBustTag = runtimeMeta && typeof runtimeMeta === 'object'
@@ -3155,7 +3155,7 @@ export function compileThemeCss(rawTheme, rawOverrides = {}, runtimeMeta = {}) {
   const surfaceRgb = parseColorToRgb(surfaceColor) || (isLight ? [255, 253, 248] : [15, 22, 38]);
   const scrimCss = bd.scrim || (
     isLight
-      ? `linear-gradient(180deg, ${rgbaStr(voidRgb, 0.72)} 0%, ${rgbaStr(canvasRgb, 0.92)} 100%)`
+      ? `linear-gradient(180deg, ${rgbaStr(voidRgb, 0.12)} 0%, ${rgbaStr(voidRgb, 0.06)} 46%, ${rgbaStr(canvasRgb, 0.20)} 100%)`
       : `radial-gradient(88% 72% at 50% 38%, ${rgbaStr(voidRgb, 0.44)} 0%, ${rgbaStr(voidRgb, 0.78)} 68%, ${rgbaStr(voidRgb, 0.94)} 100%)`
   );
 
@@ -3348,9 +3348,9 @@ export function compileThemeCss(rawTheme, rawOverrides = {}, runtimeMeta = {}) {
     `--as-glow: ${shadowGlowIce};`,
     `--as-text-shadow: ${isLight ? 'none' : '0 1px 3px rgba(3, 6, 16, 0.78)'};`,
     `--as-nav: linear-gradient(180deg, ${rgbaStr(surfaceRgb, isLight ? 0.96 : 0.92)}, ${rgbaStr(canvasRgb, isLight ? 0.93 : 0.88)});`,
-    `--as-scrim-soft: linear-gradient(180deg, ${rgbaStr(voidRgb, isLight ? 0.65 : 0.42)}, ${rgbaStr(canvasRgb, isLight ? 0.92 : 0.80)});`,
-    `--as-scrim-mid: linear-gradient(180deg, ${rgbaStr(voidRgb, isLight ? 0.78 : 0.54)}, ${rgbaStr(canvasRgb, isLight ? 0.96 : 0.86)});`,
-    `--as-scrim-dense: linear-gradient(180deg, ${rgbaStr(voidRgb, isLight ? 0.88 : 0.68)}, ${rgbaStr(canvasRgb, isLight ? 0.99 : 0.92)});`,
+    `--as-scrim-soft: linear-gradient(180deg, ${rgbaStr(voidRgb, isLight ? 0.18 : 0.42)}, ${rgbaStr(canvasRgb, isLight ? 0.30 : 0.80)});`,
+    `--as-scrim-mid: linear-gradient(180deg, ${rgbaStr(voidRgb, isLight ? 0.24 : 0.54)}, ${rgbaStr(canvasRgb, isLight ? 0.38 : 0.86)});`,
+    `--as-scrim-dense: linear-gradient(180deg, ${rgbaStr(voidRgb, isLight ? 0.30 : 0.68)}, ${rgbaStr(canvasRgb, isLight ? 0.45 : 0.92)});`,
   ];
 
   const onyxVars = [

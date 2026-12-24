@@ -317,9 +317,10 @@ fn render_cognitive_sentinel_subtab(
         };
     let st_col = hmm_state_color(&cur_state);
 
-    ui.columns(4, |cols| {
+    let draw = |ui: &mut Ui, tile_i: usize| match tile_i {
+        0 => {
         render_kpi_glass_tile(
-            &mut cols[0],
+            ui,
             IconKind::Sparkles,
             "当前 HMM 认知态",
             hmm_state_label(&cur_state),
@@ -327,8 +328,10 @@ fn render_cognitive_sentinel_subtab(
             st_col,
             elapsed,
         );
+        }
+        1 => {
         render_kpi_glass_tile(
-            &mut cols[1],
+            ui,
             IconKind::EyeDejaVu,
             "活跃既视感认识卡",
             &format!("{active_cards}"),
@@ -336,8 +339,10 @@ fn render_cognitive_sentinel_subtab(
             tp.semantic_ok,
             elapsed,
         );
+        }
+        2 => {
         render_kpi_glass_tile(
-            &mut cols[2],
+            ui,
             IconKind::Check,
             "采纳反哺权重",
             &format!("{adopt_cnt}"),
@@ -345,8 +350,10 @@ fn render_cognitive_sentinel_subtab(
             tp.accent_highlight,
             elapsed,
         );
+        }
+        _ => {
         render_kpi_glass_tile(
-            &mut cols[3],
+            ui,
             IconKind::Layers,
             "统一认知事件",
             &format!("{}", state.cognitive_timeline.len()),
@@ -354,7 +361,20 @@ fn render_cognitive_sentinel_subtab(
             tp.accent_secondary,
             elapsed,
         );
-    });
+        }
+    };
+    let cols_n = if ui.available_width() < 580.0 { 2usize } else { 4usize };
+    let mut tile_i = 0usize;
+    while tile_i < 4 {
+        ui.columns(cols_n, |cols| {
+            for c in 0..cols_n {
+                if tile_i + c < 4 {
+                    draw(&mut cols[c], tile_i + c);
+                }
+            }
+        });
+        tile_i += cols_n;
+    }
     ui.add_space(10.0);
 
     // HMM 5 态归一化概率分布条 + 活跃主题词胶囊
@@ -818,7 +838,7 @@ fn render_cognitive_sentinel_subtab(
                                     type_scale::CAPTION,
                                     tp.text_primary,
                                 ));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.scope(|ui| {
                                     ui.label(mono_meta(
                                         short_iso(ev.at.as_deref().unwrap_or("")),
                                         scaled_px(type_scale::CAPTION),
@@ -1102,9 +1122,10 @@ fn render_always_on_intent_subtab(
         )
     };
 
-    ui.columns(4, |cols| {
+    let draw = |ui: &mut Ui, tile_i: usize| match tile_i {
+        0 => {
         render_kpi_glass_tile(
-            &mut cols[0],
+            ui,
             IconKind::Sparkles,
             "当前主导情绪",
             dom_zh,
@@ -1112,8 +1133,10 @@ fn render_always_on_intent_subtab(
             dom_col,
             elapsed,
         );
+        }
+        1 => {
         render_kpi_glass_tile(
-            &mut cols[1],
+            ui,
             IconKind::VitalPulse,
             "情绪引擎开关",
             if emotion_on { "已启用" } else { "已暂停" },
@@ -1125,8 +1148,10 @@ fn render_always_on_intent_subtab(
             },
             elapsed,
         );
+        }
+        2 => {
         render_kpi_glass_tile(
-            &mut cols[2],
+            ui,
             IconKind::Layers,
             "活跃规则与传感器",
             &rules_val,
@@ -1138,8 +1163,10 @@ fn render_always_on_intent_subtab(
             },
             elapsed,
         );
+        }
+        _ => {
         render_kpi_glass_tile(
-            &mut cols[3],
+            ui,
             IconKind::RefreshSync,
             "最近情绪校准",
             &cal_val,
@@ -1147,7 +1174,20 @@ fn render_always_on_intent_subtab(
             tp.accent_primary,
             elapsed,
         );
-    });
+        }
+    };
+    let cols_n = if ui.available_width() < 580.0 { 2usize } else { 4usize };
+    let mut tile_i = 0usize;
+    while tile_i < 4 {
+        ui.columns(cols_n, |cols| {
+            for c in 0..cols_n {
+                if tile_i + c < 4 {
+                    draw(&mut cols[c], tile_i + c);
+                }
+            }
+        });
+        tile_i += cols_n;
+    }
     ui.add_space(10.0);
 
     // 3. 原生操作栏（情绪引擎开关 + 桌面传感器开关 + 刷新状态 + 一键历史情绪校准 + 手动实时探测 + 情绪气质预设）
@@ -1225,7 +1265,7 @@ fn render_always_on_intent_subtab(
                 action = Some(AlwaysOnIntentAction::ProbeDesktopNow);
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 let state_text = if state.always_on_intent.initialized {
                     if state.always_on_intent.auto_bootstrapped {
                         "已自动冷启动"
@@ -1349,7 +1389,7 @@ fn render_always_on_intent_subtab(
                             tp.accent_secondary,
                         );
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.scope(|ui| {
                         if let Some(reason) = state.always_on_intent.live_last_reason.as_deref() {
                             ui.label(
                                 RichText::new(truncate_chars(reason, 42))
@@ -1408,7 +1448,7 @@ fn render_always_on_intent_subtab(
                                     emotion_source_label_zh(&pt.source),
                                     tp.accent_secondary,
                                 );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.scope(|ui| {
                                     ui.label(mono_meta(
                                         short_iso(&pt.at),
                                         scaled_px(type_scale::CAPTION),
@@ -1452,7 +1492,7 @@ fn render_always_on_intent_subtab(
                         &format!("{enabled_r} / {total_r} 条启用"),
                         tp.accent_secondary,
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.scope(|ui| {
                         ui.label(
                             RichText::new("含静默勿扰边界规则 · 行内支持一键启停与安全删除")
                                 .size(scaled_px(type_scale::CAPTION))
@@ -1523,7 +1563,7 @@ fn render_always_on_intent_subtab(
                                     semantic_badge(ui, &tp, "置顶", tp.accent_highlight);
                                 }
 
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.scope(|ui| {
                                     let confirming = state
                                         .always_on_intent
                                         .confirm_delete_rule_id
@@ -1625,7 +1665,7 @@ fn render_always_on_intent_subtab(
                             tp.semantic_warn,
                         );
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.scope(|ui| {
                         ui.label(
                             RichText::new("5 大正交语用簇去重 · 锁定后免疫 12h 审计覆盖")
                                 .size(scaled_px(type_scale::CAPTION))
@@ -1722,7 +1762,7 @@ fn render_emotion_pool_card(
                 );
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
                 if action_pill_button(
                     ui,
                     Some(IconKind::RefreshSync),

@@ -427,8 +427,14 @@ impl ThemeWorkshopDraft {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn hex_color_rejects_non_ascii_without_panicking() {
+    assert!(parse_hex_color("#é00").is_none());
+}
 fn parse_hex_color(raw: &str) -> Option<Color32> {
     let hex = raw.trim().trim_start_matches('#');
+    if !hex.is_ascii() { return None; }
     if hex.len() == 6 {
         let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
         let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
@@ -2365,27 +2371,13 @@ pub fn render_theme_center(
     }
 
     // 4. P3R 高清壁纸切换对角线斜切扫屏特效叠加层（280ms 瞬时动效，遵循 MotionMode）
+    // 斜切转场仅在舞台画布内单层绘制；此处只维护计时与重绘节奏，避免双层叠加。
     if let Some(wipe_until) = state.p3r_slash_wipe_until {
-        const WIPE_DUR: f32 = 0.28;
         let remaining = wipe_until - elapsed;
-        if remaining > 0.0 && crate::theme::active_motion_mode() != MotionMode::Off {
-            let progress = (1.0 - remaining / WIPE_DUR).clamp(0.0, 1.0);
-            let p3r_pal = if state.draft_theme == ThemeId::P3rReload {
-                eff_pal
-            } else {
-                ThemeId::P3rReload.palette()
-            };
-            let clip_rect = ui.clip_rect();
-            soul_gfx::paint_p3r_diagonal_wipe(
-                ui.painter(),
-                clip_rect,
-                progress,
-                p3r_pal.surface_layer_stroke(0),
-                p3r_pal.accent_primary,
-            );
-            ui.ctx().request_repaint();
-        } else if remaining <= 0.0 {
+        if remaining <= 0.0 {
             state.p3r_slash_wipe_until = None;
+        } else if crate::theme::active_motion_mode() != MotionMode::Off {
+            ui.ctx().request_repaint();
         }
     }
 
@@ -3595,7 +3587,7 @@ fn render_store_theme_card(
                         ov.p3r_cast_id = Some(cast_id.to_string());
                         ov.p3r_wallpaper_slug = None;
                         ov.backdrop_mode = BackdropMode::Image;
-                        state.p3r_slash_wipe_until = Some(elapsed + 0.28);
+                        state.p3r_slash_wipe_until = Some(elapsed + p3r_wipe_duration(crate::theme::active_motion_mode()));
                         (
                             ThemeKey::Builtin(ThemeId::P3rReload),
                             ThemeId::P3rReload,
@@ -3690,7 +3682,7 @@ fn render_store_theme_card(
                 .clicked()
                 {
                     if matched_p3r_cast.is_some() {
-                        state.p3r_slash_wipe_until = Some(elapsed + 0.28);
+                        state.p3r_slash_wipe_until = Some(elapsed + p3r_wipe_duration(crate::theme::active_motion_mode()));
                         out.action = Some(ThemeCenterAction::ActivateRemoteTheme(entry.id.clone()));
                     } else if let Some(tid) = matched_native {
                         let (saved_t, saved_ov) = state.select_builtin_and_commit(tid);
@@ -4884,7 +4876,7 @@ fn trigger_p3r_stage_preview(
     let spec = &P3R_CAST_THEMES[clamped];
     let clean = build_p3r_stage_overrides(&state.draft_overrides, spec, catalog, style);
     state.enter_preview(ThemeId::P3rReload, clean.clone());
-    state.p3r_slash_wipe_until = Some(elapsed + 0.28);
+    state.p3r_slash_wipe_until = Some(elapsed + p3r_wipe_duration(crate::theme::active_motion_mode()));
     out.action = Some(ThemeCenterAction::Preview {
         theme: ThemeId::P3rReload,
         overrides: clean,
@@ -4912,7 +4904,7 @@ fn trigger_p3r_stage_apply(
     let clean = build_p3r_stage_overrides(&state.draft_overrides, spec, catalog, style);
     state.draft_overrides = clean;
     let (saved_t, saved_ov) = state.select_builtin_and_commit(ThemeId::P3rReload);
-    state.p3r_slash_wipe_until = Some(elapsed + 0.28);
+    state.p3r_slash_wipe_until = Some(elapsed + p3r_wipe_duration(crate::theme::active_motion_mode()));
     let style_zh = match style {
         P3rWallpaperStyle::AllOut => "16:9 总攻击风",
         P3rWallpaperStyle::Portrait => "2:3 负空间立绘",
@@ -5327,7 +5319,7 @@ fn render_p3r_stage_top_bar(
             let clean = next_ov.sanitized();
             state.p3r_style_filter = P3rWallpaperStyle::AllOut;
             state.enter_preview(ThemeId::P3rReload, clean.clone());
-            state.p3r_slash_wipe_until = Some(elapsed + 0.28);
+            state.p3r_slash_wipe_until = Some(elapsed + p3r_wipe_duration(crate::theme::active_motion_mode()));
             state.set_feedback("已切换至终末纪元 · P3R 专属壁纸", true, elapsed);
             out.action = Some(ThemeCenterAction::Preview {
                 theme: ThemeId::P3rReload,
@@ -5345,7 +5337,7 @@ fn render_p3r_stage_top_bar(
             next_ov.p3r_wallpaper_slug = None;
             let clean = next_ov.sanitized();
             state.enter_preview(ThemeId::P3rReload, clean.clone());
-            state.p3r_slash_wipe_until = Some(elapsed + 0.28);
+            state.p3r_slash_wipe_until = Some(elapsed + p3r_wipe_duration(crate::theme::active_motion_mode()));
             state.set_feedback("已还原 P3R 默认配色与默认背景", true, elapsed);
             out.action = Some(ThemeCenterAction::Preview {
                 theme: ThemeId::P3rReload,
@@ -5708,6 +5700,10 @@ fn render_p3r_cast_list_row(
 
 /// 右侧 72% `LIVE STAGE PREVIEW` 实时高清大舞台（顶部战术细条 + 全异步高清画布 + 底部悬浮元数据与快捷键条）。
 #[allow(clippy::too_many_arguments)]
+fn p3r_wipe_duration(mode: MotionMode) -> f32 {
+    match mode { MotionMode::Full => 0.28, MotionMode::Reduced => 0.09, MotionMode::Off => 0.0 }
+}
+
 fn render_p3r_live_stage_preview(
     ui: &mut Ui,
     state: &mut ThemeCenterState,
@@ -5814,7 +5810,9 @@ fn render_p3r_live_stage_preview(
                 );
 
                 // 左侧脉动指示点 + LIVE STAGE PREVIEW + 当前预览生效中徽章
-                let pulse = 0.5 + 0.5 * (elapsed * 3.2).sin();
+                let pulse = if crate::theme::active_motion_mode() == MotionMode::Full {
+                    0.5 + 0.5 * (elapsed * 3.2).sin()
+                } else { 0.5 };
                 let dot_c = pos2(hdr_rect.left() + 14.0, hdr_rect.center().y);
                 clipped.circle_filled(
                     dot_c,
@@ -6010,14 +6008,21 @@ fn render_p3r_live_stage_preview(
                     }
                 } else {
                     // 双画风包缺失时，先展示该角色专属 themes/p3r-<cast>/backdrop.webp。
-                    let cast_backdrop = assets.as_mut().and_then(|a| {
-                        a.tex_cache.load_theme_backdrop_for_cast(
-                            ui.ctx(),
-                            a.v22_assets,
-                            ThemeId::P3rReload,
-                            Some(spec.id),
-                        )
-                    });
+                    // 终末地覆盖激活但目录无 exact 条目时，禁止回落 spec.id（哈基米）串图。
+                    let cast_backdrop = if is_endfield_override {
+                        assets.as_mut().and_then(|a| {
+                            a.tex_cache.load_theme_backdrop(ui.ctx(), a.v22_assets, ThemeId::EndfieldIndustrial)
+                        })
+                    } else {
+                        assets.as_mut().and_then(|a| {
+                            a.tex_cache.load_theme_backdrop_for_cast(
+                                ui.ctx(),
+                                a.v22_assets,
+                                ThemeId::P3rReload,
+                                Some(spec.id),
+                            )
+                        })
+                    };
                     if let Some((tex_id, size)) = cast_backdrop {
                         loaded_dims = Some(size);
                         cast_backdrop_loaded = true;
@@ -6036,10 +6041,10 @@ fn render_p3r_live_stage_preview(
 
                 // 舞台内 280ms P3R 对角线斜切转场叠加
                 if let Some(wipe_until) = state.p3r_slash_wipe_until {
-                    const WIPE_DUR: f32 = 0.28;
+                    let mode = crate::theme::active_motion_mode();
                     let remaining = wipe_until - elapsed;
-                    if remaining > 0.0 && crate::theme::active_motion_mode() != MotionMode::Off {
-                        let progress = (1.0 - remaining / WIPE_DUR).clamp(0.0, 1.0);
+                    if remaining > 0.0 && mode != MotionMode::Off {
+                        let progress = (1.0 - remaining / p3r_wipe_duration(mode)).clamp(0.0, 1.0);
                         soul_gfx::paint_p3r_diagonal_wipe(
                             &clipped,
                             canvas_rect,
@@ -6380,7 +6385,7 @@ fn render_theme_gallery_card(
             } else {
                 state.enter_preview_key(ThemeKey::Builtin(tid), tid, state.draft_overrides.clone());
                 if tid == ThemeId::P3rReload {
-                    state.p3r_slash_wipe_until = Some(elapsed + 0.28);
+                    state.p3r_slash_wipe_until = Some(elapsed + p3r_wipe_duration(crate::theme::active_motion_mode()));
                 }
                 out.action = Some(ThemeCenterAction::Preview {
                     theme: tid,
@@ -6525,7 +6530,7 @@ fn render_theme_gallery_card(
                 }
                 state.enter_preview_key(ThemeKey::Builtin(tid), tid, preview_ov.clone());
                 if tid == ThemeId::P3rReload {
-                    state.p3r_slash_wipe_until = Some(elapsed + 0.28);
+                    state.p3r_slash_wipe_until = Some(elapsed + p3r_wipe_duration(crate::theme::active_motion_mode()));
                 }
                 out.action = Some(ThemeCenterAction::Preview {
                     theme: tid,
@@ -6551,7 +6556,7 @@ fn render_theme_gallery_card(
                 {
                     let (saved_t, saved_ov) = state.select_builtin_and_commit(tid);
                     if tid == ThemeId::P3rReload {
-                        state.p3r_slash_wipe_until = Some(elapsed + 0.28);
+                        state.p3r_slash_wipe_until = Some(elapsed + p3r_wipe_duration(crate::theme::active_motion_mode()));
                     }
                     out.action = Some(ThemeCenterAction::ApplyAndSave {
                         theme: saved_t,
