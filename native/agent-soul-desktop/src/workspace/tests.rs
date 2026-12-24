@@ -1,0 +1,667 @@
+#[cfg(test)]
+mod context_vitals_sync_tests {
+    use super::super::*;
+    use crate::models::ContextWatermarkSpec;
+    use crate::powertools::models::QuotaItem;
+
+    fn make_base_vitals(sid: &str, est: u64, win: u64) -> ContextVitalsResponse {
+        ContextVitalsResponse {
+            ok: true,
+            session_id: Some(sid.to_string()),
+            model: Some("deepseek-chat".to_string()),
+            context_window_source: "model-catalog".to_string(),
+            estimated_tokens: est,
+            window_tokens: win,
+            frame_count: 12,
+            max_frames: 200,
+            usage_ratio: if win > 0 {
+                est as f64 / win as f64
+            } else {
+                0.0
+            },
+            watermark: ContextWatermarkSpec {
+                warn: 0.65,
+                alert: 0.80,
+                emergency: 0.92,
+                compact: 0.72,
+            },
+            level: "ok".to_string(),
+            error: None,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn merges_powertools_live_77k_when_static_vitals_is_zero() {
+        // 复现真机痛点：/api/context/vitals 暂报 0%，右翼 Powertools 已有 77.17K / 131072
+        let base = make_base_vitals("sess-1", 0, 131_072);
+        let q = QuotaItem {
+            key: "context".to_string(),
+            used: Some(77_170.0),
+            limit: Some(131_072.0),
+            pct: Some(58.88),
+            level: "ok".to_string(),
+            ..Default::default()
+        };
+        let eff = resolve_effective_context_vitals(
+            Some("sess-1"),
+            Some(&base),
+            None,
+            Some((Some("sess-1"), &q)),
+            true,
+        )
+        .expect("must produce merged vitals");
+        assert_eq!(eff.estimated_tokens, 77_170);
+        assert!((eff.usage_ratio - (77_170.0 / 131_072.0)).abs() < 1e-4);
+        assert_eq!((eff.usage_ratio * 100.0).round() as u32, 59);
+    }
+
+    #[test]
+    fn synthesizes_vitals_from_stream_cache_telemetry_and_escalates_level() {
+        let snap = CacheTelemetrySnapshot {
+            total_context_tokens: 110_000,
+            budget_tokens: 131_072,
+            watermark_ratio: 110_000.0 / 131_072.0,
+            ..Default::default()
+        };
+        let eff =
+            resolve_effective_context_vitals(Some("sess-stream"), None, Some(&snap), None, true)
+                .expect("must synthesize from live cache telemetry");
+        assert_eq!(eff.estimated_tokens, 110_000);
+        assert_eq!(eff.window_tokens, 131_072);
+        assert_eq!(eff.level, "alert");
+    }
+
+    #[test]
+    fn ignores_mismatched_session_vitals_and_quota() {
+        let stale_base = make_base_vitals("sess-old", 90_000, 131_072);
+        let stale_q = QuotaItem {
+            key: "context".to_string(),
+            used: Some(80_000.0),
+            limit: Some(131_072.0),
+            pct: Some(61.0),
+            ..Default::default()
+        };
+        let eff = resolve_effective_context_vitals(
+            Some("sess-new"),
+            Some(&stale_base),
+            None,
+            Some((Some("sess-old"), &stale_q)),
+            false,
+        );
+        assert!(eff.is_none(), "不同会话的旧数据不得串台显示");
+    }
+}
+
+#[cfg(test)]
+mod ion_delivery_tests {
+    use super::super::*;
+    use crate::models::{SessionCreateResponse, SessionHeader};
+
+    fn pending_photo() -> PendingImage {
+        let context = egui::Context::default();
+        let thumb = context.load_texture(
+            "synthetic",
+            egui::ColorImage::new([1, 1], Color32::WHITE),
+            Default::default(),
+        );
+        PendingImage {
+            media_type: "image/png".into(),
+            data: "fixture".into(),
+            thumb,
+            raw_bytes_len: 7,
+            thumb_size: [1, 1],
+        }
+    }
+
+    #[test]
+    fn responsive_workspace_uses_three_width_bands_and_preserves_preferences() {
+        let mut state = ChatPanelState::default();
+        state.inspector.open = true;
+        state.left_rail_open = true;
+        state.compact_layout = true;
+        state.compact_inspector = true;
+        let wide = state.panel_targets(1280., 8.);
+        assert!(wide.0 > 0. && wide.1 > 0.);
+        let mid = state.panel_targets(1100., 8.);
+        assert_eq!(mid.0, 0.);
+        assert!(mid.1 >= 300. && 1100. - mid.1 - 8. >= 520.);
+        assert_eq!(state.panel_targets(959., 8.), (0.0, 0.0));
+        assert!(state.inspector_is_visible());
+        state.toggle_inspector();
+        assert_eq!(state.panel_targets(1100., 8.).1, 0.);
+        assert_eq!(wide, state.panel_targets(1280., 8.));
+    }
+
+    #[test]
+    fn queue_follows_session_and_keeps_original_attachments() {
+        let mut state = ChatPanelState::default();
+        state.selected_session_id = Some("other".into());
+        state.add_turn_to_queue("mine".into(), "one".into(), vec![pending_photo()]);
+        state.add_turn_to_queue("mine".into(), "two".into(), vec![]);
+        state.pending_images.push(pending_photo());
+        assert!(state.take_turn_for_active_session().is_none());
+        state.selected_session_id = Some("mine".into());
+        state.viewing_archived_session = Some(SessionMeta::default());
+        assert!(state.take_turn_for_active_session().is_none());
+        state.viewing_archived_session = None;
+        state.streaming = true;
+        assert!(state.take_turn_for_active_session().is_none());
+        state.streaming = false;
+        let (sid, t) = state.take_turn_for_active_session().unwrap();
+        assert_eq!(
+            (sid.as_str(), t.text.as_str(), t.images.len()),
+            ("mine", "one", 1)
+        );
+        let (_, t) = state.take_turn_for_active_session().unwrap();
+        assert_eq!((t.text.as_str(), t.images.len()), ("two", 0));
+        assert_eq!(state.pending_images.len(), 1);
+        assert!(state.turn_queues.is_empty());
+    }
+
+    #[test]
+    fn first_message_waits_for_its_own_receipt_even_when_another_session_opens() {
+        let mut state = ChatPanelState::default();
+        state.pending_first_message = Some("first".into());
+        state.first_images = vec![pending_photo()];
+        state.selected_session_id = Some("existing".into());
+        assert!(state.take_turn_for_active_session().is_none());
+        let _ = state.apply_ext_event(&ApiExtEvent::SessionCreated(Ok(SessionCreateResponse {
+            ok: Some(true),
+            session: Some(SessionHeader {
+                id: "created".into(),
+                ..Default::default()
+            }),
+            error: None,
+        })));
+        assert_eq!(state.selected_session_id.as_deref(), Some("existing"));
+        assert!(state.take_turn_for_active_session().is_none());
+        assert!(state.sessions.iter().any(|s| s.id == "created"));
+        state.selected_session_id = Some("created".into());
+        let (sid, turn) = state.take_turn_for_active_session().unwrap();
+        assert_eq!(
+            (sid.as_str(), turn.text.as_str(), turn.images.len()),
+            ("created", "first", 1)
+        );
+    }
+
+    #[test]
+    fn failed_creation_and_welcome_actions_keep_drafts_local() {
+        use crate::ion::WelcomeAction;
+        let mut state = ChatPanelState::default();
+        state.pending_first_message = Some("old".into());
+        state.input_text = "new".into();
+        state.first_images = vec![pending_photo()];
+        state.first_workspace = Some(None);
+        let _ = state.apply_ext_event(&ApiExtEvent::SessionCreated(Ok(SessionCreateResponse {
+            ok: Some(false),
+            session: None,
+            error: None,
+        })));
+        assert_eq!(state.input_text, "old\nnew");
+        assert_eq!(state.pending_images.len(), 1);
+        assert!(!state.needs_workspace_choice());
+        state.ion_start(WelcomeAction::Recall);
+        assert_eq!(
+            state.take_pending_cross_nav(),
+            Some(WorkspaceCrossNav::OpenEchoObservatory)
+        );
+        state.ion_start(WelcomeAction::Diagnostics);
+        assert_eq!(
+            state.take_pending_cross_nav(),
+            Some(WorkspaceCrossNav::OpenKernelDiagnostics)
+        );
+        state.ion_start(WelcomeAction::Plan);
+        assert_eq!(state.input_text, "old\nnew");
+        state.input_text.clear();
+        state.ion_start(WelcomeAction::Plan);
+        assert!(state.input_text.contains("待办"));
+        assert_eq!(state.pending_images.len(), 1);
+        assert!(!state.streaming && state.turn_queues.is_empty() && !state.create_session_busy);
+    }
+}
+
+#[cfg(test)]
+mod tide_arc_welcome_click_tests {
+    use super::super::{
+        compute_tide_split_prompt_rects, compute_welcome_hero_target_height,
+        compute_widescreen_prompt_rects, render_tide_arc_welcome_hero,
+        should_show_scroll_to_bottom_pill,
+    };
+    use crate::api::ApiHub;
+    use crate::chat_panel::ChatPanelState;
+    use crate::theme::{active_theme, set_active_theme, ThemeId};
+    use egui::{pos2, vec2, Context, Event, Frame, PointerButton, RawInput, Rect};
+
+    fn raw_frame(events: Vec<Event>) -> RawInput {
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            events,
+            ..RawInput::default()
+        }
+    }
+
+    fn render_welcome(ctx: &Context, api: &ApiHub, state: &mut ChatPanelState, theme: ThemeId) {
+        let _ = ctx.run(raw_frame(Vec::new()), |ctx| {
+            set_active_theme(theme);
+            egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                render_tide_arc_welcome_hero(ui, api, state, None, 1200.0);
+            });
+        });
+    }
+
+    fn click_welcome_prompt(
+        ctx: &Context,
+        api: &ApiHub,
+        state: &mut ChatPanelState,
+        theme: ThemeId,
+        pos: egui::Pos2,
+    ) {
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                raw_frame(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]),
+                |ctx| {
+                    set_active_theme(theme);
+                    egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        render_tide_arc_welcome_hero(ui, api, state, None, 1200.0);
+                    });
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn headless_pointer_clicks_fill_each_tide_arc_welcome_prompt() {
+        let prev_theme = active_theme();
+        let api = ApiHub::new("http://127.0.0.1:1".to_string(), None)
+            .expect("loopback API client should initialize without opening a GUI");
+
+        // 1. TideLetterR2 经典左右分栏（3 张纵向斜切卡）
+        set_active_theme(ThemeId::TideLetterR2);
+        let ctx_tide = Context::default();
+        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 560.0));
+        let copy_rect = Rect::from_min_max(
+            pos2(bounds.width() * 0.54 + 18.0, bounds.top()),
+            pos2(bounds.right() - 4.0, bounds.bottom()),
+        );
+        let tide_cards_top = (bounds.height() * 0.06).clamp(14.0, 34.0) + 8.0 + 46.0 + 34.0 + 26.0;
+        let tide_rects = compute_tide_split_prompt_rects(copy_rect, tide_cards_top);
+        let mut received_tide = Vec::new();
+        for rect in tide_rects {
+            assert!(rect.bottom() <= bounds.bottom());
+            let mut state = ChatPanelState::default();
+            state.create_session_busy = true;
+            state.left_rail_ui.draft_workspace_choice = Some(None);
+            render_welcome(&ctx_tide, &api, &mut state, ThemeId::TideLetterR2);
+            click_welcome_prompt(
+                &ctx_tide,
+                &api,
+                &mut state,
+                ThemeId::TideLetterR2,
+                rect.center(),
+            );
+            received_tide.push(
+                state
+                    .pending_first_message
+                    .clone()
+                    .expect("each TideLetterR2 welcome prompt should queue a message"),
+            );
+        }
+        assert_eq!(received_tide.len(), 3);
+        assert!(received_tide[0] != received_tide[1] && received_tide[1] != received_tide[2]);
+
+        // 2. 非 TideLetterR2 宽屏剧照 + 下方横向 3 列快捷启程卡
+        set_active_theme(ThemeId::NeoCeladonEditorial);
+        let ctx_wide = Context::default();
+        let banner_h = (bounds.height() * 0.46).clamp(150.0, 258.0);
+        let gap_mid = (bounds.height() * 0.032).clamp(10.0, 16.0);
+        let header_h = (bounds.height() * 0.115).clamp(38.0, 48.0);
+        let gap_cards = (bounds.height() * 0.025).clamp(8.0, 12.0);
+        let wide_rects =
+            compute_widescreen_prompt_rects(bounds, 1.0 + banner_h + gap_mid + header_h + gap_cards);
+        let mut received_wide = Vec::new();
+        for rect in wide_rects {
+            assert!(rect.bottom() <= bounds.bottom());
+            let mut state = ChatPanelState::default();
+            state.create_session_busy = true;
+            state.left_rail_ui.draft_workspace_choice = Some(None);
+            render_welcome(&ctx_wide, &api, &mut state, ThemeId::NeoCeladonEditorial);
+            click_welcome_prompt(
+                &ctx_wide,
+                &api,
+                &mut state,
+                ThemeId::NeoCeladonEditorial,
+                rect.center(),
+            );
+            received_wide.push(
+                state
+                    .pending_first_message
+                    .clone()
+                    .expect("each widescreen welcome prompt should queue a message"),
+            );
+        }
+        assert_eq!(received_wide.len(), 3);
+        assert!(received_wide[0] != received_wide[1] && received_wide[1] != received_wide[2]);
+
+        set_active_theme(prev_theme);
+    }
+
+    #[test]
+    fn empty_session_suppresses_scroll_to_bottom_and_adapts_welcome_height() {
+        // 空会话即使存在残留滚动偏移，也绝不显示「回到底部」浮钮压住欢迎图
+        assert!(!should_show_scroll_to_bottom_pill(false, true, 160.0));
+        assert!(!should_show_scroll_to_bottom_pill(false, true, 25.0));
+        // 非空会话且向上滚动超出阈值时才显示
+        assert!(should_show_scroll_to_bottom_pill(true, true, 64.0));
+        assert!(!should_show_scroll_to_bottom_pill(true, false, 64.0));
+        assert!(!should_show_scroll_to_bottom_pill(true, true, 16.0));
+
+        // 欢迎区响应式高度必须严格落入 [340, 560]，确保 3 张启程卡在紧凑/高屏视口均完整可见
+        assert_eq!(compute_welcome_hero_target_height(240.0), 340.0);
+        assert_eq!(compute_welcome_hero_target_height(450.0), 450.0);
+        assert_eq!(compute_welcome_hero_target_height(920.0), 560.0);
+        assert_eq!(compute_welcome_hero_target_height(f32::INFINITY), 480.0);
+
+        for h in [340.0_f32, 420.0, 560.0] {
+            let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, h));
+            let banner_h = (h * 0.46).clamp(150.0, 258.0);
+            let gap_mid = (h * 0.032).clamp(10.0, 16.0);
+            let header_h = (h * 0.115).clamp(38.0, 48.0);
+            let gap_cards = (h * 0.025).clamp(8.0, 12.0);
+            let wide_rects = compute_widescreen_prompt_rects(
+                bounds,
+                1.0 + banner_h + gap_mid + header_h + gap_cards,
+            );
+            for (idx, r) in wide_rects.iter().enumerate() {
+                assert!(
+                    r.bottom() <= bounds.bottom() + 0.5,
+                    "h={h} card {idx} bottom {:.1} exceeded bounds {:.1}",
+                    r.bottom(),
+                    bounds.bottom()
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod virtual_message_layout_tests {
+    use super::super::*;
+
+    #[test]
+    fn two_thousand_variable_height_messages_only_select_a_small_visible_window() {
+        let messages = (0..2000)
+            .map(|index| ChatEntry::Assistant {
+                text: "x".repeat((index % 240) + 1),
+                reasoning: String::new(),
+                reasoning_open: false,
+                streaming: false,
+                time: None,
+            })
+            .collect::<Vec<_>>();
+        let mut layout = MessageFlowLayout::default();
+        layout.sync(&messages, &HashMap::new(), Some("session-a"), 2000, 720.0, ThemeId::default());
+        let mid_offset = layout.heights.prefix_sum(1000) + 12.0;
+        let visible = layout.visible_range(mid_offset, 640.0, 4);
+        assert!(visible.start <= 1000 && visible.end > 1000);
+        assert!(visible.len() < 80, "visible range unexpectedly large: {visible:?}");
+        assert_eq!(layout.items.len(), 2000);
+
+        let expected_prefix = layout.heights.values.iter().take(1000).sum::<f32>();
+        assert!((layout.heights.prefix_sum(1000) - expected_prefix).abs() < 0.1);
+    }
+
+    #[test]
+    fn measured_height_updates_keep_the_scrolled_anchor_stable() {
+        let mut heights = FenwickHeightIndex::default();
+        heights.reset((0..2000).map(|index| 40.0 + (index % 11) as f32 * 7.0));
+        let anchor = 1200usize;
+        let mut scroll_offset = heights.prefix_sum(anchor) + 15.0;
+        let mut correction = 0.0;
+        for index in 0..anchor {
+            correction += heights.set(index, heights.values[index] + 3.0);
+        }
+        scroll_offset += correction;
+        let new_anchor_screen_y = heights.prefix_sum(anchor) + 15.0 - scroll_offset;
+        assert!(new_anchor_screen_y.abs() < 0.1);
+    }
+}
+
+#[cfg(test)]
+mod workspace_v45_core_tests {
+    use super::super::*;
+    use crate::models::HarnessSteerResponse;
+
+    #[test]
+    fn three_band_responsive_auto_collapses_left_and_triggers_fullpage_review() {
+        let mut state = ChatPanelState::default();
+        state.left_rail_open = true;
+        state.inspector.open = false;
+
+        // 1. 960..1279px with right inspector closed: left rail stays available
+        let mid_no_right = state.panel_targets(1100.0, 8.0);
+        assert!(mid_no_right.0 > 0.0);
+        assert_eq!(mid_no_right.1, 0.0);
+        assert!(!state.should_use_fullpage_review(1100.0, 8.0));
+
+        // 2. 960..1279px with right inspector opened: auto-collapses left rail
+        state.inspector.open = true;
+        state.compact_layout = true;
+        state.compact_inspector = true;
+        let mid_with_right = state.panel_targets(1100.0, 8.0);
+        assert_eq!(mid_with_right.0, 0.0);
+        assert!(mid_with_right.1 >= 320.0);
+
+        // 3. When center < 520px in 960..1279px, automatically switches to fullpage review
+        state.inspector.width = 480.0;
+        assert!(state.should_use_fullpage_review(980.0, 8.0));
+
+        // 4. < 960px narrow band switches single-page stack without touching unsent draft
+        state.input_text = "保留中的窄屏草稿".to_string();
+        state.narrow_page = NarrowWorkspacePage::Artifacts;
+        state.narrow_page = NarrowWorkspacePage::List;
+        state.narrow_page = NarrowWorkspacePage::Chat;
+        assert_eq!(state.input_text, "保留中的窄屏草稿");
+    }
+
+    #[test]
+    fn switching_sessions_preserves_and_restores_per_session_drafts_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "as-ws-draft-iso-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let api = ApiHub::new("http://127.0.0.1:1".to_string(), None).unwrap();
+        let mut state = ChatPanelState::default();
+        state.prefs_dir = Some(dir.clone());
+        state.selected_session_id = Some("sess-a".into());
+        state.input_text = "甲组未发草稿".into();
+
+        state.select_session(&api, "sess-b".into());
+        assert_eq!(state.input_text, "");
+        state.input_text = "乙组未发草稿".into();
+
+        state.select_session(&api, "sess-a".into());
+        assert_eq!(state.input_text, "甲组未发草稿");
+
+        // Reload from disk verifies atomic persistence across restarts
+        let reloaded = WorkspaceProjectIndex::load(&dir).unwrap();
+        assert_eq!(reloaded.load_draft("sess-a"), "甲组未发草稿");
+        assert_eq!(reloaded.load_draft("sess-b"), "乙组未发草稿");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn steering_receipt_transitions_on_steer_applied_and_failure_preserves_draft() {
+        let mut state = ChatPanelState::default();
+        state.workspace_group_filter = "丙组".into();
+        state.composer_ui.steering_state.mark_pending(
+            "丙组",
+            "只改丙，让人物看向对方",
+            "ts-1",
+        );
+        assert_eq!(
+            state.composer_ui.steering_state.display_status().as_deref(),
+            Some("已发给 丙组，正在等它接收…")
+        );
+
+        // SteerApplied ack flips receipt to "<目标> 已收到"
+        let _ = state.apply_turn_stream_event_foreground(&TurnStreamEvent::SteerApplied {
+            count: 1,
+            texts: vec!["只改丙，让人物看向对方".into()],
+            step: Some(3),
+        });
+        assert_eq!(
+            state.composer_ui.steering_state.display_status().as_deref(),
+            Some("丙组 已收到")
+        );
+
+        // Failed TurnSteer transitions to Failed and preserves draft
+        state
+            .composer_ui
+            .steering_state
+            .mark_pending("丙组", "补充细节", "ts-2");
+        let _ = state.apply_ext_event(&ApiExtEvent::TurnSteer(Ok(HarnessSteerResponse {
+            ok: false,
+            queue_depth: None,
+            error: Some("服务离线".into()),
+            ..Default::default()
+        })));
+        assert_eq!(
+            state.composer_ui.steering_state.display_status().as_deref(),
+            Some("发给 丙组 失败：服务离线")
+        );
+        let (_, retry_draft) = state
+            .composer_ui
+            .steering_state
+            .take_retry_payload()
+            .expect("retry draft must be preserved");
+        assert_eq!(retry_draft, "补充细节");
+    }
+
+    #[test]
+    fn inline_remember_note_pins_persists_and_unpins_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "as-ws-pin-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut state = ChatPanelState::default();
+        state.prefs_dir = Some(dir.clone());
+        let pinned = state.project_index.pin_memory_note(
+            "a_msg_2".into(),
+            "保留两人视线交流的感觉".into(),
+            MemoryScope::ThisProject,
+            "sess-yi".into(),
+            Some("proj-1".into()),
+            Some("round-1".into()),
+            String::new(),
+        );
+        state.persist_project_index();
+
+        let reloaded = WorkspaceProjectIndex::load(&dir).unwrap();
+        let found = reloaded
+            .find_pinned_note("sess-yi", "a_msg_2")
+            .expect("pinned note must persist");
+        assert_eq!(found.scope, MemoryScope::ThisProject);
+
+        assert!(state.project_index.unpin_memory_note(&pinned.id));
+        state.persist_project_index();
+        let reloaded2 = WorkspaceProjectIndex::load(&dir).unwrap();
+        assert!(reloaded2.find_pinned_note("sess-yi", "a_msg_2").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v450_huanqi_and_compact_events_never_show_fake_green_or_raw_reason_on_fidelity_block() {
+        let mut state = ChatPanelState::default();
+
+        // 1. POST /api/context/huanqi returning ok:true, compacted:false, skippedReason:fidelity-blocked
+        let ctx_payload = r#"{
+            "ok": true,
+            "sessionId": "s-demo",
+            "compacted": false,
+            "wouldCommit": false,
+            "skipped": true,
+            "skippedReason": "fidelity-blocked",
+            "savedTokens": 0,
+            "reason": "desktop-vitals-bar",
+            "message": "换气未保存：保真保护拦截（关键条件原文缺失），本次释放 0 tokens",
+            "fidelityBlockDetails": {
+                "blocked": true,
+                "reasons": ["condition_missing"],
+                "missingObligationCount": 2,
+                "missingObligationSeqs": [3, 9]
+            }
+        }"#;
+        let parsed_ctx: crate::models::ContextHuanqiResponse =
+            serde_json::from_str(ctx_payload).expect("ContextHuanqiResponse parse");
+        assert!(parsed_ctx.ok && !parsed_ctx.compacted);
+        assert_eq!(parsed_ctx.skipped_reason.as_deref(), Some("fidelity-blocked"));
+        assert!(parsed_ctx.error.is_none(), "message must not alias into error");
+        let (msg1, green1) = state
+            .apply_ext_event(&ApiExtEvent::ContextHuanqi(Ok(parsed_ctx)))
+            .expect("must emit toast");
+        assert!(!green1, "fidelity-blocked must NEVER emit a green toast");
+        assert!(msg1.contains("保真") && msg1.contains("0 tokens"));
+        assert!(!msg1.contains("通畅"), "must not claim window is healthy: {msg1}");
+
+        // 2. POST /api/harness/compact returning ok:true, compacted:false, reason:manual-compact, skippedReason:fidelity-blocked
+        let harness_payload = r#"{
+            "ok": true,
+            "mode": "native",
+            "sessionId": "s-demo",
+            "compacted": false,
+            "wouldCommit": false,
+            "skipped": true,
+            "skippedReason": "fidelity-blocked",
+            "savedTokens": 0,
+            "reason": "manual-compact",
+            "fidelityBlockDetails": {
+                "blocked": true,
+                "reasons": ["retention_below_threshold:0.25<0.75", "condition_missing"]
+            }
+        }"#;
+        let parsed_harness: crate::models::HarnessCompactResponse =
+            serde_json::from_str(harness_payload).expect("HarnessCompactResponse parse");
+        let (msg2, green2) = state
+            .apply_ext_event(&ApiExtEvent::HarnessCompact(Ok(parsed_harness)))
+            .expect("must emit toast");
+        assert!(!green2, "fidelity-blocked harness compact must NEVER emit a green toast");
+        assert!(msg2.contains("未压缩") && msg2.contains("保真") && msg2.contains("0 tokens"));
+        assert!(!msg2.contains("manual-compact"), "must never leak raw internal reason: {msg2}");
+
+        // 3. True compaction success emits green toast with real frame/token counts
+        let ok_payload = r#"{
+            "ok": true,
+            "sessionId": "s-demo",
+            "compacted": true,
+            "wouldCommit": true,
+            "compactedFrames": 16,
+            "keptTailFrames": 12,
+            "savedTokens": 1280
+        }"#;
+        let parsed_ok: crate::models::ContextHuanqiResponse =
+            serde_json::from_str(ok_payload).expect("ContextHuanqiResponse ok parse");
+        let (msg3, green3) = state
+            .apply_ext_event(&ApiExtEvent::ContextHuanqi(Ok(parsed_ok)))
+            .expect("must emit toast");
+        assert!(green3, "real compaction should emit green toast");
+        assert!(msg3.contains("16") && msg3.contains("1280"));
+    }
+}
+

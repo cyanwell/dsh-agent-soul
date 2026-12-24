@@ -862,7 +862,7 @@
       <div class="wiz-kicker">第 1 步 / 共 5 步 · 外观与氛围</div>
       <h1 class="wiz-h1">先选一套顺眼的主题</h1>
       <p class="wiz-lead">
-        点选下面任意一张卡片，整页会立刻实时换装预览并自动保存。全部 20 套亮/暗主题都通过了高对比度检验，随时可在顶栏右上角自由切换。
+        点选下面任意一张卡片，整页会立刻实时换装预览并自动保存。<span id="setupThemeCountLead">全部内置亮/暗主题</span>都通过了高对比度检验，随时可在顶栏右上角自由切换。
       </p>
 
       <div class="theme-grid" id="featuredThemes">
@@ -874,7 +874,7 @@
 
       <div class="wiz-note-bar">
         <span id="activeThemeSummary">当前生效主题：正在读取…</span>
-        <a href="/themes" class="as-btn as-btn-ghost" style="padding:5px 11px;font-size:12px;text-decoration:none">浏览全部 20 套主题 ↗</a>
+        <a href="/themes" id="setupAllThemesLink" class="as-btn as-btn-ghost" style="padding:5px 11px;font-size:12px;text-decoration:none">浏览全部主题 ↗</a>
       </div>
 
       <div class="wiz-foot">
@@ -1517,6 +1517,15 @@ function renderFeaturedThemes() {
   const activeId = (cur && cur.activeThemeId) || S.activeThemeId;
   S.activeThemeId = activeId;
   const allThemes = themeEngine.list() || [];
+  const totalCount = allThemes.length;
+  const leadCountEl = $('setupThemeCountLead');
+  if (leadCountEl && totalCount > 0) {
+    leadCountEl.textContent = `全部 ${totalCount} 套亮/暗主题`;
+  }
+  const allThemesLinkEl = $('setupAllThemesLink');
+  if (allThemesLinkEl && totalCount > 0) {
+    allThemesLinkEl.textContent = `浏览全部 ${totalCount} 套主题 ↗`;
+  }
   const byId = new Map(allThemes.map((t) => [t.id, t]));
 
   $('featuredThemes').innerHTML = FEATURED_THEMES.map((item) => {

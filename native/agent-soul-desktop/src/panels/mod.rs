@@ -2337,6 +2337,118 @@ impl PanelsState {
         );
     }
 
+    #[allow(dead_code)]
+    pub fn apply_pulse_review_result(&mut self, result: Result<Value, String>) {
+        self.pulse_review.receive(result);
+        self.refresh_memory_receipt();
+    }
+
+    /// 供 `C1` / `RightInspectorState::sync_v452_snapshot` 每帧读取的 `v4.5.2` 实时只读快照：
+    /// `(echo_pulse_status, redacted_count, one_hop_active, one_hop_withdrawn)`。
+    #[allow(dead_code)]
+    pub fn v452_inspector_snapshot(&self) -> (Option<String>, usize, usize, usize) {
+        let resp = self.pulse_review.response_snapshot();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+
+        let redacted_from_receipt = self
+            .echo_last_turn_receipt
+            .as_ref()
+            .and_then(|v| {
+                v.pointer("/pulseProjection/pulseSummary/redactedReviewCount")
+                    .or_else(|| v.pointer("/atlas/pulseSummary/redactedReviewCount"))
+                    .or_else(|| v.pointer("/pulseSummary/redactedReviewCount"))
+            })
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let redacted_from_v3 = self
+            .echo_v3
+            .snapshot
+            .as_ref()
+            .and_then(|v| {
+                v.pointer("/pulseProjection/pulseSummary/redactedReviewCount")
+                    .or_else(|| v.pointer("/atlas/pulseSummary/redactedReviewCount"))
+                    .or_else(|| v.pointer("/pulseSummary/redactedReviewCount"))
+            })
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let redacted_from_pulse = resp
+            .pointer("/pulseSummary/redactedReviewCount")
+            .or_else(|| resp.pointer("/stats/redactedReviewCount"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let redacted_count = redacted_from_receipt
+            .max(redacted_from_v3)
+            .max(redacted_from_pulse);
+
+        let mut one_hop_active = 0usize;
+        let mut one_hop_withdrawn = 0usize;
+        let mut tracked_sources = HashSet::new();
+        for h in &self.pulse_review.derived_handles {
+            tracked_sources.insert(h.source_id.as_str());
+            if h.durability == pulse_review::DurabilityTier::Withdrawn {
+                one_hop_withdrawn += 1;
+            } else if !h.durability.is_stable() {
+                one_hop_active += 1;
+            }
+        }
+        if let Some(items) = resp["items"].as_array() {
+            for row in items {
+                let sid = row["id"].as_str().unwrap_or("");
+                if !sid.is_empty() && tracked_sources.contains(sid) {
+                    continue;
+                }
+                match pulse_review::DurabilityTier::from_row(row, now_ms) {
+                    pulse_review::DurabilityTier::Withdrawn => one_hop_withdrawn += 1,
+                    pulse_review::DurabilityTier::Temporary
+                    | pulse_review::DurabilityTier::NotYetValid => one_hop_active += 1,
+                    pulse_review::DurabilityTier::Stable => {}
+                }
+            }
+        }
+
+        let echo_pulse_status = if resp["ok"] == true || resp["stats"]["open"].is_u64() {
+            let open = resp["stats"]["open"].as_u64().unwrap_or(0);
+            let done = resp["stats"]["done"].as_u64().unwrap_or(0);
+            let fail_closed = resp["pulseSummary"]["failClosed"].as_bool().unwrap_or(false);
+            if fail_closed {
+                Some(format!("fail-closed · 待审 {open} / 完成 {done}"))
+            } else {
+                Some(format!("待审 {open} / 完成 {done}"))
+            }
+        } else if self
+            .echo_last_turn_receipt
+            .as_ref()
+            .and_then(|v| v.get("available"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            let stage = self
+                .echo_last_turn_receipt
+                .as_ref()
+                .and_then(|v| v.get("recallStage").or_else(|| v.get("stage")))
+                .and_then(Value::as_str)
+                .unwrap_or("echo-4.5.2");
+            Some(format!(
+                "{} ({stage})",
+                self.echo_memory_receipt.status.durability_tag()
+            ))
+        } else if self.echo_memory_receipt.status != MemoryReceiptStatus::Pending {
+            Some(self.echo_memory_receipt.status.label_zh().to_string())
+        } else {
+            None
+        };
+
+        (
+            echo_pulse_status,
+            redacted_count,
+            one_hop_active,
+            one_hop_withdrawn,
+        )
+    }
+
     pub fn open_echo_evidence(&mut self, api:&crate::api::ApiHub, ptr:String, source_id:Option<String>) {
         let source_id=source_id.filter(|s| !s.trim().is_empty());
         self.echo_jouska_active = None;
@@ -3193,6 +3305,16 @@ impl PanelsState {
                 )),
                 Err(e) => Some((format!("提交认知反哺失败: {e}"), false)),
             },
+            ApiExtEvent::EchoLastTurnReceipt(res) => {
+                self.echo_last_turn_receipt = res.as_ref().ok().cloned();
+                self.refresh_memory_receipt();
+                None
+            }
+            ApiExtEvent::EchoTopicCard(res) => {
+                self.echo_topic_card = res.as_ref().ok().cloned();
+                self.refresh_memory_receipt();
+                None
+            }
             _ => None,
         }
     }
@@ -3394,7 +3516,7 @@ pub(super) fn themed_glass_card(
     crate::ui_kit::block_card(ui, &tp, accent, add_contents);
 }
 
-/// 左侧带 3px 抗锯齿语义色柱的七曜 SDF 语义卡片（自动服从 45° 斜切 / 6px 菱形双框 / 0.65px 宣纸乌丝栏 / 液态折射）。
+/// 左侧带 3px 抗锯齿语义色柱的旗舰主题 SDF 语义卡片（自动服从 45° 斜切 / 6px 菱形双框 / 0.65px 宣纸乌丝栏 / 液态折射）。
 pub(super) fn render_semantic_accent_card(
     ui: &mut Ui,
     accent: Color32,
@@ -4371,3 +4493,76 @@ pub(super) fn build_highlighted_job(text: &str, needle: &str) -> LayoutJob {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod v452_panels_state_tests {
+    use super::*;
+    use crate::api::ApiExtEvent;
+    use serde_json::json;
+
+    #[test]
+    fn refresh_memory_receipt_and_v452_inspector_snapshot_track_live_state() {
+        let mut st = PanelsState::default();
+        assert_eq!(st.echo_memory_receipt.status, MemoryReceiptStatus::Pending);
+        assert!(!st.echo_memory_receipt.grants_permission);
+        assert_eq!(st.v452_inspector_snapshot(), (None, 0, 0, 0));
+
+        // 1. 通过 ApiExtEvent 写入真实回合回执，自动唤醒 refresh_memory_receipt
+        st.apply_ext_event(&ApiExtEvent::EchoLastTurnReceipt(Ok(json!({
+            "ok": true,
+            "available": true,
+            "sessionId": "s-live-1",
+            "turnId": "turn-88",
+            "recallStage": "L1",
+            "retrieved": [{ "ptr": "v4log:s-live-1#88", "snippet": "实证线索" }],
+            "cited": [{ "ptr": "v4log:s-live-1#88" }],
+            "pulseProjection": {
+                "pulseSummary": { "redactedReviewCount": 3 }
+            }
+        }))));
+        assert_eq!(st.echo_memory_receipt.status, MemoryReceiptStatus::Remembered);
+        assert!(st.echo_memory_receipt.scope.contains("s-live-1"));
+        assert!(!st.echo_memory_receipt.grants_permission);
+
+        // 2. 通过 apply_pulse_review_result 写入复核与 1-Hop 句柄并执行不可逆撤回
+        st.apply_pulse_review_result(Ok(json!({
+            "ok": true,
+            "schema": "echo-pulse/4.4",
+            "readOnly": false,
+            "items": [
+                { "id": "item-stable", "rev": 1, "scope": "S-STABLE:rule", "title": "常驻", "checks": ["c1"], "state": "open", "durability": "stable" },
+                { "id": "item-temp-1", "rev": 1, "scope": "temp", "title": "临时1", "checks": ["c1"], "state": "open", "durability": "temporary" },
+                { "id": "item-temp-2", "rev": 1, "scope": "temp", "title": "临时2", "checks": ["c1"], "state": "open", "durability": "temporary" }
+            ],
+            "stats": { "open": 3, "unseen": 2, "done": 1, "redactedReviewCount": 3 },
+            "pulseSummary": { "redactedReviewCount": 3, "failClosed": true }
+        })));
+        st.pulse_review
+            .register_derived_handle(
+                "dh_temp_1",
+                "item-temp-1",
+                "s-live-1",
+                pulse_review::DurabilityTier::Temporary,
+                100,
+                10_000,
+            )
+            .unwrap();
+        assert_eq!(st.pulse_review.withdraw_one_hop_source("item-temp-1"), 1);
+
+        let (pulse_status, redacted, active_1hop, withdrawn_1hop) = st.v452_inspector_snapshot();
+        assert_eq!(
+            pulse_status.as_deref(),
+            Some("fail-closed · 待审 3 / 完成 1")
+        );
+        assert_eq!(redacted, 3);
+        assert_eq!(active_1hop, 1);
+        assert_eq!(withdrawn_1hop, 1);
+
+        // 3. governance_ledger_view 可正常读写全部 4 个账本变体
+        for view in GovernanceLedgerView::ALL {
+            st.governance_ledger_view = view;
+            assert_eq!(st.governance_ledger_view, view);
+            assert!(!st.governance_ledger_view.grants_permission());
+        }
+    }
+}

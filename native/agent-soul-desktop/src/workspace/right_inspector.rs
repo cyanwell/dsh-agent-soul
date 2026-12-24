@@ -370,6 +370,20 @@ impl Default for RightInspectorState {
 }
 
 impl RightInspectorState {
+    #[allow(dead_code)]
+    pub fn sync_v452_snapshot(
+        &mut self,
+        echo_pulse_status: Option<String>,
+        redacted_count: usize,
+        one_hop_active: usize,
+        one_hop_withdrawn: usize,
+    ) {
+        self.v452_echo_pulse_status = echo_pulse_status;
+        self.v452_redacted_count = redacted_count;
+        self.v452_one_hop_active = one_hop_active;
+        self.v452_one_hop_withdrawn = one_hop_withdrawn;
+    }
+
     pub fn toggle(&mut self) {
         self.open = !self.open;
     }
@@ -3348,7 +3362,7 @@ fn render_soulrig_wide_stage_tab(
             false,
         );
     } else {
-        // 无 2K 背景资产时的七曜氛围底光优雅回退
+        // 无 2K 背景资产时的主题氛围底光优雅回退
         crate::ui_kit::paint_ambient_panel_backdrop(
             &stage_painter,
             stage_rect,
@@ -5373,9 +5387,7 @@ mod v42_inspector_tests {
 
         let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
         let mut ins = RightInspectorState::default();
-        ins.v452_redacted_count = 2;
-        ins.v452_one_hop_active = 3;
-        ins.v452_one_hop_withdrawn = 1;
+        ins.sync_v452_snapshot(Some("fail-closed · 待审 2 / 完成 1".to_string()), 2, 3, 1);
         ins.active_tab = InspectorTab::Telemetry;
 
         let mut chat = ChatPanelState::default();

@@ -1740,8 +1740,59 @@ function resolveThemeByIdOrAlias(all, rawId) {
   return all.find((t) => Array.isArray(t.aliases) && t.aliases.includes(needle)) || null;
 }
 
+const CORE_THEME_EXCLUSION_RE = /^p3r-(?!reload$)/;
+
+function loadThemeRegistry() {
+  const regPath = path.join(REPO_THEMES_DIR, 'registry.json');
+  const parsed = safeReadJson(regPath);
+  if (parsed && Array.isArray(parsed.themes)) {
+    return parsed;
+  }
+  return null;
+}
+
+export const THEME_REGISTRY = Object.freeze(loadThemeRegistry() || {
+  schema: 'agentsoul.theme-registry/v1',
+  maxGitThemeBytes: MAX_COMMUNITY_PR_BYTES,
+  count: 0,
+  themes: [],
+});
+
+function computeThemeCountsFromLists({ builtins = [], users = [], all = [] }) {
+  const reg = loadThemeRegistry();
+  const regThemes = reg && Array.isArray(reg.themes) ? reg.themes : [];
+  const officialById = new Map(regThemes.map((t) => [t.id, t.official === true]));
+  let official = 0;
+  let community = 0;
+  for (const t of builtins) {
+    if (officialById.has(t.id)) {
+      if (officialById.get(t.id)) official += 1;
+      else community += 1;
+    } else if (t.id.startsWith('p3r-') || t.id === 'horizon-porcelain' || t.id === 'horizon-void') {
+      community += 1;
+    } else {
+      official += 1;
+    }
+  }
+  const core = builtins.filter((t) => !CORE_THEME_EXCLUSION_RE.test(t.id)).length;
+  return {
+    total: all.length,
+    builtin: builtins.length,
+    user: users.length,
+    official,
+    community,
+    core,
+    registryTotal: regThemes.length || builtins.length,
+  };
+}
+
+export function getThemeCounts({ dataDir } = {}) {
+  return computeThemeCountsFromLists(listInternalThemes({ dataDir }));
+}
+
 export function listThemes({ dataDir } = {}) {
-  const { all } = listInternalThemes({ dataDir });
+  const { builtins, users, all } = listInternalThemes({ dataDir });
+  const counts = computeThemeCountsFromLists({ builtins, users, all });
   const byId = new Map(all.map((t) => [t.id, t]));
   const st = readThemeState(dataDir);
   const resolvedActive = resolveThemeByIdOrAlias(all, st.activeThemeId);
@@ -1801,6 +1852,7 @@ export function listThemes({ dataDir } = {}) {
 
   return {
     ok: true,
+    counts,
     state: {
       activeThemeId: effectiveActiveId,
       ...(snapshot.auditFallbackFrom ? { fallbackFrom: snapshot.auditFallbackFrom, auditOk: false } : { auditOk: true }),

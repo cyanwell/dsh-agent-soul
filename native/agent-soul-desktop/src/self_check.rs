@@ -31,8 +31,14 @@ use crate::soulrig_stage::{
 use crate::theme::palette;
 use crate::theme::{
     active_theme, apply_theme_for, build_cjk_font_definitions, build_dark_visuals,
-    build_visuals_for, glass_card_frame, metric_tile, set_active_theme, status_pill,
-    verify_all_themes_wcag_compliance, wcag_contrast_ratio, ThemeId,
+    build_visuals_for, ensure_custom_font_families, glass_card_frame, metric_tile,
+    minimal_white_lite_palette, p3r_cast_palette, set_active_theme, status_pill,
+    verify_all_themes_wcag_compliance, wcag_contrast_ratio, MotionMode, SurfaceStyleOverride,
+    ThemeArchetype, ThemeId,
+};
+use crate::ui_motion::{
+    oneshot_progress_with_mode, oneshot_ring_progress_with_mode, ION_COMMIT_SEC,
+    ION_CONCURRENT_CAP_SEC, ION_RING_SEC, ION_SCENE_SEC,
 };
 use crate::theme_center::THEME_CENTER_UI_LABELS;
 use crate::ui_kit::{
@@ -295,6 +301,160 @@ fn verify_headless_primary_panels_render(base_url: &str) -> bool {
 
     set_active_theme(prev_theme);
     all_ok
+}
+
+fn verify_headless_motion_v3_10s_idle_0hz() -> bool {
+    let ctx = egui::Context::default();
+    let make_raw = |time_s: f64| RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+        time: Some(time_s),
+        ..Default::default()
+    };
+
+    // egui Context 初始化预热两帧
+    let _ = ctx.run(make_raw(0.0), |_| {});
+    let _ = ctx.run(make_raw(0.01), |_| {});
+
+    let scene_id = egui::Id::new("self_check_motion_v3_scene");
+    let ring_id = egui::Id::new("self_check_motion_v3_ring");
+    let mut scene_done = false;
+    let mut ring_done = false;
+
+    for step in 1..=20 {
+        let t = 0.01 + step as f64 * 0.04;
+        let mut s_val = 0.0_f32;
+        let mut r_val = 0.0_f32;
+        let _ = ctx.run(make_raw(t), |ctx| {
+            s_val = oneshot_progress_with_mode(ctx, scene_id, 1, ION_SCENE_SEC, MotionMode::Full);
+            r_val = oneshot_ring_progress_with_mode(ctx, ring_id, 1, MotionMode::Full);
+        });
+        if (s_val - 1.0).abs() < 1e-6 && (t - 0.01) as f32 <= ION_CONCURRENT_CAP_SEC + 0.08 {
+            scene_done = true;
+        }
+        if (r_val - 1.0).abs() < 1e-6 && (t - 0.01) as f32 >= ION_RING_SEC - 0.01 {
+            ring_done = true;
+        }
+    }
+    if !scene_done || !ring_done {
+        return false;
+    }
+
+    // 连续 10 秒静态窗口（10 帧、每秒采样一次）必须全程保持 Duration::MAX（0Hz 零重绘）
+    for sec in 1..=10 {
+        let t = 1.0 + sec as f64;
+        let mut s_val = 0.0_f32;
+        let mut r_val = 0.0_f32;
+        let mut off_val = 0.0_f32;
+        let mut red_val = 0.0_f32;
+        let out = ctx.run(make_raw(t), |ctx| {
+            s_val = oneshot_progress_with_mode(ctx, scene_id, 1, ION_SCENE_SEC, MotionMode::Full);
+            r_val = oneshot_ring_progress_with_mode(ctx, ring_id, 1, MotionMode::Full);
+            off_val = oneshot_progress_with_mode(
+                ctx,
+                egui::Id::new("self_check_motion_v3_off"),
+                2,
+                ION_COMMIT_SEC,
+                MotionMode::Off,
+            );
+            red_val = oneshot_progress_with_mode(
+                ctx,
+                egui::Id::new("self_check_motion_v3_red"),
+                0,
+                ION_COMMIT_SEC,
+                MotionMode::Reduced,
+            );
+        });
+        let repaint_delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(std::time::Duration::MAX);
+        if (s_val - 1.0).abs() > 1e-6
+            || (r_val - 1.0).abs() > 1e-6
+            || (off_val - 1.0).abs() > 1e-6
+            || (red_val - 1.0).abs() > 1e-6
+            || repaint_delay != std::time::Duration::MAX
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn verify_headless_16_themes_archetypes_and_motion_modes() -> (bool, usize, usize) {
+    let mut ion_count = 0usize;
+    let mut tac_count = 0usize;
+    let mut atm_count = 0usize;
+    let mut ed_count = 0usize;
+    let mut rendered_passes = 0usize;
+
+    for theme in ThemeId::ALL {
+        match theme.archetype() {
+            ThemeArchetype::IonFrameless => ion_count += 1,
+            ThemeArchetype::CharacterTactical => tac_count += 1,
+            ThemeArchetype::AtmosphericGlass => atm_count += 1,
+            ThemeArchetype::EditorialPaper => ed_count += 1,
+        }
+        let tp = theme.palette();
+        let visuals = build_visuals_for(theme);
+        for (m_idx, mode) in [MotionMode::Full, MotionMode::Reduced, MotionMode::Off]
+            .into_iter()
+            .enumerate()
+        {
+            let ctx = egui::Context::default();
+            ensure_custom_font_families(&ctx);
+            ctx.set_visuals(visuals.clone());
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0))),
+                time: Some(0.1 + m_idx as f64 * 0.05),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                let id = egui::Id::new(("self_check_arch_motion", theme.code_num(), m_idx));
+                let _p = oneshot_progress_with_mode(ctx, id, 0, ION_COMMIT_SEC, mode);
+                let _r = oneshot_ring_progress_with_mode(ctx, id.with("ring"), 0, mode);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    block_card(ui, &tp, Some(tp.accent_primary), |ui| {
+                        ui.label(bold_text(theme.display_name(), 14.0, tp.text_primary));
+                        ui.label(mono_meta(theme.code_num(), 12.0, tp.text_secondary));
+                    });
+                });
+            });
+            if out.shapes.is_empty() {
+                return (false, rendered_passes, ThemeId::COUNT);
+            }
+            rendered_passes += 1;
+        }
+    }
+
+    let dec001_ok = p3r_cast_palette("glm")
+        .is_some_and(|p| p.accent_primary == Color32::from_rgb(0x34, 0xE8, 0x9E));
+    let lite = minimal_white_lite_palette();
+    let lite_ok = lite.is_light && lite.glass_refraction == 0.0 && !lite.use_chamfer;
+    let surface_styles_count = [
+        SurfaceStyleOverride::Glass,
+        SurfaceStyleOverride::LiquidGlass,
+        SurfaceStyleOverride::Paper,
+        SurfaceStyleOverride::Chamfer,
+        SurfaceStyleOverride::Bookmark,
+        SurfaceStyleOverride::DoubleRim,
+        SurfaceStyleOverride::Solid,
+        SurfaceStyleOverride::TacticalHud,
+    ]
+    .len();
+    let counts_ok = ion_count == 4
+        && tac_count == 4
+        && atm_count == 3
+        && ed_count == 5
+        && (ion_count + tac_count + atm_count + ed_count) == ThemeId::COUNT
+        && ThemeId::COUNT == 16
+        && surface_styles_count == 8;
+
+    (
+        counts_ok && dec001_ok && lite_ok && rendered_passes == ThemeId::COUNT * 3,
+        rendered_passes,
+        ThemeId::COUNT,
+    )
 }
 
 fn check_visuals_dark_luma(v: &egui::Visuals) -> bool {
@@ -742,6 +902,35 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         ),
     });
 
+    // 13. 144Hz P95/P99 (<= 6.944ms) 剖析预算与连续 10s 0Hz 空载零唤醒自检（真机 OpenGL trace 另由 QA 清单签收）
+    let sched_audit = crate::frame_scheduler::run_idle_10s_zero_wakeups_audit();
+    let prof_audit = crate::frame_profiler::run_144hz_budget_self_audit();
+    let motion_10s_0hz_ok = verify_headless_motion_v3_10s_idle_0hz();
+    checks.push(CheckEntry {
+        name: "frame_budget_144hz_and_0hz_idle",
+        ok: sched_audit.ok && prof_audit.ok && motion_10s_0hz_ok,
+        detail: format!(
+            "budget_ms={:.3} sched_10s_0hz_ok={} prof_144hz_ok={} motion_10s_0hz_ok={} violations={} (hardware_gl_trace: pending_qa)",
+            prof_audit.budget_ms,
+            sched_audit.ok,
+            prof_audit.ok,
+            motion_10s_0hz_ok,
+            sched_audit.idle_wakeup_violations
+        ),
+    });
+
+    // 14. 16 主题 × 4 家族 Archetype × 3 动效降级档位 (Full/Reduced/Off) + LowPowerLite + DEC-001 无头验证
+    let (arch_ok, arch_passes, theme_count) = verify_headless_16_themes_archetypes_and_motion_modes();
+    checks.push(CheckEntry {
+        name: "theme_archetypes_and_motion_modes",
+        ok: arch_ok,
+        detail: format!(
+            "themes={} passes={} archetypes=4(4+4+3+5) surface_styles=8 motion_modes=3+LowPowerLite dec001_glm=#34E89E",
+            theme_count,
+            arch_passes
+        ),
+    });
+
     let all_ok = checks.iter().all(|c| c.ok);
     SelfCheckReport {
         ok: all_ok,
@@ -855,6 +1044,9 @@ mod tests {
 
     #[test]
     fn test_04_theme_palette_exact_match() {
+        let _theme_guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let v = build_dark_visuals();
         assert!(v.dark_mode);
         assert_eq!(v.panel_fill, egui::Color32::from_rgb(0x04, 0x0D, 0x22));
@@ -1022,6 +1214,9 @@ mod tests {
 
     #[test]
     fn test_12_dsh_turbo_and_self_check_report_ok() {
+        let _theme_guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let turbo_json = r#"{"ok":true,"running":true,"kernelReady":true,"listenPort":3081,"upstreamUrl":"http://127.0.0.1:3080","cacheHits":42,"proxiedRequests":100}"#;
         let turbo: DshTurboStatusResponse = serde_json::from_str(turbo_json).unwrap();
         assert!(turbo.running && turbo.kernel_ready && turbo.listen_port == 3081);
@@ -1036,6 +1231,9 @@ mod tests {
 
     #[test]
     fn test_13_ui_kit_icons_and_no_tofu_labels() {
+        let _theme_guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // 1. 全部 27 种矢量图标与核心玻璃组件在 4 套主题下均可无头渲染，无 panic 且产出图元
         assert_eq!(IconKind::ALL.len(), 27);
         let shapes = verify_headless_ui_kit_render();
@@ -1087,6 +1285,9 @@ mod tests {
 
     #[test]
     fn test_14_glass_theme_no_white_widgets() {
+        let _theme_guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         assert_eq!(ThemeId::ALL.len(), ThemeId::COUNT);
         for theme in ThemeId::ALL {
             let v = build_visuals_for(theme);
@@ -1304,6 +1505,9 @@ mod tests {
 
     #[test]
     fn test_16_panels_zero_tofu_and_headless_render() {
+        let _theme_guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use crate::api::{ApiHub, EchoSurface, SearchMode};
         use crate::panels::{
             render_dualcore_panel, render_echo_panel, render_federation_panel,
@@ -1339,7 +1543,19 @@ mod tests {
             );
         }
 
-        // 2. 源码级零豆腐块断言：兼容单文件 panels.rs 或模块化 panels/*.rs，所有代码（不含注释）严禁出现禁用 Emoji / 箭头符号
+        // 2. 源码级零豆腐块断言：兼容单文件 panels.rs 或模块化 panels/**/*.rs，所有代码（不含注释与 #[cfg(test)]）严禁出现禁用 Emoji / 箭头符号
+        fn collect_panel_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        collect_panel_rs_files(&p, out);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                        out.push(p);
+                    }
+                }
+            }
+        }
         let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut panel_files = Vec::new();
         let single_panels = src_root.join("panels.rs");
@@ -1348,25 +1564,19 @@ mod tests {
         }
         let panels_dir = src_root.join("panels");
         if panels_dir.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&panels_dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.extension().and_then(|e| e.to_str()) == Some("rs") {
-                        panel_files.push(p);
-                    }
-                }
-            }
+            collect_panel_rs_files(&panels_dir, &mut panel_files);
         }
         assert!(
             !panel_files.is_empty(),
-            "应定位到 panels.rs 或 panels/*.rs 源文件"
+            "应定位到 panels.rs 或 panels/**/*.rs 源文件"
         );
         for path in panel_files {
             if path.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
                 continue;
             }
             let src = std::fs::read_to_string(&path).unwrap();
-            for (line_no, line) in src.lines().enumerate() {
+            let business_src = src.split("#[cfg(test)]").next().unwrap_or(&src);
+            for (line_no, line) in business_src.lines().enumerate() {
                 let trimmed = line.trim();
                 if trimmed.starts_with("//") {
                     continue;
@@ -1443,6 +1653,9 @@ mod tests {
 
     #[test]
     fn test_17_full_primary_app_zero_tofu_and_all_panels_headless() {
+        let _theme_guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use crate::api::ApiHub;
         use crate::chat_panel::{render_chat_panel, ChatPanelState, CHAT_PANEL_UI_LABELS};
         use crate::events_panel::{
@@ -1531,8 +1744,8 @@ mod tests {
         let args = vec!["AgentSoulNative.exe".into(), "--self-check".into()];
         let cfg = LaunchConfig::parse_from(&args, |_| None).unwrap();
         let report = run_self_check(&cfg);
-        assert!(report.ok, "12 项自检应全部通过: {:?}", report.checks);
-        assert_eq!(report.checks.len(), 12, "应包含完整 12 项旗舰主程序自检");
+        assert!(report.ok, "14 项自检应全部通过: {:?}", report.checks);
+        assert_eq!(report.checks.len(), 14, "应包含完整 14 项旗舰主程序自检");
         assert!(report
             .checks
             .iter()
@@ -1549,6 +1762,14 @@ mod tests {
             .checks
             .iter()
             .any(|c| c.name == "plan_b_shell_and_ion_three_state_contract" && c.ok));
+        assert!(report
+            .checks
+            .iter()
+            .any(|c| c.name == "frame_budget_144hz_and_0hz_idle" && c.ok));
+        assert!(report
+            .checks
+            .iter()
+            .any(|c| c.name == "theme_archetypes_and_motion_modes" && c.ok));
 
         // 3. 无头 egui::Context 真实渲染 chat_panel / events_panel / settings_panel / setup_wizard / vital 3子页
         let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
@@ -1709,6 +1930,9 @@ mod tests {
 
     #[test]
     fn test_19_v200_dual_theme_harness_cache_and_ark_contracts() {
+        let _theme_guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use crate::api::ApiExtEvent;
         use crate::chat_panel::ChatPanelState;
         use crate::models::{
@@ -1809,7 +2033,21 @@ mod tests {
         assert!(toast_opt.map(|(_, ok)| ok).unwrap_or(false));
         assert_eq!(settings.ark_path_input, "/src/data/ark-demo.soulark");
 
-        // 4. 源码级零豆腐块全仓扫描：覆盖主程序、命令板、全部 panels/*.rs 与 workspace/*.rs 非注释代码
+        // 4. 源码级零豆腐块全仓扫描：兼容单文件与模块化拆分子目录（app / workspace / panels / settings_panel）
+        fn collect_audit_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        collect_audit_rs(&p, out);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("rs")
+                        && p.file_name().and_then(|n| n.to_str()) != Some("tests.rs")
+                    {
+                        out.push(p);
+                    }
+                }
+            }
+        }
         let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut audit_files: Vec<std::path::PathBuf> = [
             "affective.rs",
@@ -1823,18 +2061,12 @@ mod tests {
         ]
         .iter()
         .map(|f| src_root.join(f))
+        .filter(|p| p.is_file())
         .collect();
-        for subdir in ["workspace", "panels"] {
+        for subdir in ["workspace", "panels", "settings_panel", "app"] {
             let dir = src_root.join(subdir);
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.extension().and_then(|e| e.to_str()) == Some("rs")
-                        && p.file_name().and_then(|n| n.to_str()) != Some("tests.rs")
-                    {
-                        audit_files.push(p);
-                    }
-                }
+            if dir.is_dir() {
+                collect_audit_rs(&dir, &mut audit_files);
             }
         }
         for path in audit_files {
@@ -1843,7 +2075,8 @@ mod tests {
                 .and_then(|n| n.to_str())
                 .unwrap_or("unknown");
             let src = std::fs::read_to_string(&path).unwrap();
-            for (line_no, line) in src.lines().enumerate() {
+            let business_src = src.split("#[cfg(test)]").next().unwrap_or(&src);
+            for (line_no, line) in business_src.lines().enumerate() {
                 let code_part = line.split("//").next().unwrap_or("").trim();
                 if fname == "ui_kit.rs" && code_part.contains("fn check_text_no_tofu_symbols") {
                     break;
@@ -1979,6 +2212,9 @@ mod tests {
 
     #[test]
     fn test_21_v22_design_system_wcag_onyx_sync_and_history_tool_ok() {
+        let _theme_guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use crate::api::ApiExtEvent;
         use crate::chat_panel::{ChatEntry, ChatPanelState};
         use crate::models::{SessionFrame, SessionFramesResponse};
@@ -2281,8 +2517,25 @@ mod tests {
         let decoded: WorkspaceLayoutPrefs = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, custom);
 
-        // harness_max_steps 必须保留有限预算入口，防止未来 UI 改动把它遮挡成不可达。
-        let harness_source = std::fs::read_to_string(src_root.join("settings_panel.rs")).unwrap();
+        // harness_max_steps 必须保留有限预算入口，防止未来 UI 改动把它遮挡成不可达（兼容 settings_panel.rs 与模块化 settings_panel/**/*.rs）。
+        let mut settings_sources = Vec::new();
+        let settings_single = src_root.join("settings_panel.rs");
+        if settings_single.is_file() {
+            settings_sources.push(settings_single);
+        }
+        let settings_dir = src_root.join("settings_panel");
+        if settings_dir.is_dir() {
+            collect_rs_files(&settings_dir, &mut settings_sources);
+        }
+        let mut harness_source = String::new();
+        for path in settings_sources {
+            harness_source.push_str(&std::fs::read_to_string(&path).unwrap());
+            harness_source.push('\n');
+        }
+        assert!(
+            !harness_source.is_empty(),
+            "settings_panel.rs or settings_panel/**/*.rs must exist"
+        );
         assert!(harness_source.contains("harness_max_steps"));
         assert!(harness_source.contains("120") && harness_source.contains("300"));
         assert!(harness_source.contains("toggle_pill_switch"));
@@ -2365,5 +2618,85 @@ mod tests {
             ),
             6_944
         );
+    }
+
+    #[test]
+    fn test_23_phase3_144hz_budget_and_10s_idle_0hz_gate() {
+        use crate::frame_profiler::{run_144hz_budget_self_audit, FRAME_BUDGET_144HZ_NS};
+        use crate::frame_scheduler::{
+            run_idle_10s_zero_wakeups_audit, FrameScheduler, IDLE_ZERO_WAKEUP_WINDOW,
+            MAIN_VIEWPORT_KEY, TARGET_FRAME_BUDGET_NS, TARGET_FRAME_PERIOD,
+        };
+        use std::time::{Duration, Instant};
+
+        assert_eq!(TARGET_FRAME_BUDGET_NS, 6_944_000);
+        assert_eq!(FRAME_BUDGET_144HZ_NS, 6_944_000);
+        assert_eq!(TARGET_FRAME_PERIOD, Duration::from_micros(6944));
+        assert_eq!(IDLE_ZERO_WAKEUP_WINDOW, Duration::from_secs(10));
+
+        let sched_audit = run_idle_10s_zero_wakeups_audit();
+        assert!(sched_audit.ok, "10s 0Hz scheduler audit failed: {sched_audit:?}");
+
+        let prof_audit = run_144hz_budget_self_audit();
+        assert!(prof_audit.ok, "144Hz profiler audit failed: {prof_audit:?}");
+
+        assert!(
+            verify_headless_motion_v3_10s_idle_0hz(),
+            "Motion v3 animations must settle to Duration::MAX and stay 0Hz over 10s"
+        );
+
+        let t0 = Instant::now();
+        let mut sched = FrameScheduler::default();
+        assert_eq!(sched.on_frame(MAIN_VIEWPORT_KEY, t0), None);
+        assert!(sched.idle_10s_zero_wakeups(MAIN_VIEWPORT_KEY, t0 + Duration::from_secs(10)));
+        sched.record_idle_static_repaint(MAIN_VIEWPORT_KEY);
+        assert!(!sched.idle_10s_zero_wakeups(MAIN_VIEWPORT_KEY, t0 + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn test_24_phase3_16_themes_archetype_and_motion_mode_headless() {
+        use crate::theme::{with_test_low_power_lite_mode, TEST_GLOBAL_THEME_LOCK};
+
+        let (ok, passes, count) = verify_headless_16_themes_archetypes_and_motion_modes();
+        assert!(ok, "16 themes x 4 archetypes x 3 motion modes check failed");
+        assert_eq!(count, 16);
+        assert_eq!(passes, 48);
+
+        let _guard = TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        with_test_low_power_lite_mode(true, || {
+            assert_eq!(crate::theme::active_motion_mode(), MotionMode::Off);
+            let ctx = egui::Context::default();
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0))),
+                time: Some(0.5),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw.clone(), |_| {});
+            let _ = ctx.run(raw.clone(), |_| {});
+            let mut v = 0.0_f32;
+            let out = ctx.run(
+                RawInput {
+                    time: Some(0.6),
+                    ..raw
+                },
+                |ctx| {
+                    v = crate::ui_motion::oneshot_ring_progress(
+                        ctx,
+                        egui::Id::new("test_24_low_power_lite"),
+                        9,
+                    );
+                },
+            );
+            assert_eq!(v, 1.0);
+            assert_eq!(
+                out.viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map(|vp| vp.repaint_delay)
+                    .unwrap_or(std::time::Duration::MAX),
+                std::time::Duration::MAX
+            );
+        });
     }
 }

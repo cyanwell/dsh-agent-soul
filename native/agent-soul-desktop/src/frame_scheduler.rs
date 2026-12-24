@@ -3,6 +3,15 @@ use std::time::{Duration, Instant};
 
 /// 高刷交互节拍：144 Hz（拖拽、弹簧动画等对跟手度敏感的交互）
 pub const TARGET_FRAME_PERIOD: Duration = Duration::from_micros(6944);
+/// 144 Hz 单帧预算上限（纳秒）：6.944 ms
+#[allow(dead_code)]
+pub const TARGET_FRAME_BUDGET_NS: u64 = 6_944_000;
+/// 144 Hz 单帧预算上限（毫秒）
+#[allow(dead_code)]
+pub const TARGET_FRAME_BUDGET_MS: f64 = 6.944;
+/// 连续静态 0 Hz 零唤醒验收窗口：10 秒
+#[allow(dead_code)]
+pub const IDLE_ZERO_WAKEUP_WINDOW: Duration = Duration::from_secs(10);
 /// 中刷流畅节拍：60 Hz（SSE 流式打字、Live2D 口型/微动、主题淡入淡出、浮窗桌宠、星图交互）
 pub const MEDIUM_FRAME_PERIOD: Duration = Duration::from_micros(16_667);
 /// 低功耗待机节拍：30 Hz（动态壁纸环境呼吸、背景粒子、星图慢速自转等柔和动画）
@@ -101,6 +110,18 @@ struct ViewportSchedule {
     active_reasons: u32,
     last_frame: Option<Instant>,
     deadline: Option<Instant>,
+    idle_since: Option<Instant>,
+    idle_wakeup_violations: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct IdleZeroWakeupAudit {
+    pub ok: bool,
+    pub settled_to_idle: bool,
+    pub window_secs: u64,
+    pub idle_wakeup_violations: u64,
+    pub floating_idle_ok: bool,
 }
 
 /// Per-viewport on-demand cadence with tiered refresh rates (144Hz / 60Hz / 30Hz / 0Hz).
@@ -115,13 +136,18 @@ impl FrameScheduler {
         let state = self.viewports.entry(viewport).or_default();
         if active {
             state.active_reasons |= reason.bit();
+            state.idle_since = None;
         } else {
             state.active_reasons &= !reason.bit();
         }
     }
 
     pub fn set_deadline(&mut self, viewport: u64, deadline: Option<Instant>) {
-        self.viewports.entry(viewport).or_default().deadline = deadline;
+        let state = self.viewports.entry(viewport).or_default();
+        state.deadline = deadline;
+        if deadline.is_some() {
+            state.idle_since = None;
+        }
     }
 
     #[allow(dead_code)]
@@ -157,18 +183,137 @@ impl FrameScheduler {
             state.deadline = None;
         }
         let deadline_delay = deadline_delay.filter(|delay| !delay.is_zero());
-        match (active_delay, deadline_delay) {
+        let next_delay = match (active_delay, deadline_delay) {
             (Some(active), Some(deadline)) => Some(active.min(deadline)),
             (Some(active), None) => Some(active),
             (None, Some(deadline)) => Some(deadline),
             (None, None) => None,
+        };
+        if next_delay.is_some() {
+            state.idle_since = None;
+        } else if state.idle_since.is_none() {
+            state.idle_since = Some(now);
         }
+        next_delay
     }
 
     pub fn has_activity_or_deadline(&self, viewport: u64, now: Instant) -> bool {
         self.viewports.get(&viewport).is_some_and(|state| {
             state.active_reasons != 0 || state.deadline.is_some_and(|deadline| deadline > now)
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn record_idle_static_repaint(&mut self, viewport: u64) {
+        let state = self.viewports.entry(viewport).or_default();
+        state.idle_wakeup_violations = state.idle_wakeup_violations.saturating_add(1);
+    }
+
+    #[allow(dead_code)]
+    pub fn idle_wakeup_violations(&self, viewport: u64) -> u64 {
+        self.viewports
+            .get(&viewport)
+            .map_or(0, |state| state.idle_wakeup_violations)
+    }
+
+    #[allow(dead_code)]
+    pub fn idle_duration(&self, viewport: u64, now: Instant) -> Duration {
+        self.viewports
+            .get(&viewport)
+            .and_then(|state| state.idle_since)
+            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
+    }
+
+    /// 连续 10 秒严格 0 Hz 零无效唤醒判定：
+    /// 视口无活跃原因、无未到期截止时间、已进入静息至少 `IDLE_ZERO_WAKEUP_WINDOW (10s)`，且静息期间零多余重绘。
+    #[allow(dead_code)]
+    pub fn idle_10s_zero_wakeups(&self, viewport: u64, now: Instant) -> bool {
+        !self.has_activity_or_deadline(viewport, now)
+            && self.cadence_tier(viewport) == FrameCadenceTier::Idle
+            && self.target_period(viewport).is_none()
+            && self.idle_duration(viewport, now) >= IDLE_ZERO_WAKEUP_WINDOW
+            && self.idle_wakeup_violations(viewport) == 0
+    }
+}
+
+/// 无头自检：验证 `FrameScheduler` 从 144Hz -> 60Hz -> 30Hz 收敛到连续 10 秒 0Hz 零唤醒。
+#[allow(dead_code)]
+pub fn run_idle_10s_zero_wakeups_audit() -> IdleZeroWakeupAudit {
+    let t0 = Instant::now();
+    let mut scheduler = FrameScheduler::default();
+
+    scheduler.set_active(MAIN_VIEWPORT_KEY, ActivityReason::PointerDrag, true);
+    scheduler.set_active(MAIN_VIEWPORT_KEY, ActivityReason::Spring, true);
+    let high_delay = scheduler.on_frame(MAIN_VIEWPORT_KEY, t0);
+    let high_ok = high_delay == Some(TARGET_FRAME_PERIOD)
+        && scheduler.cadence_tier(MAIN_VIEWPORT_KEY) == FrameCadenceTier::High144Hz;
+
+    scheduler.set_active(MAIN_VIEWPORT_KEY, ActivityReason::PointerDrag, false);
+    scheduler.set_active(MAIN_VIEWPORT_KEY, ActivityReason::Spring, false);
+    scheduler.set_active(MAIN_VIEWPORT_KEY, ActivityReason::SseStream, true);
+    let med_ok = scheduler.cadence_tier(MAIN_VIEWPORT_KEY) == FrameCadenceTier::Medium60Hz
+        && scheduler.target_period(MAIN_VIEWPORT_KEY) == Some(MEDIUM_FRAME_PERIOD);
+
+    scheduler.set_active(MAIN_VIEWPORT_KEY, ActivityReason::SseStream, false);
+    scheduler.set_active(MAIN_VIEWPORT_KEY, ActivityReason::Wallpaper, true);
+    let amb_ok = scheduler.cadence_tier(MAIN_VIEWPORT_KEY) == FrameCadenceTier::Ambient30Hz
+        && scheduler.target_period(MAIN_VIEWPORT_KEY) == Some(AMBIENT_FRAME_PERIOD);
+
+    scheduler.set_active(MAIN_VIEWPORT_KEY, ActivityReason::Wallpaper, false);
+    let settle_time = t0 + Duration::from_millis(50);
+    let settled_delay = scheduler.on_frame(MAIN_VIEWPORT_KEY, settle_time);
+    let settled_to_idle = settled_delay.is_none()
+        && scheduler.cadence_tier(MAIN_VIEWPORT_KEY) == FrameCadenceTier::Idle
+        && !scheduler.has_activity_or_deadline(MAIN_VIEWPORT_KEY, settle_time);
+
+    // 模拟 10 秒连续静态观察：任意时刻调度查询均不得恢复唤醒，且不触发 10s 阈值前误报
+    let before_10s = !scheduler.idle_10s_zero_wakeups(
+        MAIN_VIEWPORT_KEY,
+        settle_time + Duration::from_secs(9),
+    );
+    let at_10s = scheduler.idle_10s_zero_wakeups(
+        MAIN_VIEWPORT_KEY,
+        settle_time + IDLE_ZERO_WAKEUP_WINDOW,
+    );
+    let still_none_at_10s = scheduler
+        .on_frame(MAIN_VIEWPORT_KEY, settle_time + IDLE_ZERO_WAKEUP_WINDOW)
+        .is_none();
+
+    // 独立验证副视口（浮窗桌宠）在有限截止时间到期后亦严格回归 0Hz
+    scheduler.set_deadline(
+        FLOATING_VIEWPORT_KEY,
+        Some(settle_time + Duration::from_millis(120)),
+    );
+    let floating_active = scheduler
+        .on_frame(FLOATING_VIEWPORT_KEY, settle_time)
+        .is_some();
+    let floating_settled = scheduler
+        .on_frame(
+            FLOATING_VIEWPORT_KEY,
+            settle_time + Duration::from_millis(150),
+        )
+        .is_none()
+        && scheduler.idle_10s_zero_wakeups(
+            FLOATING_VIEWPORT_KEY,
+            settle_time + Duration::from_millis(150) + IDLE_ZERO_WAKEUP_WINDOW,
+        );
+
+    let ok = high_ok
+        && med_ok
+        && amb_ok
+        && settled_to_idle
+        && before_10s
+        && at_10s
+        && still_none_at_10s
+        && floating_active
+        && floating_settled;
+
+    IdleZeroWakeupAudit {
+        ok,
+        settled_to_idle,
+        window_secs: IDLE_ZERO_WAKEUP_WINDOW.as_secs(),
+        idle_wakeup_violations: scheduler.idle_wakeup_violations(MAIN_VIEWPORT_KEY),
+        floating_idle_ok: floating_active && floating_settled,
     }
 }
 
@@ -236,6 +381,39 @@ mod tests {
             scheduler.on_frame(FLOATING_VIEWPORT_KEY, start),
             Some(Duration::from_millis(25))
         );
-        assert_eq!(scheduler.on_frame(FLOATING_VIEWPORT_KEY, start + Duration::from_millis(30)), None);
+        assert_eq!(
+            scheduler.on_frame(FLOATING_VIEWPORT_KEY, start + Duration::from_millis(30)),
+            None
+        );
+    }
+
+    #[test]
+    fn idle_10s_zero_wakeups_audit_passes_and_rejects_spurious_static_repaints() {
+        let audit = run_idle_10s_zero_wakeups_audit();
+        assert!(audit.ok, "10s 0Hz audit must pass: {audit:?}");
+        assert!(audit.settled_to_idle);
+        assert_eq!(audit.window_secs, 10);
+        assert_eq!(audit.idle_wakeup_violations, 0);
+        assert!(audit.floating_idle_ok);
+
+        let start = Instant::now();
+        let mut scheduler = FrameScheduler::default();
+        assert_eq!(scheduler.on_frame(MAIN_VIEWPORT_KEY, start), None);
+        assert!(!scheduler.idle_10s_zero_wakeups(
+            MAIN_VIEWPORT_KEY,
+            start + Duration::from_secs(9)
+        ));
+        assert!(scheduler.idle_10s_zero_wakeups(
+            MAIN_VIEWPORT_KEY,
+            start + IDLE_ZERO_WAKEUP_WINDOW
+        ));
+
+        // 注入静态无效重绘，必须被 10s 0Hz 门禁拦截
+        scheduler.record_idle_static_repaint(MAIN_VIEWPORT_KEY);
+        assert_eq!(scheduler.idle_wakeup_violations(MAIN_VIEWPORT_KEY), 1);
+        assert!(!scheduler.idle_10s_zero_wakeups(
+            MAIN_VIEWPORT_KEY,
+            start + IDLE_ZERO_WAKEUP_WINDOW
+        ));
     }
 }

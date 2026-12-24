@@ -479,6 +479,65 @@ struct ArcMeshCacheKey {
     tint_rgba: u32,
 }
 
+/// 65-point arc polyline pool capacity (`64` segments + closing endpoint) & `31x64` waveform matrix pool capacity.
+pub const TIDE_ARC_PT_POOL_MIN_CAP: usize = 65;
+pub const TIDE_WAVEFORM_POOL_ROWS: usize = 31;
+pub const TIDE_WAVEFORM_POOL_COLS: usize = 64;
+pub const TIDE_WAVEFORM_POOL_MIN_CAP: usize = TIDE_WAVEFORM_POOL_ROWS * TIDE_WAVEFORM_POOL_COLS;
+
+/// Reusable per-frame geometry scratch buffers for TideArc dials, concentric arcs, and echo waveforms.
+#[derive(Debug)]
+pub struct TideArcBufferPool {
+    pub arc_pts: Vec<Pos2>,
+    pub arc_aux_pts: Vec<Pos2>,
+    pub waveform_samples: Vec<f32>,
+    #[allow(dead_code)]
+    pub shapes_scratch: Vec<Shape>,
+}
+
+impl Default for TideArcBufferPool {
+    fn default() -> Self {
+        Self {
+            arc_pts: Vec::with_capacity(TIDE_ARC_PT_POOL_MIN_CAP),
+            arc_aux_pts: Vec::with_capacity(TIDE_ARC_PT_POOL_MIN_CAP),
+            waveform_samples: Vec::with_capacity(TIDE_WAVEFORM_POOL_MIN_CAP),
+            shapes_scratch: Vec::with_capacity(32),
+        }
+    }
+}
+
+impl TideArcBufferPool {
+    #[inline]
+    pub fn ensure_capacities(&mut self) {
+        if self.arc_pts.capacity() < TIDE_ARC_PT_POOL_MIN_CAP {
+            self.arc_pts
+                .reserve(TIDE_ARC_PT_POOL_MIN_CAP - self.arc_pts.len());
+        }
+        if self.arc_aux_pts.capacity() < TIDE_ARC_PT_POOL_MIN_CAP {
+            self.arc_aux_pts
+                .reserve(TIDE_ARC_PT_POOL_MIN_CAP - self.arc_aux_pts.len());
+        }
+        if self.waveform_samples.capacity() < TIDE_WAVEFORM_POOL_MIN_CAP {
+            self.waveform_samples
+                .reserve(TIDE_WAVEFORM_POOL_MIN_CAP - self.waveform_samples.len());
+        }
+    }
+}
+
+thread_local! {
+    static TIDE_ARC_FRAME_POOL: std::cell::RefCell<TideArcBufferPool> =
+        std::cell::RefCell::new(TideArcBufferPool::default());
+}
+
+#[inline]
+fn with_pooled_arc_buffers<R>(f: impl FnOnce(&mut TideArcBufferPool) -> R) -> R {
+    TIDE_ARC_FRAME_POOL.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        pool.ensure_capacities();
+        f(&mut pool)
+    })
+}
+
 pub struct TideR2Assets {
     hero_standard: Option<TextureHandle>,
     hero_hq: Option<TextureHandle>,
@@ -490,6 +549,8 @@ pub struct TideR2Assets {
     preview: Option<TextureHandle>,
     arc_mesh_scratch: Arc<Mesh>,
     arc_mesh_key: Option<ArcMeshCacheKey>,
+    #[allow(dead_code)]
+    pub buffer_pool: TideArcBufferPool,
     decode_tx: Option<Sender<DecodedAssetMsg>>,
     decode_rx: Option<Receiver<DecodedAssetMsg>>,
     pending_slots: HashSet<AsyncAssetSlot>,
@@ -511,6 +572,7 @@ impl Default for TideR2Assets {
             preview: None,
             arc_mesh_scratch: Arc::new(Mesh::default()),
             arc_mesh_key: None,
+            buffer_pool: TideArcBufferPool::default(),
             decode_tx: None,
             decode_rx: None,
             pending_slots: HashSet::new(),
@@ -797,6 +859,8 @@ pub struct TideR2State {
     pub wave_mesh_scratch: Arc<Mesh>,
     #[allow(dead_code)]
     pub echo_wave_cache: EchoWaveCache,
+    #[allow(dead_code)]
+    pub buffer_pool: TideArcBufferPool,
     pub selected_route: usize,
     pub selected_profile: usize,
 }
@@ -1130,31 +1194,35 @@ pub fn paint_arc_domain_icon(
             let sphere_c = pos2(center.x, center.y - r * 0.08);
             let sr = r * 0.56;
             painter.circle_stroke(sphere_c, sr, st);
-            // Tilted orbital ellipses
-            let mut ring_a = Vec::with_capacity(25);
-            let mut ring_b = Vec::with_capacity(25);
-            for step in 0..=24 {
-                let a = (step as f32 / 24.0) * TAU;
-                let (ca, sa) = (a.cos(), a.sin());
-                // Ring A tilted -32 deg
-                let ax = ca * sr;
-                let ay = sa * sr * 0.42;
+            // Tilted orbital ellipses (pooled scratch buffers, zero per-frame Vec churn)
+            with_pooled_arc_buffers(|pool| {
+                pool.arc_pts.clear();
+                pool.arc_aux_pts.clear();
                 let rot_a = -0.56_f32;
-                ring_a.push(pos2(
-                    sphere_c.x + ax * rot_a.cos() - ay * rot_a.sin(),
-                    sphere_c.y + ax * rot_a.sin() + ay * rot_a.cos(),
-                ));
-                // Ring B tilted +42 deg
-                let bx = ca * sr * 0.88;
-                let by = sa * sr * 0.34;
                 let rot_b = 0.74_f32;
-                ring_b.push(pos2(
-                    sphere_c.x + bx * rot_b.cos() - by * rot_b.sin(),
-                    sphere_c.y + bx * rot_b.sin() + by * rot_b.cos(),
-                ));
-            }
-            painter.add(Shape::line(ring_a, st_acc));
-            painter.add(Shape::line(ring_b, st_fine));
+                for step in 0..=24 {
+                    let a = (step as f32 / 24.0) * TAU;
+                    let (ca, sa) = (a.cos(), a.sin());
+                    let ax = ca * sr;
+                    let ay = sa * sr * 0.42;
+                    pool.arc_pts.push(pos2(
+                        sphere_c.x + ax * rot_a.cos() - ay * rot_a.sin(),
+                        sphere_c.y + ax * rot_a.sin() + ay * rot_a.cos(),
+                    ));
+                    let bx = ca * sr * 0.88;
+                    let by = sa * sr * 0.34;
+                    pool.arc_aux_pts.push(pos2(
+                        sphere_c.x + bx * rot_b.cos() - by * rot_b.sin(),
+                        sphere_c.y + bx * rot_b.sin() + by * rot_b.cos(),
+                    ));
+                }
+                for w in pool.arc_pts.windows(2) {
+                    painter.line_segment([w[0], w[1]], st_acc);
+                }
+                for w in pool.arc_aux_pts.windows(2) {
+                    painter.line_segment([w[0], w[1]], st_fine);
+                }
+            });
             // Axis rod + pedestal
             painter.line_segment(
                 [
@@ -1212,14 +1280,20 @@ fn paint_blueprint_dial_arc(
     color: Color32,
     ticks: usize,
 ) {
-    let segs = ticks.max(16);
-    let mut pts = Vec::with_capacity(segs + 1);
-    for i in 0..=segs {
-        let t = i as f32 / segs as f32;
-        let a = (start_deg + (end_deg - start_deg) * t).to_radians();
-        pts.push(pos2(center.x + radius * a.cos(), center.y + radius * a.sin()));
-    }
-    painter.add(Shape::line(pts, Stroke::new(0.9_f32, palette::with_alpha(color, 150))));
+    let segs = ticks.max(16).min(TIDE_ARC_PT_POOL_MIN_CAP - 1);
+    let arc_stroke = Stroke::new(0.9_f32, palette::with_alpha(color, 150));
+    with_pooled_arc_buffers(|pool| {
+        pool.arc_pts.clear();
+        for i in 0..=segs {
+            let t = i as f32 / segs as f32;
+            let a = (start_deg + (end_deg - start_deg) * t).to_radians();
+            pool.arc_pts
+                .push(pos2(center.x + radius * a.cos(), center.y + radius * a.sin()));
+        }
+        for w in pool.arc_pts.windows(2) {
+            painter.line_segment([w[0], w[1]], arc_stroke);
+        }
+    });
     for i in 0..=ticks {
         let t = i as f32 / ticks.max(1) as f32;
         let a = (start_deg + (end_deg - start_deg) * t).to_radians();
@@ -2599,7 +2673,6 @@ pub fn render_arc_sidebar(
                     sui.spacing_mut().item_spacing.y = row_gap;
                     let item_rects_start_y = sui.cursor().top();
                     let timeline_slot = sui.painter().add(Shape::Noop);
-                    let mut row_centers = Vec::with_capacity(items.len());
 
                     for (index, label) in items.iter().enumerate() {
                         let is_selected = index == selected;
@@ -2609,7 +2682,6 @@ pub fn render_arc_sidebar(
                             sui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
                         let cy = row_rect.center().y;
-                        row_centers.push((cy, is_selected));
                         if is_selected {
                             target_dot_y = Some(cy);
                         }
@@ -2755,20 +2827,23 @@ pub fn render_arc_sidebar(
         tokens.accent,
         Stroke::NONE,
     ));
-    // 4 delicate concentric white/light arcs sweeping across the accent corner
+    // 4 delicate concentric white/light arcs sweeping across the accent corner (pooled 65-pt buffer)
     let arc_origin = pos2(footer_rect.right() - 12.0, footer_rect.bottom() + 28.0);
-    for ring in 0..4 {
-        let r = 64.0 + ring as f32 * 18.0;
-        let mut pts = Vec::with_capacity(21);
-        for s in 0..=20 {
-            let a = (180.0 + s as f32 * 4.5).to_radians();
-            pts.push(pos2(arc_origin.x + r * a.cos(), arc_origin.y + r * a.sin()));
+    let concentric_stroke = Stroke::new(0.85_f32, palette::with_alpha(tokens.on_accent, 52));
+    with_pooled_arc_buffers(|pool| {
+        for ring in 0..4 {
+            let r = 64.0 + ring as f32 * 18.0;
+            pool.arc_pts.clear();
+            for s in 0..=20 {
+                let a = (180.0 + s as f32 * 4.5).to_radians();
+                pool.arc_pts
+                    .push(pos2(arc_origin.x + r * a.cos(), arc_origin.y + r * a.sin()));
+            }
+            for w in pool.arc_pts.windows(2) {
+                fp.line_segment([w[0], w[1]], concentric_stroke);
+            }
         }
-        fp.add(Shape::line(
-            pts,
-            Stroke::new(0.85_f32, palette::with_alpha(tokens.on_accent, 52)),
-        ));
-    }
+    });
     // Horizontal ◆—◆—◆ blueprint ruler at bottom
     let ruler_y = footer_rect.bottom() - 22.0;
     let r_left = footer_rect.left() + 16.0;
@@ -2941,39 +3016,54 @@ fn rebuild_lightweight_wave_mesh(mesh: &mut Mesh, rect: Rect, tokens: &ArcBluepr
         mesh.add_triangle(base, base + 3, base + 2);
     }
 
-    // 2) Crisp blueprint wave packet filaments (JOUSKA frame_013 aesthetic)
-    for layer in 0..LAYERS {
-        let frac = layer as f32 / (LAYERS - 1) as f32; // 0.0 ..= 1.0
-        let signed = frac * 2.0 - 1.0; // -1.0 ..= 1.0
-        let tint = if layer % 2 == 0 {
-            palette::with_alpha(
-                tokens.wave_primary,
-                (72.0 + (1.0 - signed.abs()) * 70.0) as u8,
-            )
-        } else {
-            palette::with_alpha(
-                tokens.wave_secondary,
-                (62.0 + (1.0 - signed.abs()) * 58.0) as u8,
-            )
-        };
-        let half_w = if layer == 0 || layer == LAYERS - 1 {
-            0.78
-        } else {
-            0.52
-        };
-        let mut prev = None;
-        for step in 0..=LINE_SEGS {
-            let t = step as f32 / LINE_SEGS as f32;
-            let env = env_at(t);
-            let carrier = ((t - 0.48) * 7.2 + signed * 0.45).cos();
-            let y_off = (signed * 0.72 + carrier * 0.28) * env * amp_h;
-            let pt = pos2(rect.left() + t * rect.width(), axis_y + y_off);
-            if let Some(p0) = prev {
-                append_quad_ribbon_segment(mesh, p0, pt, half_w, tint);
+    // 2) Crisp blueprint wave packet filaments cached via pooled 31x64 waveform matrix
+    with_pooled_arc_buffers(|pool| {
+        pool.waveform_samples.clear();
+        for layer in 0..LAYERS {
+            let frac = layer as f32 / (LAYERS - 1) as f32;
+            let signed = frac * 2.0 - 1.0;
+            for step in 0..=LINE_SEGS {
+                let t = step as f32 / LINE_SEGS as f32;
+                let env = env_at(t);
+                let carrier = ((t - 0.48) * 7.2 + signed * 0.45).cos();
+                let y_off = (signed * 0.72 + carrier * 0.28) * env * amp_h;
+                pool.waveform_samples.push(y_off);
             }
-            prev = Some(pt);
         }
-    }
+
+        let cols = LINE_SEGS + 1;
+        for layer in 0..LAYERS {
+            let frac = layer as f32 / (LAYERS - 1) as f32; // 0.0 ..= 1.0
+            let signed = frac * 2.0 - 1.0; // -1.0 ..= 1.0
+            let tint = if layer % 2 == 0 {
+                palette::with_alpha(
+                    tokens.wave_primary,
+                    (72.0 + (1.0 - signed.abs()) * 70.0) as u8,
+                )
+            } else {
+                palette::with_alpha(
+                    tokens.wave_secondary,
+                    (62.0 + (1.0 - signed.abs()) * 58.0) as u8,
+                )
+            };
+            let half_w = if layer == 0 || layer == LAYERS - 1 {
+                0.78
+            } else {
+                0.52
+            };
+            let row_off = layer * cols;
+            let mut prev = None;
+            for step in 0..=LINE_SEGS {
+                let t = step as f32 / LINE_SEGS as f32;
+                let y_off = pool.waveform_samples[row_off + step];
+                let pt = pos2(rect.left() + t * rect.width(), axis_y + y_off);
+                if let Some(p0) = prev {
+                    append_quad_ribbon_segment(mesh, p0, pt, half_w, tint);
+                }
+                prev = Some(pt);
+            }
+        }
+    });
 }
 
 /// Returns how many times the cached echo wave mesh was rebuilt in this `egui::Context`.
@@ -3571,21 +3661,23 @@ pub fn render_character_archive(
             right_rect.top() + right_rect.height() * fy,
         );
         let reticle_r = (right_rect.height() * 0.088).clamp(32.0, 56.0);
-        // Split blueprint target arcs around portrait face
-        for (start, end) in [(-155.0_f32, -35.0_f32), (25.0, 145.0), (-20.0, 20.0)] {
-            let mut pts = Vec::with_capacity(13);
-            for s in 0..=12 {
-                let a = (start + (end - start) * s as f32 / 12.0).to_radians();
-                pts.push(pos2(
-                    reticle_c.x + reticle_r * a.cos(),
-                    reticle_c.y + reticle_r * a.sin(),
-                ));
+        // Split blueprint target arcs around portrait face (pooled 65-pt scratch)
+        let reticle_stroke = Stroke::new(1.25_f32, palette::with_alpha(tokens.accent, 215));
+        with_pooled_arc_buffers(|pool| {
+            for (start, end) in [(-155.0_f32, -35.0_f32), (25.0, 145.0), (-20.0, 20.0)] {
+                pool.arc_pts.clear();
+                for s in 0..=12 {
+                    let a = (start + (end - start) * s as f32 / 12.0).to_radians();
+                    pool.arc_pts.push(pos2(
+                        reticle_c.x + reticle_r * a.cos(),
+                        reticle_c.y + reticle_r * a.sin(),
+                    ));
+                }
+                for w in pool.arc_pts.windows(2) {
+                    painter.line_segment([w[0], w[1]], reticle_stroke);
+                }
             }
-            painter.add(Shape::line(
-                pts,
-                Stroke::new(1.25_f32, palette::with_alpha(tokens.accent, 215)),
-            ));
-        }
+        });
         // Horizontal leader line + diamond tip + accent name plaque
         let line_start = pos2(reticle_c.x + reticle_r + 2.0, reticle_c.y);
         let line_end = pos2(right_rect.right() - 18.0, reticle_c.y);
@@ -4055,15 +4147,16 @@ pub fn render_federation_hub_starmap(
         } else {
             palette::with_alpha(tokens.hairline_muted, 155)
         };
-        trace_shapes.push(Shape::line(
-            vec![
-                anchor_node,
-                pos2(knee_x, cy),
-                pos2(knee_x + (anchor_hub.x - knee_x) * 0.35, hub_y),
-                anchor_hub,
-            ],
-            Stroke::new(if is_selected { 1.6_f32 } else { 1.0_f32 }, trace_col),
-        ));
+        let trace_pts = [
+            anchor_node,
+            pos2(knee_x, cy),
+            pos2(knee_x + (anchor_hub.x - knee_x) * 0.35, hub_y),
+            anchor_hub,
+        ];
+        let trace_stroke = Stroke::new(if is_selected { 1.6_f32 } else { 1.0_f32 }, trace_col);
+        for w in trace_pts.windows(2) {
+            trace_shapes.push(Shape::line_segment([w[0], w[1]], trace_stroke));
+        }
         if is_selected {
             trace_shapes.push(Shape::circle_filled(
                 pos2(knee_x + (anchor_hub.x - knee_x) * 0.35, hub_y),
@@ -4804,19 +4897,22 @@ pub fn fit_image_rect(bounds: Rect, image_size: [usize; 2]) -> Rect {
 mod tests {
     use super::{
         atlas_cell_uv, click_rect_test_support, echo_wave_cache_rebuilds, fit_image_rect,
-        render_arc_echo_topology, render_arc_home, render_arc_sidebar,
-        render_arc_workspace_chrome, render_character_archive, render_chat_breathing_bar,
-        render_chat_welcome_letter_deck, render_federation_hub_starmap,
+        paint_blueprint_dial_arc, rebuild_lightweight_wave_mesh, render_arc_echo_topology,
+        render_arc_home, render_arc_sidebar, render_arc_workspace_chrome, render_character_archive,
+        render_chat_breathing_bar, render_chat_welcome_letter_deck, render_federation_hub_starmap,
         render_frameless_window_controls, render_overlay_toast_pill,
         render_ui_preset_showcase_cards, should_use_hq_art, take_return_classic,
-        ArcBlueprintTokens, ArcChromeAction, ArcDomainIcon, CoreStatus, EntryDestination,
-        FederationStarNode, TideR2Assets, TideR2State, TideR2View, UiPresetLayout,
-        UiPresetShowcaseCard, WelcomePromptItem,
+        with_pooled_arc_buffers, ArcBlueprintTokens, ArcChromeAction, ArcDomainIcon, CoreStatus,
+        EntryDestination, FederationStarNode, TideR2Assets, TideR2State, TideR2View,
+        UiPresetLayout, UiPresetShowcaseCard, WelcomePromptItem, TIDE_ARC_PT_POOL_MIN_CAP,
+        TIDE_WAVEFORM_POOL_MIN_CAP,
     };
     use crate::panels::EchoSubTab;
     use crate::theme::{wcag_contrast_ratio, with_test_low_power_lite_mode, ThemeId};
     use egui::epaint::Mesh;
-    use egui::{pos2, Color32, Context, Event, Frame, PointerButton, Pos2, RawInput, Rect, Shape};
+    use egui::{
+        pos2, vec2, Color32, Context, Event, Frame, PointerButton, Pos2, RawInput, Rect, Shape,
+    };
     use std::sync::Arc;
 
     const SCREEN: [f32; 2] = [1280.0, 800.0];
@@ -5560,6 +5656,83 @@ mod tests {
                 render_overlay_toast_pill(ctx, "QQ 网关探测完成: 网关未启动", true);
             });
             assert!(!out.shapes.is_empty());
+        }
+    }
+
+    #[test]
+    fn tide_arc_pooled_65pt_and_31x64_buffers_reuse_capacity_across_frames() {
+        let assets = TideR2Assets::default();
+        let state = TideR2State::default();
+        assert!(assets.buffer_pool.arc_pts.capacity() >= TIDE_ARC_PT_POOL_MIN_CAP);
+        assert!(assets.buffer_pool.waveform_samples.capacity() >= TIDE_WAVEFORM_POOL_MIN_CAP);
+        assert!(state.buffer_pool.arc_pts.capacity() >= TIDE_ARC_PT_POOL_MIN_CAP);
+        assert!(state.buffer_pool.waveform_samples.capacity() >= TIDE_WAVEFORM_POOL_MIN_CAP);
+
+        let ctx = egui::Context::default();
+        let tokens = ArcBlueprintTokens::active();
+        let mut wave_mesh = Arc::new(Mesh::default());
+
+        let (arc_ptr_0, arc_cap_0, wave_ptr_0, wave_cap_0) = with_pooled_arc_buffers(|p| {
+            (
+                p.arc_pts.as_ptr() as usize,
+                p.arc_pts.capacity(),
+                p.waveform_samples.as_ptr() as usize,
+                p.waveform_samples.capacity(),
+            )
+        });
+        assert!(arc_cap_0 >= 65);
+        assert!(wave_cap_0 >= 31 * 64);
+
+        for frame_idx in 0..6usize {
+            let rect = Rect::from_min_size(
+                pos2(0.0, 0.0),
+                vec2(960.0 + (frame_idx as f32) * 17.0, 480.0),
+            );
+            let mesh_mut = Arc::make_mut(&mut wave_mesh);
+            rebuild_lightweight_wave_mesh(mesh_mut, rect, &tokens);
+
+            let _ = ctx.run(raw_frame(Vec::new()), |ctx| {
+                egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    paint_blueprint_dial_arc(
+                        ui.painter(),
+                        pos2(200.0, 200.0),
+                        90.0,
+                        -120.0,
+                        120.0,
+                        tokens.accent,
+                        64,
+                    );
+                    let _ = render_arc_sidebar(
+                        ui,
+                        "TIDE ARC",
+                        &["会话", "记忆", "联邦", "主题"],
+                        frame_idx % 4,
+                        &UiPresetLayout::default(),
+                    );
+                    let _ = render_arc_echo_topology(
+                        ui,
+                        EchoSubTab::Search,
+                        &mut wave_mesh,
+                    );
+                });
+            });
+
+            let (arc_ptr_now, arc_cap_now, wave_ptr_now, wave_cap_now) =
+                with_pooled_arc_buffers(|p| {
+                    (
+                        p.arc_pts.as_ptr() as usize,
+                        p.arc_pts.capacity(),
+                        p.waveform_samples.as_ptr() as usize,
+                        p.waveform_samples.capacity(),
+                    )
+                });
+            assert_eq!(arc_ptr_now, arc_ptr_0, "arc_pts reallocated on frame {frame_idx}");
+            assert_eq!(arc_cap_now, arc_cap_0);
+            assert_eq!(
+                wave_ptr_now, wave_ptr_0,
+                "waveform_samples reallocated on frame {frame_idx}"
+            );
+            assert_eq!(wave_cap_now, wave_cap_0);
         }
     }
 }

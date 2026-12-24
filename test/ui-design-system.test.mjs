@@ -316,6 +316,48 @@ test('11. ui-design-gate v2: 未定义 CSS 自定义属性 var(--foo) 检出与�
     assert.equal(report.checks.undefinedCssVars.failCount, 1);
     assert.match(report.failures[0].message, /--bg-card/);
   });
+
+  // 11c) plugin .mjs 内裸 var(--missing-token) 拦截，而带显式回退 var(--name, #3b82f6) 与嵌套已定义 var() 放行
+  withTempRepo((tmpRepo) => {
+    fs.mkdirSync(path.join(tmpRepo, 'src', 'web', 'shared'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, 'plugins', 'adversarial-probe', 'ui'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpRepo, 'src', 'web', 'shared', 'tokens.css'),
+      ':root { --accent-ice: #76A9FA; }\n',
+    );
+    const probePath = path.join(tmpRepo, 'plugins', 'adversarial-probe', 'ui', 'probe-plugin.mjs');
+    fs.writeFileSync(
+      probePath,
+      [
+        'export const styles = `',
+        '  .probe-bad { color: var(--missing-token); }',
+        '  .probe-nested-bad { border-color: var(--missing-a, var(--missing-b)); }',
+        '  .probe-fallback-ok { background: var(--name, #3b82f6); }',
+        '  .probe-nested-ok { outline-color: var(--focus-ring, var(--accent-ice)); }',
+        '`;',
+      ].join('\n'),
+    );
+
+    const badReport = runUiDesignGate({ rootDir: tmpRepo });
+    assert.equal(badReport.checks.undefinedCssVars.skipped, false);
+    assert.equal(badReport.checks.undefinedCssVars.pass, false);
+    assert.equal(badReport.checks.undefinedCssVars.failCount, 2);
+    assert.ok(badReport.failures.some((f) => f.file === 'plugins/adversarial-probe/ui/probe-plugin.mjs' && f.message.includes('--missing-token')));
+    assert.ok(badReport.failures.some((f) => f.file === 'plugins/adversarial-probe/ui/probe-plugin.mjs' && f.message.includes('--missing-a')));
+
+    fs.writeFileSync(
+      probePath,
+      [
+        'export const styles = `',
+        '  .probe-fallback-ok { background: var(--name, #3b82f6); }',
+        '  .probe-nested-ok { outline-color: var(--focus-ring, var(--accent-ice)); }',
+        '`;',
+      ].join('\n'),
+    );
+    const okReport = runUiDesignGate({ rootDir: tmpRepo });
+    assert.equal(okReport.checks.undefinedCssVars.pass, true);
+    assert.equal(okReport.ok, true);
+  });
 });
 
 test('12. ui-design-gate v2: DEC-001 强制锁定 p3r-glm 主强调色为 #34E89E（拒绝 #49E6FF）', () => {

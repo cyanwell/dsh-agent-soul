@@ -99,7 +99,48 @@ function lineNumberAt(text, index) {
 }
 
 function stripCssCommentsPreserveLines(cssText) {
-  return String(cssText || '').replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '));
+  return String(cssText || '')
+    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))
+    .replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, ' '));
+}
+
+function extractCssVarCalls(text) {
+  const calls = [];
+  const startRe = /\bvar\s*\(/gi;
+  let m;
+  while ((m = startRe.exec(text)) !== null) {
+    const openIdx = text.indexOf('(', m.index);
+    if (openIdx < 0) continue;
+    let depth = 1;
+    let i = openIdx + 1;
+    let commaIdx = -1;
+    while (i < text.length && depth > 0) {
+      const ch = text[i];
+      if (ch === '(') depth += 1;
+      else if (ch === ')') depth -= 1;
+      else if (ch === ',' && depth === 1 && commaIdx === -1) commaIdx = i;
+      i += 1;
+    }
+    if (depth !== 0) continue;
+    const innerEnd = i - 1;
+    const arg0 = (commaIdx >= 0 ? text.slice(openIdx + 1, commaIdx) : text.slice(openIdx + 1, innerEnd)).trim();
+    const fallback = commaIdx >= 0 ? text.slice(commaIdx + 1, innerEnd).trim() : null;
+    const nameMatch = /^(--[a-zA-Z0-9_-]+)$/.exec(arg0);
+    if (nameMatch) {
+      calls.push({ name: nameMatch[1], fallback, index: m.index });
+    }
+    startRe.lastIndex = i;
+  }
+  return calls;
+}
+
+function isCssVarCallResolved(name, fallback, definedSet, localSet, strictCssFile) {
+  if (definedSet.has(name) || localSet.has(name)) return true;
+  if (strictCssFile) return false;
+  if (!fallback) return false;
+  const nestedCalls = extractCssVarCalls(fallback);
+  if (nestedCalls.length === 0) return true;
+  return nestedCalls.every((sub) => isCssVarCallResolved(sub.name, sub.fallback, definedSet, localSet, false));
 }
 
 function dirSizeBytes(dir) {
@@ -343,11 +384,11 @@ export function runUiDesignGate({ rootDir = DEFAULT_ROOT, rootFontPx: explicitRo
     }
   }
 
-  // ── Check 2.7：CSS 未定义自定义属性 var(--foo) 检测（tokens.css 缺失时优雅跳过跨仓查表） ──
-  const scannedCssFiles = [
-    ...webFiles.filter((fp) => path.extname(fp).toLowerCase() === '.css'),
-    ...pluginUiFiles.filter((fp) => path.extname(fp).toLowerCase() === '.css'),
-  ];
+  // ── Check 2.7：CSS 未定义自定义属性 var(--foo) 检测（覆盖 .css/.html/.htm/.js/.mjs；tokens.css 缺失时优雅跳过跨仓查表） ──
+  const scannedVarFiles = [
+    ...webFiles,
+    ...pluginUiFiles,
+  ].filter((fp) => /\.(css|html|htm|js|mjs)$/i.test(fp));
   if (hasTokensCss) {
     const definedCssVars = new Set(KNOWN_DYNAMIC_CSS_VARS);
     const coreTokenSources = [
@@ -369,23 +410,26 @@ export function runUiDesignGate({ rootDir = DEFAULT_ROOT, rootFontPx: explicitRo
       collectDynamicVarsFromThemeEngine(fs.readFileSync(themeEnginePath, 'utf8'), definedCssVars);
     }
 
-    stats.cssFilesCheckedForVars = scannedCssFiles.length;
-    for (const fp of scannedCssFiles) {
+    stats.cssFilesCheckedForVars = scannedVarFiles.length;
+    for (const fp of scannedVarFiles) {
       const rel = toRel(absRoot, fp);
+      const ext = path.extname(fp).toLowerCase();
+      const strictCssFile = ext === '.css';
       const stripped = stripCssCommentsPreserveLines(fs.readFileSync(fp, 'utf8'));
       const localDefs = new Set();
       collectDefinedCssVars(stripped, localDefs);
+      if (!strictCssFile) {
+        collectDynamicVarsFromThemeEngine(stripped, localDefs);
+      }
 
-      const varUseRe = /var\(\s*(--[a-zA-Z0-9_-]+)/g;
-      let mVar;
-      while ((mVar = varUseRe.exec(stripped)) !== null) {
-        const varName = mVar[1];
-        if (!definedCssVars.has(varName) && !localDefs.has(varName)) {
+      const calls = extractCssVarCalls(stripped);
+      for (const call of calls) {
+        if (!isCssVarCallResolved(call.name, call.fallback, definedCssVars, localDefs, strictCssFile)) {
           addFail(
             'CSS-UNDEFINED-VAR',
             rel,
-            lineNumberAt(stripped, mVar.index),
-            `检测到未定义的 CSS 自定义属性引用：var(${varName})（既未在 tokens/ion/surfaces 等核心表中定义，也未在当前文件或已知主题动态属性中声明）`,
+            lineNumberAt(stripped, call.index),
+            `检测到未定义的 CSS 自定义属性引用：var(${call.name})（既未在 tokens/ion/surfaces 等核心表中定义，也未在当前文件或已知主题动态属性中声明${strictCssFile ? '' : '，且无有效回退值'}）`,
           );
         }
       }

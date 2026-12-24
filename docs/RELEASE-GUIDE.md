@@ -80,7 +80,7 @@ node tools/make-dist.mjs --verify   # 构建 + 安装 → 运行 → 卸载端�
 | 产物 | 说明 |
 |---|---|
 | `AgentSoul-Setup-<ver>.exe` | Windows 图形安装向导（无需管理员权限，默认装至 `%LOCALAPPDATA%\Programs\AgentSoul`；原地升级与卸载**均保留** `config.json` 与 `data/`） |
-| `AgentSoul-<ver>-portable.zip` | 解压即用便携包：含原生桌面端、`bin/agent-soul-kernel.exe`、内嵌 Node 运行时、`models/` 本地向量模型、`app/<ver>/`、公开七曜主题底图与默认 `.microrig` 活体资产（POSIX `/` 分隔符 ZIP） |
+| `AgentSoul-<ver>-portable.zip` | 解压即用便携包：含原生桌面端、`bin/agent-soul-kernel.exe`、内嵌 Node 运行时、`models/` 本地向量模型、`app/<ver>/`、公开旗舰主题底图与默认 `.microrig` 活体资产（POSIX `/` 分隔符 ZIP） |
 | `AgentSoul-<ver>-htmlpatch.zip` | 轻量化 Web 界面增量补丁包（仅替换 Web 前端文件） |
 
 ### 3. 发布到 GitHub Releases

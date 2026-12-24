@@ -1,4 +1,4 @@
-//! `soul_gfx::stage_widgets` —— 八曜旗舰皮肤专属纯矢量高审美仪轨与签名装饰原语库（100% 零豆腐块风险）。
+//! `soul_gfx::stage_widgets` —— 旗舰主题皮肤专属纯矢量高审美仪轨与签名装饰原语库（100% 零豆腐块风险）。
 //!
 //! 涵盖：
 //! 1. `paint_prism_hex_core_and_connectors`（01 玄曜棱镜：六边形核芯 + 45° 精密折线拓扑连接器）；
@@ -8,7 +8,7 @@
 //! 5. `paint_astrolabe_brass_arcs`（09 星象仪轨：`0.75px` 香槟黄铜星象细弧与星座连线）；
 //! 6. `paint_golden_dusk_audio_spectrum`（10 暖暮书斋：落日暖金音频微频谱柱阵）；
 //! 7. `paint_spatial_astral_halo`（02 星穹液璃：右上 1px 液态折射微弧高光）；
-//! 8. `paint_card_theme_ornament`（卡片级克制签名微饰调度器，令八曜卡片一眼可辨）。
+//! 8. `paint_card_theme_ornament`（卡片级克制签名微饰调度器，令旗舰主题卡片一眼可辨）。
 
 use crate::theme::{
     active_motion_mode, active_palette, palette, scaled_px, MotionMode, StageWidgetStyle,

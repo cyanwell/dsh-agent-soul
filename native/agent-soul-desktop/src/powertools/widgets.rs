@@ -84,7 +84,7 @@ pub fn status_dot(painter: &Painter, center: Pos2, color: Color32) {
     painter.circle_filled(center, 3.0, color);
 }
 
-/// 卡片容器（`.pt-card`）：直接同步当前七曜 `ThemePalette` 纸面/深空底色、描边与圆角。
+/// 卡片容器（`.pt-card`）：直接同步当前主题 `ThemePalette` 纸面/深空底色、描边与圆角。
 pub fn card_frame(_t: &OnyxTokens) -> Frame {
     let tp = active_palette();
     let r = if tp.use_chamfer {
@@ -103,7 +103,7 @@ pub fn card_frame(_t: &OnyxTokens) -> Frame {
         .corner_radius(CornerRadius::same(r))
 }
 
-/// 七曜 `soul_gfx` SDF 卡片容器（自动服从 45° 斜切 / 6px 菱形双框 / 0.65px 宣纸乌丝栏 / 液态折射）。
+/// 主题 `soul_gfx` SDF 卡片容器（自动服从 45° 斜切 / 6px 菱形双框 / 0.65px 宣纸乌丝栏 / 液态折射）。
 pub fn pt_sdf_card(ui: &mut Ui, accent: Option<Color32>, add_contents: impl FnOnce(&mut Ui)) {
     let tp = active_palette();
     let slot = ui.painter().add(Shape::Noop);
@@ -309,7 +309,7 @@ pub fn secondary_button(ui: &mut Ui, _t: &OnyxTokens, label: &str, enabled: bool
     resp
 }
 
-/// 主色按钮（保存，自动依据当前七曜主题变形并保证前景 WCAG >= 4.5:1 对比度）。
+/// 主色按钮（保存，自动依据当前主题变形并保证前景 WCAG >= 4.5:1 对比度）。
 pub fn primary_button(ui: &mut Ui, _t: &OnyxTokens, label: &str, enabled: bool) -> Response {
     let tp = active_palette();
     let font = sans(12.0);
@@ -425,7 +425,7 @@ pub fn paint_tag(
     rect
 }
 
-/// 胶囊小切换组（热力图右上角 `Token | 请求 | 费用`，自适应七曜轮廓与浅色对比度）。
+/// 胶囊小切换组（热力图右上角 `Token | 请求 | 费用`，自适应主题轮廓与浅色对比度）。
 pub fn pill_tabs(
     ui: &mut Ui,
     id_salt: &str,

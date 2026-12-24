@@ -1,6 +1,6 @@
 /**
  * AgentSoul v4 Global Unified AppShell (48px Floating Obsidian Glass Topbar)
- * Dual-client aligned with Rust Native Desktop (7 orthogonal domains + 20-theme switcher + Update + GitHub Feedback).
+ * Dual-client aligned with Rust Native Desktop (7 orthogonal domains + dynamic theme switcher + IonWindowMode + Update + GitHub Feedback).
  */
 
 import { apiGet, apiPost, createPoller, escapeHtml, copyText } from './api.js';
@@ -142,7 +142,61 @@ const SURFACE_SHORT = {
   chamfer: '切角',
   paper: '宣纸',
   bookmark: '书签',
+  solid: '素面',
+  'tactical-hud': '战术',
 };
+
+const WINDOW_MODE_STORAGE_KEY = 'agentsoul.ionWindowMode';
+const VALID_WINDOW_MODES = ['home', 'together', 'focus'];
+const WINDOW_MODE_META = {
+  home: { id: 'home', label: '回家', en: 'Home', hint: '欢迎与通透陪伴态' },
+  together: { id: 'together', label: '陪伴', en: 'Together', hint: '完整三栏协作态' },
+  focus: { id: 'focus', label: '专注', en: 'Focus', hint: '纯色实底零干扰专注态 (Alt+F)' },
+};
+
+export function normalizeIonWindowMode(raw) {
+  if (typeof raw !== 'string') return 'together';
+  const v = raw.trim().toLowerCase();
+  return VALID_WINDOW_MODES.includes(v) ? v : 'together';
+}
+
+export function getIonWindowMode() {
+  if (typeof document !== 'undefined' && document.documentElement?.dataset?.windowMode) {
+    return normalizeIonWindowMode(document.documentElement.dataset.windowMode);
+  }
+  try {
+    return normalizeIonWindowMode(localStorage.getItem(WINDOW_MODE_STORAGE_KEY));
+  } catch {
+    return 'together';
+  }
+}
+
+export function setIonWindowMode(mode, { persist = true } = {}) {
+  const normalized = normalizeIonWindowMode(mode);
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.dataset.windowMode = normalized;
+  }
+  if (persist) {
+    try { localStorage.setItem(WINDOW_MODE_STORAGE_KEY, normalized); } catch {}
+  }
+  if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('as-window-mode-change', { detail: { mode: normalized } }));
+  }
+  return normalized;
+}
+
+export function toggleIonFocusMode() {
+  const cur = getIonWindowMode();
+  return setIonWindowMode(cur === 'focus' ? 'together' : 'focus');
+}
+
+function resolveDynamicThemeCount() {
+  try {
+    const list = themeEngine.list();
+    if (Array.isArray(list) && list.length > 0) return list.length;
+  } catch {}
+  return 16;
+}
 
 function bindCardSpotlight() {
   if (_cardGlowBound || typeof document === 'undefined') return;
@@ -246,7 +300,7 @@ export function initShell({
         <svg class="theater-icon" aria-hidden="true" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M2 4v12M18 4v12M5 10h10M8 7l-3 3 3 3m4-6 3 3-3 3"/></svg>
         <span id="as-theater-pill-label" class="as-chip-label-hide-sm">铺满全宽</span>
       </button>
-      <button type="button" id="as-theme-btn" class="as-chip as-theme-pill${active === 'themes' ? ' info' : ''}" title="20 主题快切与主题中心" aria-label="主题快切" aria-haspopup="dialog" aria-expanded="false">
+      <button type="button" id="as-theme-btn" class="as-chip as-theme-pill${active === 'themes' ? ' info' : ''}" title="${resolveDynamicThemeCount()} 主题快切与主题中心" aria-label="主题快切" aria-haspopup="dialog" aria-expanded="false">
         <span class="as-pill-ico">${ICON_PALETTE}</span>
         <span id="as-theme-pill-label" class="as-chip-label-hide-sm">主题</span>
       </button>
@@ -311,12 +365,15 @@ export function initShell({
     });
   }
 
-  // ── 1. 20 主题分组快切 Popover ─────────────────────────────────────────────
+  // ── 0b. ION 三态窗口模式（Home / Together / Focus + localStorage + Alt+F） ──
+  setIonWindowMode(getIonWindowMode(), { persist: false });
+
+  // ── 1. 动态主题分组快切 Popover ─────────────────────────────────────────────
   const popover = document.createElement('div');
   popover.id = 'as-theme-popover';
   popover.className = 'as-theme-popover as-theme-popover-wide';
   popover.setAttribute('role', 'dialog');
-  popover.setAttribute('aria-label', '20 主题快切');
+  popover.setAttribute('aria-label', `${resolveDynamicThemeCount()} 主题快切`);
   document.body.appendChild(popover);
 
   let popoverOpen = false;
@@ -329,8 +386,10 @@ export function initShell({
     if (!cur || !cur.theme) return;
     const shortName = (cur.theme.meta && (cur.theme.meta.shortLabel || cur.theme.meta.name)) || cur.activeThemeId;
     if (lbl) lbl.textContent = shortName;
+    const count = resolveDynamicThemeCount();
+    popover.setAttribute('aria-label', `${count} 主题快切`);
     if (themeBtn) {
-      themeBtn.title = `20 主题快切（当前：${(cur.theme.meta && cur.theme.meta.name) || cur.activeThemeId}）`;
+      themeBtn.title = `${count} 主题快切（当前：${(cur.theme.meta && cur.theme.meta.name) || cur.activeThemeId}）`;
     }
   }
 
@@ -410,6 +469,13 @@ export function initShell({
           <span>${isZen ? '◎ Zen 静谧' : (isReduced ? '◌ 弱动效' : '✦ 静谧快关')}</span>
         </button>
       </div>
+      <div class="as-tp-tabs" role="group" aria-label="ION 窗口模式">
+        ${VALID_WINDOW_MODES.map((wm) => {
+          const meta = WINDOW_MODE_META[wm];
+          const isWm = getIonWindowMode() === wm;
+          return `<button type="button" class="as-tp-tab${isWm ? ' active' : ''}" data-tp-wmode="${wm}" title="${escapeHtml(meta.hint)}">${escapeHtml(meta.label)} · ${escapeHtml(meta.en)}</button>`;
+        }).join('')}
+      </div>
       <div class="as-tp-foot">
         <a class="as-tp-link" href="/themes">打开 4-Tab 主题中心 →</a>
       </div>
@@ -462,6 +528,13 @@ export function initShell({
       }).catch((err) => {
         toast('切换主题失败：' + ((err && err.message) || err), 'bad', 2800);
       });
+      return;
+    }
+    const wmodeBtn = ev.target.closest('button[data-tp-wmode]');
+    if (wmodeBtn) {
+      const nextMode = setIonWindowMode(wmodeBtn.dataset.tpWmode);
+      toast(`已切换窗口模式：${WINDOW_MODE_META[nextMode].label} (${WINDOW_MODE_META[nextMode].en})`, 'info', 1800);
+      renderPopover();
       return;
     }
     const actionBtn = ev.target.closest('button[data-tp-action]');
@@ -860,11 +933,22 @@ export function initShell({
   }
 
   function onDocKeyDown(ev) {
+    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && !ev.isComposing && String(ev.key || '').toLowerCase() === 'f') {
+      ev.preventDefault();
+      const nextMode = toggleIonFocusMode();
+      toast(nextMode === 'focus' ? '已进入专注 Focus 模式（Alt+F 切回）' : '已切回陪伴 Together 模式', 'info', 1800);
+      if (popoverOpen) renderPopover();
+      return;
+    }
     if (ev.key === 'Escape') {
       if (fbModal.classList.contains('open')) closeFeedbackModal();
       else if (updateModal.classList.contains('open')) closeUpdateModal();
       else if (popoverOpen) setPopoverOpen(false);
     }
+  }
+
+  function onWindowModeChanged() {
+    if (popoverOpen) renderPopover();
   }
 
   function onThemeChanged() {
@@ -877,6 +961,7 @@ export function initShell({
   document.addEventListener('pointerdown', onDocPointerDown);
   document.addEventListener('keydown', onDocKeyDown);
   window.addEventListener('as-theme-change', onThemeChanged);
+  window.addEventListener('as-window-mode-change', onWindowModeChanged);
   themeEngine.init().then(() => onThemeChanged()).catch(() => {});
 
   function renderTelemetry(health, vitals) {
@@ -975,6 +1060,7 @@ export function initShell({
     document.removeEventListener('pointerdown', onDocPointerDown);
     document.removeEventListener('keydown', onDocKeyDown);
     window.removeEventListener('as-theme-change', onThemeChanged);
+    window.removeEventListener('as-window-mode-change', onWindowModeChanged);
     popover.remove();
     updateModal.remove();
     fbModal.remove();
@@ -988,6 +1074,9 @@ export function initShell({
     openUpdateModal,
     setTheme: applyTheme,
     getTheme: () => (document.documentElement.getAttribute('data-color-scheme') === 'light' || document.documentElement.getAttribute('data-theme') === 'paper' ? 'paper' : 'dark'),
+    getIonWindowMode,
+    setIonWindowMode,
+    toggleIonFocusMode,
     themeEngine,
     destroy,
   };

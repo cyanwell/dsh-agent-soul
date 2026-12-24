@@ -1971,7 +1971,7 @@ fn render_session_row(
         tp.accent_primary
     };
 
-    // 背景与选中态（完全遵循当前七曜主题色 token）
+    // 背景与选中态（完全遵循当前主题色 token）
     if is_editorial {
         if is_selected {
             let fill = palette::mix_color(tp.surface_2, accent, 0.11, 232);

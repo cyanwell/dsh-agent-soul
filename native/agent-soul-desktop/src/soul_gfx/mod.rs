@@ -8,7 +8,7 @@
 //!    **0 次 `glGetIntegerv`**），令任意 `egui` 文本/图片/图表自动享受像素级 45°/六边形裁切；
 //! 3. **双层脏区缓存 Dual-Kawase 真毛玻璃 (`blur_cache.rs`)**：L1 静态舞台模糊日常 60fps 零 FBO 切换，
 //!    L2 Cinema Rack Focus 模态首帧 `blit_framebuffer` 景深快照；
-//! 4. **无头测试 / 非 GL 高精多边形无感回退 (`fallback_cpu.rs`)** 与 **八曜纯矢量仪轨库 (`stage_widgets.rs`)**。
+//! 4. **无头测试 / 非 GL 高精多边形无感回退 (`fallback_cpu.rs`)** 与 **旗舰主题纯矢量仪轨库 (`stage_widgets.rs`)**。
 
 pub mod aesthetics;
 pub mod batch;
@@ -157,7 +157,7 @@ pub struct SdfSurfaceStyle {
 }
 
 impl SdfSurfaceStyle {
-    /// 从当前 `ThemePalette` 与全局 `active_theme_overrides()` 一键派生与十二曜皮肤、
+    /// 从当前 `ThemePalette` 与全局 `active_theme_overrides()` 一键派生与旗舰主题皮肤、
     /// 七大表面材质工艺 100% 同步的 SDF 光学卡片样式。
     pub fn from_theme(
         tp: &ThemePalette,

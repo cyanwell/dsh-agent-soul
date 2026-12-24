@@ -1,4 +1,4 @@
-//! AgentSoulNative v2.6「十二曜旗舰」设计系统单一真相源 (Design Token SSOT)、5 轴主题定制底座与三阶排印骨相。
+//! AgentSoulNative v3.0「十六旗舰」设计系统单一真相源 (Design Token SSOT)、5 轴主题定制底座与三阶排印骨相。
 //!
 //! 旗舰皮肤矩阵。默认主题为 `IonTide`，旧版主题编号与偏好均保留。
 //! - `17` `IonTide`（ION · 月蝶星潮）深海、冰青、星金与月蝶礼裙。
@@ -311,9 +311,32 @@ impl ThemeArchetype {
     pub const fn is_editorial_paper(self) -> bool {
         matches!(self, Self::EditorialPaper)
     }
+
+    /// ION Style v3.0：是否强制零模糊/零折射（纯净纸墨家族与工业战术 HUD 基底）。
+    #[inline]
+    pub const fn uses_zero_blur(self) -> bool {
+        matches!(self, Self::EditorialPaper)
+    }
+
+    /// ION Style v3.0：是否采用纯透明度水墨渐显（无位移、k=180, zeta=1.08）。
+    #[inline]
+    pub const fn uses_opacity_only_transition(self) -> bool {
+        matches!(self, Self::EditorialPaper)
+    }
+
+    /// ION Style v3.0 四大家族中文建筑方言标签。
+    #[inline]
+    pub const fn dialect_label_zh(self) -> &'static str {
+        match self {
+            Self::IonFrameless => "A · ION 液态无框玻璃",
+            Self::CharacterTactical => "B · 战术机能骨架",
+            Self::AtmosphericGlass => "C · 氛围磨砂书斋",
+            Self::EditorialPaper => "D · 零模糊宣纸墨韵",
+        }
+    }
 }
 
-/// 十二曜旗舰主题专属舞台视觉仪轨风格枚举（驱动 `soul_gfx::stage_widgets`）。
+/// 十六旗舰主题专属舞台视觉仪轨风格枚举（驱动 `soul_gfx::stage_widgets`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StageWidgetStyle {
     /// 04 深海鲸歌：实时声呐波形 + 80K 三水位深度标尺
@@ -585,6 +608,36 @@ impl ThemePalette {
     #[inline]
     pub const fn archetype(&self) -> ThemeArchetype {
         self.id.archetype()
+    }
+
+    /// ION Style v3.0：是否强制零模糊/零折射渲染。
+    #[inline]
+    pub const fn uses_zero_blur(&self) -> bool {
+        self.archetype().uses_zero_blur() || self.glass_refraction <= 0.001
+    }
+
+    /// `EndfieldIndustrial` 专属 24px 工业微栅格与 `[2, 14, 2, 14]` 斜切标记。
+    #[inline]
+    pub const fn uses_24px_microgrid(&self) -> bool {
+        matches!(self.id, ThemeId::EndfieldIndustrial)
+    }
+
+    /// `P3rReload` 专属斜向钴蓝转场 wipe（仅在切换瞬间绘制）。
+    #[inline]
+    pub const fn uses_cobalt_wipe(&self) -> bool {
+        matches!(self.id, ThemeId::P3rReload)
+    }
+
+    /// ION Style v3.0 `derivedTokenOverrides`：
+    /// `p3r-reload.strokeStrong = #4C74B7` 严格限定仅作用于 `surface0-2` 基础层级描边；
+    /// `surface3-4` 与其他主题保持原有 `hairline` 语义，绝不全局染蓝。
+    #[inline]
+    pub const fn surface_layer_stroke(&self, surface_level: u8) -> Color32 {
+        if matches!(self.id, ThemeId::P3rReload) && surface_level <= 2 {
+            Color32::from_rgb(0x4C, 0x74, 0xB7)
+        } else {
+            self.hairline
+        }
     }
 }
 
@@ -1068,7 +1121,7 @@ impl ThemeId {
         }
     }
 
-    /// 十二曜专属新目录规范 2048×1152 高定 WebP 舞台背景相对路径（`assets/v22/themes/<slug>/backdrop-2k.webp`）。
+    /// 十六旗舰专属目录规范 2048×1152 高定 WebP 舞台背景相对路径（`assets/v22/themes/<slug>/backdrop-2k.webp`）。
     pub fn backdrop_filename(self) -> &'static str {
         match self {
             ThemeId::AbyssalBiolume => "themes/abyssal-biolume/backdrop-2k.webp",
@@ -1461,9 +1514,9 @@ impl ThemeId {
                 chamfer_px: 0.0,
                 chamfer_corners: [0.0; 4],
                 card_radius: 6.0,
-                border_width: 0.65,
+                border_width: 0.5,
                 double_border_inset: 0.0,
-                glass_refraction: 0.03,
+                glass_refraction: 0.0,
                 noise_amount: 0.035,
                 floating_island_chrome: false,
                 ambient_mult: [1.02, 1.01, 0.98],
@@ -1519,7 +1572,7 @@ impl ThemeId {
                 card_radius: 12.0,
                 border_width: 1.0,
                 double_border_inset: 0.0,
-                glass_refraction: 0.03,
+                glass_refraction: 0.0,
                 noise_amount: 0.034,
                 floating_island_chrome: false,
                 ambient_mult: [1.03, 1.01, 0.96],
@@ -2422,7 +2475,7 @@ pub fn active_theme_icon_svg(kind: crate::ui_kit::IconKind) -> Option<String> {
 }
 
 /// 写入或清除当前激活的动态社区主题（`ThemeKey::Custom`）运行时色板；
-/// 传入 `(None, None)` 后完全还原为内置 11 主题渲染管线。
+/// 传入 `(None, None)` 后完全还原为内置 16 主题渲染管线。
 pub fn set_custom_theme_runtime(id: Option<String>, palette: Option<ThemePalette>) {
     if let Ok(mut g) = custom_theme_id_lock().write() {
         *g = id;
@@ -3379,13 +3432,13 @@ pub fn effective_palette_for(theme: ThemeId, overrides: &ThemeOverrides) -> Them
                 p.chamfer_px = 0.0;
                 p.chamfer_corners = [0.0; 4];
                 p.card_radius = 4.0;
-                p.border_width = 0.75;
+                p.border_width = 0.5;
                 p.double_border_inset = 3.5;
                 if p.decor_double_rim.a() == 0 {
                     p.decor_double_rim =
                         palette::with_alpha(p.hairline, if p.is_light { 165 } else { 132 });
                 }
-                p.glass_refraction = 0.015;
+                p.glass_refraction = 0.0;
                 p.noise_amount = 0.042;
                 p.floating_island_chrome = false;
             }
@@ -3457,8 +3510,11 @@ pub fn effective_palette_for(theme: ThemeId, overrides: &ThemeOverrides) -> Them
     let eff_surface = effective_surface_style(&p, overrides);
     if matches!(
         eff_surface,
-        SurfaceStyleOverride::Solid | SurfaceStyleOverride::TacticalHud
-    ) {
+        SurfaceStyleOverride::Solid
+            | SurfaceStyleOverride::TacticalHud
+            | SurfaceStyleOverride::Paper
+    ) || (p.archetype().is_editorial_paper() && overrides.surface_style.is_none())
+    {
         p.glass_refraction = 0.0;
         if eff_surface == SurfaceStyleOverride::Solid {
             p.noise_amount = 0.0;
@@ -3497,7 +3553,7 @@ pub fn active_palette() -> ThemePalette {
 }
 
 /// 基于 `theme_runtime_v11::ResolvedRuntimeTheme` 计算最终生效色板：
-/// - `ThemeKey::Builtin(id)` 100% 沿用既有 `effective_palette_for`，确保内置 11 主题零回归；
+/// - `ThemeKey::Builtin(id)` 100% 沿用既有 `effective_palette_for`，确保内置 16 主题零回归；
 /// - `ThemeKey::Custom(_)` 完整保留 `.soultheme` v1.1 的语义调色板与 `surface` 几何参数，不再强制回落默认内置配色。
 pub fn effective_palette_for_runtime_theme(
     resolved: &crate::theme_runtime_v11::ResolvedRuntimeTheme,
@@ -3532,14 +3588,14 @@ pub fn effective_palette_for_runtime_theme(
                         p.chamfer_px = 0.0;
                         p.chamfer_corners = [0.0; 4];
                         p.card_radius = 4.0;
-                        p.border_width = 0.75;
+                        p.border_width = 0.5;
                         p.double_border_inset = 3.5;
                         if p.decor_double_rim.a() == 0 {
                             p.decor_double_rim =
                                 palette::with_alpha(p.hairline, if p.is_light { 165 } else { 132 });
                         }
                         p.noise_amount = 0.042;
-                        p.glass_refraction = 0.015;
+                        p.glass_refraction = 0.0;
                     }
                     SurfaceStyleOverride::Chamfer => {
                         p.use_chamfer = true;
@@ -3599,7 +3655,9 @@ pub fn effective_palette_for_runtime_theme(
             let eff_surface = effective_surface_style(&p, overrides);
             if matches!(
                 eff_surface,
-                SurfaceStyleOverride::Solid | SurfaceStyleOverride::TacticalHud
+                SurfaceStyleOverride::Solid
+                    | SurfaceStyleOverride::TacticalHud
+                    | SurfaceStyleOverride::Paper
             ) {
                 p.glass_refraction = 0.0;
                 if eff_surface == SurfaceStyleOverride::Solid {
@@ -3849,7 +3907,7 @@ pub fn build_dark_visuals() -> Visuals {
     build_visuals_for(ThemeId::default())
 }
 
-/// 基于单一真相源 `ThemePalette` 统一构建八曜 `egui::Visuals`（6 暗/暖暮界严守暗玻璃亮度红线；2 白昼界 >= 7:1 高对比度）。
+/// 基于单一真相源 `ThemePalette` 统一构建十六旗舰 `egui::Visuals`（四大家族各具识别骨相，严守 WCAG 与零穿帮红线）。
 pub fn build_visuals_for(theme: ThemeId) -> Visuals {
     build_visuals_for_palette(theme.palette())
 }
@@ -3859,6 +3917,10 @@ pub fn build_visuals_for_palette(tp: ThemePalette) -> Visuals {
     let base_r = tp.card_radius.clamp(4.0, 20.0).round() as u8;
     let cr_win = CornerRadius::same(if tp.use_chamfer { 4 } else { base_r });
     let cr_widget = CornerRadius::same(if tp.use_chamfer { 4 } else { base_r.min(10) });
+    let is_paper = tp.archetype().is_editorial_paper();
+    let s0_stroke = tp.surface_layer_stroke(0);
+    let s1_stroke = tp.surface_layer_stroke(1);
+    let s2_stroke = tp.surface_layer_stroke(2);
 
     if tp.is_light {
         let mut v = Visuals::light();
@@ -3877,19 +3939,27 @@ pub fn build_visuals_for_palette(tp: ThemePalette) -> Visuals {
         v.selection.stroke = Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 200));
 
         v.window_corner_radius = cr_win;
-        v.window_stroke = Stroke::new(tp.border_width, tp.hairline);
+        v.window_stroke = Stroke::new(tp.border_width, s0_stroke);
         v.menu_corner_radius = cr_widget;
-        v.window_shadow = Shadow {
-            offset: [0, 8],
-            blur: 24,
-            spread: 0,
-            color: Color32::from_rgba_unmultiplied(0x18, 0x20, 0x1E, 0x20),
+        v.window_shadow = if is_paper {
+            Shadow::NONE
+        } else {
+            Shadow {
+                offset: [0, 8],
+                blur: 24,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(0x18, 0x20, 0x1E, 0x20),
+            }
         };
-        v.popup_shadow = Shadow {
-            offset: [0, 5],
-            blur: 16,
-            spread: 0,
-            color: Color32::from_rgba_unmultiplied(0x18, 0x20, 0x1E, 0x1B),
+        v.popup_shadow = if is_paper {
+            Shadow::NONE
+        } else {
+            Shadow {
+                offset: [0, 5],
+                blur: 16,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(0x18, 0x20, 0x1E, 0x1B),
+            }
         };
         v.text_cursor.stroke = Stroke::new(1.5_f32, tp.accent_primary);
         v.resize_corner_size = 8.0;
@@ -3900,14 +3970,14 @@ pub fn build_visuals_for_palette(tp: ThemePalette) -> Visuals {
         v.widgets.noninteractive.bg_fill = tp.surface_1;
         v.widgets.noninteractive.weak_bg_fill = tp.surface_0;
         v.widgets.noninteractive.bg_stroke =
-            Stroke::new(tp.border_width, palette::with_alpha(tp.hairline, 180));
+            Stroke::new(tp.border_width, palette::with_alpha(s1_stroke, 180));
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, tp.text_secondary);
         v.widgets.noninteractive.corner_radius = cr_widget;
         v.widgets.noninteractive.expansion = 0.0;
 
         v.widgets.inactive.bg_fill = tp.surface_2;
         v.widgets.inactive.weak_bg_fill = palette::mix_color(tp.surface_1, tp.surface_2, 0.65, 255);
-        v.widgets.inactive.bg_stroke = Stroke::new(tp.border_width, tp.hairline);
+        v.widgets.inactive.bg_stroke = Stroke::new(tp.border_width, s2_stroke);
         v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, tp.text_primary);
         v.widgets.inactive.corner_radius = cr_widget;
         v.widgets.inactive.expansion = 0.0;
@@ -3957,19 +4027,27 @@ pub fn build_visuals_for_palette(tp: ThemePalette) -> Visuals {
     v.selection.stroke = Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 198));
 
     v.window_corner_radius = cr_win;
-    v.window_stroke = Stroke::new(tp.border_width, tp.hairline);
+    v.window_stroke = Stroke::new(tp.border_width, s0_stroke);
     v.menu_corner_radius = cr_widget;
-    v.window_shadow = Shadow {
-        offset: [0, 10],
-        blur: 28,
-        spread: 0,
-        color: Color32::from_rgba_unmultiplied(0x01, 0x04, 0x0A, 0xAE),
+    v.window_shadow = if is_paper || tp.uses_24px_microgrid() {
+        Shadow::NONE
+    } else {
+        Shadow {
+            offset: [0, 10],
+            blur: 28,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0x01, 0x04, 0x0A, 0xAE),
+        }
     };
-    v.popup_shadow = Shadow {
-        offset: [0, 6],
-        blur: 18,
-        spread: 0,
-        color: Color32::from_rgba_unmultiplied(0x01, 0x04, 0x0A, 0xA0),
+    v.popup_shadow = if is_paper || tp.uses_24px_microgrid() {
+        Shadow::NONE
+    } else {
+        Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0x01, 0x04, 0x0A, 0xA0),
+        }
     };
     v.text_cursor.stroke = Stroke::new(1.5_f32, tp.accent_primary);
     v.resize_corner_size = 8.0;
@@ -3979,15 +4057,20 @@ pub fn build_visuals_for_palette(tp: ThemePalette) -> Visuals {
 
     v.widgets.noninteractive.bg_fill = tp.surface_1;
     v.widgets.noninteractive.weak_bg_fill = tp.bg_input;
-    v.widgets.noninteractive.bg_stroke =
-        Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 148));
+    v.widgets.noninteractive.bg_stroke = Stroke::new(
+        if is_paper { tp.border_width } else { 1.0_f32 },
+        palette::with_alpha(s1_stroke, 148),
+    );
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, tp.text_secondary);
     v.widgets.noninteractive.corner_radius = cr_widget;
     v.widgets.noninteractive.expansion = 0.0;
 
     v.widgets.inactive.bg_fill = tp.surface_2;
     v.widgets.inactive.weak_bg_fill = palette::mix_color(tp.surface_1, tp.surface_2, 0.72, 255);
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, tp.hairline);
+    v.widgets.inactive.bg_stroke = Stroke::new(
+        if is_paper { tp.border_width } else { 1.0_f32 },
+        s2_stroke,
+    );
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, tp.text_primary);
     v.widgets.inactive.corner_radius = cr_widget;
     v.widgets.inactive.expansion = 0.0;
@@ -4462,12 +4545,12 @@ pub fn install_cjk_fonts(ctx: &egui::Context) -> FontLoadReport {
     report
 }
 
-/// 主题自适应玻璃卡片容器（自动跟随八曜色板与切角圆角语义）。
+/// 主题自适应玻璃卡片容器（自动跟随十六旗舰色板与切角圆角语义）。
 pub fn glass_card_frame(accent: Option<Color32>) -> Frame {
     let tp = active_palette();
     let stroke_color = accent
         .map(|c| palette::with_alpha(c, if tp.is_light { 128 } else { 104 }))
-        .unwrap_or(tp.hairline);
+        .unwrap_or_else(|| tp.surface_layer_stroke(1));
     let fill = accent
         .map(|c| {
             palette::mix_color(
@@ -4802,7 +4885,7 @@ mod tests {
         );
         assert_eq!(ThemeId::from_str_id("潮汐来信"), ThemeId::TideLetterR2);
 
-        // 校验全部 12 套主题序列化再反序列化闭环无损
+        // 校验全部 16 套主题序列化再反序列化闭环无损
         for theme in ThemeId::ALL {
             let encoded = serde_json::to_string(&theme).unwrap();
             let decoded: ThemeId = serde_json::from_str(&encoded).unwrap();
@@ -5078,7 +5161,7 @@ mod tests {
             violations.join("\n")
         );
 
-        // 校验全部 12 套内置主题均严守 ST-LG-1 折射上限 <= 0.06
+        // 校验全部 16 套内置主题均严守 ST-LG-1 折射上限 <= 0.06
         for t in ThemeId::ALL {
             assert!(
                 t.palette().glass_refraction <= 0.06,
@@ -5248,7 +5331,7 @@ mod tests {
             "contrast on #FFE100 must exceed 14:1, got {ratio_on_yellow:.2}:1"
         );
 
-        // 全 13 套主题 WCAG 对比度门禁 100% 通过
+        // 全 16 套主题 WCAG 对比度门禁 100% 通过
         verify_all_themes_wcag_compliance().expect("all themes must pass WCAG gate");
 
         // 默认表面工艺映射为 TacticalHud
@@ -5388,5 +5471,53 @@ mod tests {
 
         set_active_theme(prev_theme);
         set_active_theme_overrides(prev_ov);
+    }
+
+    #[test]
+    fn ion_v3_four_archetype_differentiation_and_p3r_stroke_scope() {
+        // 1. EditorialPaper 零模糊 / 零阴影 / 纯透明度水墨过渡
+        for tid in [
+            ThemeId::NeoCeladonEditorial,
+            ThemeId::SunlitConservatory,
+            ThemeId::TideLetterR2,
+            ThemeId::WeaveLinenDay,
+            ThemeId::WeaveIndigoNight,
+        ] {
+            let pal = tid.palette();
+            assert_eq!(pal.glass_refraction, 0.0, "{tid:?} must enforce zero blur");
+            assert!(pal.uses_zero_blur());
+            assert!(pal.archetype().uses_opacity_only_transition());
+            let vis = build_visuals_for_palette(pal);
+            assert_eq!(vis.window_shadow, Shadow::NONE);
+            assert_eq!(vis.popup_shadow, Shadow::NONE);
+        }
+        let cel = ThemeId::NeoCeladonEditorial.palette();
+        assert!((cel.border_width - 0.5).abs() < 0.01);
+
+        // 2. EndfieldIndustrial 24px 微栅格与 [2, 14, 2, 14] 切角
+        let endfield = ThemeId::EndfieldIndustrial.palette();
+        assert!(endfield.uses_24px_microgrid());
+        assert!(endfield.use_chamfer);
+        assert_eq!(endfield.chamfer_corners, [2.0, 14.0, 2.0, 14.0]);
+
+        // 3. P3rReload #4C74B7 仅限定于 surface0-2，且 tp.use_chamfer 保持单一真相源
+        let p3r = ThemeId::P3rReload.palette();
+        assert!(p3r.uses_cobalt_wipe());
+        let expected_cobalt = Color32::from_rgb(0x4C, 0x74, 0xB7);
+        assert_eq!(p3r.surface_layer_stroke(0), expected_cobalt);
+        assert_eq!(p3r.surface_layer_stroke(1), expected_cobalt);
+        assert_eq!(p3r.surface_layer_stroke(2), expected_cobalt);
+        assert_eq!(p3r.surface_layer_stroke(3), p3r.hairline);
+        assert_eq!(p3r.surface_layer_stroke(4), p3r.hairline);
+        let p3r_vis = build_visuals_for_palette(p3r);
+        assert_eq!(p3r_vis.window_stroke.color, expected_cobalt);
+        assert_eq!(p3r_vis.widgets.inactive.bg_stroke.color, expected_cobalt);
+        assert_ne!(p3r_vis.widgets.hovered.bg_stroke.color, expected_cobalt);
+        assert_ne!(p3r_vis.widgets.active.bg_stroke.color, expected_cobalt);
+        // 其他主题不受 #4C74B7 溢出影响
+        assert_ne!(
+            ThemeId::IonTide.palette().surface_layer_stroke(0),
+            expected_cobalt
+        );
     }
 }

@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="/shared/tokens.css">
 <link rel="stylesheet" href="/shared/base.css">
 <link rel="stylesheet" href="/shared/components.css">
+<link rel="stylesheet" href="/shared/ion-motion-v3.css">
 <script src="/notify-client.js" defer></script>
 <style>
   html, body {
@@ -536,8 +537,8 @@
   }
   .msg-act-btn:hover {
     color: var(--text-primary, #f3f7ff);
-    border-color: var(--accent-ice, #49E6FF);
-    background: color-mix(in srgb, var(--accent-ice, #49E6FF) 14%, var(--bg-surface-strong));
+    border-color: var(--accent-ice, #76A9FA);
+    background: color-mix(in srgb, var(--accent-ice, #76A9FA) 14%, var(--bg-surface-strong));
   }
   .msg-row.err .msg-bubble {
     background: var(--status-bad-bg, rgba(248, 113, 113, 0.1));
@@ -701,6 +702,7 @@
   /* 思考块 */
   .think-box {
     max-width: min(92%, 760px);
+    width: 100%;
     margin-bottom: 8px;
     border-radius: 11px;
     border: 1px solid rgba(167, 139, 250, 0.24);
@@ -719,6 +721,24 @@
     gap: 8px;
   }
   .think-box summary::-webkit-details-marker { display: none; }
+  .think-chevron {
+    font-size: 11.5px;
+    color: var(--text-muted, #8693ad);
+    transition: transform .16s var(--ease-out, ease);
+    display: inline-block;
+    flex: none;
+  }
+  .think-box[open] .think-chevron { transform: rotate(90deg); }
+  .think-snippet {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-muted, #8693ad);
+    font-size: 11.5px;
+  }
+  .think-box[open] .think-snippet { display: none; }
   .think-dot {
     width: 6px;
     height: 6px;
@@ -735,7 +755,7 @@
     color: var(--text-secondary, #b7c2d9);
     white-space: pre-wrap;
     word-break: break-word;
-    max-height: 280px;
+    max-height: 240px;
     overflow-y: auto;
   }
 
@@ -754,16 +774,71 @@
     font-size: 11.5px;
     color: var(--text-secondary, #b2bfd6);
     cursor: pointer;
+    user-select: none;
     list-style: none;
     display: flex;
     align-items: center;
     gap: 8px;
   }
   .tool-card summary::-webkit-details-marker { display: none; }
+  .tool-chevron {
+    font-size: 11.5px;
+    color: var(--text-muted, #8693ad);
+    transition: transform .16s var(--ease-out, ease);
+    display: inline-block;
+    flex: none;
+  }
+  .tool-card[open] .tool-chevron { transform: rotate(90deg); }
+  .tool-name {
+    font-weight: 600;
+    color: var(--text-primary, #eef3ff);
+    flex: none;
+  }
+  .tool-summary-preview {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-muted, #8693ad);
+    font-size: 11.5px;
+  }
+  .tool-body {
+    border-top: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.1));
+  }
+  .tool-kv-grid {
+    display: grid;
+    grid-template-columns: minmax(110px, auto) minmax(0, 1fr);
+    gap: 4px 10px;
+    padding: 8px 12px;
+    border-bottom: 1px dashed var(--border-subtle, rgba(168, 198, 255, 0.12));
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 11.5px;
+    line-height: 1.5;
+  }
+  .tool-kv-k {
+    color: var(--accent-ice, #76A9FA);
+    font-weight: 600;
+    word-break: break-word;
+  }
+  .tool-kv-v {
+    color: var(--text-secondary, #b2bfd6);
+    word-break: break-word;
+    white-space: pre-wrap;
+  }
+  .tool-body-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 12px;
+    border-bottom: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.08));
+    font-size: 11.5px;
+    color: var(--text-muted, #8693ad);
+  }
   .tool-card pre {
     margin: 0;
     padding: 9px 12px;
-    border-top: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.1));
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
     font-size: 11.5px;
     line-height: 1.6;
@@ -1451,6 +1526,215 @@
     .chat-pane {animation:none;}
     #paneLeft {transition:none;}
   }
+
+  /* ── Live Focus 状态条 & IonWindowMode 三态（Home / Together / Focus） ── */
+  .live-focus-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 6px 14px;
+    border-bottom: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.12));
+    background: var(--bg-surface, rgba(15, 22, 38, 0.64));
+    font-size: 11.5px;
+    flex: none;
+  }
+  .lf-left, .lf-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .lf-state-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .lf-state-pill.running {
+    border-color: var(--status-ok-border);
+    background: var(--status-ok-bg);
+    color: var(--status-ok);
+  }
+  .lf-state-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    flex: none;
+  }
+  .lf-state-pill.running .lf-state-dot {
+    background: var(--status-ok);
+    animation: blink 1s infinite;
+  }
+  .lf-ask-pill {
+    display: none;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--status-warn-border);
+    background: var(--status-warn-bg);
+    color: var(--status-warn);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .lf-ask-pill.visible { display: inline-flex; }
+  .lf-seg {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+  }
+  .lf-seg-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 2px 9px;
+    border-radius: 999px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background .14s var(--ease-out), color .14s var(--ease-out), border-color .14s var(--ease-out);
+  }
+  .lf-seg-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+  .lf-seg-btn.active {
+    color: var(--text-primary);
+    background: var(--bg-active);
+    border-color: var(--border-glow);
+    font-weight: 600;
+  }
+  .lf-motion-btn {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: border-color .14s var(--ease-out), color .14s var(--ease-out), background .14s var(--ease-out);
+  }
+  .lf-motion-btn:hover {
+    color: var(--text-primary);
+    border-color: var(--border-glow);
+  }
+
+  /* IonWindowMode 三态视觉分化 */
+  html[data-window-mode="home"] .chat-pane {
+    background: color-mix(in srgb, var(--bg-surface) 78%, transparent);
+  }
+  html[data-window-mode="focus"] body::before {
+    opacity: 0 !important;
+  }
+  html[data-window-mode="focus"] .chat-root {
+    grid-template-columns: minmax(0, 1fr);
+    max-width: 960px !important;
+  }
+  html[data-window-mode="focus"] #paneLeft,
+  html[data-window-mode="focus"] #paneAside {
+    display: none;
+  }
+  html[data-window-mode="focus"] #paneMain {
+    background: var(--bg-void, #040D22);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border-color: var(--stroke-strong, var(--border-default));
+    box-shadow: none;
+  }
+  html[data-window-mode="focus"][data-color-scheme="light"] #paneMain,
+  html[data-window-mode="focus"][data-theme="paper"] #paneMain {
+    background: var(--bg-void, #FAF6EE);
+  }
+
+  /* ── 内联 ask_user 卡片（Non-Modal Inline Question Card） ── */
+  .msg-row.ask-inline { align-items: flex-start; }
+  .ask-inline-card {
+    max-width: min(92%, 760px);
+    width: 100%;
+    padding: 13px 15px;
+    border-radius: 13px;
+    border: 1px solid var(--status-info-border);
+    border-left: 3.5px solid var(--accent-ice);
+    background: var(--bg-surface-strong);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .ask-inline-card.block {
+    border-color: var(--status-warn-border);
+    border-left-color: var(--status-warn);
+  }
+  .ask-inline-card.answered {
+    border-color: var(--status-ok-border);
+    border-left-color: var(--status-ok);
+  }
+  .ask-inline-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+  .ask-inline-q {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: 1.55;
+  }
+  .ask-inline-detail {
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.55;
+    white-space: pre-wrap;
+  }
+  .ask-inline-opts {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+  .ask-inline-reply {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .ask-inline-input {
+    flex: 1;
+    min-width: 0;
+    height: 32px;
+    font-size: 12.5px;
+    padding: 4px 10px;
+  }
+  .ask-inline-answered-box {
+    padding: 7px 10px;
+    border-radius: 8px;
+    background: var(--status-ok-bg);
+    border: 1px solid var(--status-ok-border);
+    color: var(--status-ok);
+    font-size: 12px;
+    line-height: 1.5;
+  }
 </style>
 </head>
 <body>
@@ -1535,6 +1819,27 @@
         <button class="as-btn as-btn-ghost ptc-toggle is-on" id="btnPtcToggle" type="button" title="按需开启或关闭当前会话的 PTC 编排工具">PTC: 开</button>
         <button class="as-btn as-btn-ghost" id="btnPrompt" type="button" title="查看本轮发给模型的完整 System Prompt">Prompt 预览</button>
         <a class="as-btn as-btn-ghost" href="/settings" style="text-decoration:none">切换模型</a>
+      </div>
+    </div>
+
+    <!-- Live Focus 状态栏 · 实时回合状态 + IonWindowMode 三态 + MotionMode 快切 -->
+    <div class="live-focus-bar" id="liveFocusBar" aria-label="Live Focus 状态栏">
+      <div class="lf-left">
+        <span class="lf-state-pill" id="lfStatePill">
+          <span class="lf-state-dot" id="lfStateDot"></span>
+          <span id="lfStateText">空闲就绪</span>
+        </span>
+        <button type="button" class="lf-ask-pill" id="lfAskPill" title="定位到内联待回答问题">
+          <span id="lfAskText">0 待拍板</span>
+        </button>
+      </div>
+      <div class="lf-right">
+        <div class="lf-seg" id="ionWindowModeGroup" role="group" aria-label="ION 窗口模式">
+          <button type="button" class="lf-seg-btn" data-wmode="home" title="回家 Home · 通透陪伴入口">回家</button>
+          <button type="button" class="lf-seg-btn active" data-wmode="together" title="陪伴 Together · 完整三栏协作">陪伴</button>
+          <button type="button" class="lf-seg-btn" data-wmode="focus" title="专注 Focus · 纯色实底零干扰 (Alt+F)">专注</button>
+        </div>
+        <button type="button" class="lf-motion-btn" id="btnMotionQuick" title="快速切换动效档位 (Full / Reduced / Off)">动效: 完整</button>
       </div>
     </div>
 
@@ -1694,7 +1999,7 @@ import {
   copyText,
 } from '/shared/api.js';
 
-initShell({
+const shellCtrl = initShell({
   active: 'chat',
   title: '流式对话工作台',
   subtitle: 'Rust 极速检索 · SSE 实时流 · 双口径体征监测',
@@ -2078,12 +2383,46 @@ function setMaxStepsPreference(val) {
   toast(S.maxSteps === 0 ? '已切换为 ∞ 无限续航模式（防失控安全兜底 500 步）' : ('单回合步数上限已设为 ' + S.maxSteps + ' 步'), 'ok');
 }
 
+function updateLiveFocusBar() {
+  const pill = $('lfStatePill');
+  const txt = $('lfStateText');
+  if (pill && txt) {
+    pill.classList.toggle('running', Boolean(S.busy));
+    if (S.busy && S.turnSid && S.turnSid !== S.sid) {
+      txt.textContent = '后台任务运行中';
+    } else if (S.busy) {
+      const capLabel = S.curMaxSteps === 0 ? '∞' : String(S.curMaxSteps || S.maxSteps);
+      txt.textContent = S.curStep > 0 ? (`流式运行 · 步 ${S.curStep}/${capLabel}`) : '流式生成中…';
+    } else if (S.sid) {
+      txt.textContent = '会话就绪';
+    } else {
+      txt.textContent = '空闲就绪';
+    }
+  }
+  const curWinMode = shellCtrl && typeof shellCtrl.getIonWindowMode === 'function'
+    ? shellCtrl.getIonWindowMode()
+    : (document.documentElement.dataset.windowMode || 'together');
+  document.querySelectorAll('#ionWindowModeGroup button[data-wmode]').forEach((btn) => {
+    const active = btn.dataset.wmode === curWinMode;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+  const mBtn = $('btnMotionQuick');
+  if (mBtn && shellCtrl && shellCtrl.themeEngine) {
+    const act = shellCtrl.themeEngine.getActive();
+    const mm = String((act && act.motionMode) || 'normal').toLowerCase();
+    const label = mm === 'off' ? '动效: 关闭' : (mm === 'reduced' ? '动效: 减弱' : (mm === 'zen' ? '动效: 静谧' : '动效: 完整'));
+    mBtn.textContent = label;
+  }
+}
+
 function updateStepPill(step, maxSteps, warn = false) {
   const pill = $('stepPill');
   if (!pill) return;
   if (!step || step <= 0) {
     pill.style.display = 'none';
     pill.classList.remove('warn');
+    updateLiveFocusBar();
     return;
   }
   S.curStep = Number(step);
@@ -2095,6 +2434,7 @@ function updateStepPill(step, maxSteps, warn = false) {
   if (S.busy) {
     $('composerState').textContent = '运行中 · 步 ' + S.curStep + ' / ' + capLabel + ' · 可插话纠偏';
   }
+  updateLiveFocusBar();
 }
 
 function updateDejavuPill(count, preview = '') {
@@ -2125,6 +2465,7 @@ function setRunningUi(running) {
     abortBtn.style.display = 'none';
     setInputPrompt(false);
     $('composerState').textContent = '另一段对话正在运行';
+    updateLiveFocusBar();
     return;
   }
   if (running) {
@@ -2136,6 +2477,7 @@ function setRunningUi(running) {
     abortBtn.disabled = false;
     setInputPrompt(true);
     $('composerState').textContent = 'SSE 流式接收中…';
+    updateLiveFocusBar();
   } else {
     sendBtn.disabled = false;
     sendBtn.textContent = '发送';
@@ -2903,18 +3245,29 @@ function appendAiMsg({ text = '', reasoning = '', streaming = false, ts = '' } =
   let thinkDetails = null;
   let thinkBody = null;
   let thinkSumText = null;
+  let thinkSnippetEl = null;
+  let userToggledThink = false;
+  let thinkAutoCollapsedOnAnswer = false;
   const ensureThink = () => {
     if (thinkDetails) return;
     thinkDetails = document.createElement('details');
     thinkDetails.className = 'think-box' + (streaming ? ' live' : '');
     if (streaming) thinkDetails.open = true;
     const sum = document.createElement('summary');
+    const chev = document.createElement('span');
+    chev.className = 'think-chevron';
+    chev.textContent = '▸';
     const dot = document.createElement('span');
     dot.className = 'think-dot';
     thinkSumText = document.createElement('span');
     thinkSumText.textContent = '思考过程';
+    thinkSnippetEl = document.createElement('span');
+    thinkSnippetEl.className = 'think-snippet';
+    sum.appendChild(chev);
     sum.appendChild(dot);
     sum.appendChild(thinkSumText);
+    sum.appendChild(thinkSnippetEl);
+    sum.addEventListener('click', () => { userToggledThink = true; });
     thinkBody = document.createElement('div');
     thinkBody.className = 'think-body';
     thinkDetails.appendChild(sum);
@@ -2936,7 +3289,17 @@ function appendAiMsg({ text = '', reasoning = '', streaming = false, ts = '' } =
     if (rawReason) {
       ensureThink();
       thinkBody.textContent = rawReason;
-      thinkSumText.textContent = (isDone ? '思考完成 · ' : '正在思考 · ') + rawReason.length + ' 字';
+      thinkSumText.textContent = (isDone ? '思考过程 · ' : '正在思考 · ') + rawReason.length + ' 字';
+      const compactSnippet = rawReason.replace(/\s+/g, ' ').trim();
+      thinkSnippetEl.textContent = compactSnippet ? compactSnippet.slice(0, 84) : '';
+      if (!userToggledThink) {
+        if (isDone) {
+          thinkDetails.open = false;
+        } else if (rawText && rawText.trim().length > 0 && !thinkAutoCollapsedOnAnswer) {
+          thinkAutoCollapsedOnAnswer = true;
+          thinkDetails.open = false;
+        }
+      }
       if (isDone) thinkDetails.classList.remove('live');
     }
     if (!isDone) {
@@ -2988,23 +3351,95 @@ function detectLosslessPointer(payload, meta = {}) {
   };
 }
 
+function summarizeToolPayload(kind, rawText) {
+  const s = String(rawText || '').trim();
+  if (!s) return { summary: '（空）', entries: null };
+  try {
+    const parsed = JSON.parse(s);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const keys = Object.keys(parsed);
+      const entries = keys.slice(0, 12).map((k) => {
+        const v = parsed[k];
+        const txt = typeof v === 'string' ? v : JSON.stringify(v);
+        return [k, String(txt == null ? '' : txt).slice(0, 220)];
+      });
+      const preview = entries.slice(0, 3).map(([k, v]) => `${k}=${v.replace(/\s+/g, ' ').slice(0, 28)}`).join(' · ');
+      return {
+        summary: preview || `${keys.length} 字段`,
+        entries,
+      };
+    }
+  } catch {}
+  const lines = s.split(/\r?\n/).length;
+  const oneLine = s.replace(/\s+/g, ' ').slice(0, 56);
+  return {
+    summary: kind === 'tool_result' ? `${s.length} 字符 · ${lines} 行` : oneLine,
+    entries: null,
+  };
+}
+
 function appendToolCard(kind, title, payload, meta = {}) {
   const row = document.createElement('div');
   row.className = 'msg-row tool';
   const det = document.createElement('details');
   det.className = 'tool-card';
   const sum = document.createElement('summary');
+  const chev = document.createElement('span');
+  chev.className = 'tool-chevron';
+  chev.textContent = '▸';
   const pill = document.createElement('span');
-  pill.className = 'as-pill ' + (kind === 'tool_result' ? 'ok' : 'info');
+  pill.className = 'as-pill ' + (kind === 'tool_result' ? 'ok' : (kind === 'tool_error' ? 'bad' : 'info'));
   pill.style.cssText = 'padding:1px 7px;font-size:11.5px';
-  pill.textContent = kind === 'tool_result' ? '结果' : '工具';
+  pill.textContent = kind === 'tool_result' ? '结果' : (kind === 'tool_error' ? '失败' : '工具');
   const label = document.createElement('span');
+  label.className = 'tool-name';
   label.textContent = title || 'tool';
+  const rawPreview = String(payload || '');
+  const structured = summarizeToolPayload(kind, rawPreview);
+  const previewSpan = document.createElement('span');
+  previewSpan.className = 'tool-summary-preview';
+  previewSpan.textContent = structured.summary;
+  sum.appendChild(chev);
   sum.appendChild(pill);
   sum.appendChild(label);
+  sum.appendChild(previewSpan);
 
-  const rawPreview = String(payload || '');
   const ptrInfo = kind === 'tool_result' ? detectLosslessPointer(rawPreview, meta) : { isPointer: false };
+  const bodyWrap = document.createElement('div');
+  bodyWrap.className = 'tool-body';
+
+  if (structured.entries && structured.entries.length > 0) {
+    const kv = document.createElement('div');
+    kv.className = 'tool-kv-grid';
+    for (const [k, v] of structured.entries) {
+      const kEl = document.createElement('span');
+      kEl.className = 'tool-kv-k';
+      kEl.textContent = k;
+      const vEl = document.createElement('span');
+      vEl.className = 'tool-kv-v';
+      vEl.textContent = v;
+      kv.appendChild(kEl);
+      kv.appendChild(vEl);
+    }
+    bodyWrap.appendChild(kv);
+  }
+
+  const bodyBar = document.createElement('div');
+  bodyBar.className = 'tool-body-bar';
+  const bodyStat = document.createElement('span');
+  bodyStat.textContent = `${rawPreview.length} 字符${meta && meta.fullLength ? `（原文 ${meta.fullLength} 字符）` : ''}`;
+  const cpToolBtn = document.createElement('button');
+  cpToolBtn.type = 'button';
+  cpToolBtn.className = 'copy-code-btn';
+  cpToolBtn.textContent = '复制';
+  cpToolBtn.addEventListener('click', async () => {
+    await copyText(rawPreview);
+    toast('已复制工具内容', 'ok', 1600);
+  });
+  bodyBar.appendChild(bodyStat);
+  bodyBar.appendChild(cpToolBtn);
+  bodyWrap.appendChild(bodyBar);
+
   const pre = document.createElement('pre');
   pre.textContent = rawPreview.slice(0, 3000);
 
@@ -3089,8 +3524,9 @@ function appendToolCard(kind, title, payload, meta = {}) {
       });
       sum.appendChild(btn);
       det.appendChild(sum);
-      det.appendChild(metaBar);
-      det.appendChild(pre);
+      bodyWrap.appendChild(metaBar);
+      bodyWrap.appendChild(pre);
+      det.appendChild(bodyWrap);
       row.appendChild(det);
       $('msgsView').appendChild(row);
       scrollMsgsBottom();
@@ -3099,7 +3535,8 @@ function appendToolCard(kind, title, payload, meta = {}) {
   }
 
   det.appendChild(sum);
-  det.appendChild(pre);
+  bodyWrap.appendChild(pre);
+  det.appendChild(bodyWrap);
   row.appendChild(det);
   $('msgsView').appendChild(row);
   scrollMsgsBottom();
@@ -3249,6 +3686,8 @@ async function openSession(id, takeFirst=false) {
     $('msgsView').innerHTML = '';
     if (!frames.length) {
       showConversationStart('这个会话还没有消息，发送第一句话开始。');
+      updateLiveFocusBar();
+      loadQuestions();
       scheduleContextVitals(150);
       return;
     }
@@ -3293,6 +3732,8 @@ async function openSession(id, takeFirst=false) {
     } else {
       scrollMsgsBottom(true, false);
     }
+    updateLiveFocusBar();
+    loadQuestions();
     scheduleContextVitals(180);
   } catch (e) {
     if (S.viewEpoch !== epoch || S.sid !== id) return;
@@ -3480,6 +3921,22 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
               seq: o.seq || '',
             });
             pushTrace('res', label, String(o.content || '').slice(0, 180));
+            if (o.name === 'ask_user' || o.name === 'request_approval' || o.name === 'confirm_action') {
+              void loadQuestions();
+            }
+          } else if (o.kind === 'ask_user' || o.kind === 'question') {
+            if (o.question && (o.id || o.questionId)) {
+              upsertInlineAskCard({
+                id: o.id || o.questionId,
+                question: o.question,
+                detail: o.detail || '',
+                options: Array.isArray(o.options) ? o.options : [],
+                urgency: o.urgency || 'normal',
+                sessionId: o.sessionId || owner,
+                askedAt: o.askedAt || new Date().toISOString(),
+              });
+            }
+            void loadQuestions();
           } else if (o.kind === 'ptc_checkpoint' || o.type === 'ptc_checkpoint') {
             const cp = o.checkpoint || o;
             const idx = Number(cp.index || 0);
@@ -3650,11 +4107,151 @@ async function loadVitals() {
   } catch {}
 }
 
+function upsertInlineAskCard(q) {
+  const view = $('msgsView');
+  if (!view || !q || !q.id) return null;
+  const qid = String(q.id);
+  let row = view.querySelector(`.msg-row.ask-inline[data-ask-qid="${CSS.escape ? CSS.escape(qid) : qid.replace(/"/g, '\\"')}"]`);
+  if (row) return row;
+
+  const emptyEl = view.querySelector('.as-empty');
+  if (emptyEl) emptyEl.remove();
+
+  row = document.createElement('div');
+  row.className = 'msg-row ask-inline';
+  row.dataset.askQid = qid;
+
+  const card = document.createElement('div');
+  card.className = 'ask-inline-card' + (q.urgency === 'block' ? ' block' : '');
+
+  const head = document.createElement('div');
+  head.className = 'ask-inline-head';
+  const badge = document.createElement('span');
+  badge.className = 'as-pill ' + (q.urgency === 'block' ? 'warn' : 'info');
+  badge.style.cssText = 'padding:1px 8px;font-size:11.5px';
+  badge.textContent = q.urgency === 'block' ? '阻塞等待 · ask_user' : '向你提问 · ask_user';
+  const metaSpan = document.createElement('span');
+  metaSpan.textContent = q.askedAt ? fmtShortTime(q.askedAt) : '刚刚';
+  head.appendChild(badge);
+  head.appendChild(metaSpan);
+  card.appendChild(head);
+
+  const qEl = document.createElement('div');
+  qEl.className = 'ask-inline-q';
+  qEl.textContent = String(q.question || '');
+  card.appendChild(qEl);
+
+  if (q.detail) {
+    const dEl = document.createElement('div');
+    dEl.className = 'ask-inline-detail';
+    dEl.textContent = String(q.detail);
+    card.appendChild(dEl);
+  }
+
+  const optsWrap = document.createElement('div');
+  optsWrap.className = 'ask-inline-opts';
+  const presets = (Array.isArray(q.options) && q.options.length) ? q.options : ['是', '否'];
+
+  const replyWrap = document.createElement('div');
+  replyWrap.className = 'ask-inline-reply';
+  const inp = document.createElement('input');
+  inp.type = 'text';
+  inp.className = 'as-input ask-inline-input';
+  inp.placeholder = '或输入具体决定 / 补充说明… (Enter 提交)';
+  const sendBtn = document.createElement('button');
+  sendBtn.type = 'button';
+  sendBtn.className = 'as-btn as-btn-primary';
+  sendBtn.style.cssText = 'height:32px;padding:0 12px;font-size:12px;flex:none';
+  sendBtn.textContent = '回复';
+  replyWrap.appendChild(inp);
+  replyWrap.appendChild(sendBtn);
+
+  const submitInline = async (answerText) => {
+    const trimmed = String(answerText || '').trim();
+    if (!trimmed) {
+      toast('回复内容不能为空', 'warn');
+      inp.focus();
+      return;
+    }
+    card.querySelectorAll('button, input').forEach((el) => { el.disabled = true; });
+    try {
+      const r = await apiPost('/api/answer', { questionId: qid, text: trimmed, by: 'chat-inline' });
+      if (!r || !r.ok) throw new Error((r && r.error) || '写回失败');
+      card.classList.add('answered');
+      optsWrap.remove();
+      replyWrap.remove();
+      const doneBox = document.createElement('div');
+      doneBox.className = 'ask-inline-answered-box';
+      doneBox.textContent = '✓ 已内联答复：' + trimmed;
+      card.appendChild(doneBox);
+      toast('已答复：' + trimmed, 'ok');
+      void loadQuestions();
+    } catch (e) {
+      card.querySelectorAll('button, input').forEach((el) => { el.disabled = false; });
+      toast('答复失败：' + ((e && e.message) || e), 'bad');
+    }
+  };
+
+  for (const opt of presets) {
+    const optStr = String(opt);
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'as-btn ' + (optStr === '是' || presets.indexOf(opt) === 0 ? 'as-btn-primary' : 'as-btn-ghost');
+    b.style.cssText = 'height:30px;padding:0 12px;font-size:12px';
+    b.textContent = optStr;
+    b.addEventListener('click', () => submitInline(optStr));
+    optsWrap.appendChild(b);
+  }
+  sendBtn.addEventListener('click', () => submitInline(inp.value));
+  inp.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.isComposing) {
+      ev.preventDefault();
+      submitInline(inp.value);
+    }
+  });
+
+  card.appendChild(optsWrap);
+  card.appendChild(replyWrap);
+  row.appendChild(card);
+  view.appendChild(row);
+  scrollMsgsBottom();
+  return row;
+}
+
+function syncInlineAskCards(openQuestions) {
+  const view = $('msgsView');
+  if (!view) return;
+  const relevant = (Array.isArray(openQuestions) ? openQuestions : []).filter((q) => {
+    if (!q || !q.id) return false;
+    if (!q.sessionId || !S.sid) return true;
+    return q.sessionId === S.sid;
+  });
+  const openIds = new Set(relevant.map((q) => String(q.id)));
+  view.querySelectorAll('.msg-row.ask-inline[data-ask-qid]').forEach((el) => {
+    const qid = el.dataset.askQid;
+    const isAnswered = Boolean(el.querySelector('.ask-inline-card.answered'));
+    if (!isAnswered && !openIds.has(qid)) {
+      el.remove();
+    }
+  });
+  for (const q of relevant) {
+    upsertInlineAskCard(q);
+  }
+  const askPill = $('lfAskPill');
+  const askText = $('lfAskText');
+  if (askPill && askText) {
+    const cnt = Array.isArray(openQuestions) ? openQuestions.length : 0;
+    askText.textContent = cnt + ' 待拍板';
+    askPill.classList.toggle('visible', cnt > 0);
+  }
+}
+
 async function loadQuestions() {
   try {
     const j = await apiGet('/api/questions');
     const open = (j && j.open) || [];
     $('qCount').textContent = String(open.length);
+    syncInlineAskCards(open);
     const box = $('qBox');
     if (!open.length) {
       box.innerHTML = '<div class="as-empty" style="padding:8px 0;font-size:11.5px">暂无待答问题</div>';
@@ -4170,6 +4767,42 @@ if (imgComposer) {
     void addImageFiles(files);
   });
 }
+
+if ($('ionWindowModeGroup')) {
+  $('ionWindowModeGroup').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-wmode]');
+    if (!btn || !shellCtrl || typeof shellCtrl.setIonWindowMode !== 'function') return;
+    shellCtrl.setIonWindowMode(btn.dataset.wmode);
+    updateLiveFocusBar();
+  });
+}
+if ($('btnMotionQuick')) {
+  $('btnMotionQuick').addEventListener('click', () => {
+    if (!shellCtrl || !shellCtrl.themeEngine) return;
+    const cur = shellCtrl.themeEngine.getActive();
+    const mm = String((cur && cur.motionMode) || 'normal').toLowerCase();
+    const next = (mm === 'normal' || mm === 'full' || mm === 'rich')
+      ? 'reduced'
+      : (mm === 'reduced' ? 'off' : 'normal');
+    shellCtrl.themeEngine.setMotionMode(next).then(() => {
+      updateLiveFocusBar();
+      toast('动效档位已切换为：' + (next === 'off' ? '关闭' : (next === 'reduced' ? '减弱' : '完整')), 'info', 1600);
+    });
+  });
+}
+if ($('lfAskPill')) {
+  $('lfAskPill').addEventListener('click', () => {
+    const inlineCard = $('msgsView')?.querySelector('.msg-row.ask-inline');
+    if (inlineCard && typeof inlineCard.scrollIntoView === 'function') {
+      inlineCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } else {
+      location.href = '/events#ask';
+    }
+  });
+}
+window.addEventListener('as-window-mode-change', () => updateLiveFocusBar());
+window.addEventListener('as-theme-change', () => updateLiveFocusBar());
+updateLiveFocusBar();
 
 boot();
 </script>

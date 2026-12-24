@@ -46,27 +46,27 @@
       "secondary": "#A8B5C7",
       "highlight": "#86F0FF",
       "warm": "#FBBF24",
-      "gradient": "linear-gradient(125deg, #49E6FF 0%, #9DA6B4 100%)",
-      "glow": "rgba(73, 230, 255, 0.40)"
+      "gradient": "linear-gradient(125deg, #34E89E 0%, #A3D9C9 100%)",
+      "glow": "rgba(52, 232, 158, 0.40)"
     },
     "semantic": {
       "ok": "#3BE8B0",
       "warn": "#FFBE55",
       "err": "#FB7185",
-      "info": "#49E6FF"
+      "info": "#7DD3FC"
     },
     "border": {
-      "subtle": "rgba(73, 230, 255, 0.20)",
+      "subtle": "rgba(52, 232, 158, 0.20)",
       "default": "#3A4555",
-      "glow": "rgba(73, 230, 255, 0.54)",
+      "glow": "rgba(52, 232, 158, 0.54)",
       "specular": "#E0FAFF"
     },
     "decor": {
       "seal": "#38BDF8",
-      "bookmarkPrimary": "#49E6FF",
+      "bookmarkPrimary": "#34E89E",
       "bookmarkSecondary": "#9DA6B4",
       "doubleRim": null,
-      "auroraSweep": "linear-gradient(115deg, rgba(73, 230, 255, 0.20), rgba(157, 166, 180, 0.22))"
+      "auroraSweep": "linear-gradient(115deg, rgba(52, 232, 158, 0.20), rgba(163, 217, 201, 0.22))"
     }
   },
   "surface": {
@@ -93,7 +93,7 @@
     "fallbackAsset": "/assets/bg-whale-abyss.jpg",
     "opacity": 0.34,
     "scrim": "linear-gradient(180deg, rgba(18, 22, 29, 0.46) 0%, rgba(18, 22, 29, 0.85) 100%)",
-    "ambient": "radial-gradient(circle at 20% 18%, rgba(73, 230, 255, 0.40), transparent 48%)"
+    "ambient": "radial-gradient(circle at 20% 18%, rgba(52, 232, 158, 0.40), transparent 48%)"
   },
   "motion": {
     "defaultMode": "full",

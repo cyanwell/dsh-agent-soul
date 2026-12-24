@@ -1,3 +1,20 @@
+## [4.6.0] — 2026-12-24
+
+AgentSoul v4.6.0（Phase 3 Wave C 收官版本：ION Style v3.0 四大家族全量分化、Web Shell 五项交互对等、巨型文件渐进拆分、`144Hz`/`0Hz` 性能剖析探针、全量遗产口吻清理与 Unified Benchmark v4.0 同步验证）：
+
+- **ION Style v3.0 四大家族全量分化与 Tide R2 零分配缓冲池**：
+  - `native/agent-soul-desktop/src/theme.rs` 与 `theme_center.rs` 落地四大家族（`IonFrameless` 液态折射玻璃、`CharacterTactical` 24px 微栅格战术快切、`EditorialPaper` 零模糊纯色宣纸、`P3rReload` 斜切钴蓝对角擦除）显著语法分化；保持 `P3rReload` `tp.use_chamfer` 单一控制源与 `DEC-001`（`p3r-glm = #34E89E`）单测守护。
+  - `native/agent-soul-desktop/src/tide_r2.rs` 完成每帧 `Vec` 分配池化（65 点弧线与 `31×64` 波形缓存复用）。
+- **Web Shell 五项桌面交互对等与动态主题计数**：
+  - `src/web/shell.html` 与 `src/web/shared/shell.js` 补齐桌面端五大核心交互能力对等：`IonWindowMode`（`Home / Together / Focus` 三态窗口模式）、内联 `ask_user` 交互卡、`Live Focus` 实时状态栏、工具调用折叠与推理过程折叠。
+  - 清除 `src/web/shared/shell.js` 与 `src/web/setup.html` 遗留硬编码 `"20 主题"` 文案，改为从 `src/web/themes.mjs` 动态读取注册表真实主题数。
+- **桌面端巨型文件渐进模块化拆分（零公共接口回归）**：
+  - 将 `main.rs`（`src/app/`）、`workspace/mod.rs`（`chat_header` / `huanqi_feedback` / `modals` / `render_message` / `session_frames` / `welcome` / `tests`）、`settings_panel.rs`（`settings_panel/` 子模块目录）与 `panels/echo_panel.rs`（`panels/echo_panel/` 子模块目录）渐进拆解为高内聚子模块，100% 保留既有公共接口、`SettingsSubTab::ALL` `[Self; 7]` 与 `--self-check` 契约。
+- **`144Hz`/`0Hz` 性能剖析探针、结构化 QA 清单与遗留口径清理**：
+  - `frame_scheduler.rs`、`frame_profiler.rs` 与 `self_check.rs` 接入 `144Hz` P95/P99 帧预算（`<= 6.944ms`）与连续 `10s 0Hz` 空载零唤醒剖析断言，并扩展无头多主题/降级档位（`Full` / `Reduced` / `Off` / `LowPowerLite`）渲染校验；同步产出 `tests/ui-phase3-qa-checklist.md`（明确区分自动化门禁与 **Pending Hardware / Human Verification** 实机/人工验收边界）。
+  - 全面清理桌面源码注释/提示、指南文档及 `README.md` 中的过时计数与旧术语（`"12 套"` -> `"16 套"`、`"20 主题"` -> `"16 套原生 / 25 套全量主题"`、`"七曜"`/`"八曜"`/`"十二曜"` -> 主题/旗舰主题），保持 16 `ThemeId` / 8 `SurfaceStyle` / 15 面板 / 7 检查器分页 / 25 Web 页面 100% 遗产守恒。
+- 完整升级说明见 [docs/releases/release-notes-4.6.0.md](docs/releases/release-notes-4.6.0.md)。
+
 ## [4.5.3] — 2026-12-24
 
 AgentSoul v4.5.3（Phase 3 Wave A + Wave B 升级版：SSOT 令牌单源化、`DEC-001` 防漂移、Motion v3.0 与声学持久化、休眠视觉原语唤醒、`v4.5.2` 寄生记忆透镜与 25 套主题清单全量对齐）：

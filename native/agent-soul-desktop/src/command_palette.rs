@@ -32,7 +32,7 @@ pub(crate) const COMMAND_PALETTE_UI_LABELS: &[&str] = &[
     "动作",
     "灵犀指令板",
     "输入关键词、/命令、会话名或主题名...",
-    "八曜实时预览中 · Enter 确认 / Esc 还原",
+    "旗舰主题实时预览中 · Enter 确认 / Esc 还原",
     "未匹配到对应指令，按 Enter 可直接检索 ECHO",
     "切换会话",
     "新建对话会话",
@@ -44,7 +44,7 @@ pub(crate) const COMMAND_PALETTE_UI_LABELS: &[&str] = &[
     "刷新当前页面",
     "重启 AgentSoul",
     "检查软件更新",
-    "打开主题中心 · 八曜旗舰与五维混搭",
+    "打开主题中心 · 旗舰主题与五维混搭",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,10 +365,10 @@ impl CommandPaletteState {
             });
         }
 
-        // 2. 八曜旗舰视觉主题（支持上下键实时无闪预览！）
+        // 2. 旗舰视觉主题（支持上下键实时无闪预览！）
         for theme in ThemeId::ALL {
             let blob = format!(
-                "主题 theme 八曜 七曜 四界 皮肤 {} {} {} {}",
+                "主题 theme 旗舰 皮肤 {} {} {} {}",
                 theme.display_name(),
                 theme.short_label_zh(),
                 theme.as_str(),
@@ -485,10 +485,10 @@ impl CommandPaletteState {
                 PaletteCommand::RestartApp,
             ),
             (
-                "打开主题中心 · 八曜旗舰与五维混搭",
-                "八曜旗舰画廊 · 实时试穿 · 五维混搭 · WCAG 2.1 对比度检验",
+                "打开主题中心 · 旗舰主题与五维混搭",
+                "旗舰主题画廊 · 实时试穿 · 五维混搭 · WCAG 2.1 对比度检验",
                 "主题",
-                "主题中心 theme center 八曜 混搭 试穿 外观 皮肤 skin",
+                "主题中心 theme center 旗舰 混搭 试穿 外观 皮肤 skin",
                 IconKind::Sparkles,
                 tp.accent_primary,
                 PaletteCommand::OpenThemeCenter,
@@ -864,7 +864,7 @@ pub fn render_command_palette(
                             semantic_badge(
                                 ui,
                                 &tp,
-                                "八曜实时预览中 · Enter 确认 / Esc 还原",
+                                "旗舰主题实时预览中 · Enter 确认 / Esc 还原",
                                 tp.accent_highlight,
                             );
                         });
@@ -1218,7 +1218,7 @@ mod tests {
             .iter()
             .any(|it| matches!(&it.cmd, PaletteCommand::SelectSession(id) if id == "sess-alpha")));
 
-        // 3. 八曜主题实时无闪预览与 Esc 回退
+        // 3. 旗舰主题实时无闪预览与 Esc 回退
         st.query.clear();
         st.category = PaletteCategory::Themes;
         let theme_items = st.build_items(&data);
@@ -1256,6 +1256,23 @@ mod tests {
             let _ = render_command_palette(ctx, &mut st, &data);
         });
         assert!(!out.shapes.is_empty());
+
+        for label in COMMAND_PALETTE_UI_LABELS {
+            assert!(
+                !label.contains("八曜"),
+                "legacy command palette label remained: {label}"
+            );
+        }
+        st.query.clear();
+        st.category = PaletteCategory::All;
+        for item in st.build_items(&data) {
+            assert!(
+                !item.title.contains("八曜") && !item.subtitle.contains("八曜"),
+                "legacy palette item remained: {} / {}",
+                item.title,
+                item.subtitle
+            );
+        }
 
         set_active_theme(prev_theme);
     }

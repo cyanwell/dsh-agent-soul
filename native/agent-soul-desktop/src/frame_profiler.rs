@@ -1,7 +1,12 @@
 use std::time::Instant;
 
 const CAPACITY: usize = 4096;
-const FRAME_BUDGET_NS: u64 = 6_944_000;
+/// 144 Hz 目标单帧预算（纳秒）：`6.944 ms`
+pub const FRAME_BUDGET_144HZ_NS: u64 = 6_944_000;
+/// 144 Hz 目标单帧预算（毫秒）
+#[allow(dead_code)]
+pub const FRAME_BUDGET_144HZ_MS: f64 = 6.944;
+const FRAME_BUDGET_NS: u64 = FRAME_BUDGET_144HZ_NS;
 const ENABLED_AT_BUILD: bool = option_env!("AGENTSOUL_FRAME_PROFILER").is_some();
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -23,6 +28,74 @@ pub struct FrameProfileSummary {
     pub interval_p99_ns: u64,
     pub over_budget_percent: f64,
     pub static_repaint_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct FrameBudgetVerdict {
+    pub cpu_p95_within_budget: bool,
+    pub cpu_p99_within_budget: bool,
+    pub interval_p95_within_budget: bool,
+    pub interval_p99_within_budget: bool,
+    pub zero_static_repaints: bool,
+    pub ok_144hz_cpu: bool,
+    pub ok_144hz_present: bool,
+    pub ok_all: bool,
+}
+
+#[allow(dead_code)]
+impl FrameProfileSummary {
+    pub const fn meets_144hz_cpu_budget(&self) -> bool {
+        self.samples > 0
+            && self.cpu_p95_ns <= FRAME_BUDGET_144HZ_NS
+            && self.cpu_p99_ns <= FRAME_BUDGET_144HZ_NS
+    }
+
+    pub const fn meets_144hz_present_budget(&self) -> bool {
+        self.samples > 0
+            && self.interval_p95_ns <= FRAME_BUDGET_144HZ_NS
+            && self.interval_p99_ns <= FRAME_BUDGET_144HZ_NS
+    }
+
+    pub const fn meets_144hz_p95_p99(&self) -> bool {
+        self.meets_144hz_cpu_budget() && self.meets_144hz_present_budget()
+    }
+
+    pub const fn zero_static_repaints(&self) -> bool {
+        self.static_repaint_count == 0
+    }
+
+    pub const fn evaluate_144hz_and_idle(&self) -> FrameBudgetVerdict {
+        let cpu_p95_within_budget = self.samples > 0 && self.cpu_p95_ns <= FRAME_BUDGET_144HZ_NS;
+        let cpu_p99_within_budget = self.samples > 0 && self.cpu_p99_ns <= FRAME_BUDGET_144HZ_NS;
+        let interval_p95_within_budget =
+            self.samples > 0 && self.interval_p95_ns <= FRAME_BUDGET_144HZ_NS;
+        let interval_p99_within_budget =
+            self.samples > 0 && self.interval_p99_ns <= FRAME_BUDGET_144HZ_NS;
+        let zero_static_repaints = self.static_repaint_count == 0;
+        let ok_144hz_cpu = cpu_p95_within_budget && cpu_p99_within_budget;
+        let ok_144hz_present = interval_p95_within_budget && interval_p99_within_budget;
+        FrameBudgetVerdict {
+            cpu_p95_within_budget,
+            cpu_p99_within_budget,
+            interval_p95_within_budget,
+            interval_p99_within_budget,
+            zero_static_repaints,
+            ok_144hz_cpu,
+            ok_144hz_present,
+            ok_all: ok_144hz_cpu && ok_144hz_present && zero_static_repaints,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)]
+pub struct FrameProfilerSelfAudit {
+    pub ok: bool,
+    pub budget_ms: f64,
+    pub clean_summary: FrameProfileSummary,
+    pub spike_rejected: bool,
+    pub static_repaint_rejected: bool,
 }
 
 /// Fixed-capacity profiler. Setting `AGENTSOUL_FRAME_PROFILER` at build time enables timing.
@@ -60,11 +133,16 @@ impl FrameTimeProfiler {
         }
     }
 
-    #[cfg(test)]
-    fn with_enabled(enabled: bool) -> Self {
+    #[allow(dead_code)]
+    pub fn with_enabled(enabled: bool) -> Self {
         let mut profiler = Self::new();
         profiler.set_enabled(enabled);
         profiler
+    }
+
+    #[allow(dead_code)]
+    pub fn record_sample(&mut self, sample: FrameSample) {
+        self.push_sample(sample);
     }
 
     #[allow(dead_code)]
@@ -154,6 +232,53 @@ fn percentile(sorted: &[u64], percentile: usize) -> u64 {
     sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
 }
 
+/// 无头自检：验证 144Hz P95/P99 (`<= 6.944ms`) 预算判定与 `0Hz` 静态重绘零容忍门禁。
+#[allow(dead_code)]
+pub fn run_144hz_budget_self_audit() -> FrameProfilerSelfAudit {
+    let mut clean = FrameTimeProfiler::with_enabled(true);
+    for idx in 0..100u64 {
+        let cpu_ns = 1_800_000 + (idx % 10) * 350_000;
+        let interval_ns = 6_600_000 + (idx % 5) * 80_000;
+        clean.record_sample(FrameSample {
+            cpu_ns,
+            interval_ns,
+            static_repaint: false,
+        });
+    }
+    let clean_summary = clean.summary();
+    let clean_verdict = clean_summary.evaluate_144hz_and_idle();
+
+    let mut with_tail_spike = clean.clone();
+    for _ in 0..6 {
+        with_tail_spike.record_sample(FrameSample {
+            cpu_ns: 8_500_000,
+            interval_ns: 9_200_000,
+            static_repaint: false,
+        });
+    }
+    let spike_verdict = with_tail_spike.summary().evaluate_144hz_and_idle();
+    let spike_rejected = !spike_verdict.ok_144hz_cpu
+        && !spike_verdict.ok_144hz_present
+        && !spike_verdict.ok_all;
+
+    let mut with_static_repaint = clean;
+    with_static_repaint.record_sample(FrameSample {
+        cpu_ns: 900_000,
+        interval_ns: 6_900_000,
+        static_repaint: true,
+    });
+    let static_verdict = with_static_repaint.summary().evaluate_144hz_and_idle();
+    let static_repaint_rejected = !static_verdict.zero_static_repaints && !static_verdict.ok_all;
+
+    FrameProfilerSelfAudit {
+        ok: clean_verdict.ok_all && spike_rejected && static_repaint_rejected,
+        budget_ms: FRAME_BUDGET_144HZ_MS,
+        clean_summary,
+        spike_rejected,
+        static_repaint_rejected,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,5 +309,17 @@ mod tests {
         let started = profiler.begin_frame();
         profiler.end_frame(started, true);
         assert_eq!(profiler.summary(), FrameProfileSummary::default());
+    }
+
+    #[test]
+    fn profiler_144hz_budget_and_static_repaint_audit_gate() {
+        let audit = run_144hz_budget_self_audit();
+        assert!(audit.ok, "144Hz profiler self-audit must pass: {audit:?}");
+        assert!((audit.budget_ms - 6.944).abs() < 1e-6);
+        assert_eq!(audit.clean_summary.samples, 100);
+        assert!(audit.clean_summary.meets_144hz_p95_p99());
+        assert!(audit.clean_summary.zero_static_repaints());
+        assert!(audit.spike_rejected);
+        assert!(audit.static_repaint_rejected);
     }
 }

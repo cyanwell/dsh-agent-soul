@@ -1181,7 +1181,7 @@ impl Dashboard {
                             });
                     });
 
-                // 主窗走 `soul_gfx` SDF 表面（`L2ModalRackFocus` 景深毛玻璃 + 七曜浅色/切角适配）
+                // 主窗走 `soul_gfx` SDF 表面（`L2ModalRackFocus` 景深毛玻璃 + 主题浅色/切角适配）
                 let lite_or_focus = crate::theme::is_low_power_lite_mode() || ion_focus;
                 let win_fill = if lite_or_focus {
                     if tp.is_light { tp.surface_0 } else { tp.bg_glass_strong }
@@ -1262,7 +1262,7 @@ impl Dashboard {
         }
     }
 
-    /// 顶栏：品牌 + 七曜自适应滑块 Tabs + 刷新 / 完整页 / 关闭。返回是否关闭。
+    /// 顶栏：品牌 + 主题自适应滑块 Tabs + 刷新 / 完整页 / 关闭。返回是否关闭。
     fn header(&mut self, ui: &mut Ui, t: &OnyxTokens, now: f64, w: f32, win_pos: Pos2) -> bool {
         let tp = active_palette();
         let (rect, drag) = ui.allocate_exact_size(vec2(w, 50.0), Sense::drag());
@@ -1296,7 +1296,7 @@ impl Dashboard {
             tp.text_primary,
         );
 
-        // 中：七曜自适应滑块 Tabs
+        // 中：主题自适应滑块 Tabs
         let font = sans(12.0);
         let widths: Vec<f32> = DashTab::ALL
             .iter()

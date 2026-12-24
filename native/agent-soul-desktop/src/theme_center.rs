@@ -1,7 +1,7 @@
 //! AgentSoulNative v2.6.0 旗舰四分页原生主题中心 (`theme_center.rs`)。
 //!
 //! 工业级旗舰原生 `egui` 主题工作台，顶部清晰 4 分页导航：
-//! 1. **旗舰十四曜 (`Flagship11`)**：展示全部 14 套原生旗舰主题（含 ION · 月蝶星潮）、
+//! 1. **旗舰十六曜 (`Flagship11`)**：展示全部 16 套原生旗舰主题（含 ION · 月蝶星潮）、
 //!    高定标本卡、P3R 18 张高清双画风壁纸速切黄金双栏舞台、WCAG 2.1 对比度徽章、6 色票复制、JSON 导出导入、微缩桌面仿真预览与实时试穿；
 //! 2. **在线社区商店 (`OnlineStore`)**：对接 Core `GET /api/themes/store` 拉取 `v4main/themes/registry.json`，
 //!    支持拉取刷新、10 秒实时试穿（可 `Esc` 提前还原）、一键安装/卸载、按需下载 4K 扩展包（`externalAssetUrl`）及本地社区库管理；
@@ -42,13 +42,13 @@ use serde_json::Value;
 pub(crate) const THEME_CENTER_UI_LABELS: &[&str] = &[
     "原生主题中心",
     "整套界面壳模式",
-    "Tide Arc · 全十四曜通用",
+    "Tide Arc · 全十六主题通用",
     "沉浸航线壳 · Tide Arc",
     "经典工作台壳",
     "一键启用潮汐来信",
     "切回原界面",
-    "十四曜旗舰画廊 · 在线社区商店 · 五维深度工坊 · 投稿 PR",
-    "旗舰十四曜",
+    "十六旗舰画廊 · 在线社区商店 · 五维深度工坊 · 投稿 PR",
+    "旗舰十六曜",
     "在线社区商店",
     "五维深度工坊",
     "打包投稿与 PR",
@@ -1236,7 +1236,7 @@ impl ThemeCenterState {
         });
     }
 
-    /// 按当前筛选标签 + 搜索关键词过滤十二曜旗舰主题列表。
+    /// 按当前筛选标签 + 搜索关键词过滤十六旗舰主题列表。
     pub fn filtered_themes(&self) -> Vec<ThemeId> {
         let q = self.search_query.trim().to_lowercase();
         ThemeId::ALL
@@ -2056,7 +2056,7 @@ fn render_shell_architecture_card(
             code: "02",
             en_label: "TIDAL LETTERS / ARC",
             zh_title: "潮汐来信 · 蓝图重构",
-            subtitle: "无框自定义顶栏、248px 蓝图侧栏与一镜到底全十二曜适配",
+            subtitle: "无框自定义顶栏、248px 蓝图侧栏与一镜到底全十六主题适配",
             active: state.draft_ui_preset == "tide-arc",
         },
         crate::tide_r2::UiPresetShowcaseCard {
@@ -2380,8 +2380,8 @@ pub fn render_theme_center(
                 ui.painter(),
                 clip_rect,
                 progress,
+                p3r_pal.surface_layer_stroke(0),
                 p3r_pal.accent_primary,
-                p3r_pal.decor_seal,
             );
             ui.ctx().request_repaint();
         } else if remaining <= 0.0 {
@@ -3793,7 +3793,7 @@ fn render_five_axis_workshop_tab(
     render_v26_exclusive_switches_card(ui, state, tp, eff_pal, elapsed, out);
     ui.add_space(12.0);
 
-    // 3. P3R 高清双画风黄金双栏舞台单入口跳转条（唯一舞台收拢于「旗舰十四曜」，绝不重复铺排）
+    // 3. P3R 高清双画风黄金双栏舞台单入口跳转条（唯一舞台收拢于「旗舰十六曜」，绝不重复铺排）
     let p3r_accent = ThemeId::P3rReload.palette().accent_primary;
     themed_sdf_section(ui, tp, p3r_accent, 13, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -3815,7 +3815,7 @@ fn render_five_axis_workshop_tab(
             semantic_badge(ui, tp, "黄金双栏舞台 · 9 角色 x 双画风", p3r_accent);
             ui.label(
                 RichText::new(
-                    "已在「旗舰十四曜」顶部就位，支持上下键选人、Tab 切风与实时高清大舞台。",
+                    "已在「旗舰十六曜」顶部就位，支持上下键选人、Tab 切风与实时高清大舞台。",
                 )
                 .size(scaled_px(type_scale::CAPTION))
                 .color(tp.text_secondary),
@@ -4056,7 +4056,7 @@ fn render_package_and_pr_tab(
     }
 }
 
-/// 原生十二曜主题自适应精密滑轨控件（替代原生 `egui::Slider`，全面遵循 11px 排印下限与切角/圆角骨相）。
+/// 原生十六旗舰主题自适应精密滑轨控件（替代原生 `egui::Slider`，全面遵循 11px 排印下限与切角/圆角骨相）。
 pub(crate) fn themed_range_slider(
     ui: &mut Ui,
     tp: &ThemePalette,
@@ -4197,7 +4197,7 @@ fn render_five_axis_drawer(
         });
         ui.add_space(10.0);
 
-        // 轴 1：色板混搭（全部 11 曜）
+        // 轴 1：色板混搭（全部 16 套旗舰色板）
         ui.label(bold_text(
             "1. 色板混搭",
             type_scale::CAPTION,
@@ -6438,6 +6438,16 @@ fn render_theme_gallery_card(
         });
 
         ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+            semantic_badge(
+                ui,
+                &pal,
+                pal.archetype().dialect_label_zh(),
+                pal.accent_secondary,
+            );
+        });
+        ui.add_space(3.0);
         ui.label(
             RichText::new(tid.subtitle())
                 .size(type_scale::CAPTION)
@@ -6578,6 +6588,32 @@ fn render_theme_gallery_card(
         is_highlighted || hover_pos.is_some(),
         hover_pos,
     );
+    if pal.archetype().is_editorial_paper() {
+        card_st.blur_layer = BlurSourceLayer::None;
+        card_st.refraction_strength = 0.0;
+        card_st.shadow_blur = 0.0;
+        card_st.border_width = pal.border_width.min(0.65);
+    } else if pal.uses_24px_microgrid() {
+        if pal.use_chamfer {
+            card_st.shape = soul_gfx::ClipShape::Chamfer45 {
+                corners: pal.chamfer_corners,
+            };
+        }
+        card_st.blur_layer = BlurSourceLayer::None;
+        card_st.refraction_strength = 0.0;
+    } else if pal.uses_cobalt_wipe() {
+        if pal.use_chamfer {
+            card_st.shape = soul_gfx::ClipShape::Chamfer45 {
+                corners: pal.chamfer_corners,
+            };
+        }
+        if !is_highlighted {
+            card_st.border_color = pal.surface_layer_stroke(1);
+        }
+        card_st.refraction_strength = card_st.refraction_strength.clamp(0.0, 0.06);
+    } else {
+        card_st.refraction_strength = card_st.refraction_strength.clamp(0.0, 0.06);
+    }
     if is_highlighted {
         card_st.border_width = card_st.border_width.max(1.5);
         card_st.border_color = palette::with_alpha(pal.accent_primary, 232);
@@ -6592,6 +6628,30 @@ fn render_theme_gallery_card(
         ),
     );
     let clipped = ui.painter().with_clip_rect(ornament_rect);
+    if pal.uses_24px_microgrid() {
+        let grid_col = palette::with_alpha(pal.hairline, 44);
+        let mut gx = ornament_rect.left() + 24.0;
+        while gx < ornament_rect.right() - 8.0 {
+            clipped.line_segment(
+                [pos2(gx, ornament_rect.top()), pos2(gx, ornament_rect.bottom())],
+                Stroke::new(0.5_f32, grid_col),
+            );
+            gx += 24.0;
+        }
+        let mut gy = ornament_rect.top() + 24.0;
+        while gy < ornament_rect.bottom() - 8.0 {
+            clipped.line_segment(
+                [pos2(ornament_rect.left(), gy), pos2(ornament_rect.right(), gy)],
+                Stroke::new(0.5_f32, grid_col),
+            );
+            gy += 24.0;
+        }
+        // 工业十字准星标尺刻痕
+        let tick = palette::with_alpha(pal.accent_primary, 130);
+        let c = ornament_rect.right_top() + vec2(-12.0, 12.0);
+        clipped.line_segment([c + vec2(-4.0, 0.0), c + vec2(4.0, 0.0)], Stroke::new(1.0_f32, tick));
+        clipped.line_segment([c + vec2(0.0, -4.0), c + vec2(0.0, 4.0)], Stroke::new(1.0_f32, tick));
+    }
     crate::soul_gfx::stage_widgets::paint_surface_style_craft_overlay(
         &clipped,
         ornament_rect,
@@ -9049,5 +9109,23 @@ mod tests {
         assert!(WORKSHOP_SURFACE_STYLES.contains(&("tactical-hud", "战术终端")));
         assert_eq!(ThemeCenterTab::Flagship11.label_zh(), "旗舰十六曜");
         assert!(ThemeCenterTab::Flagship11.subtitle_zh().contains("16 套原生旗舰"));
+    }
+
+    #[test]
+    fn theme_center_ui_labels_have_no_legacy_day_names_or_tofu() {
+        for &lbl in THEME_CENTER_UI_LABELS {
+            assert!(
+                !lbl.contains("十四曜")
+                    && !lbl.contains("十二曜")
+                    && !lbl.contains("八曜")
+                    && !lbl.contains("七曜")
+                    && !lbl.contains("11 曜"),
+                "legacy day count label leaked into THEME_CENTER_UI_LABELS: {lbl}"
+            );
+            assert!(
+                !lbl.chars().any(|c| c == '\u{FFFD}' || c == '\u{25A1}'),
+                "tofu character leaked into THEME_CENTER_UI_LABELS: {lbl}"
+            );
+        }
     }
 }

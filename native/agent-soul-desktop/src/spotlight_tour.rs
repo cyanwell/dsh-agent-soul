@@ -493,7 +493,7 @@ pub const TOUR_STEPS: &[TourStepSpec] = &[
         target: TourTarget::ModuleSubtabBar,
         gate: StepGate::ManualNext,
         title: "设置 (2/4) · 「主题中心」个性化换肤",
-        body: "已为你切到「主题中心」：\n• 内置 12 套风格迥异的主题（如电青、星穹液璃、白昼温室等），点击即刻实时预览换肤；\n• 还可以自定义背景壁纸、调整全局字号和透明/动效强度，把软件打扮成你最喜欢的样子。",
+        body: "已为你切到「主题中心」：\n• 内置 16 套风格迥异的主题（如电青、星穹液璃、白昼温室等），点击即刻实时预览换肤；\n• 还可以自定义背景壁纸、调整全局字号和透明/动效强度，把软件打扮成你最喜欢的样子。",
         sync_tab: TourTabId::Settings,
         sync_sub_view: TourSubView::SettingsTheme,
     },

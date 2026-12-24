@@ -1,6 +1,6 @@
 // native/agent-soul-desktop/src/panels/echo_v3_observatory.rs
 // AgentSoul v3.1 ECHO 神经观测台（反射弧透视 / 微观适应度生态位 / Darwin-ECHO / v3.1 脏库治理与元认知）
-// 独立模块化组件，严格遵循 active_palette()、>= 11px 字号与零豆腐块规范，100% 适配全部 20 主题。
+// 独立模块化组件，严格遵循 active_palette()、>= 11px 字号与零豆腐块规范，100% 适配全部 16 套原生 / 25 套全量主题。
 
 use super::{render_chip_badge, render_section_title, themed_glass_card, PanelsState};
 use crate::api::{ApiHub, VaultProposalsEvent};
