@@ -131,6 +131,9 @@ const MAX_RECENT_TRACES = 60;
 const MAX_PENDING_TRACES = 128;
 const RECALL_READER_IDLE_MS = 30_000;
 const DEFAULT_L1_BUDGET_MS = 2500;
+export const DEFAULT_QQ_L1_BUDGET_MS = 1500;
+const RECALL_DEDUP_TTL_MS = 60_000;
+const RECALL_DEDUP_MAX_ENTRIES = 128;
 const DEFAULT_MODEL_IDLE_MS = 12 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -1187,7 +1190,27 @@ export function createEchoMemoryKernel(options = {}) {
   const recentTraces = [];
   const outcomeDiagnostics = [];
   const pendingTraces = new Map();
+  const recallDedupCache = new Map();
   const turnRecheck = createTurnRecheck(pendingTraces);
+
+  function clearRecallCache() {
+    recallDedupCache.clear();
+  }
+
+  function getRecallDbVersionTag(dbHandle) {
+    if (!dbHandle || typeof dbHandle.prepare !== 'function') return '';
+    let dv = 0;
+    let tc = 0;
+    try {
+      const r = dbHandle.prepare('PRAGMA data_version').get();
+      dv = Number(r && (r.data_version ?? Object.values(r)[0])) || 0;
+    } catch { /* ignore */ }
+    try {
+      const r = dbHandle.prepare('SELECT total_changes() AS c').get();
+      tc = Number(r && r.c) || 0;
+    } catch { /* ignore */ }
+    return `${dv}:${tc}`;
+  }
   const counters = {
     totalRecalls: 0,
     l0ShortCircuits: 0,
@@ -1910,7 +1933,8 @@ export function createEchoMemoryKernel(options = {}) {
     viewer = undefined,
     forceDeep = false,
     useLegacyImplicitFitness = options.useLegacyImplicitFitness === true,
-    budgetMs = options.l1BudgetMs ?? DEFAULT_L1_BUDGET_MS,
+    channel = options.channel ?? null,
+    budgetMs = undefined,
     signal,
   } = {}) {
     const legacyFitness = useLegacyImplicitFitness === true;
@@ -2000,27 +2024,82 @@ export function createEchoMemoryKernel(options = {}) {
     const pinnedIsotropyFrame = recallSnapshot.frameSnapshot || null;
     const genome = recallSnapshot.genomeParams;
 
-    const degradedRecall = (reason) => ({
+    const degradedRecall = (reason, extra = {}) => ({
       ok: true, traceId, stage: 'DEGRADED', verdict: 'abstain', abstained: true,
       abstainReason: reason, confidence: 0, results: [], supersededWarnings: [], ms: Date.now() - t0,
+      ...extra,
     });
+    const normalizedChannel = typeof channel === 'string' ? channel.trim().toLowerCase() : '';
+    const isQqChannel = normalizedChannel === 'qq' || normalizedChannel.startsWith('qq:') || normalizedChannel.startsWith('qq-');
+    const explicitBudget = budgetMs !== undefined && budgetMs !== null && Number.isFinite(Number(budgetMs)) && Number(budgetMs) > 0
+      ? Math.trunc(Number(budgetMs))
+      : null;
+    const configuredDefaultBudget = Number.isFinite(Number(options.l1BudgetMs)) && Number(options.l1BudgetMs) > 0
+      ? Math.trunc(Number(options.l1BudgetMs))
+      : DEFAULT_L1_BUDGET_MS;
+    const effectiveL1BudgetMs = explicitBudget !== null
+      ? explicitBudget
+      : (isQqChannel ? Math.min(configuredDefaultBudget, DEFAULT_QQ_L1_BUDGET_MS) : configuredDefaultBudget);
+    const isDeepRequest = forceDeep || stage === 'L2' || mode === REFLEX_MODES.DEEP;
+    const enforceHardDeadline = !isDeepRequest && (isQqChannel || explicitBudget !== null);
+
+    const normalizedQueryForCache = q.toLowerCase().replace(/\s+/g, ' ').trim();
+    const dedupCacheKey = `${String(sessionId || 'default')}|${normalizedQueryForCache}|${String(stage || 'auto')}`;
+    const canUseDedupCache = !isDeepRequest
+      && activeExactSet.size === 0
+      && pagedOutExactSet.size === 0
+      && !hasExplicitBindings
+      && !viewer
+      && !requestedAcl
+      && !signal?.aborted;
+    const directDbHandle = options.db ? (options.db.db ?? options.db) : null;
+    const preDbVersionTag = directDbHandle ? getRecallDbVersionTag(directDbHandle) : '';
+    if (canUseDedupCache) {
+      const cached = recallDedupCache.get(dedupCacheKey);
+      if (cached) {
+        const fresh = (Date.now() - cached.at) < RECALL_DEDUP_TTL_MS;
+        const sameSnapshot = cached.snapshotSha === recallSnapshotMeta.contentSha256;
+        const sameDbVer = !preDbVersionTag || cached.dbVersionTag === preDbVersionTag;
+        if (fresh && sameSnapshot && sameDbVer) {
+          // LRU refresh
+          recallDedupCache.delete(dedupCacheKey);
+          recallDedupCache.set(dedupCacheKey, cached);
+          const hitMs = Math.max(0, Date.now() - t0);
+          if (cached.result?.trace) {
+            recordTrace({
+              ...cached.result.trace,
+              traceId,
+              at: nowIso(),
+              cacheHit: true,
+              ms: hitMs,
+            });
+          }
+          try { recallSnapshot.release(); } catch {}
+          return {
+            ...cached.result,
+            traceId,
+            cacheHit: true,
+            ms: hitMs,
+          };
+        }
+        recallDedupCache.delete(dedupCacheKey);
+      }
+    }
+
     const allowVector = enableVector !== false && String(evidenceRoute||'').trim().toLowerCase() !== 'lexical'
       && (forceDeep || (stage !== 'L0' && mode !== REFLEX_MODES.REFLEX_ONLY));
-    const execRecall = async (db, engine, selectedVectorDb, selection) => {
+    const execRecall = async (db, engine, selectedVectorDb, selection, activeSignal) => {
       const effectiveMode = forceDeep || stage === 'L2' || mode === REFLEX_MODES.DEEP
         ? REFLEX_MODES.DEEP
         : (stage === 'L0' || mode === REFLEX_MODES.REFLEX_ONLY ? REFLEX_MODES.REFLEX_ONLY : REFLEX_MODES.AUTO);
 
-      signal?.throwIfAborted();
+      activeSignal?.throwIfAborted();
       const reflexOnly = effectiveMode === REFLEX_MODES.REFLEX_ONLY;
       const isDeep = effectiveMode === REFLEX_MODES.DEEP;
-      const effectiveL1BudgetMs = Number.isFinite(Number(budgetMs)) && Number(budgetMs) > 0
-        ? Math.trunc(Number(budgetMs))
-        : DEFAULT_L1_BUDGET_MS;
       const rerankerFn = reflexOnly ? null : await awaitEchoAbortable(resolveOptionalRerankerFn(
         isDeep ? 'L2' : 'L1',
         null,
-      ), signal);
+      ), activeSignal);
 
       // L1 首轮保护：如果 embedder 尚未热身，不让冷加载冻住主对话超过预算；后台继续完成预热供下轮零等待复用
       const embedStartMs = performance.now();
@@ -2031,7 +2110,7 @@ export function createEchoMemoryKernel(options = {}) {
         if (embedder) {
           resolvedEmbedder = embedder;
         } else if (isDeep) {
-          const out = await awaitEchoAbortable(resolveActiveEmbedder(db, null, selectedVectorDb, selection), signal);
+          const out = await awaitEchoAbortable(resolveActiveEmbedder(db, null, selectedVectorDb, selection), activeSignal);
           resolvedEmbedder = out?.embedder || null;
         } else {
           const cachedWarm = selection?.tier ? cachedEmbedderByTier.get(selection.cacheKey) : null;
@@ -2063,7 +2142,7 @@ export function createEchoMemoryKernel(options = {}) {
                   () => ({ ready: true, embedder: null }),
                 ),
                 new Promise((resolve) => { timer = setTimeout(() => resolve({ ready: false, embedder: null }), available); }),
-              ]), signal).finally(() => clearTimeout(timer));
+              ]), activeSignal).finally(() => clearTimeout(timer));
               embedderDeferredToBackground = !outcome?.ready;
               return outcome?.embedder || null;
             };
@@ -2092,7 +2171,7 @@ export function createEchoMemoryKernel(options = {}) {
         }
       }
       const embedderResolveMs = Number(Math.max(0, performance.now() - embedStartMs).toFixed(3));
-      signal?.throwIfAborted();
+      activeSignal?.throwIfAborted();
       const vectorOptions = {
         evidenceRoute, enableVector: allowVector, forceDeep: isDeep,
         useIsotropy,
@@ -2114,7 +2193,7 @@ export function createEchoMemoryKernel(options = {}) {
           includeCragEvidence: true,
           l0Mode,
           l0BypassThreshold,
-          signal,
+          signal: activeSignal,
           limit: Math.max(limit + activeSet.size, limit),
           embedder: resolvedEmbedder,
           embedderResolveMs,
@@ -2133,14 +2212,14 @@ export function createEchoMemoryKernel(options = {}) {
           offload: true,
           includeCragEvidence: true,
           ...(remainingL1BudgetMs !== undefined ? { budgetMs: remainingL1BudgetMs, timeoutMs: remainingL1BudgetMs } : {}),
-          signal,
+          signal: activeSignal,
           rerankerFn,
           viewer,
           genome,
           ...(options.cragThresholds ? { cragThresholds: options.cragThresholds } : {}),
         });
       }
-      signal?.throwIfAborted();
+      activeSignal?.throwIfAborted();
 
       // Step 2.3 修复：当 L1（含 L1_amygdala）判定 ambiguous 时，真正触发可选 ONNX Reranker 精排二审！
       const MIN_AMBIG_RERANK_BUDGET_MS = 50;
@@ -2148,7 +2227,7 @@ export function createEchoMemoryKernel(options = {}) {
       const preVerdict = res?.verdict || res?.crag?.verdict || null;
       const hasBudgetForAmbigRerank = isDeep || (!res?.timedOut && (effectiveL1BudgetMs - (Date.now() - t0)) >= MIN_AMBIG_RERANK_BUDGET_MS);
       if (preStage.startsWith('L1') && preVerdict === 'ambiguous' && hasBudgetForAmbigRerank) {
-        const ambigReranker = await awaitEchoAbortable(resolveOptionalRerankerFn('L1', 'ambiguous'), signal);
+        const ambigReranker = await awaitEchoAbortable(resolveOptionalRerankerFn('L1', 'ambiguous'), activeSignal);
         const ambigRemainingMs = !isDeep ? (effectiveL1BudgetMs - (Date.now() - t0)) : undefined;
         if (typeof ambigReranker === 'function' && (isDeep || ambigRemainingMs >= MIN_AMBIG_RERANK_BUDGET_MS)) {
           try {
@@ -2161,7 +2240,7 @@ export function createEchoMemoryKernel(options = {}) {
               ...vectorOptions,
               offload: true,
               ...rerankBudgetOpts,
-              signal,
+              signal: activeSignal,
               rerankerFn: ambigReranker,
               l0Hits: res.l0Hits,
               l0WarningItems: res.supersededWarning?.items,
@@ -2219,7 +2298,7 @@ export function createEchoMemoryKernel(options = {}) {
           } catch { /* 精排二审异常不影响原 L1 结果 */ }
         }
       }
-      signal?.throwIfAborted();
+      activeSignal?.throwIfAborted();
 
       const rawItems = Array.isArray(res?.results)
         ? res.results
@@ -2701,44 +2780,103 @@ export function createEchoMemoryKernel(options = {}) {
     let ownedDb;
     let ownedVectorDb;
     let borrowedReader;
+    const deadlineController = enforceHardDeadline ? new AbortController() : null;
+    const effectiveSignal = deadlineController ? deadlineController.signal : signal;
+    let timedOutByHardCap = false;
+    let deadlineTimer = null;
+    const onExternalAbort = deadlineController ? () => { deadlineController.abort(); } : null;
+    if (deadlineController && signal) {
+      if (signal.aborted) {
+        deadlineController.abort();
+      } else {
+        signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
     try {
-      signal?.throwIfAborted();
+      effectiveSignal?.throwIfAborted();
       const dbPath = options.db ? lastDbPath : metaPathResolver();
       if (!options.db && (!dbPath || !fs.existsSync(dbPath))) return degradedRecall('meta_db_unavailable');
       const db = options.db ? (options.db.db ?? options.db)
         : (embedder || embedderManager)
           ? (borrowedReader = borrowRecallReader(dbPath)).db
           : (ownedDb = openRecallReader(dbPath));
-      let selectedVectorDb = allowVector ? vectorDb?.db ?? vectorDb : null;
-      const selection = withRecallReadSnapshot(db, () => {
-        if (!allowVector) return {tier:null,hasVecs:false};
-        if (!selectedVectorDb) {
-          const splitPath = resolveVectorsDbForMetaDb(db);
-          if (splitPath) {
-            try { selectedVectorDb = ownedVectorDb = openRecallReader(splitPath); }
-            catch (err) { if (isEchoReadLocked(err)) throw err; }
+      const runCore = async () => {
+        let selectedVectorDb = allowVector ? vectorDb?.db ?? vectorDb : null;
+        const selection = withRecallReadSnapshot(db, () => {
+          if (!allowVector) return {tier:null,hasVecs:false};
+          if (!selectedVectorDb) {
+            const splitPath = resolveVectorsDbForMetaDb(db);
+            if (splitPath) {
+              try { selectedVectorDb = ownedVectorDb = openRecallReader(splitPath); }
+              catch (err) { if (isEchoReadLocked(err)) throw err; }
+            }
           }
+          const prepareSelection = () => {
+            let selection = { tier: null, hasVecs: false };
+            if (!embedder) {
+              // The database paths were already resolved. Passing meta explicitly when
+              // there is no split prevents the model manager from reopening it implicitly.
+              try { selection = selectEmbedderTier(db, selectedVectorDb ?? db); }
+              catch (err) { if (isEchoReadLocked(err)) throw err; }
+            }
+            return selection;
+          };
+          return selectedVectorDb && selectedVectorDb !== db
+            ? withRecallReadSnapshot(selectedVectorDb, prepareSelection)
+            : prepareSelection();
+        });
+        // Release the read snapshots before any model loading or worker dispatch.
+        const { engine, degradeReason } = await ensureReflexEngine(db, dbPath, effectiveSignal, legacyFitness);
+        if (!engine) return degradedRecall(degradeReason);
+        return await execRecall(db, engine, selectedVectorDb, selection, effectiveSignal);
+      };
+
+      let result;
+      if (deadlineController && effectiveL1BudgetMs > 0) {
+        const remainingDeadlineMs = Math.max(1, effectiveL1BudgetMs - (Date.now() - t0));
+        const corePromise = runCore();
+        corePromise.catch(() => {});
+        const deadlinePromise = new Promise((resolve) => {
+          deadlineTimer = setTimeout(() => {
+            timedOutByHardCap = true;
+            deadlineController.abort();
+            resolve(degradedRecall('ECHO_L1_TIMEOUT', { timedOut: true }));
+          }, remainingDeadlineMs);
+          if (deadlineTimer && typeof deadlineTimer.unref === 'function') deadlineTimer.unref();
+        });
+        result = await Promise.race([corePromise, deadlinePromise]);
+      } else {
+        result = await runCore();
+      }
+
+      if (
+        canUseDedupCache
+        && result
+        && result.ok === true
+        && !result.timedOut
+        && !timedOutByHardCap
+        && !signal?.aborted
+        && result.abstainReason !== 'ECHO_L1_TIMEOUT'
+        && result.abstainReason !== 'ECHO_QUERY_ABORTED'
+        && result.abstainReason !== 'ECHO_QUERY_BUSY'
+      ) {
+        const dbVersionTag = getRecallDbVersionTag(db);
+        if (recallDedupCache.has(dedupCacheKey)) recallDedupCache.delete(dedupCacheKey);
+        recallDedupCache.set(dedupCacheKey, {
+          at: Date.now(),
+          snapshotSha: recallSnapshotMeta.contentSha256,
+          dbVersionTag,
+          result,
+        });
+        if (recallDedupCache.size > RECALL_DEDUP_MAX_ENTRIES) {
+          const oldestKey = recallDedupCache.keys().next().value;
+          if (oldestKey !== undefined) recallDedupCache.delete(oldestKey);
         }
-        const prepareSelection = () => {
-          let selection = { tier: null, hasVecs: false };
-          if (!embedder) {
-            // The database paths were already resolved. Passing meta explicitly when
-            // there is no split prevents the model manager from reopening it implicitly.
-            try { selection = selectEmbedderTier(db, selectedVectorDb ?? db); }
-            catch (err) { if (isEchoReadLocked(err)) throw err; }
-          }
-          return selection;
-        };
-        return selectedVectorDb && selectedVectorDb !== db
-          ? withRecallReadSnapshot(selectedVectorDb, prepareSelection)
-          : prepareSelection();
-      });
-      // Release the read snapshots before any model loading or worker dispatch.
-      const { engine, degradeReason } = await ensureReflexEngine(db, dbPath, signal, legacyFitness);
-      if (!engine) return degradedRecall(degradeReason);
-      return await execRecall(db, engine, selectedVectorDb, selection);
+      }
+      return result;
     } catch (err) {
       if (signal?.aborted) return degradedRecall('ECHO_QUERY_ABORTED');
+      if (timedOutByHardCap) return degradedRecall('ECHO_L1_TIMEOUT', { timedOut: true });
       if (isEchoReadLocked(err)) {
         emptyEchoRecall('ECHO_QUERY_BUSY');
         return degradedRecall('ECHO_QUERY_BUSY');
@@ -2756,10 +2894,14 @@ export function createEchoMemoryKernel(options = {}) {
         ms: Date.now() - t0,
       };
     } finally {
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      if (signal && onExternalAbort) {
+        try { signal.removeEventListener('abort', onExternalAbort); } catch {}
+      }
       try { recallSnapshot.release(); } catch {}
       try { ownedVectorDb?.close(); } catch {}
       try { ownedDb?.close(); } catch {}
-      if (borrowedReader) releaseRecallReader(borrowedReader, signal?.aborted);
+      if (borrowedReader) releaseRecallReader(borrowedReader, signal?.aborted || timedOutByHardCap);
     }
   }
 
@@ -2793,6 +2935,7 @@ export function createEchoMemoryKernel(options = {}) {
     const delivered = Array.isArray(deliveredIds) ? new Set(deliveredIds.map(exactPtrKey).filter(Boolean)) : null;
     pendingTraces.delete(pending.traceId);
     counters.outcomesObserved += 1;
+    clearRecallCache();
 
     const explicitUsed = Array.isArray(usedIds) ? new Set(usedIds.map(String)) : null;
     const explicitIgnored = Array.isArray(ignoredIds) ? new Set(ignoredIds.map(String)) : null;
@@ -2917,6 +3060,7 @@ export function createEchoMemoryKernel(options = {}) {
     };
     if (typeof fitnessStore.batch === 'function') fitnessStore.batch(runAction);
     else runAction();
+    clearRecallCache();
 
     refreshFitnessIndexes();
     return { ok: true, id: memId, action, record: rec };
@@ -3343,11 +3487,15 @@ export function createEchoMemoryKernel(options = {}) {
         demotedCount: 0,
       };
     }
-    return withReadwriteDb((db) => purifyEchoHygiene(db, { ...opts, dryRun: false, fitnessStore }));
+    const res = withReadwriteDb((db) => purifyEchoHygiene(db, { ...opts, dryRun: false, fitnessStore }));
+    clearRecallCache();
+    return res;
   }
 
   function restoreHygiene(opts = {}) {
-    return withReadwriteDb((db) => restoreEchoHygiene(db, opts));
+    const res = withReadwriteDb((db) => restoreEchoHygiene(db, opts));
+    clearRecallCache();
+    return res;
   }
 
   function listConditions() {
@@ -3356,7 +3504,9 @@ export function createEchoMemoryKernel(options = {}) {
   }
 
   function setCondition(opts = {}) {
-    return withReadwriteDb((db) => setLedgerCondition(db, opts));
+    const res = withReadwriteDb((db) => setLedgerCondition(db, opts));
+    clearRecallCache();
+    return res;
   }
 
   function listBlindspots(limit = 50) {
@@ -3419,6 +3569,7 @@ export function createEchoMemoryKernel(options = {}) {
       }
     }
     cachedEmbedderByTier.clear();
+    clearRecallCache();
     closeCachedReadonlyStore();
     closeRecallReader();
   }
@@ -3809,6 +3960,7 @@ export function createEchoMemoryKernel(options = {}) {
 
   return {
     recall,
+    clearRecallCache,
     observeOutcome,
     recordPageOut,
     commitPageIns,

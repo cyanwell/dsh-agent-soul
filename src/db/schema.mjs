@@ -21,6 +21,7 @@ import { MIGRATION_011_SQL } from './migration-011.mjs';
 import { MIGRATION_012_SQL } from './migration-012.mjs';
 import { MIGRATION_013_SQL, backfillEchoContentClass } from './migration-013.mjs';
 import { MIGRATION_014_SQL } from './migration-014.mjs';
+import { MIGRATION_016_SQL, ensureModelOnlyWindowIndex } from './migration-016.mjs';
 import { relToSource } from './locator.mjs';
 import { ftsRowFor } from './search.mjs';
 
@@ -31,7 +32,8 @@ import { ftsRowFor } from './search.mjs';
 // v13：ECHO word dialogue/injection/other 分类；仅新增列与回填，不改历史导入文本。
 // v14：ECHO sentence-window mutation revisions; derived-cache invalidation only.
 // v15（ECHO P0）：《墨》只追加旁路双时态废止链 mo_ledger_supersede（绝不触碰 mo_ledger 及 MO_APPEND_ONLY 触发器）。
-export const SCHEMA_VERSION = 15;
+// v16（AS-4.6.4）：echo_word_windows 前导 model_key 覆盖索引 idx_echo_word_windows_model_only，消除缺 source_id 时的全表扫描。
+export const SCHEMA_VERSION = 16;
 
 export const BOOTSTRAP_SQL = [
   'CREATE TABLE IF NOT EXISTS schema_migrations (',
@@ -803,6 +805,7 @@ export const MIGRATIONS = Object.freeze([
   Object.freeze({ version: 13, name: 'echo-word-content-class', sql: MIGRATION_013_SQL, after: backfillEchoContentClass }),
   Object.freeze({ version: 14, name: 'echo-window-mutation-state', sql: MIGRATION_014_SQL }),
   Object.freeze({ version: 15, name: 'mo-ledger-supersede-bitemporal', sql: MIGRATION_015_SQL }),
+  Object.freeze({ version: 16, name: 'echo-word-windows-model-only-index', sql: MIGRATION_016_SQL, after: ensureModelOnlyWindowIndex }),
 ]);
 
 export function checksum(text) {

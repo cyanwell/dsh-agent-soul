@@ -2997,7 +2997,9 @@ function planNativeCompaction({
   try {
     const paged = readActiveFramesPaged(store, sid);
     rawFrames = paged ? paged.frames : null;
-    if (rawFrames === null && typeof store.load === 'function') {
+    if (rawFrames === null && typeof store.exists === 'function' && !store.exists(sid)) {
+      rawFrames = null;
+    } else if (rawFrames === null && typeof store.load === 'function') {
       const s = store.load(sid);
       rawFrames = s ? s.frames : null;
     } else if (rawFrames === null && typeof store.tailFrames === 'function') {
@@ -4247,6 +4249,59 @@ function formatImageDegradedPlaceholder(ref) {
   return `[图片附件未水合/已过期: ${ref.id} (${ref.mime}, ${ref.bytes}B)]`;
 }
 
+function isProjectableImageItem(im) {
+  if (!im || typeof im !== 'object') return false;
+  return Boolean(
+    im.data
+    || im.url
+    || im.image_url
+    || (im.type === 'image_ref' && typeof im.relPath === 'string' && im.relPath.trim())
+  );
+}
+
+/**
+ * 从 <attachmentsDir>/<relPath> 安全水合 CAS image_ref 为标准 inline image 块。
+ * 严格校验路径穿越与符号链接，绝不读取 attachmentsDir 之外的任何文件。
+ */
+function resolveCasImageRef(item, attachmentsDir) {
+  if (!item || item.type !== 'image_ref' || typeof item.relPath !== 'string') {
+    return { ok: false, reason: 'invalid_image_ref' };
+  }
+  const relRaw = item.relPath.trim();
+  if (!relRaw || relRaw.includes('\0')) {
+    return { ok: false, reason: 'invalid_image_ref' };
+  }
+  const dirStr = typeof attachmentsDir === 'string' ? attachmentsDir.trim() : '';
+  if (!dirStr) {
+    return { ok: false, reason: 'no_attachments_dir' };
+  }
+  const baseAbs = path.resolve(dirStr);
+  const targetAbs = path.resolve(baseAbs, relRaw);
+  const rel = path.relative(baseAbs, targetAbs);
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+    return { ok: false, reason: 'path_traversal' };
+  }
+  try {
+    const lst = fs.lstatSync(targetAbs);
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      return { ok: false, reason: 'invalid_blob_target' };
+    }
+    const buf = fs.readFileSync(targetAbs);
+    if (!buf.length) return { ok: false, reason: 'empty_blob' };
+    return {
+      ok: true,
+      block: {
+        type: 'image',
+        mediaType: String(item.mediaType || item.media_type || 'image/png'),
+        data: buf.toString('base64'),
+      },
+    };
+  } catch (err) {
+    const code = err && err.code;
+    return { ok: false, reason: code === 'ENOENT' ? 'blob_missing_on_disk' : 'blob_unreadable' };
+  }
+}
+
 /** 将历史帧序列转为消息数组并定位锚点 user 索引（自动合并并发 TOOL_CALL，绝不产生连续两条 user，且 messages 中 0 条中间 system）。 */
 export function framesToDialogWithMeta(frames, {
   latestImages = null,
@@ -4298,9 +4353,9 @@ export function framesToDialogWithMeta(frames, {
         fr
         && fr.type === FRAME.USER
         && Array.isArray(fr.images)
-        && fr.images.some((im) => im && (im.data || im.url || im.image_url))
+        && fr.images.some((im) => isProjectableImageItem(im))
       ) {
-        const validCount = fr.images.filter((im) => im && (im.data || im.url || im.image_url)).length;
+        const validCount = fr.images.filter((im) => isProjectableImageItem(im)).length;
         if (validCount <= remaining || (keepImageIndices.size === 0 && !hasLatestImages)) {
           keepImageIndices.add(i);
           remaining = Math.max(0, remaining - validCount);
@@ -4314,7 +4369,7 @@ export function framesToDialogWithMeta(frames, {
         fr
         && fr.type === FRAME.USER
         && Array.isArray(fr.images)
-        && fr.images.some((im) => im && (im.data || im.url || im.image_url))
+        && fr.images.some((im) => isProjectableImageItem(im))
       ) {
         keepImageIndices.add(i);
         break;
@@ -4403,7 +4458,18 @@ export function framesToDialogWithMeta(frames, {
         if (keepImageIndices.has(idx) && Array.isArray(f.images) && f.images.length) {
           for (const im of f.images) {
             if (!im || typeof im !== 'object') continue;
-            if (im.type === 'image_url' && im.image_url) {
+            if (im.type === 'image_ref' && im.relPath) {
+              const resolved = resolveCasImageRef(im, attachmentsDir);
+              if (resolved.ok && resolved.block) {
+                imgsForFrame.push(resolved.block);
+              } else {
+                const label = im.casSha256 ? String(im.casSha256).slice(0, 12) : 'cas';
+                const mt = String(im.mediaType || im.media_type || 'image/png');
+                const bytes = Number(im.bytes) || 0;
+                fallbackNotes.push(`[图片附件未水合/已过期: ${label} (${mt}, ${bytes}B)]`);
+                degradedAttachments.push({ id: im.casSha256 || null, reason: resolved.reason || 'blob_missing_on_disk' });
+              }
+            } else if (im.type === 'image_url' && im.image_url) {
               imgsForFrame.push({ type: 'image_url', image_url: im.image_url });
             } else if (im.data) {
               imgsForFrame.push({
@@ -6119,11 +6185,13 @@ export function prepareHarnessContext({
   const loadAndProject = (forceBatchFold = false) => {
     const paged = readActiveFramesPaged(store, sid);
     let raw = paged ? paged.frames : [];
-    if (!raw.length && store && typeof store.load === 'function') {
+    if (paged === null && store && typeof store.load === 'function' && (typeof store.exists !== 'function' || store.exists(sid))) {
       const full = store.load(sid);
       if (full && Array.isArray(full.frames)) raw = full.frames;
     }
-    if (!raw.length && store && typeof store.recent === 'function') raw = store.recent(sid, fetchLimit);
+    if (paged === null && !raw.length && store && typeof store.recent === 'function' && (typeof store.exists !== 'function' || store.exists(sid))) {
+      raw = store.recent(sid, fetchLimit);
+    }
     const win = selectActiveWindowFrames(raw);
     // A checkpoint whose original is gone must not reconstruct it on a read.
     if (win.checkpoint?.compactionFidelity?.origins &&

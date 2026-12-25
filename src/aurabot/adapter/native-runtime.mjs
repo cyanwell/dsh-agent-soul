@@ -366,8 +366,11 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
       }
     } catch {}
     try {
-      const loaded = store && typeof store.load === 'function' ? store.load(sid) : null;
-      const fromMeta = loaded && loaded.meta && (loaded.meta.agentPreset || loaded.meta.model);
+      const sMeta = store && typeof store.getSessionMeta === 'function' ? store.getSessionMeta(sid) : null;
+      const hdrInfo = store && typeof store.readHeader === 'function' ? store.readHeader(sid) : null;
+      const hdr = hdrInfo && hdrInfo.header ? hdrInfo.header : null;
+      const fromMeta = (sMeta && (sMeta.agentPreset || sMeta.preset || sMeta.model))
+        || (hdr && (hdr.agentPreset || hdr.preset || hdr.model));
       if (fromMeta) {
         const p = String(fromMeta).trim();
         if (p) {
@@ -859,8 +862,10 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
       if (workspaceRegistry && (workspaceRegistry.archivedSessionIds || []).includes(sid)) {
         return { error: { code: 'archived', message: '会话已归档' } };
       }
-      const loaded = store.load(sid);
-      if (!loaded) return { error: { code: 'not-found', message: '找不到原生会话 ' + sid } };
+      const exists = store && typeof store.exists === 'function'
+        ? Boolean(store.exists(sid))
+        : Boolean(store && typeof store.readHeader === 'function' ? store.readHeader(sid) : false);
+      if (!exists) return { error: { code: 'not-found', message: '找不到原生会话 ' + sid } };
       return { agent: buildHandle(sid) };
     },
     revoke(sessionId) {
@@ -1444,10 +1449,10 @@ export function sanitizePersistedTurnImages(images) {
 }
 
 export const AURABOT_TURN_DEFAULTS = Object.freeze({
-  groupContextMaxTokens: 42000,
+  groupContextMaxTokens: 16000,
   privateContextMaxTokens: 56000,
   compactWatermarkRatio: 0.72,
-  groupKeepTailFrames: 14,
+  groupKeepTailFrames: 10,
   privateKeepTailFrames: 18,
   turnBudgetMs: 150000,
   postDrawTailBudgetMs: 28000,
@@ -1515,37 +1520,45 @@ export function resolveAurabotContextBudget(body = null, config = null, { isGrou
 }
 
 function ensureManagedAurabotSession(store, sid, { cwd, preset, identityDomain, ownerToolProfile } = {}) {
-  if (!store || typeof store.load !== 'function' || typeof store.create !== 'function') return null;
-  let loaded = null;
-  try { loaded = store.load(sid); } catch { loaded = null; }
-  if (!loaded) {
+  if (!store || typeof store.create !== 'function') return null;
+  let existed = false;
+  try {
+    if (typeof store.exists === 'function') {
+      existed = Boolean(store.exists(sid));
+    } else if (typeof store.readHeader === 'function') {
+      existed = Boolean(store.readHeader(sid));
+    }
+  } catch { existed = false; }
+
+  if (!existed) {
     store.create(cwd, preset, { id: sid, source: 'aurabot' });
-    try { loaded = store.load(sid); } catch { loaded = null; }
-  } else if (typeof store.updateSessionMeta === 'function') {
-    try {
-      const curMeta = typeof store.getSessionMeta === 'function' ? store.getSessionMeta(sid) : null;
-      if (!curMeta || curMeta.source !== 'aurabot') {
-        store.updateSessionMeta(sid, { source: 'aurabot' });
-      }
-    } catch {}
   }
-  const hasManagedFrame = Boolean(
-    loaded && Array.isArray(loaded.frames) && loaded.frames.some(
-      (f) => f && f.type === FRAME.EVENT && f.kind === 'aurabot/session-managed' && f.managedBy === 'agentsoul',
-    ),
-  );
-  if (!hasManagedFrame && typeof store.append === 'function') {
-    try {
-      store.append(sid, FRAME.EVENT, {
-        kind: 'aurabot/session-managed',
-        managedBy: 'agentsoul',
-        origin: 'aurabot',
-        identityDomain: identityDomain || 'social_isolated',
-        ...(ownerToolProfile ? { ownerToolProfile } : {}),
-      });
-    } catch {}
+
+  let curMeta = null;
+  try {
+    curMeta = typeof store.getSessionMeta === 'function' ? store.getSessionMeta(sid) : null;
+  } catch { curMeta = null; }
+
+  const needsManagedMark = !existed || !curMeta || curMeta.managedBy !== 'agentsoul' || curMeta.source !== 'aurabot';
+  if (needsManagedMark) {
+    if (typeof store.updateSessionMeta === 'function') {
+      try {
+        store.updateSessionMeta(sid, { source: 'aurabot', managedBy: 'agentsoul' });
+      } catch {}
+    }
+    if ((!existed || !curMeta || curMeta.managedBy !== 'agentsoul') && typeof store.append === 'function') {
+      try {
+        store.append(sid, FRAME.EVENT, {
+          kind: 'aurabot/session-managed',
+          managedBy: 'agentsoul',
+          origin: 'aurabot',
+          identityDomain: identityDomain || 'social_isolated',
+          ...(ownerToolProfile ? { ownerToolProfile } : {}),
+        });
+      } catch {}
+    }
   }
-  return loaded;
+  return { ok: true, existed, managed: true };
 }
 
 function persistPostDrawClosingFrame(store, sid, replyText, images, { reason = 'post_draw_deadline', fastFinish = false, degradedAfterDraw = false } = {}) {
@@ -2256,7 +2269,7 @@ async function executeInternalAurabotTurnCore(body = {}, {
   const canUseHarness = Boolean(harnessRuntime && typeof harnessRuntime.runTurn === 'function');
   const hasStoreIo = Boolean(
     store
-    && typeof store.load === 'function'
+    && (typeof store.exists === 'function' || typeof store.readHeader === 'function' || typeof store.load === 'function')
     && typeof store.create === 'function'
     && typeof store.append === 'function',
   );
@@ -2268,19 +2281,27 @@ async function executeInternalAurabotTurnCore(body = {}, {
   const hasPrimaryEngine = canUseHarness || canUseLoop;
 
   if (hasPrimaryEngine) {
-    let loaded = null;
+    let sessionState = null;
     try {
       if (hasStoreIo) {
-        loaded = ensureManagedAurabotSession(store, sid, {
+        sessionState = ensureManagedAurabotSession(store, sid, {
           cwd: (config && config.workspace) || process.cwd(),
           preset: useOwnerFullTools ? 'aurabot-private' : 'aurabot-social',
           identityDomain: turnIdentityDomain,
           ownerToolProfile,
         });
       }
-      const existingDialogFrames = Array.isArray(loaded && loaded.frames)
-        ? loaded.frames.filter((f) => f && f.type !== FRAME.SESSION && f.type !== FRAME.EVENT).length
-        : 0;
+      let existingDialogFrames = 0;
+      if (hasStoreIo && sessionState && sessionState.existed) {
+        try {
+          const tail = typeof store.recent === 'function'
+            ? store.recent(sid, 12)
+            : (typeof store.tailFrames === 'function' ? (store.tailFrames(sid, 12)?.frames || []) : []);
+          existingDialogFrames = Array.isArray(tail)
+            ? tail.filter((f) => f && f.type !== FRAME.SESSION && f.type !== FRAME.EVENT).length
+            : 0;
+        } catch { existingDialogFrames = 0; }
+      }
       const persistedImages = sanitizePersistedTurnImages(effectiveImages);
       if (hasStoreIo) {
         store.append(sid, FRAME.USER, {
@@ -2351,6 +2372,7 @@ async function executeInternalAurabotTurnCore(body = {}, {
           tools: turnTools,
           channel: 'qq',
           sourceChannel: 'qq',
+          recallBudgetMs: isGroupTurn ? 1500 : 2000,
           origin: 'aurabot',
           managedBy: 'agentsoul',
           identityDomain: turnIdentityDomain,

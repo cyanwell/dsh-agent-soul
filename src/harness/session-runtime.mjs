@@ -83,11 +83,23 @@ function trimBoundedText(text, maxChars) {
 
 function readAssistantTextsFromStore(store, sessionId, minSeq = 0) {
   if (!store || !sessionId) return [];
+  if (typeof store.exists === 'function' && !store.exists(sessionId)) return [];
+  const needMinSeq = Number.isFinite(minSeq) && minSeq > 0 ? Number(minSeq) : 0;
   let frames = [];
   try {
     if (typeof store.tailFrames === 'function') {
-      const tailed = store.tailFrames(sessionId, 200);
-      if (tailed && Array.isArray(tailed.frames) && !tailed.truncated) {
+      let tailed = store.tailFrames(sessionId, 200);
+      const coversMinSeq = (t) => {
+        if (!t || !Array.isArray(t.frames)) return false;
+        if (!t.truncated) return true;
+        if (needMinSeq <= 0 || !t.frames.length) return false;
+        const firstSeq = Number(t.frames[0] && t.frames[0].seq);
+        return Number.isFinite(firstSeq) && firstSeq <= needMinSeq;
+      };
+      if (tailed && Array.isArray(tailed.frames) && !coversMinSeq(tailed) && needMinSeq > 0) {
+        tailed = store.tailFrames(sessionId, 1000);
+      }
+      if (coversMinSeq(tailed)) {
         frames = tailed.frames;
       } else if (typeof store.load === 'function') {
         const loaded = store.load(sessionId);
@@ -1930,11 +1942,19 @@ export function createHarnessRuntime({
         }
         return null;
       };
+      if (store && typeof store.exists === 'function' && !store.exists(sid)) {
+        return { text: '', images: [] };
+      }
       if (store && typeof store.tailFrames === 'function') {
         try {
-          const tailed = store.tailFrames(sid, 40);
-          const tailFrames = Array.isArray(tailed?.frames) ? tailed.frames : [];
-          const hit = pickLatestUserFrame(tailFrames);
+          let tailed = store.tailFrames(sid, 40);
+          let tailFrames = Array.isArray(tailed?.frames) ? tailed.frames : [];
+          let hit = pickLatestUserFrame(tailFrames);
+          if (hit) return hit;
+          if (!tailed || !tailed.truncated) return { text: '', images: [] };
+          tailed = store.tailFrames(sid, 200);
+          tailFrames = Array.isArray(tailed?.frames) ? tailed.frames : [];
+          hit = pickLatestUserFrame(tailFrames);
           if (hit) return hit;
           if (!tailed || !tailed.truncated) return { text: '', images: [] };
         } catch { /* fallback to full load below */ }
@@ -2021,8 +2041,14 @@ export function createHarnessRuntime({
         turnOpts,
       });
       const specs = companionCtx.tools.specs();
-      const loaded = store && typeof store.load === 'function' ? store.load(sid) : null;
-      const frames = Array.isArray(loaded && loaded.frames) ? loaded.frames : [];
+      let frames = [];
+      if (store && typeof store.tailFrames === 'function') {
+        const tailed = store.tailFrames(sid, 12);
+        frames = Array.isArray(tailed && tailed.frames) ? tailed.frames : [];
+      } else if (store && typeof store.load === 'function') {
+        const loaded = store.load(sid);
+        frames = Array.isArray(loaded && loaded.frames) ? loaded.frames : [];
+      }
       const recentTurns = [];
       let rawUserInput = '';
       let frameAttachments = [];
