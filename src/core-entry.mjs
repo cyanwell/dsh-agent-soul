@@ -1644,6 +1644,11 @@ const codexEngine = createCodexEngine({
   dataDir: isSafeReadonlyOrManaged ? null : config.dataDir,
   config,
 });
+globalThis.__codexEngine = codexEngine;
+try {
+  const existingSwarm = pluginHost && typeof pluginHost.getService === 'function' ? pluginHost.getService('swarm') : null;
+  if (existingSwarm && !existingSwarm.codexEngine) existingSwarm.codexEngine = codexEngine;
+} catch { /* ignore */ }
 const teamHub = createTeamHub({
   dataDir: isSafeReadonlyOrManaged ? null : config.dataDir,
   pluginHost,
