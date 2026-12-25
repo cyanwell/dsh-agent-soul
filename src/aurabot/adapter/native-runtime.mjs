@@ -1983,6 +1983,7 @@ async function executeInternalAurabotTurnCore(body = {}, {
     ...extra,
   });
 
+  const sid = sanitizeChatSessionId(chatKey);
   try {
   // 1) 优先走单回合有界 AgentLoop（带 SocialToolGuard + ECHO 只读召回工具 + 社交上下文预算与自动换气压缩）
   const canUseLoop = Boolean(
@@ -1995,7 +1996,6 @@ async function executeInternalAurabotTurnCore(body = {}, {
   );
   if (canUseLoop) {
     try {
-      const sid = sanitizeChatSessionId(chatKey);
       let loaded = null;
       try { loaded = store.load(sid); } catch { loaded = null; }
       if (!loaded) {

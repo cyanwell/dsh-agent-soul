@@ -724,9 +724,38 @@ export async function createBgeEmbedder(options = {}) {
   } catch (err) {
     throw classifyOnnxLoadError(err, { platform: runtimePlatform, arch: runtimeArch });
   }
+  let disposed = false;
+  let disposePromise = null;
+  function dispose() {
+    if (disposePromise) return disposePromise;
+    disposed = true;
+    const current = pipe;
+    pipe = null;
+    disposePromise = (async () => {
+      if (!current) return;
+      if (typeof current.dispose === 'function') {
+        await current.dispose();
+      } else if (typeof current.release === 'function') {
+        await current.release();
+      } else {
+        if (current.model && typeof current.model.dispose === 'function') {
+          await current.model.dispose();
+        }
+        const sessions = current.model && current.model.sessions;
+        if (sessions && typeof sessions === 'object') {
+          for (const sess of Object.values(sessions)) {
+            if (sess && typeof sess.release === 'function') await sess.release();
+            else if (sess && typeof sess.dispose === 'function') await sess.dispose();
+          }
+        }
+      }
+    })();
+    return disposePromise;
+  }
   // 后端如实上报（调用方可据此判断「到底有没有在用显卡」）。
 
   async function embed(texts, kind) {
+    if (disposed || !pipe) throw new Error('EMBEDDER_DISPOSED');
     if (!Array.isArray(texts) || texts.length === 0 || texts.some((x) => typeof x !== 'string' || !x.trim())) throw new TypeError('texts must be a non-empty array of non-blank strings');
     if (kind !== 'query' && kind !== 'document') throw new TypeError("kind must be 'query' or 'document'");
     const prepared = texts.map((text) => {
@@ -753,6 +782,8 @@ export async function createBgeEmbedder(options = {}) {
     device: () => deviceNote || wantDevice,
     embedQueries: (texts) => embed(texts, 'query'),
     embedDocuments: (texts) => embed(texts, 'document'),
+    dispose,
+    release: dispose,
   });
 }
 
@@ -1094,8 +1125,39 @@ export async function createEchoEmbedder(options = {}) {
   } catch (err) {
     throw classifyOnnxLoadError(err, { platform: runtimePlatform, arch: runtimeArch });
   }
+  let disposed = false;
+  let disposePromise = null;
+  function dispose() {
+    if (disposePromise) return disposePromise;
+    disposed = true;
+    const current = pipe;
+    pipe = null;
+    disposePromise = (async () => {
+      if (!current) return;
+      if (typeof current.dispose === 'function') {
+        await current.dispose();
+      } else if (typeof current.release === 'function') {
+        await current.release();
+      } else {
+        if (current.model && typeof current.model.dispose === 'function') {
+          await current.model.dispose();
+        }
+        const sessions = current.model && current.model.sessions;
+        if (sessions && typeof sessions === 'object') {
+          for (const sess of Object.values(sessions)) {
+            if (sess && typeof sess.release === 'function') await sess.release();
+            else if (sess && typeof sess.dispose === 'function') await sess.dispose();
+          }
+        }
+      }
+    })();
+    return disposePromise;
+  }
 
   async function embed(texts, kind) {
+    if (disposed || !pipe) {
+      throw new Error('EMBEDDER_DISPOSED');
+    }
     if (!Array.isArray(texts) || texts.length === 0 || texts.some((x) => typeof x !== 'string' || !x.trim())) {
       throw new TypeError('texts must be a non-empty array of non-blank strings');
     }
@@ -1147,6 +1209,8 @@ export async function createEchoEmbedder(options = {}) {
     device: () => deviceNote || wantDevice,
     embedQueries: (texts) => embed(texts, 'query'),
     embedDocuments: (texts) => embed(texts, 'document'),
+    dispose,
+    release: dispose,
   });
 }
 

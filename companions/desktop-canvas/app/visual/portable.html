@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<style>
+:root{
+ color-scheme:light dark;--font-size-base:14px;
+ --background:light-dark(#fcfdfc,#182022);--foreground:light-dark(#172d31,#eff7f6);
+ --card:light-dark(#f2f6f5,#243035);--card-foreground:var(--foreground);
+ --primary:var(--foreground);--primary-foreground:var(--background);
+ --muted:light-dark(#eaf1ef,#303e42);--muted-foreground:light-dark(#53656b,#b3c4c6);
+ --border:light-dark(#d1deda,#435254);--input:var(--border);--ring:light-dark(#006e63,#6ae3d1);
+ --secondary:var(--muted);--secondary-foreground:var(--foreground);
+ --accent:light-dark(#def3ef,#154444);--accent-foreground:var(--foreground);
+ --popover:var(--foreground);--popover-foreground:var(--background);--destructive:light-dark(#aa2b26,#ff8981);
+ --viz-series-1:light-dark(#067d73,#46cbbb);--viz-series-2:light-dark(#526fc0,#9bb3ff);
+ --viz-series-3:light-dark(#bf6d19,#e9ad6b);--viz-series-4:light-dark(#9552ad,#cc9bfa);
+ --viz-series-5:light-dark(#c64761,#ff8397);--viz-series-6:light-dark(#718228,#d0df80);
+ --blue:var(--viz-series-2);--green:var(--viz-series-1);--orange:var(--viz-series-3);--purple:var(--viz-series-4);--red:var(--viz-series-5);--yellow:var(--viz-series-6);
+ font:400 var(--font-size-base)/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif;
+ background:var(--background);color:var(--foreground)
+}
+*,*::before,*::after{box-sizing:border-box}
+body,p,h1,h2,h3,figure{margin:0}
+body{overflow:auto}
+h1,h2,h3{line-height:1.35;font-weight:600}
+h1{font-size:1.52rem}h2{font-size:1.27rem}h3{font-size:1.07rem}
+.viz-row,.viz-controls,.nav-pills{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.viz-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),1fr));gap:10px}
+.card{background:var(--card);color:var(--card-foreground);padding:14px;border-radius:12px}
+.viz-stat-value{font-size:1.65rem;font-weight:600}
+.viz-badge{border-radius:20px;padding:3px 9px;color:var(--accent-foreground);background:var(--accent);font-size:.86rem}
+input,button,select,textarea{font:inherit;accent-color:var(--ring)}
+.btn,.nav-link,.form-control,.form-select{border:1px solid var(--border);background:var(--background);color:var(--foreground);padding:6px 12px;border-radius:9px}
+.nav-link,.btn-ghost{border-color:transparent;background:transparent}
+.btn:hover,.nav-link:hover{background:var(--muted)}
+.btn[aria-pressed=true],.btn[aria-selected=true],.btn.is-selected,.btn-primary,.nav-link.active,.nav-link[aria-selected=true]{background:var(--primary);color:var(--primary-foreground)}
+.btn:disabled{opacity:.5}
+.form-label{display:grid;gap:5px;flex:1;min-width:0}
+.form-range,.form-control,.btn-block{display:block;width:100%;margin:0}
+.form-check{display:inline-flex;gap:6px;align-items:center}
+.progress{background:var(--muted);overflow:hidden;border-radius:20px}
+.progress-bar{background:var(--viz-series-1);height:8px}
+hr{border:0;border-top:1px solid var(--border)}
+.text-muted{color:var(--muted-foreground)}.text-small{font-size:.86rem}
+.tabular-nums,.table{font-variant-numeric:tabular-nums}
+.table{width:100%;border-collapse:collapse;text-align:start}
+.table td,.table th{border-bottom:1px solid var(--border);padding:6px}
+.text-end{text-align:end}.text-center{text-align:center}.text-nowrap{white-space:nowrap}
+.sr-only{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+.tooltip{position:fixed;max-width:85%;pointer-events:none;z-index:100;background:var(--popover);color:var(--popover-foreground);padding:5px 9px;border-radius:6px;font-size:.86rem}
+</style></head><body>
+<script>
+(()=>{
+ addEventListener("DOMContentLoaded",()=>window.lucide?.createIcons({attrs:{width:16,height:16}}))
+ let saved=null
+ window.openai={
+   get widgetState(){return saved},
+   async setWidgetState(value){
+     const text=JSON.stringify(value)
+     if(new TextEncoder().encode(text).length>16384)throw Error("State exceeds 16 KiB")
+     saved=JSON.parse(text)
+   }
+ }
+ document.addEventListener("click",event=>{
+   const button=event.target.closest('button[role="tab"]')
+   const group=button?.closest('[role="tablist"]')
+   if(!group||button.disabled)return
+   const panel=button.getAttribute("aria-controls")
+   for(const tab of group.querySelectorAll('[role="tab"]')){
+     tab.setAttribute("aria-selected",tab===button)
+     tab.classList.toggle("active",tab===button)
+     const ref=tab.getAttribute("aria-controls"),item=document.getElementById(ref)
+     if(item)item.hidden=ref!==panel
+   }
+ })
+ let tip
+ document.addEventListener("pointerover",e=>{
+   tip?.remove()
+   const t=e.target.closest("[data-tooltip]")
+   if(!t)return
+   tip=document.createElement("span")
+   tip.className="tooltip";tip.textContent=t.dataset.tooltip
+   document.body.append(tip)
+   const r=t.getBoundingClientRect(),h=tip.offsetHeight
+   tip.style.left=Math.max(4,Math.min(innerWidth-tip.offsetWidth-4,r.x))+"px"
+   tip.style.top=(r.top>h+7?r.top-h-5:Math.max(0,Math.min(innerHeight-h,r.bottom+5)))+"px"
+ })
+ document.addEventListener("pointerout",()=>tip?.remove())
+})()
+</script>
+<!--CONTENT-->
+</body></html>

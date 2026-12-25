@@ -931,7 +931,17 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         ),
     });
 
-    let all_ok = checks.iter().all(|c| c.ok);
+        // 15. Hidden viewport repaint/CPU guard regression (prevents eframe ControlFlow::Poll spin)
+        let hidden_guard_ok = verify_hidden_viewport_repaint_cpu_guard();
+        checks.push(CheckEntry {
+            name: "hidden_viewport_repaint_cpu_guard",
+            ok: hidden_guard_ok,
+            detail: format!(
+                "hidden_interval_none=true request_repaint_gated=true ok={hidden_guard_ok}"
+            ),
+        });
+
+        let all_ok = checks.iter().all(|c| c.ok);
     SelfCheckReport {
         ok: all_ok,
         service: "agent-soul-native-desktop",
@@ -1744,8 +1754,8 @@ mod tests {
         let args = vec!["AgentSoulNative.exe".into(), "--self-check".into()];
         let cfg = LaunchConfig::parse_from(&args, |_| None).unwrap();
         let report = run_self_check(&cfg);
-        assert!(report.ok, "14 项自检应全部通过: {:?}", report.checks);
-        assert_eq!(report.checks.len(), 14, "应包含完整 14 项旗舰主程序自检");
+        assert!(report.ok, "15 项自检应全部通过: {:?}", report.checks);
+        assert_eq!(report.checks.len(), 15, "应包含完整 15 项旗舰主程序自检");
         assert!(report
             .checks
             .iter()
@@ -2690,7 +2700,7 @@ mod tests {
                 },
             );
             assert_eq!(v, 1.0);
-            assert_eq!(
+    assert_eq!(
                 out.viewport_output
                     .get(&egui::ViewportId::ROOT)
                     .map(|vp| vp.repaint_delay)
@@ -2699,4 +2709,88 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn test_25_hidden_viewport_repaint_cpu_guard() {
+        assert!(verify_hidden_viewport_repaint_cpu_guard());
+    }
+}
+
+/// Verifies that hiding the main window strictly suppresses repaint scheduling
+/// and returns `None` from `compute_idle_repaint_interval_ms`, preventing the
+/// eframe-0.31.1 `ControlFlow::Poll` hidden-window 98% CPU spin deadlock.
+pub fn verify_hidden_viewport_repaint_cpu_guard() -> bool {
+    use crate::app::viewport_math::{compute_idle_repaint_interval_ms, RepaintBudgetInput};
+    use crate::frame_scheduler::{
+        is_main_window_hidden, request_repaint_after_if_visible, request_repaint_if_visible,
+        set_main_window_hidden,
+    };
+    use std::time::Duration;
+
+    let cases = [
+        RepaintBudgetInput {
+            hidden_or_minimized: true,
+            online: true,
+            ..Default::default()
+        },
+        RepaintBudgetInput {
+            hidden_or_minimized: true,
+            online: false,
+            update_downloading: true,
+            ..Default::default()
+        },
+        RepaintBudgetInput {
+            hidden_or_minimized: true,
+            low_power_lite_mode: true,
+            online: false,
+            update_downloading: true,
+            ..Default::default()
+        },
+        RepaintBudgetInput {
+            hidden_or_minimized: true,
+            floating_companion_open: true,
+            floating_active_60fps: true,
+            online: true,
+            ..Default::default()
+        },
+    ];
+    let budget_ok = cases
+        .iter()
+        .all(|input| compute_idle_repaint_interval_ms(*input).is_none());
+
+    let ctx = egui::Context::default();
+    let raw = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0))),
+        time: Some(0.5),
+        ..Default::default()
+    };
+    // Settle egui's initial 2 warmup frames so frame 0/1 startup repaints don't mask the guard.
+    let _ = ctx.run(raw.clone(), |_ctx| {});
+    let _ = ctx.run(raw.clone(), |_ctx| {});
+
+    // Serialize concurrent self-check tests toggling the process-wide MAIN_WINDOW_HIDDEN atomic.
+    static HIDDEN_GUARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = HIDDEN_GUARD_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev_hidden = is_main_window_hidden();
+    set_main_window_hidden(true);
+    let gated_now = !request_repaint_if_visible(&ctx);
+    let gated_after = !request_repaint_after_if_visible(&ctx, Duration::from_millis(16));
+    let out = ctx.run(
+        RawInput {
+            time: Some(0.6),
+            ..raw
+        },
+        |_ctx| {},
+    );
+    let delay = out
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|vp| vp.repaint_delay)
+        .unwrap_or(Duration::MAX);
+    let no_wakeup = delay == Duration::MAX;
+    set_main_window_hidden(prev_hidden);
+
+    budget_ok && gated_now && gated_after && no_wakeup
 }

@@ -699,7 +699,7 @@ impl GithubFeedbackState {
                     *guard = Some(res);
                 }
                 running.store(false, Ordering::SeqCst);
-                repaint_ctx.request_repaint();
+                crate::frame_scheduler::request_repaint_if_visible(&repaint_ctx);
             });
         }
         #[cfg(not(windows))]

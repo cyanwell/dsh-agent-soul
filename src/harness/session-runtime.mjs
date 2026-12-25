@@ -10,6 +10,7 @@
 //      耗时、摘要与递归深度保护；
 //   5. view()：供控制面板与 /api/harness/status 实时观测。
 
+import { buildSubtaskReportMessage } from './subtask-comm.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -960,7 +961,7 @@ export function createHarnessRuntime({
   /**
    * 在长回合执行中途实时注入纠偏指令；若会话当前空闲则挂入待办队列。
    */
-  function steer(sessionId, text, meta = {}) {
+  function steer(sessionId, text, meta = {}, actor = undefined) {
     const sid = String(sessionId || '').trim();
     const content = String(text == null ? '' : text).trim();
     if (!sid) return { ok: false, error: 'steer 需要非空 sessionId' };
@@ -971,6 +972,7 @@ export function createHarnessRuntime({
       sessionId: sid,
       text: content,
       source: meta && meta.source ? String(meta.source) : 'runtime',
+      ...(actor ? { actor: String(actor) } : {}),
       at: new Date().toISOString(),
       atMs: Date.now(),
     };
@@ -2199,6 +2201,8 @@ export function createHarnessRuntime({
         }
       }
 
+      try { deliverSubtaskReportToParent(rec); } catch (deliverErr) { logger('[session-runtime] 子任务结果回报异常（忽略）：' + String((deliverErr && deliverErr.message) || deliverErr)); }
+
       safeAppendFrame(store, parentSid, FRAME.EVENT, {
         kind: 'subtask-finish',
         subtaskId,
@@ -2244,6 +2248,121 @@ export function createHarnessRuntime({
       });
     }
     return nodes;
+  }
+
+  function findSubtaskRecordForComm(idOrSessionId) {
+    const key = String(idOrSessionId || '').trim();
+    if (!key) return null;
+    try {
+      for (const rec of subtasks.values()) {
+        if (rec && (rec.id === key || rec.sessionId === key)) return rec;
+      }
+    } catch {}
+    try {
+      const listed = listSubtasks();
+      const arr = Array.isArray(listed) ? listed : (listed && Array.isArray(listed.subtasks) ? listed.subtasks : []);
+      return arr.find((s) => s && (s.id === key || s.sessionId === key)) || null;
+    } catch { return null; }
+  }
+
+  function getSubtaskOutput(idOrSessionId, opts = {}) {
+    const rec = findSubtaskRecordForComm(idOrSessionId);
+    if (!rec) return { ok: false, error: '未找到子任务: ' + String(idOrSessionId || '') };
+    const childSid = rec.sessionId;
+    let texts = [];
+    try { texts = readAssistantTextsFromStore(store, childSid, Number(rec.spawnMinSeq) || 0) || []; } catch {}
+    const maxChars = Number(opts.maxChars) > 0 ? Number(opts.maxChars) : 12000;
+    const joined = texts.join('\n\n---\n\n');
+    return {
+      ok: true,
+      id: rec.id,
+      sessionId: childSid,
+      parentSessionId: rec.parentSessionId,
+      status: rec.status,
+      task: rec.task,
+      summary: rec.summary || '',
+      error: rec.error || null,
+      abortReason: rec.abortReason || null,
+      turnSummaries: Array.isArray(rec.turnSummaries) ? rec.turnSummaries : [],
+      textCount: texts.length,
+      outputText: joined.length > maxChars ? ('...（前文截断）\n' + joined.slice(-maxChars)) : joined,
+      running: activeTurns.has(childSid),
+    };
+  }
+
+  function followupSession(sessionId, text, opts = {}) {
+    const sid = String(sessionId || '').trim();
+    const input = String(text || '').trim();
+    if (!sid || !input) return { ok: false, error: 'followupSession 需要非空 sessionId 与 text' };
+    if (draining) return { ok: false, error: '核心正在排空重启，暂不能发起新回合', code: 'RUNTIME_DRAINING' };
+    if (activeTurns.has(sid)) {
+      return steer(sid, input, { source: opts.source || 'harness-followup' });
+    }
+    setImmediate(() => {
+      Promise.resolve()
+        .then(() => runTurn(sid, input, { persistModelConfig: false }))
+        .then(() => logger('[harness-runtime] followup 回合完成 ' + sid.slice(0, 16)))
+        .catch((e) => logger('[harness-runtime] followup 回合失败：' + String((e && e.message) || e)));
+    });
+    return { ok: true, mode: 'started', sessionId: sid };
+  }
+
+  function deliverSubtaskReportToParent(rec) {
+    if (!rec || !rec.parentSessionId || rec.parentSessionId === rec.sessionId) return;
+    const parentSid = rec.parentSessionId;
+    let texts = [];
+    try { texts = readAssistantTextsFromStore(store, rec.sessionId, Number(rec.spawnMinSeq) || 0) || []; } catch {}
+    const tailText = texts.length ? texts.slice(-3).join('\n\n') : '';
+    const msg = buildSubtaskReportMessage(rec, {
+      summaryText: String(rec.summary || '').trim(),
+      fallbackText: tailText,
+      maxChars: 6000,
+    });
+    const isParentRunning = activeTurns.has(parentSid);
+    if (isParentRunning) {
+      try { steer(parentSid, msg, { source: 'subtask-report' }); } catch (e) {
+        logger('[session-runtime] 子任务结果注入父会话 steer 失败：' + String((e && e.message) || e));
+      }
+    } else if (!draining) {
+      setImmediate(() => {
+        Promise.resolve()
+          .then(() => runTurn(parentSid, msg, { persistModelConfig: false }))
+          .catch((e) => logger('[session-runtime] 子任务结果拉起父会话回合失败：' + String((e && e.message) || e)));
+      });
+    }
+  }
+
+  function listSessionModelConfigs() {
+    try {
+      return Object.fromEntries(sessionModelConfigs.entries());
+    } catch {
+      return {};
+    }
+  }
+
+  function clearSessionModelConfig(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return { ok: false, error: '需要非空 sessionId' };
+    const removed = sessionModelConfigs.delete(sid);
+    if (removed) {
+      persistSessionModelConfigs();
+      if (loop && typeof loop.setSessionModelConfig === 'function') {
+        try { loop.setSessionModelConfig(sid, null); } catch { /* ignore */ }
+      }
+    } else if (sessionModelConfigFile && !readonlyEnabled()) {
+      try {
+        if (fs.existsSync(sessionModelConfigFile)) {
+          const disk = JSON.parse(fs.readFileSync(sessionModelConfigFile, 'utf8') || '{}') || {};
+          if (Object.prototype.hasOwnProperty.call(disk, sid)) {
+            delete disk[sid];
+            const tmp = `${sessionModelConfigFile}.clear.${process.pid}.tmp`;
+            fs.writeFileSync(tmp, JSON.stringify(disk, null, 2), 'utf8');
+            fs.renameSync(tmp, sessionModelConfigFile);
+          }
+        }
+      } catch { /* ignore */ }
+    }
+    return { ok: true, sessionId: sid, removed };
   }
 
   function listSubtasks({ parentSessionId = null, status = null, includeTree = false } = {}) {
@@ -2708,6 +2827,10 @@ export function createHarnessRuntime({
     listSubtasks,
     getSubtask,
     setSessionModelConfig,
+    listSessionModelConfigs,
+    clearSessionModelConfig,
+    getSubtaskOutput,
+    followupSession,
     getSessionModelConfig,
     getDefaultPermissionMode,
     permissionModes: PERMISSION_MODE_META,

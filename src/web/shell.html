@@ -1862,6 +1862,7 @@
                 <span class="lung-lv-badge" id="lungLevelBadge">充裕 OK</span>
                 <span class="lung-vm-pill" id="lungCacheShield" style="display:none" title="Prompt KV Cache 前缀命中护盾">⚡ Cache —</span>
                 <span class="lung-vm-pill ptr-saved" id="lungPtrSaved" style="display:none" title="换气 v3 步级/回合无损指针遮蔽已节省上下文">🔖 省 0 tok</span>
+                <span class="lung-vm-pill" id="lungFoldingPill" style="display:inline-flex" title="动态自适应折叠 v4.0 状态">🟢 0% · 📌 0/5</span>
               </span>
               <span class="lung-nums">
                 <strong id="lungTokens">— / — tok</strong>
@@ -2186,6 +2187,29 @@ function renderContextVitals(v) {
     } else {
       ptrEl.style.display = 'none';
     }
+  }
+  const foldPill = $('lungFoldingPill');
+  if (foldPill) {
+    const fs = v.foldingState || null;
+    const bandEmoji = (fs && fs.emoji) || (ratio >= 0.60 ? '🔴' : (ratio >= 0.30 ? '🟡' : '🟢'));
+    const pinCnt = Number((fs && fs.activePinCount) || 0);
+    const maxPins = Number((fs && fs.maxPinSlots) || 5);
+    const pctRound = Math.round(pct);
+    foldPill.textContent = bandEmoji + ' ' + pctRound + '% · 📌 ' + pinCnt + '/' + maxPins;
+    const fsTips = [
+      '动态自适应折叠 v4.0：' + ((fs && fs.label) || (ratio >= 0.60 ? '红灯·紧缩' : (ratio >= 0.30 ? '黄灯·均衡' : '绿灯·充裕'))),
+      '占用率 ' + pct.toFixed(1) + '%',
+    ];
+    if (fs) {
+      fsTips.push('形态=' + (fs.archetype || 'general'));
+      if (fs.keepRecentSteps != null) fsTips.push('保留=' + fs.keepRecentSteps + '步 / 步幅=' + (fs.batchStride || '-'));
+      if (fs.thrashBoostActive) fsTips.push('已触发抖动自愈(+4步)');
+      if (Array.isArray(fs.activePins) && fs.activePins.length > 0) {
+        fsTips.push('已钉住: ' + fs.activePins.map((p) => p.ptr || p.filePath || '').filter(Boolean).join(', '));
+      }
+    }
+    foldPill.title = fsTips.join(' · ');
+    foldPill.style.display = 'inline-flex';
   }
 
   const tipParts = [
@@ -3331,20 +3355,34 @@ function appendAiMsg({ text = '', reasoning = '', streaming = false, ts = '' } =
   };
 }
 
+function formatCompactKb(charsOrBytes) {
+  const n = Math.max(0, Number(charsOrBytes) || 0);
+  if (n < 1024) return Math.round(n) + 'B';
+  return (n / 1024).toFixed(1) + 'KB';
+}
+
 function detectLosslessPointer(payload, meta = {}) {
   const text = String(payload || '');
   const v4m = text.match(/v4log:[^\s\]"'`]+#seq=\d+/);
   const seqm = text.match(/#seq=(\d+)/);
   const ptr = (meta && meta.toolPtr) || (v4m ? v4m[0] : '') || '';
   const callId = (meta && (meta.callId || meta.outputRef)) || '';
-  const isPointer = Boolean(
-    (meta && meta.folded)
-    || ptr
-    || /\[(?:TOOL_REF|STEP_MASK|TOOL_SUPERSEDED)\b/.test(text)
-    || (meta && Number(meta.fullLength) > text.length + 120)
-  );
+  const hasPointerMarker = /\[(?:TOOL_REF|STEP_MASK|TOOL_SUPERSEDED)\b/.test(text);
+  const hasExplicitFlags = meta && (meta.contextFolded !== undefined || meta.previewTruncated !== undefined);
+  const contextFolded = hasExplicitFlags
+    ? Boolean(meta.contextFolded || hasPointerMarker)
+    : Boolean((meta && meta.folded) || hasPointerMarker);
+  const previewTruncated = hasExplicitFlags
+    ? Boolean(meta.previewTruncated)
+    : Boolean(meta && Number(meta.fullLength) > text.length + 120 && !contextFolded);
+  const pinned = Boolean(meta && meta.pinned);
+  const fullLength = Number((meta && (meta.origChars || meta.fullLength)) || text.length) || 0;
   return {
-    isPointer,
+    isPointer: contextFolded,
+    contextFolded,
+    previewTruncated,
+    pinned,
+    fullLength,
     ptr,
     callId,
     seq: seqm ? seqm[1] : (meta && meta.seq ? String(meta.seq) : ''),
@@ -3443,20 +3481,40 @@ function appendToolCard(kind, title, payload, meta = {}) {
   const pre = document.createElement('pre');
   pre.textContent = rawPreview.slice(0, 3000);
 
-  if (kind === 'tool_result' && (ptrInfo.isPointer || ptrInfo.callId)) {
-    if (ptrInfo.isPointer) {
+  if (kind === 'tool_result' && (ptrInfo.contextFolded || ptrInfo.previewTruncated || ptrInfo.pinned || ptrInfo.callId)) {
+    const sizeLabel = ptrInfo.fullLength > 0 ? formatCompactKb(ptrInfo.fullLength) : '';
+    if (ptrInfo.pinned) {
+      const pinBadge = document.createElement('span');
+      pinBadge.className = 'tool-ptr-pill';
+      pinBadge.textContent = '已钉住 📌';
+      pinBadge.title = '该工具输出已显式钉住，不受常规折叠回收';
+      sum.appendChild(pinBadge);
+    }
+    if (ptrInfo.contextFolded) {
       const badge = document.createElement('span');
       badge.className = 'tool-ptr-pill';
-      badge.textContent = ptrInfo.seq ? ('无损指针 #seq=' + ptrInfo.seq) : '无损指针';
+      badge.textContent = '上下文已折叠' + (sizeLabel ? ' ' + sizeLabel : '');
+      badge.title = ptrInfo.ptr ? ('模型上下文已折叠为无损门牌：' + ptrInfo.ptr) : '模型上下文已折叠';
+      sum.appendChild(badge);
+    } else if (ptrInfo.previewTruncated) {
+      const badge = document.createElement('span');
+      badge.className = 'tool-ptr-pill';
+      badge.style.opacity = '0.82';
+      badge.textContent = '预览截断' + (sizeLabel ? ' (' + sizeLabel + ')' : '');
+      badge.title = '模型仍看到完整原文，仅界面预览截断';
       sum.appendChild(badge);
     }
     if (ptrInfo.callId || ptrInfo.ptr) {
       let loadedFull = null;
       let showingFull = false;
+      const collapsedBtnLabel = ptrInfo.contextFolded
+        ? '无损回页'
+        : (ptrInfo.previewTruncated ? ('展开全文' + (sizeLabel ? ' (' + sizeLabel + ')' : '')) : '完整输出');
+      const expandedBtnLabel = ptrInfo.contextFolded ? '恢复折叠' : '收起全文';
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'tool-ptr-btn';
-      btn.textContent = ptrInfo.isPointer ? '无损回页' : '完整输出';
+      btn.textContent = collapsedBtnLabel;
       const metaBar = document.createElement('div');
       metaBar.className = 'tool-ptr-meta';
       metaBar.style.display = 'none';
@@ -3468,7 +3526,7 @@ function appendToolCard(kind, title, payload, meta = {}) {
           showingFull = !showingFull;
           det.open = true;
           pre.textContent = showingFull ? loadedFull.text : rawPreview.slice(0, 3000);
-          btn.textContent = showingFull ? '恢复折叠' : (ptrInfo.isPointer ? '无损回页' : '完整输出');
+          btn.textContent = showingFull ? expandedBtnLabel : collapsedBtnLabel;
           metaBar.style.display = showingFull ? 'flex' : 'none';
           return;
         }
@@ -3499,7 +3557,7 @@ function appendToolCard(kind, title, payload, meta = {}) {
           showingFull = true;
           det.open = true;
           pre.textContent = fullText;
-          btn.textContent = '恢复折叠';
+          btn.textContent = expandedBtnLabel;
           metaBar.innerHTML = '';
           const info = document.createElement('span');
           info.textContent = '已无损回页 · ' + fullChars + ' 字符 · 来源 ' + sourceLabel;
@@ -3517,7 +3575,7 @@ function appendToolCard(kind, title, payload, meta = {}) {
           metaBar.style.display = 'flex';
         } catch (err) {
           toast('无损回页失败：' + ((err && err.message) || err), 'warn');
-          btn.textContent = ptrInfo.isPointer ? '无损回页' : '完整输出';
+          btn.textContent = collapsedBtnLabel;
         } finally {
           btn.disabled = false;
         }
@@ -3711,6 +3769,10 @@ async function openSession(id, takeFirst=false) {
           callId: f.callId || '',
           toolPtr: f.toolPtr || '',
           folded: Boolean(f.folded),
+          contextFolded: f.contextFolded !== undefined ? Boolean(f.contextFolded) : undefined,
+          previewTruncated: f.previewTruncated !== undefined ? Boolean(f.previewTruncated) : undefined,
+          pinned: Boolean(f.pinned),
+          origChars: f.origChars || 0,
           fullLength: f.fullLength || 0,
           seq: f.seq || '',
         });
@@ -3916,7 +3978,11 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
             appendToolCard('tool_result', label, o.content || '', {
               callId: o.callId || o.outputRef || '',
               toolPtr: o.toolPtr || '',
-              folded: Boolean(o.folded || o.truncated),
+              folded: Boolean(o.folded),
+              contextFolded: o.contextFolded !== undefined ? Boolean(o.contextFolded) : undefined,
+              previewTruncated: o.previewTruncated !== undefined ? Boolean(o.previewTruncated) : (Boolean(o.truncated) && !o.folded),
+              pinned: Boolean(o.pinned),
+              origChars: o.origChars || 0,
               fullLength: o.fullLength || 0,
               seq: o.seq || '',
             });
@@ -3965,6 +4031,15 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
               upsertHuanqiNotice(detail, savedTok);
             }
             scheduleContextVitals(120);
+          } else if (o.kind === 'cache_telemetry' && o.foldingState) {
+            S.contextVitals = Object.assign({}, S.contextVitals || {}, {
+              ok: true,
+              foldingState: o.foldingState,
+              ...(o.budgetTokens ? { budgetTokens: o.budgetTokens } : {}),
+              ...(o.totalContextTokens ? { estimatedTokens: o.totalContextTokens } : {}),
+              ...(o.watermarkRatio != null ? { usageRatio: o.watermarkRatio } : {}),
+            });
+            renderContextVitals(S.contextVitals);
           } else if (o.kind === 'budget' && (o.budgetTokens || o.effectiveBudget || o.estimatedTokens || o.promptTokens)) {
             S.contextVitals = Object.assign({}, S.contextVitals || {}, { ok: true }, o);
             renderContextVitals(S.contextVitals);

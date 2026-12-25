@@ -2230,6 +2230,67 @@ async function mountWave10Live2dPetPanel() {
 mountWave65SettingsPanels();
 mountWave7HostPanels();
 mountWave10Live2dPetPanel();
+
+/* ── 全局模型同步弹窗（复用 getSettingsAuthHeaders() 附带 X-Soul-Token，避免裸 fetch 401） ── */
+(function initGlobalModelSyncCard() {
+  const msg = document.getElementById('gm-sync-msg');
+  const modal = document.getElementById('global-model-sync-modal');
+  const form = document.getElementById('gm-sync-form');
+  const modelInput = document.getElementById('gm-input-model');
+  const providerInput = document.getElementById('gm-input-provider');
+  const cancelBtn = document.getElementById('gm-modal-cancel');
+  function openModal() {
+    if (!modal) return;
+    modal.hidden = false;
+    modal.style.display = 'flex';
+    if (modelInput) { modelInput.focus(); modelInput.select(); }
+  }
+  function closeModal() {
+    if (!modal) return;
+    modal.hidden = true;
+    modal.style.display = 'none';
+  }
+  async function callApi(url, body) {
+    if (msg) msg.textContent = '正在同步…';
+    try {
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getSettingsAuthHeaders() },
+        body: JSON.stringify(body || {}),
+      });
+      let j = null;
+      try { j = await r.json(); } catch { j = null; }
+      if (!r.ok || !j || !j.ok) {
+        const errText = (j && (j.error || j.message)) || ('HTTP ' + r.status);
+        if (msg) msg.textContent = '失败：' + errText;
+        return;
+      }
+      const updated = (j.sessionOverrides && Number(j.sessionOverrides.updated)) || 0;
+      const cleared = (j.sessionOverrides && Number(j.sessionOverrides.cleared)) || 0;
+      const sessionSummary = '会话更新 ' + updated + ' 个 / 清除 ' + cleared + ' 个';
+      if (msg) msg.textContent = '成功：' + (j.effectiveModel || j.aurabotEffectiveModel || '') + '（' + sessionSummary + '）';
+    } catch (e) {
+      if (msg) msg.textContent = '请求出错：' + String((e && e.message) || e);
+    }
+  }
+  const b1 = document.getElementById('gm-sync-fixed');
+  const b2 = document.getElementById('gm-follow-host');
+  if (b1) b1.addEventListener('click', openModal);
+  if (cancelBtn) cancelBtn.addEventListener('click', closeModal);
+  if (modal) modal.addEventListener('click', (ev) => { if (ev.target === modal) closeModal(); });
+  document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && modal && !modal.hidden) closeModal(); });
+  if (form) form.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const model = modelInput ? String(modelInput.value || '').trim() : '';
+    if (!model) { if (modelInput) modelInput.focus(); return; }
+    const provider = providerInput ? String(providerInput.value || '').trim() : '';
+    closeModal();
+    callApi('/api/model/global', { mode: 'fixed', model, provider: provider || undefined });
+  });
+  if (b2) b2.addEventListener('click', () => {
+    callApi('/api/model/follow-host', { mode: 'follow-host', sessionOverridePolicy: 'clear' });
+  });
+})();
 </script>
 <script src="/public/update-center.js" defer></script>
 <script src="/notify-client.js" defer></script>
@@ -2245,5 +2306,30 @@ window.addEventListener('DOMContentLoaded', () => {
   }
 });
 </script>
+<!-- global-model-sync-card -->
+<div id="global-model-sync-card" style="position:fixed;right:16px;bottom:16px;z-index:9999;background:var(--panel-bg,#1c2230);color:var(--text,#e5e9f0);border:1px solid rgba(128,140,170,.35);border-radius:10px;padding:10px 12px;max-width:320px;box-shadow:0 8px 24px rgba(0,0,0,.25);font-size:12px">
+  <div style="font-weight:600;margin-bottom:6px">全局模型同步</div>
+  <div style="opacity:.8;margin-bottom:8px">一键同步核心、全部会话与 aurabot 分身模型</div>
+  <button type="button" id="gm-sync-fixed" style="margin-right:6px;margin-bottom:6px;cursor:pointer">一键设置全局模型</button>
+  <button type="button" id="gm-follow-host" style="cursor:pointer">分身跟随宿主模型</button>
+  <div id="gm-sync-msg" style="margin-top:6px;opacity:.85;word-break:break-all"></div>
+</div>
+<div id="global-model-sync-modal" role="dialog" aria-modal="true" aria-labelledby="gm-modal-title" hidden style="position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,.45);display:none;align-items:center;justify-content:center">
+  <form id="gm-sync-form" style="background:var(--panel-bg,#1c2230);color:var(--text,#e5e9f0);border:1px solid rgba(128,140,170,.45);border-radius:12px;padding:16px;width:min(360px,92vw);box-shadow:0 12px 32px rgba(0,0,0,.35);font-size:13px">
+    <div id="gm-modal-title" style="font-weight:600;margin-bottom:10px">设置全局统一模型</div>
+    <label style="display:block;margin-bottom:8px">
+      <div style="opacity:.85;margin-bottom:4px">模型名</div>
+      <input id="gm-input-model" type="text" value="kimi-k3.2-flash" placeholder="输入全局统一使用的模型名" style="width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:1px solid rgba(128,140,170,.45);background:rgba(0,0,0,.2);color:inherit" required />
+    </label>
+    <label style="display:block;margin-bottom:12px">
+      <div style="opacity:.85;margin-bottom:4px">供应商 ID（可留空沿用当前）</div>
+      <input id="gm-input-provider" type="text" value="" placeholder="留空沿用当前" style="width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:1px solid rgba(128,140,170,.45);background:rgba(0,0,0,.2);color:inherit" />
+    </label>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button type="button" id="gm-modal-cancel" style="cursor:pointer;padding:6px 12px">取消</button>
+      <button type="submit" id="gm-modal-confirm" style="cursor:pointer;padding:6px 12px">应用同步</button>
+    </div>
+  </form>
+</div>
 </body>
 </html>

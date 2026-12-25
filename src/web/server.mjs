@@ -3597,6 +3597,14 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           return null;
         };
         const vaultTicketSecret = resolveVaultTicketSecret();
+        // 统一鉴权口径：与 /api/echo/v31/overview 一致，对观测端点强制要求有效 token
+        if ((p === '/api/echo/kernel/status' || p === '/api/echo/darwin/status' || p === '/api/echo/hmm/state') && !auth.ok(req, url)) {
+          return json(res, 401, {
+            ok: false,
+            code: 'AUTH_REQUIRED',
+            error: '该接口需要鉴权 token（请通过 x-soul-token 或 Authorization: Bearer 提供）',
+          }, { 'Cache-Control': 'no-store' });
+        }
         const handled = await handleEchoQueryHttp(req, res, {
           config,
           hmmTracker,
@@ -3723,6 +3731,79 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           return json(res, updated && updated.ok === false ? 400 : 200, updated);
         }
         return json(res, 503, { ok: false, error: 'harnessRuntime 尚未就绪' });
+      }
+
+      // —— 一键全局模型同步 & aurabot 跟随宿主模型（打通 核心config.llm ↔ 会话覆盖 ↔ aurabot 三处存储）——
+      if ((p === '/api/model/global' || p === '/api/model/follow-host') && req.method === 'POST') {
+        if (!auth.ok(req, url)) {
+          return json(res, 401, {
+            ok: false,
+            code: 'AUTH_REQUIRED',
+            error: '该接口需要鉴权 token（请通过 x-soul-token 或 Authorization: Bearer 提供）',
+          }, { 'Cache-Control': 'no-store' });
+        }
+        if (readonlyEnabled()) {
+          return json(res, 403, { ok: false, reason: 'UNAVAILABLE', code: 'SOUL_READONLY', error: '只读模式禁止修改全局模型配置' });
+        }
+        try {
+          const body = (await readBody(req)) || {};
+          const isFollow = p === '/api/model/follow-host' || body.mode === 'follow-host';
+          const { syncGlobalModel } = await import('../harness/global-model-sync.mjs');
+          const resolveCanonical = (targetPath) => {
+            let cur = path.resolve(targetPath);
+            const suffix = [];
+            while (!fs.existsSync(cur)) {
+              const parent = path.dirname(cur);
+              if (parent === cur) break;
+              suffix.unshift(path.basename(cur));
+              cur = parent;
+            }
+            let base = cur;
+            try { base = fs.realpathSync(cur); } catch { base = path.resolve(cur); }
+            return suffix.length ? path.join(base, ...suffix) : base;
+          };
+          const allowedRoots = [
+            resolveCanonical(appRoot()),
+            config && config.dataDir ? resolveCanonical(config.dataDir) : null,
+          ].filter(Boolean);
+          const isInsideAllowedRoot = (candidate) => {
+            const resolved = resolveCanonical(candidate);
+            return allowedRoots.some((root) => resolved === root || resolved.startsWith(root + path.sep));
+          };
+          let customAbFile = null;
+          if (typeof body.aurabotConfigFile === 'string' && body.aurabotConfigFile.trim()) {
+            const rawCandidate = path.resolve(body.aurabotConfigFile.trim());
+            if (!isInsideAllowedRoot(rawCandidate)) {
+              return json(res, 400, { ok: false, code: 'INVALID_CONFIG_PATH', error: 'aurabotConfigFile 必须位于应用目录或 dataDir 内' });
+            }
+            customAbFile = rawCandidate;
+          }
+          const abCandidates = [
+            customAbFile,
+            process.env.AURABOT_CONFIG_FILE ? path.resolve(process.env.AURABOT_CONFIG_FILE) : null,
+            config && config.dataDir ? path.join(config.dataDir, 'aurabot', 'config.json') : null,
+            path.join(appRoot(), 'data', 'aurabot', 'config.json'),
+          ].filter(Boolean);
+          const abFile = abCandidates.find((f) => fs.existsSync(f)) || abCandidates[0];
+          const result = await syncGlobalModel({
+            mode: isFollow ? 'follow-host' : 'fixed',
+            model: body.model,
+            provider: body.provider,
+            reasoningEffort: body.reasoningEffort,
+            sessionOverridePolicy: body.sessionOverridePolicy === 'clear' ? 'clear' : (isFollow ? 'clear' : 'unify'),
+            mainConfigFile: configFile(),
+            aurabotConfigFile: abFile,
+            harnessRuntime,
+            reloadCoreLlm: async () => {
+              if (typeof reloadLlmFromConfigDisk === 'function') {
+                await reloadLlmFromConfigDisk(configFile());
+              }
+            },
+          });
+          return json(res, result.ok ? 200 : 500, result);
+        } catch (e) {
+          return json(res, 500, { ok: false, error: String((e && e.message) || e) });
+        }
       }
 
       // —— v2.0.0：四域分层存储健康体检与库维护 (/api/storage/health & /api/storage/maintain) ——
@@ -5585,6 +5666,14 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
 
       // —— v2.2.5：原生一等「认知哨兵内核」（DejaVu 3.0 × HMM 观察窗融合 /api/cognitive/*） ——
       if (isCognitivePath(p)) {
+        // 统一鉴权口径：与 /api/echo/v31/overview 一致，对 /api/cognitive/overview 强制要求有效 token
+        if (p === '/api/cognitive/overview' && !auth.ok(req, url)) {
+          return json(res, 401, {
+            ok: false,
+            code: 'AUTH_REQUIRED',
+            error: '该接口需要鉴权 token（请通过 x-soul-token 或 Authorization: Bearer 提供）',
+          }, { 'Cache-Control': 'no-store' });
+        }
         const handled = await handleCognitiveHttp(req, res, url, {
           cognitiveHub,
           auth,
@@ -5763,7 +5852,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           }
         }
 
-        const mDelete = p.match(/^\/api\/sessions\/([^/]+)$/);
+        const mDelete = p.match(/^\/api\/sessions\/([^/]+)(\/confirmed)?$/);
         if (mDelete && req.method === 'DELETE') {
           if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: '只接受本机操作' });
           let id = '';
@@ -5773,6 +5862,16 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
             return json(res, 409, { ok: false, busy: true, error: '该会话有正在运行的回合，无法删除（请先停止回合）' });
           }
           try {
+            if (mDelete[2]) {
+              const from = url.searchParams.get('from');
+              const identity = url.searchParams.get('identity');
+              if (!store.removeConfirmed?.(id, from, identity)) {
+                invalidateSessionListCache();
+                return json(res, 409, { ok: false, code: 'SESSION_CHANGED', error: '会话已变化，请刷新列表再确认' });
+              }
+              invalidateSessionListCache();
+              return json(res, 200, { ok: true, deleted: id, from, identity });
+            }
             let where = 'live';
             let ok = typeof store.remove === 'function' ? store.remove(id) : false;
             if (!ok && typeof store.removeArchived === 'function') {
@@ -6262,18 +6361,19 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           }
         }
 
+        const inputActor = req.headers['x-agentsoul-input'] === 'desktop-composer' ? 'operator' : 'uncertain';
         let appendedUserFrame = null;
         if (text || images.length || stagedRefs.length > 0) {
           const framePayload = { text, inputOrigin: 'chat' };
           if (images.length) framePayload.images = images;
           if (stagedRefs.length) framePayload.attachments = stagedRefs;
           if (continueTurn) framePayload.continueTurn = true;
-          appendedUserFrame = store.append(sessionId, FRAME.USER, framePayload);
+          appendedUserFrame = store.append(sessionId, FRAME.USER, framePayload, inputActor);
         } else if (continueTurn) {
           appendedUserFrame = store.append(sessionId, FRAME.USER, {
             text: '请继续执行上一步未完成的任务，沿当前进度无缝推进。',
             continueTurn: true,
-          });
+          }, inputActor);
         }
         if (stagedRefs.length && appendedUserFrame && Number.isFinite(Number(appendedUserFrame.seq))) {
           for (const ref of stagedRefs) {

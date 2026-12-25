@@ -8962,7 +8962,9 @@ fn notify_repaint(repaint_ctx: &Arc<ApiRepaintSignal>) {
     match repaint_ctx.context.lock() {
         Ok(guard) => {
             if let Some(ctx) = guard.as_ref() {
-                ctx.request_repaint();
+                if !crate::frame_scheduler::request_repaint_if_visible(ctx) {
+                    repaint_ctx.pending.store(false, Ordering::Release);
+                }
             } else {
                 repaint_ctx.pending.store(false, Ordering::Release);
             }

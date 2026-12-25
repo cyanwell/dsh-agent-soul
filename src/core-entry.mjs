@@ -1586,6 +1586,7 @@ const echoKernel = createEchoMemoryKernel({
   config,
   resolveMetaPath: () => metaDbFile,
   embedderManager: echoEmbedderManager,
+  prewarmEmbedder: true,
 });
 globalThis.__echoKernel = echoKernel;
 loop.__echoKernel = echoKernel;

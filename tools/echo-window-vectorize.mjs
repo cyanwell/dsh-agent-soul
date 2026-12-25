@@ -350,26 +350,42 @@ for (let srcIdx = 0; srcIdx < committedSources.length; srcIdx += 1) {
   const sourceMaxWords = maxWords ? Math.max(1, Math.ceil(remainingGlobalBudget / remainingSources)) : 0;
 
   const windowState = readWindowVectorState(db, sid, WINDOW_MODEL_KEY, vecOpts);
+  const existingWindowCount = Number(vecDb.prepare('SELECT COUNT(*) AS n FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').get(sid, WINDOW_MODEL_KEY).n) || 0;
   let resumeRebuild = windowState.rebuilding;
-  let rebuildMarkerStarted = resumeRebuild;
+  let rebuildMarkerStarted = !incremental && resumeRebuild;
+  let staleRebuildToRecover = incremental && !doClear && resumeRebuild && existingWindowCount > 0;
+  let didRecoverStaleRebuild = false;
+  let incrementalRepairOrd = null;
+  let incrementalRepairCursor = null;
 
   const hasLeadingGap = backfillGaps && srcRow.minCoveredWordOrd !== null && srcRow.minCoveredWordOrd > 0;
 
   if (incremental && !newestFirst && !hasLeadingGap) {
     const completion = windowIncrementalCompletion(db, sid, WINDOW_MODEL_KEY, { includeInjected, targetChars, overlapChars, maxChars, ...vecOpts });
     if (completion.complete) {
-      if (resumeRebuild) finishWindowRebuild(db, sid, WINDOW_MODEL_KEY, vecOpts);
-      const existingCnt = vecDb.prepare('SELECT COUNT(*) AS n FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').get(sid, WINDOW_MODEL_KEY).n;
-      totalInDb += Number(existingCnt) || 0;
-      perSourceSummary.push({ sid, skipped: 'up-to-date', coverageRatio: Number(srcRow.coverageRatio.toFixed(4)), minCoveredWordOrd: srcRow.minCoveredWordOrd, inDb: Number(existingCnt) || 0, windowsWritten: 0 });
+      if (resumeRebuild) {
+        finishWindowRebuild(db, sid, WINDOW_MODEL_KEY, vecOpts);
+        console.log('incremental: recovered and cleared stale rebuilding=1 (up-to-date) sid=' + sid);
+      }
+      const existingCnt = existingWindowCount;
+      totalInDb += existingCnt;
+      perSourceSummary.push({ sid, skipped: 'up-to-date', coverageRatio: Number(srcRow.coverageRatio.toFixed(4)), minCoveredWordOrd: srcRow.minCoveredWordOrd, inDb: existingCnt, windowsWritten: 0, staleRebuildRecovered: resumeRebuild });
       continue;
     }
     if (completion.pendingWordOrd !== null && completion.pendingWordOrd <= completion.lastVectorized) {
+      // 增量单尾词修复绝不调用 beginWindowRebuild()，避免将活跃源死锁在 fail-closed rebuilding=1
       const repairWordOrd = completion.pendingWordOrd;
-      beginWindowRebuild(db, sid, WINDOW_MODEL_KEY, vecOpts);
-      resumeRebuild = true; rebuildMarkerStarted = true;
+      incrementalRepairOrd = repairWordOrd;
+      incrementalRepairCursor = repairWordOrd - 1;
       vecDb.prepare('DELETE FROM echo_word_windows WHERE echo_source_id=? AND model_key=? AND word_ord=?').run(sid, WINDOW_MODEL_KEY, repairWordOrd);
-      console.log('incremental: repairing incomplete wordOrd=' + repairWordOrd + ' sid=' + sid);
+      console.log('incremental: repairing incomplete wordOrd=' + repairWordOrd + ' without rebuilding=1 lock sid=' + sid);
+    } else if (staleRebuildToRecover) {
+      // 已有窗口尾部完整，立即安全清除遗留的 rebuilding=1 脏标记
+      finishWindowRebuild(db, sid, WINDOW_MODEL_KEY, vecOpts);
+      staleRebuildToRecover = false;
+      didRecoverStaleRebuild = true;
+      resumeRebuild = false;
+      console.log('incremental: cleared stale rebuilding=1 after intact tail check sid=' + sid);
     }
   }
 
@@ -381,6 +397,10 @@ for (let srcIdx = 0; srcIdx < committedSources.length; srcIdx += 1) {
     const cleared = clearWindowVectors(db, sid, WINDOW_MODEL_KEY, vecOpts);
     rebuildMarkerStarted = true;
     console.log('cleared ' + cleared + ' stale windows; full rebuild revision started');
+  }
+  if (incremental && !doClear && windowState.rebuilding && existingWindowCount === 0) {
+    // 真正被 full rebuild 清空到 0 窗口的源保持 fail-closed，直到 fullPassComplete
+    rebuildMarkerStarted = true;
   }
   if (rebuildMarkerStarted) anyRebuildStarted = true;
 
@@ -394,7 +414,10 @@ for (let srcIdx = 0; srcIdx < committedSources.length; srcIdx += 1) {
     upperBoundWordOrd = srcRow.minCoveredWordOrd;
     console.log('backfill-gaps: scanning leading gap word_ord in [0, ' + upperBoundWordOrd + ') for sid=' + sid);
   } else if (!newestFirst && resume) {
-    if (resumeRebuild) {
+    if (incrementalRepairCursor !== null) {
+      cursor = incrementalRepairCursor;
+      console.log('incremental repair: restart from word_ord > ' + cursor);
+    } else if (resumeRebuild) {
       const completion = windowIncrementalCompletion(db, sid, WINDOW_MODEL_KEY, { includeInjected, targetChars, overlapChars, maxChars, ...vecOpts });
       if (completion.pendingWordOrd !== null && completion.pendingWordOrd <= completion.lastVectorized) {
         const repairWordOrd = completion.pendingWordOrd;
@@ -510,7 +533,15 @@ for (let srcIdx = 0; srcIdx < committedSources.length; srcIdx += 1) {
         : Boolean(db.prepare('SELECT 1 FROM echo_words WHERE echo_source_id=? AND word_ord>? LIMIT 1').get(sid, cursor)));
   const fullPassComplete = !hasRemainingWords;
   let rebuildFinished = false;
-  if (rebuildMarkerStarted && fullPassComplete) {
+  let staleRebuildRecovered = didRecoverStaleRebuild;
+  if (staleRebuildToRecover && !doClear && (incrementalRepairOrd === null || cursor >= incrementalRepairOrd)) {
+    finishWindowRebuild(db, sid, WINDOW_MODEL_KEY, vecOpts);
+    rebuildFinished = true;
+    staleRebuildRecovered = true;
+    console.log('incremental: recovered and cleared stale rebuilding=1 for source=' + sid);
+  } else if (didRecoverStaleRebuild) {
+    rebuildFinished = true;
+  } else if (rebuildMarkerStarted && fullPassComplete) {
     finishWindowRebuild(db, sid, WINDOW_MODEL_KEY, vecOpts);
     rebuildFinished = true;
   } else if (rebuildMarkerStarted && !fullPassComplete) {
@@ -538,6 +569,7 @@ for (let srcIdx = 0; srcIdx < committedSources.length; srcIdx += 1) {
     windowsWritten,
     inDb: Number(srcTotal) || 0,
     rebuildFinished,
+    staleRebuildRecovered,
   });
 }
 

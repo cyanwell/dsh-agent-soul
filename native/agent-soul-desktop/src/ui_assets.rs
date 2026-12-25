@@ -1132,7 +1132,7 @@ fn decode_image_to_color_image(path: &Path, max_edge: u32) -> Option<ColorImage>
 fn notify_repaint(repaint_ctx: &Arc<Mutex<Option<Context>>>) {
     if let Ok(guard) = repaint_ctx.lock() {
         if let Some(ctx) = guard.as_ref() {
-            ctx.request_repaint();
+            crate::frame_scheduler::request_repaint_if_visible(ctx);
         }
     }
 }
@@ -1463,7 +1463,7 @@ impl TextureLruCache {
         }
 
         if hit_frame_cap || uploaded > 0 {
-            ctx.request_repaint();
+            crate::frame_scheduler::request_repaint_if_visible(ctx);
         }
         uploaded
     }

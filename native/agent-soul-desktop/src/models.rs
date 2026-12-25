@@ -1893,6 +1893,9 @@ pub enum TurnStreamEvent {
         truncated: bool,
         full_length: Option<usize>,
         output_ref: Option<String>,
+        context_folded: Option<bool>,
+        pinned: Option<bool>,
+        preview_truncated: Option<bool>,
     },
     /// v2.2 上下文压缩/换气整理完成事件
     ContextCompacted {
@@ -2166,6 +2169,15 @@ impl TurnStreamEvent {
                     .and_then(|x| x.as_str())
                     .filter(|s| !s.trim().is_empty())
                     .map(String::from),
+                context_folded: obj
+                    .get("contextFolded")
+                    .or_else(|| obj.get("context_folded"))
+                    .and_then(|x| x.as_bool()),
+                pinned: obj.get("pinned").and_then(|x| x.as_bool()),
+                preview_truncated: obj
+                    .get("previewTruncated")
+                    .or_else(|| obj.get("preview_truncated"))
+                    .and_then(|x| x.as_bool()),
             }),
             "context_compacted" | "context-compacted" => Some(Self::ContextCompacted {
                 session_id: obj
@@ -13262,6 +13274,9 @@ mod v160_model_tests {
                 truncated: true,
                 full_length: Some(9800),
                 output_ref: Some("out_ref_1".into()),
+                context_folded: None,
+                pinned: None,
+                preview_truncated: None,
             })
         );
         assert_eq!(

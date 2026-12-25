@@ -1,0 +1,9 @@
+# Windows x64, CPython 3.11. Optional browser charts use Node and Chrome/Edge.
+Pillow>=10.4,<14
+numpy>=1.26,<3
+pywin32>=306
+aiohttp>=3.12.14,<4
+pypdf>=5.4,<8
+# Optional Windows playback-position marker. No media recording.
+winrt-Windows.Media.Control>=2.3; sys_platform=="win32"
+winrt-Windows.Foundation>=2.3; sys_platform=="win32"

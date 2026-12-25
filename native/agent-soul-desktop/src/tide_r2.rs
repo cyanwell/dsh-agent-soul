@@ -673,7 +673,7 @@ impl TideR2Assets {
                     slot,
                     image,
                 });
-                wake_ctx.request_repaint();
+                crate::frame_scheduler::request_repaint_if_visible(&wake_ctx);
             })
             .ok();
     }

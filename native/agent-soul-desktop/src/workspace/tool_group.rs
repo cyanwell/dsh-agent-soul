@@ -103,6 +103,10 @@ pub struct ToolGroupUiState {
     pub expanded_groups: HashSet<usize>,
     pub durations_by_call: HashMap<String, u64>,
     pub truncated_calls: HashSet<String>,
+    pub context_folded_calls: HashSet<String>,
+    pub context_unfolded_calls: HashSet<String>,
+    pub pinned_calls: HashSet<String>,
+    pub preview_truncated_calls: HashSet<String>,
     pub full_lengths: HashMap<String, usize>,
     pub output_refs: HashMap<String, String>,
     pub full_outputs: HashMap<String, ToolOutputResponse>,
@@ -136,6 +140,60 @@ impl ToolGroupUiState {
             if let Some(oref) = output_ref.filter(|s| !s.trim().is_empty()) {
                 self.output_refs.insert(cid.to_string(), oref.to_string());
             }
+        }
+    }
+
+    /// Separately tracks `context_folded`, `pinned`, and `preview_truncated` flags so
+    /// the UI never conflates a truncated preview or `tool_log_read` output with context folding.
+    pub fn record_tool_folding_meta(
+        &mut self,
+        call_id: Option<&str>,
+        context_folded: Option<bool>,
+        pinned: Option<bool>,
+        preview_truncated: Option<bool>,
+    ) {
+        let Some(cid) = call_id.filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
+        match context_folded {
+            Some(true) => {
+                self.context_folded_calls.insert(cid.to_string());
+                self.context_unfolded_calls.remove(cid);
+            }
+            Some(false) => {
+                self.context_folded_calls.remove(cid);
+                self.context_unfolded_calls.insert(cid.to_string());
+            }
+            None => {}
+        }
+        match pinned {
+            Some(true) => {
+                self.pinned_calls.insert(cid.to_string());
+            }
+            Some(false) => {
+                self.pinned_calls.remove(cid);
+            }
+            None => {}
+        }
+        match preview_truncated {
+            Some(true) => {
+                self.preview_truncated_calls.insert(cid.to_string());
+            }
+            Some(false) => {
+                self.preview_truncated_calls.remove(cid);
+            }
+            None => {}
+        }
+    }
+
+    pub fn context_folded_state(&self, call_id: Option<&str>) -> Option<bool> {
+        let cid = call_id.filter(|s| !s.trim().is_empty())?;
+        if self.context_folded_calls.contains(cid) {
+            Some(true)
+        } else if self.context_unfolded_calls.contains(cid) {
+            Some(false)
+        } else {
+            None
         }
     }
 
@@ -211,6 +269,14 @@ impl ToolGroupUiState {
     }
 }
 
+/// Honest folding / preview badge classification for a tool call row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FoldingBadge {
+    Pinned,
+    ContextFolded { label: String },
+    ExpandFull { label: String },
+}
+
 /// 从工具摘要/输出文本中识别 HuanQi v3.0 无损指针标签（[TOOL_REF ...] / [STEP_MASK ...] / v4log:...#seq=N）。
 fn extract_lossless_pointer_badge(text: Option<&str>) -> Option<String> {
     let raw = text?.trim();
@@ -228,10 +294,57 @@ fn extract_lossless_pointer_badge(text: Option<&str>) -> Option<String> {
         let rest = &raw[pos + 5..];
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         if !digits.is_empty() {
-            return Some(format!("无损指针 #seq={digits}"));
+            return Some(format!("上下文已折叠 #seq={digits}"));
         }
     }
-    Some("无损指针".to_string())
+    Some("上下文已折叠".to_string())
+}
+
+/// Resolves honest badges from separate `context_folded`, `pinned`, and `preview_truncated` signals.
+/// - Pinned items show `已钉住` with a crisp vector pin icon (zero emoji to satisfy the desktop tofu gate).
+/// - Only genuinely context-folded items show `上下文已折叠`.
+/// - Un-folded truncated previews (including `tool_log_read`) show `展开全文` instead of `已折叠`.
+pub fn resolve_tool_folding_badges(
+    tool_name: &str,
+    result_summary: Option<&str>,
+    context_folded: Option<bool>,
+    pinned: bool,
+    preview_truncated: bool,
+    legacy_truncated: bool,
+    full_length: Option<usize>,
+) -> Vec<FoldingBadge> {
+    let mut badges = Vec::new();
+    if pinned {
+        badges.push(FoldingBadge::Pinned);
+    }
+
+    let pointer_label = if tool_name == "tool_log_read" {
+        None
+    } else {
+        extract_lossless_pointer_badge(result_summary)
+    };
+
+    let is_folded = match context_folded {
+        Some(true) => true,
+        Some(false) => false,
+        None => pointer_label.is_some(),
+    };
+
+    if is_folded {
+        let label = pointer_label.unwrap_or_else(|| {
+            full_length
+                .map(|fl| format!("上下文已折叠 {:.1}KB", fl as f64 / 1024.0))
+                .unwrap_or_else(|| "上下文已折叠".to_string())
+        });
+        badges.push(FoldingBadge::ContextFolded { label });
+    } else if preview_truncated || legacy_truncated {
+        let label = full_length
+            .map(|fl| format!("展开全文 {:.1}KB", fl as f64 / 1024.0))
+            .unwrap_or_else(|| "展开全文".to_string());
+        badges.push(FoldingBadge::ExpandFull { label });
+    }
+
+    badges
 }
 
 /// 渲染单个聚合工具调用折叠条及展开详情。
@@ -446,8 +559,28 @@ pub fn render_tool_group_card(
             let is_loading = lookup_key
                 .as_deref()
                 .is_some_and(|k| group_state.loading_refs.contains(k));
-            let pointer_badge = extract_lossless_pointer_badge(result_summary.as_deref());
-            let is_lossless_folded = pointer_badge.is_some() || is_trunc;
+            let context_folded = group_state.context_folded_state(cid_opt.as_deref());
+            let is_pinned = cid_opt
+                .as_deref()
+                .is_some_and(|c| group_state.pinned_calls.contains(c));
+            let is_preview_trunc = cid_opt
+                .as_deref()
+                .is_some_and(|c| group_state.preview_truncated_calls.contains(c));
+            let folding_badges = resolve_tool_folding_badges(
+                name.as_str(),
+                result_summary.as_deref(),
+                context_folded,
+                is_pinned,
+                is_preview_trunc,
+                is_trunc,
+                full_len,
+            );
+            let is_context_folded = folding_badges
+                .iter()
+                .any(|b| matches!(b, FoldingBadge::ContextFolded { .. }));
+            let has_expand_full = folding_badges
+                .iter()
+                .any(|b| matches!(b, FoldingBadge::ExpandFull { .. }));
             let is_ptc_tool = name == "soul_ptc_exec";
             let ptc_cps: Vec<PtcCheckpointItem> = group_state
                 .checkpoints_for_call(cid_opt.as_deref(), is_ptc_tool, ok.is_none())
@@ -505,13 +638,32 @@ pub fn render_tool_group_card(
                             None => "运行中",
                         };
                         semantic_badge(ui, &tp, st_txt, row_col);
-                        if let Some(ptr_lbl) = pointer_badge.as_deref() {
-                            semantic_badge(ui, &tp, ptr_lbl, tp.accent_secondary);
-                        } else if is_trunc {
-                            let kb_lbl = full_len
-                                .map(|fl| format!("已折叠 {:.1}KB", fl as f64 / 1024.0))
-                                .unwrap_or_else(|| "已折叠".to_string());
-                            semantic_badge(ui, &tp, &kb_lbl, tp.accent_secondary);
+                        for badge in &folding_badges {
+                            match badge {
+                                FoldingBadge::Pinned => {
+                                    // Crisp vector pin glyph + text badge (no emoji — avoids tofu squares in Noto Sans SC).
+                                    let (pin_rect, _) =
+                                        ui.allocate_exact_size(vec2(10.0, 12.0), Sense::hover());
+                                    let p = ui.painter();
+                                    let c = pin_rect.center();
+                                    p.circle_filled(
+                                        pos2(c.x, c.y - 2.5),
+                                        2.6,
+                                        tp.accent_highlight,
+                                    );
+                                    p.line_segment(
+                                        [pos2(c.x, c.y + 0.1), pos2(c.x, c.y + 4.2)],
+                                        Stroke::new(1.3_f32, tp.accent_highlight),
+                                    );
+                                    semantic_badge(ui, &tp, "已钉住", tp.accent_highlight);
+                                }
+                                FoldingBadge::ContextFolded { label } => {
+                                    semantic_badge(ui, &tp, label, tp.accent_secondary);
+                                }
+                                FoldingBadge::ExpandFull { label } => {
+                                    semantic_badge(ui, &tp, label, tp.semantic_warn);
+                                }
+                            }
                         }
 
                         ui.scope(|ui| {
@@ -538,12 +690,14 @@ pub fn render_tool_group_card(
                             // 按需拉取完整输出按钮（优先使用 callId / outputRef，无损指针态显示「无损回页」）
                             if let (Some(sid), Some(oref)) = (session_id, lookup_key.clone()) {
                                 if cached_full.is_none()
-                                    && (is_lossless_folded || result_summary.is_some())
+                                    && (is_context_folded || has_expand_full || result_summary.is_some())
                                 {
                                     let lbl = if is_loading {
                                         "回页中..."
-                                    } else if is_lossless_folded {
+                                    } else if is_context_folded {
                                         "无损回页"
+                                    } else if has_expand_full {
+                                        "展开全文"
                                     } else {
                                         "完整输出"
                                     };
@@ -1056,5 +1210,79 @@ mod tests {
             }
             other => panic!("expected ToolGroup, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_honest_folding_badges_separate_folded_pinned_and_truncated_preview() {
+        // 1. tool_log_read truncated preview must show 展开全文, never 已折叠
+        let read_badges = resolve_tool_folding_badges(
+            "tool_log_read",
+            Some("[TOOL_REF call=1] partial slice"),
+            None,
+            false,
+            true,
+            true,
+            Some(8192),
+        );
+        assert_eq!(
+            read_badges,
+            vec![FoldingBadge::ExpandFull {
+                label: "展开全文 8.0KB".to_string()
+            }]
+        );
+
+        // 2. Explicitly unfolded truncated preview shows 展开全文
+        let unfolded_badges = resolve_tool_folding_badges(
+            "shell_exec",
+            Some("[TOOL_REF call=2]"),
+            Some(false),
+            false,
+            true,
+            true,
+            None,
+        );
+        assert_eq!(
+            unfolded_badges,
+            vec![FoldingBadge::ExpandFull {
+                label: "展开全文".to_string()
+            }]
+        );
+
+        // 3. Pinned + genuinely folded shows Pinned badge and 上下文已折叠
+        let pinned_folded = resolve_tool_folding_badges(
+            "shell_exec",
+            Some("[TOOL_REF v4log:s1#seq=42]"),
+            Some(true),
+            true,
+            false,
+            false,
+            Some(12288),
+        );
+        assert_eq!(
+            pinned_folded,
+            vec![
+                FoldingBadge::Pinned,
+                FoldingBadge::ContextFolded {
+                    label: "上下文已折叠 #seq=42".to_string()
+                }
+            ]
+        );
+
+        // 4. Legacy truncated output without lossless pointer shows 展开全文, not 已折叠
+        let legacy_trunc = resolve_tool_folding_badges(
+            "read_file",
+            Some("normal output truncated for UI"),
+            None,
+            false,
+            false,
+            true,
+            Some(4096),
+        );
+        assert_eq!(
+            legacy_trunc,
+            vec![FoldingBadge::ExpandFull {
+                label: "展开全文 4.0KB".to_string()
+            }]
+        );
     }
 }

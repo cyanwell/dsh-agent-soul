@@ -1,0 +1,143 @@
+{
+  "description": "有横线的便笺衬底，适合叠加一个同尺寸的透明 ink。",
+  "size": [
+    492,
+    306
+  ],
+  "defaults": {
+    "tag": "手写便笺",
+    "folio": "01 / 03",
+    "label": "画笺"
+  },
+  "parts": [
+    {
+      "type": "box",
+      "rect": [
+        3,
+        5,
+        487,
+        300
+      ],
+      "fill": "#172B3022",
+      "radius": 20
+    },
+    {
+      "type": "box",
+      "rect": [
+        1,
+        1,
+        488,
+        300
+      ],
+      "fill": "@paper",
+      "radius": 19,
+      "line": "@line"
+    },
+    {
+      "type": "oval",
+      "rect": [
+        23,
+        22,
+        9,
+        9
+      ],
+      "fill": "@warm"
+    },
+    {
+      "type": "text",
+      "rect": [
+        41,
+        11,
+        244,
+        30
+      ],
+      "text": "$tag",
+      "size": 13,
+      "color": "@muted",
+      "bold": true
+    },
+    {
+      "type": "text",
+      "rect": [
+        329,
+        11,
+        134,
+        30
+      ],
+      "text": "$folio",
+      "size": 12,
+      "color": "@muted",
+      "align": "right",
+      "face": "mono"
+    },
+    {
+      "type": "box",
+      "rect": [
+        23,
+        49,
+        441,
+        1
+      ],
+      "fill": "@line",
+      "radius": 0
+    },
+    {
+      "type": "box",
+      "rect": [
+        24,
+        100,
+        440,
+        1
+      ],
+      "fill": "@soft",
+      "radius": 0
+    },
+    {
+      "type": "box",
+      "rect": [
+        24,
+        147,
+        440,
+        1
+      ],
+      "fill": "@soft",
+      "radius": 0
+    },
+    {
+      "type": "box",
+      "rect": [
+        24,
+        194,
+        440,
+        1
+      ],
+      "fill": "@soft",
+      "radius": 0
+    },
+    {
+      "type": "box",
+      "rect": [
+        24,
+        241,
+        440,
+        1
+      ],
+      "fill": "@soft",
+      "radius": 0
+    },
+    {
+      "type": "text",
+      "rect": [
+        308,
+        258,
+        151,
+        25
+      ],
+      "text": "$label",
+      "size": 16,
+      "color": "@muted",
+      "face": "brush",
+      "align": "right"
+    }
+  ]
+}

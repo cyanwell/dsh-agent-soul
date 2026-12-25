@@ -1965,7 +1965,7 @@ impl PcmPlaybackHandle {
                 playing_bg.store(false, Ordering::Release);
                 if let Ok(guard) = repaint_ctx.lock() {
                     if let Some(ctx) = guard.as_ref() {
-                        ctx.request_repaint();
+                        crate::frame_scheduler::request_repaint_if_visible(ctx);
                     }
                 }
             })
@@ -3586,7 +3586,7 @@ impl SoulRigStageController {
                 let _ = tx.send(StageBgEvent::StudioSyncFinished(res));
                 if let Ok(guard) = repaint.lock() {
                     if let Some(ctx) = guard.as_ref() {
-                        ctx.request_repaint();
+                        crate::frame_scheduler::request_repaint_if_visible(ctx);
                     }
                 }
             })
@@ -3621,7 +3621,7 @@ impl SoulRigStageController {
                 let _ = tx.send(StageBgEvent::VoiceTestFinished(res));
                 if let Ok(guard) = repaint.lock() {
                     if let Some(ctx) = guard.as_ref() {
-                        ctx.request_repaint();
+                        crate::frame_scheduler::request_repaint_if_visible(ctx);
                     }
                 }
             })

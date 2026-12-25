@@ -1,0 +1,37 @@
+{
+  "description": "短标签，适合贴近目标位置。",
+  "size": [
+    176,
+    46
+  ],
+  "defaults": {
+    "text": "这里是关键"
+  },
+  "parts": [
+    {
+      "type": "box",
+      "rect": [
+        1,
+        1,
+        174,
+        44
+      ],
+      "fill": "@accent",
+      "radius": 13
+    },
+    {
+      "type": "text",
+      "rect": [
+        8,
+        2,
+        160,
+        42
+      ],
+      "text": "$text",
+      "size": 16,
+      "color": "@onAccent",
+      "bold": true,
+      "align": "center"
+    }
+  ]
+}

@@ -20,6 +20,8 @@ export const HARNESS_ORCHESTRATION_TOOL_NAMES = Object.freeze([
   'harness_list_subtasks',
   'harness_steer',
   'harness_abort',
+  'harness_output_subtask',
+  'harness_followup_subtask',
 ]);
 
 function normalizeObjectArgs(args) {
@@ -271,6 +273,57 @@ export function registerSoulToolsBridge(toolRegistry, {
         return harnessRuntime.abort(sid, String(a.reason || 'harness_tool_abort'), {
           cascade: a.cascade !== false,
         });
+      },
+    });
+
+    registerOrchestration({
+      name: 'harness_output_subtask',
+      description: '实时读取某个子任务/子会话已产出的文本成果与状态（支持仍在 running 的子任务中途读取，不必等回合结束）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', description: '子任务 subtaskId 或子会话 sessionId（必填）' },
+          maxChars: { type: 'number', description: '返回文本最大字符数，默认 12000' },
+        },
+        required: ['id'],
+      },
+      digest: { kind: 'json', targetArgs: ['id'], foldPolicy: 'turn-end' },
+      handler: async (args) => {
+        const a = normalizeObjectArgs(args);
+        const key = String(a.id || '').trim();
+        if (!key) throw new Error('harness_output_subtask 需要非空 id');
+        if (typeof harnessRuntime.getSubtaskOutput !== 'function') return { ok: false, error: '当前运行时尚未加载 getSubtaskOutput（需重启 core 生效）' };
+        return harnessRuntime.getSubtaskOutput(key, { maxChars: a.maxChars });
+      },
+    });
+
+    registerOrchestration({
+      name: 'harness_followup_subtask',
+      description: '向已有子任务/子会话追问或派发后续任务：运行中则 steer 纠偏，空闲或已结束则立即拉起新回合续跑（不会只挂在队列里）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', description: '子任务 subtaskId 或子会话 sessionId（必填）' },
+          text: { type: 'string', description: '要继续交代的任务或追问内容（必填）' },
+        },
+        required: ['id', 'text'],
+      },
+      digest: { kind: 'json', targetArgs: ['id'], foldPolicy: 'turn-end' },
+      handler: async (args) => {
+        if (isReadonly()) return makeReadonlyBlocked('harness_followup_subtask', '只读模式禁止派发续跑任务');
+        const a = normalizeObjectArgs(args);
+        const key = String(a.id || '').trim();
+        const text = String(a.text || '').trim();
+        if (!key || !text) throw new Error('harness_followup_subtask 需要非空 id 与 text');
+        let targetSid = key;
+        if (typeof harnessRuntime.getSubtaskOutput === 'function') {
+          const info = harnessRuntime.getSubtaskOutput(key, { maxChars: 1 });
+          if (info && info.ok && info.sessionId) targetSid = info.sessionId;
+        }
+        if (typeof harnessRuntime.followupSession === 'function') {
+          return harnessRuntime.followupSession(targetSid, text, { source: 'harness-followup-tool' });
+        }
+        return harnessRuntime.steer(targetSid, text, { source: 'harness-followup-tool' });
       },
     });
   }

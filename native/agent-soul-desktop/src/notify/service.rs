@@ -406,7 +406,7 @@ impl Inner {
 
     fn repaint(&self) {
         if let Some(ctx) = &self.repaint {
-            ctx.request_repaint();
+            crate::frame_scheduler::request_repaint_if_visible(ctx);
         }
     }
 

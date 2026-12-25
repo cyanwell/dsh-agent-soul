@@ -41,6 +41,94 @@ export const FOLDED_ARG_SENTINEL_RE = /^\s*\[FOLDED_ARG(?:_ARRAY|_OBJECT)?:/;
 
 export const DEFAULT_SINGLE_FOLD_MARGIN = 32;
 
+// ── Dynamic Adaptive Folding v4.0 三档工具分级（Tier 0 / Tier 1 / Tier 2）──
+export const TOOL_FOLD_TIERS = Object.freeze({
+  TIER_0: 0, // 永不折叠 / 强豁免
+  TIER_1: 1, // 工作集延迟折叠（绿灯不折，黄/红分批折，同文件 supersede）
+  TIER_2: 2, // 一次性大噪声优先折叠（抬高最小门槛）
+});
+
+export const DEFAULT_MIN_FOLD_CHARS_BY_TIER = Object.freeze({
+  0: Infinity,
+  1: 3200,
+  2: 1800,
+});
+
+export const TIER_0_TOOLS = new Set([
+  'tool_log_read',
+  'soul_echo_open',
+  'soul_frame',
+  'soul_query',
+  'todo_write',
+  'todo_read',
+  'edit_file',
+  'patch_file',
+  'apply_patch',
+  'multi_edit',
+  'write_file',
+  'harness_list_subtasks',
+  'ask_user',
+]);
+
+export const TIER_1_TOOLS = new Set([
+  'read_file',
+  'read_file_range',
+  'grep_files',
+  'grep',
+  'glob_files',
+  'glob',
+  'list_dir',
+  'find_files',
+  'soul_echo_search',
+  'soul_echo_semantic_search',
+  'soul_echo_window_search',
+  'soul_echo_graph',
+  'soul_recall',
+  'soul_grep',
+  'soul_file',
+]);
+
+/**
+ * 判定工具的折叠保护分级（0 = 永不折, 1 = 工作集延迟折, 2 = 一次性大噪声优先折）。
+ */
+export function resolveToolFoldTier(toolName, opts = {}) {
+  if (opts && (opts.ok === false || opts.isFailed === true || opts.isPinned === true || opts.isAutoHot === true || opts.foldPolicy === 'never')) {
+    return TOOL_FOLD_TIERS.TIER_0;
+  }
+  const name = String(toolName || '').trim();
+  if (!name) return TOOL_FOLD_TIERS.TIER_2;
+  if (TIER_0_TOOLS.has(name) || name.startsWith('todo_')) {
+    return TOOL_FOLD_TIERS.TIER_0;
+  }
+  if (TIER_1_TOOLS.has(name)) {
+    return TOOL_FOLD_TIERS.TIER_1;
+  }
+  return TOOL_FOLD_TIERS.TIER_2;
+}
+
+const FILE_SYMBOL_HEADER_RE = /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function|class|def|fn|const|let)\s+([A-Za-z_$][\w$]*)/gm;
+
+/**
+ * 轻量代码符号提取：从 read_file / read_file_range 文本提取前 maxSymbols 个头部符号名。
+ */
+export function extractFileReadSymbols(text, maxSymbols = 6) {
+  const s = String(text || '');
+  if (!s) return [];
+  const cap = Math.max(1, Math.min(12, Math.floor(Number(maxSymbols) || 6)));
+  const seen = new Set();
+  const out = [];
+  FILE_SYMBOL_HEADER_RE.lastIndex = 0;
+  let m;
+  while ((m = FILE_SYMBOL_HEADER_RE.exec(s)) !== null) {
+    const sym = m[1];
+    if (!sym || seen.has(sym)) continue;
+    seen.add(sym);
+    out.push(sym);
+    if (out.length >= cap) break;
+  }
+  return out;
+}
+
 const DIGEST_KIND_SET = new Set(DIGEST_KINDS);
 const FOLD_POLICY_SET = new Set(FOLD_POLICIES);
 const LIFECYCLE_SCOPE_SET = new Set(LIFECYCLE_SCOPES);
@@ -295,23 +383,26 @@ export function createFoldedArgSentinelGuard(extraWhitelist = []) {
 function extractFileRead(args, raw, content) {
   const obj = raw && typeof raw === 'object' ? raw : safeParseJson(content);
   const filePath = (obj && obj.path) || (args && args.path) || '';
+  const bodyForSyms = (obj && typeof obj.content === 'string') ? obj.content : String(content || '');
+  const syms = extractFileReadSymbols(bodyForSyms, 6);
+  const symNote = syms.length ? ` | syms=[${syms.join(', ')}]` : '';
   if (obj && typeof obj === 'object' && ('totalLines' in obj || 'startLine' in obj)) {
     const s = obj.startLine ?? 1;
     const e = obj.endLine ?? s;
     const total = obj.totalLines ?? countLines(obj.content ?? content);
     const trunc = obj.truncated ? ` (truncated${obj.nextStartLine ? `, next=L${obj.nextStartLine}` : ''})` : '';
     return {
-      summary: `${filePath || 'file'} L${s}-${e}/${total}${trunc}`,
-      metrics: { startLine: s, endLine: e, totalLines: total, truncated: Boolean(obj.truncated) },
+      summary: `${filePath || 'file'} L${s}-${e}/${total}${trunc}${symNote}`,
+      metrics: { startLine: s, endLine: e, totalLines: total, truncated: Boolean(obj.truncated), symbols: syms },
       highlights: [],
     };
   }
   const lines = countLines(content);
-  const start = args && args.offset ? Number(args.offset) : 1;
+  const start = args && (args.startLine || args.offset) ? Number(args.startLine || args.offset) : 1;
   const end = start + Math.max(0, lines - 1);
   return {
-    summary: `${filePath || 'file'} L${start}-${end} (${lines}L, ${formatBytesCompact(Buffer.byteLength(content, 'utf8'))})`,
-    metrics: { startLine: start, endLine: end, lines },
+    summary: `${filePath || 'file'} L${start}-${end} (${lines}L, ${formatBytesCompact(Buffer.byteLength(content, 'utf8'))})${symNote}`,
+    metrics: { startLine: start, endLine: end, lines, symbols: syms },
     highlights: [],
   };
 }
@@ -708,7 +799,10 @@ export function extractToolDigest(def, args, rawResult, content, meta = {}) {
   let res = null;
   if (spec.kind === 'custom' && typeof spec.extract === 'function') {
     try {
-      res = spec.extract(args || {}, rawResult, meta);
+      const effectiveRaw = (rawResult !== null && rawResult !== undefined)
+        ? rawResult
+        : (safeParseJson(textContent) ?? textContent);
+      res = spec.extract(args || {}, effectiveRaw, meta);
     } catch {
       res = null;
     }
@@ -794,10 +888,17 @@ export function renderSupersededPointer({ supersededByCallId, ptr, toolName, sum
 export function shouldFoldToolOutput(
   rawContent,
   pointerText,
-  { foldPolicy = 'turn-end', batchSize = 1, singleMargin = DEFAULT_SINGLE_FOLD_MARGIN } = {}
+  { foldPolicy = 'turn-end', batchSize = 1, singleMargin = DEFAULT_SINGLE_FOLD_MARGIN, tier = null, minMaskChars = null } = {}
 ) {
   if (foldPolicy === 'never') return false;
+  if (tier === TOOL_FOLD_TIERS.TIER_0) return false;
   const rawLen = String(rawContent ?? '').length;
+  const effectiveMin = (minMaskChars !== null && minMaskChars !== undefined && Number.isFinite(Number(minMaskChars)))
+    ? Math.max(0, Number(minMaskChars))
+    : (tier !== null && tier !== undefined && DEFAULT_MIN_FOLD_CHARS_BY_TIER[tier] !== undefined
+      ? DEFAULT_MIN_FOLD_CHARS_BY_TIER[tier]
+      : 0);
+  if (rawLen < effectiveMin) return false;
   const ptrLen = String(pointerText ?? '').length;
   if (batchSize >= 3) return rawLen > ptrLen;
   return rawLen > ptrLen + Math.max(0, Number(singleMargin) || 0);
@@ -951,7 +1052,6 @@ const SEARCH_SOUL_TOOLS = new Set([
   'soul_echo_window_search',
   'soul_echo_graph',
   'soul_recall',
-  'soul_query',
   'soul_grep',
   'soul_file',
   'soul_sessions',
@@ -959,7 +1059,7 @@ const SEARCH_SOUL_TOOLS = new Set([
   'soul_ledger_trace',
 ]);
 
-const TEXT_SOUL_TOOLS = new Set(['soul_echo_open', 'soul_frame']);
+const TEXT_SOUL_TOOLS = new Set(['soul_echo_open', 'soul_frame', 'soul_query']);
 
 const SUPERSEDE_STATUS_TOOLS = new Set([
   'soul_health',
@@ -1068,12 +1168,13 @@ export function resolveBuiltinToolDigest(toolName, _pluginId = '') {
     };
   }
 
-  // ── 灵魂 MCP 工具（Design §8.3）──
-  if (SEARCH_SOUL_TOOLS.has(name)) {
-    return { kind: 'search', targetArgs: ['query', 'terms', 'ptr', 'sessionId'], foldPolicy: 'turn-end' };
-  }
+  // ── 灵魂 MCP 工具（Design §8.3 / v4.0 Tier 0 豁免）──
   if (TEXT_SOUL_TOOLS.has(name)) {
-    return { kind: 'text', targetArgs: ['ptr', 'sessionId', 'seq'], foldPolicy: 'turn-end' };
+    return { kind: 'text', targetArgs: ['ptr', 'sessionId', 'seq', 'query'], foldPolicy: 'never', tier: TOOL_FOLD_TIERS.TIER_0 };
+  }
+  if (SEARCH_SOUL_TOOLS.has(name)) {
+    const tier = TIER_1_TOOLS.has(name) ? TOOL_FOLD_TIERS.TIER_1 : TOOL_FOLD_TIERS.TIER_2;
+    return { kind: 'search', targetArgs: ['query', 'terms', 'ptr', 'sessionId'], foldPolicy: 'turn-end', tier };
   }
   if (name.startsWith('qq_') || name.startsWith('soul_federation_')) {
     return {
@@ -1104,52 +1205,79 @@ export function resolveKnownToolDigest(toolName) {
   const name = String(toolName || '').trim();
   switch (name) {
     case 'read_file':
-      return { kind: 'file-read', targetArgs: ['path', 'offset', 'limit'], foldPolicy: 'turn-end' };
+      return { kind: 'file-read', targetArgs: ['path', 'offset', 'limit'], foldPolicy: 'turn-end', tier: TOOL_FOLD_TIERS.TIER_1 };
+    case 'read_file_range':
+      return { kind: 'file-read', targetArgs: ['path', 'startLine', 'endLine', 'offset', 'limit'], foldPolicy: 'turn-end', tier: TOOL_FOLD_TIERS.TIER_1 };
     case 'write_file':
-      return { kind: 'file-edit', targetArgs: ['path'], foldPolicy: 'turn-end', summarizeArg: summarizeWriteFileArg };
+      return { kind: 'file-edit', targetArgs: ['path'], foldPolicy: 'turn-end', tier: TOOL_FOLD_TIERS.TIER_0, summarizeArg: summarizeWriteFileArg };
     case 'edit_file':
+    case 'patch_file':
     case 'apply_patch':
     case 'multi_edit':
-      return { kind: 'file-edit', targetArgs: ['path'], foldPolicy: 'turn-end', summarizeArg: summarizeEditDeltaArg };
+      return { kind: 'file-edit', targetArgs: ['path'], foldPolicy: 'turn-end', tier: TOOL_FOLD_TIERS.TIER_0, summarizeArg: summarizeEditDeltaArg };
+    case 'harness_list_subtasks':
+      return {
+        kind: 'custom',
+        targetArgs: ['status', 'parentSessionId'],
+        foldPolicy: 'never',
+        tier: TOOL_FOLD_TIERS.TIER_0,
+        extract: (_args, raw) => {
+          const obj = raw && typeof raw === 'object' ? raw : safeParseJson(String(raw || ''));
+          const subtasks = obj && Array.isArray(obj.subtasks) ? obj.subtasks : [];
+          const items = subtasks.slice(0, 6).map((s) => `${s.id || s.sessionId || '?'}:${s.status || '?'}`).join(', ');
+          const activeTurns = obj && Array.isArray(obj.activeTurns) ? obj.activeTurns.length : 0;
+          return {
+            summary: `subtasks[${subtasks.length}]${items ? '(' + items + ')' : ''}${activeTurns ? ` | activeTurns=${activeTurns}` : ''}`,
+            metrics: { subtasks: subtasks.length, activeTurns },
+            highlights: [],
+          };
+        },
+      };
     case 'list_dir':
     case 'glob':
+    case 'glob_files':
     case 'grep':
+    case 'grep_files':
     case 'find_files':
-      return { kind: 'search', targetArgs: ['pattern', 'path', 'query'], foldPolicy: 'turn-end' };
+      return { kind: 'search', targetArgs: ['pattern', 'path', 'query'], foldPolicy: 'turn-end', tier: TOOL_FOLD_TIERS.TIER_1 };
     case 'run_shell':
     case 'exec_command':
     case 'run_command':
-      return { kind: 'command', targetArgs: ['command', 'cwd'], foldPolicy: 'turn-end' };
+      return { kind: 'command', targetArgs: ['command', 'cwd'], foldPolicy: 'turn-end', tier: TOOL_FOLD_TIERS.TIER_2 };
     case 'web_search':
     case 'web_fetch':
-      return { kind: 'web', targetArgs: ['query', 'url'], foldPolicy: 'turn-end' };
+      return { kind: 'web', targetArgs: ['query', 'url'], foldPolicy: 'turn-end', tier: TOOL_FOLD_TIERS.TIER_2 };
     case 'ask_user':
-      return { kind: 'text', targetArgs: ['question'], foldPolicy: 'never' };
+      return { kind: 'text', targetArgs: ['question'], foldPolicy: 'never', tier: TOOL_FOLD_TIERS.TIER_0 };
     case 'todo_write':
-      return { kind: 'json', targetArgs: [], foldPolicy: 'turn-end', supersedeKey: 'todo' };
+      return { kind: 'json', targetArgs: [], foldPolicy: 'never', tier: TOOL_FOLD_TIERS.TIER_0, supersedeKey: 'todo' };
     case 'todo_read':
-      return { kind: 'json', targetArgs: [], foldPolicy: 'turn-end', supersedeKey: 'todo_read' };
+      return { kind: 'json', targetArgs: [], foldPolicy: 'never', tier: TOOL_FOLD_TIERS.TIER_0, supersedeKey: 'todo_read' };
     case 'job_start':
-      return { kind: 'command', targetArgs: ['command', 'label'], foldPolicy: 'turn-end' };
+      return { kind: 'command', targetArgs: ['command', 'label'], foldPolicy: 'turn-end', tier: TOOL_FOLD_TIERS.TIER_2 };
     case 'job_status':
-      return { kind: 'json', targetArgs: ['id'], foldPolicy: 'turn-end', supersedeKey: (a) => `job_status:${(a && a.id) || '*'}` };
+      return { kind: 'json', targetArgs: ['id'], foldPolicy: 'turn-end', tier: TOOL_FOLD_TIERS.TIER_2, supersedeKey: (a) => `job_status:${(a && a.id) || '*'}` };
     case 'job_list':
-      return { kind: 'json', targetArgs: [], foldPolicy: 'turn-end', supersedeKey: 'job_list' };
+      return { kind: 'json', targetArgs: [], foldPolicy: 'turn-end', tier: TOOL_FOLD_TIERS.TIER_2, supersedeKey: 'job_list' };
     case 'job_output':
     case 'job_wait':
     case 'job_stop':
-      return { kind: 'command', targetArgs: ['id'], foldPolicy: 'turn-end' };
+      return { kind: 'command', targetArgs: ['id'], foldPolicy: 'turn-end', tier: TOOL_FOLD_TIERS.TIER_2 };
     case 'batch_read':
-      return { kind: 'batch-result', targetArgs: ['paths'], foldPolicy: 'turn-end' };
+      return { kind: 'batch-result', targetArgs: ['paths'], foldPolicy: 'turn-end', tier: TOOL_FOLD_TIERS.TIER_1 };
     case 'code_exec':
     case 'ptc_run':
-      return { kind: 'ptc-script', targetArgs: ['language'], foldPolicy: 'turn-end' };
+      return { kind: 'ptc-script', targetArgs: ['language'], foldPolicy: 'turn-end', tier: TOOL_FOLD_TIERS.TIER_2 };
     case 'delegate':
-      return { kind: 'swarm-dispatch', targetArgs: ['task', 'role'], foldPolicy: 'turn-end' };
+      return { kind: 'swarm-dispatch', targetArgs: ['task', 'role'], foldPolicy: 'turn-end', tier: TOOL_FOLD_TIERS.TIER_2 };
     case 'tool_log_read':
-      return { kind: 'text', targetArgs: ['ptr', 'mode', 'pattern'], foldPolicy: 'never' };
-    default:
+      return { kind: 'text', targetArgs: ['ptr', 'mode', 'pattern'], foldPolicy: 'never', tier: TOOL_FOLD_TIERS.TIER_0 };
+    default: {
+      if (name.startsWith('todo_')) {
+        return { kind: 'json', targetArgs: [], foldPolicy: 'never', tier: TOOL_FOLD_TIERS.TIER_0 };
+      }
       return resolveBuiltinToolDigest(name);
+    }
   }
 }
 

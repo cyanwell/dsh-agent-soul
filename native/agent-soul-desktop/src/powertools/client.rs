@@ -234,7 +234,7 @@ impl PtClient {
             let _ = tx.send(ev);
             if let Ok(g) = repaint.lock() {
                 if let Some(ctx) = g.as_ref() {
-                    ctx.request_repaint();
+                    crate::frame_scheduler::request_repaint_if_visible(ctx);
                 }
             }
         });

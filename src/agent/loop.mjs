@@ -66,6 +66,12 @@ import {
   createPagedOutRegistry,
 } from '../memory/huanqi/working-set.mjs';
 import {
+  createFoldingFeedbackState,
+  createSessionPinRegistry,
+  recordToolReadForFeedback,
+  recordRereadOfMaskedPtr,
+} from '../memory/huanqi/step-masker.mjs';
+import {
   loadFocusState,
   syncFocusStateDeterministic,
   renderFocusState,
@@ -98,6 +104,12 @@ export const DEFAULT_LOOP_REPEAT_LIMIT = 4;
 export const TOOL_RESULT_PREVIEW_CHARS = 800;
 /** 进程内完整工具输出 LRU 保留条数上限 */
 export const TOOL_OUTPUT_LRU_MAX = 200;
+/** v4.0 活跃回合独立工具输出缓冲上限（防止单回合 >200 次工具调用静默驱逐炸穿缓存） */
+export const ACTIVE_TURN_OUTPUT_MAX = 1000;
+export const ACTIVE_TURN_OUTPUT_MAX_BYTES = 64 * 1024 * 1024;
+/** 压缩失败退避上限 */
+export const COMPACT_BACKOFF_BASE_MS = 5000;
+export const COMPACT_BACKOFF_MAX_MS = 60000;
 /** 进程内完整工具输出 LRU 总字节上限（16 MiB，DS7 W6-J） */
 
 export const SOCIAL_CHANNEL_RE = /(?:qq|onebot|social|group|guild|external|aurabot|telegram|discord|webhook|wechat|dingtalk|federation)/iu;
@@ -517,6 +529,13 @@ export class AgentLoop {
     this.__toolOutputsLatest = new Map();
     this.__toolOutputsByPtr = new Map();
     this.__toolOutputsTotalBytes = 0;
+    // ★ v4.0：活跃回合独立工具输出隔离桶（上限 1000 条 / 64 MiB，回合 finally 后迁入全局 LRU）
+    this.__activeTurnOutputs = new Map();
+    // ★ v4.0：按会话隔离的显式 pin 槽位注册表、水位档位、单调前缀已遮蔽集合与压缩退避状态
+    this.__sessionPinRegistries = new Map();
+    this.__sessionFoldingBands = new Map();
+    this.__sessionCommittedMaskedKeys = new Map();
+    this.__compactBackoff = new Map();
     // ★ v4.2.9：向 context.mjs 注册原生 s_* 会话水位读取器（供 soul_context 直接消费）
     this.__unregisterNativePressure = registerNativePressureReader((sid) => ({
       engineSnapshot: this.getSessionEngineSnapshot(sid),
@@ -547,9 +566,139 @@ export class AgentLoop {
     this.__sessionPrefixFingerprints?.clear?.();
     this.__sessionEngineSnapshots?.clear?.();
     this.__sessionBudgets?.clear?.();
+    this.__activeTurnOutputs?.clear?.();
+    this.__sessionPinRegistries?.clear?.();
+    this.__sessionFoldingBands?.clear?.();
+    this.__sessionCommittedMaskedKeys?.clear?.();
+    this.__compactBackoff?.clear?.();
   }
 
-  /** 写入一条完整工具调用输出至内存 LRU（保留最近 200 条且 ≤16 MiB，跨轮同名 callId 零覆写）。 */
+  /** 获取或创建指定会话的显式 pin 槽位注册表（上限 5 槽位 LRU + 跨 3 回合 TTL）。 */
+  getSessionPinRegistry(sessionId) {
+    const sid = String(sessionId || '').trim() || 'default';
+    if (!(this.__sessionPinRegistries instanceof Map)) this.__sessionPinRegistries = new Map();
+    let reg = this.__sessionPinRegistries.get(sid);
+    if (!reg) {
+      reg = createSessionPinRegistry();
+      this.__sessionPinRegistries.set(sid, reg);
+    }
+    return reg;
+  }
+
+  /** 获取或创建指定会话的单调前缀已遮蔽集合（仅在 epoch 压缩时重置）。 */
+  getSessionCommittedMaskedKeys(sessionId) {
+    const sid = String(sessionId || '').trim() || 'default';
+    if (!(this.__sessionCommittedMaskedKeys instanceof Map)) this.__sessionCommittedMaskedKeys = new Map();
+    let set = this.__sessionCommittedMaskedKeys.get(sid);
+    if (!set) {
+      set = new Set();
+      this.__sessionCommittedMaskedKeys.set(sid, set);
+    }
+    return set;
+  }
+
+  /** 开启指定回合的独立工具输出隔离桶（上限 1000 条 / 64 MiB）。 */
+  beginActiveTurnOutputs(turnId) {
+    const tid = String(turnId || '').trim();
+    if (!tid) return null;
+    if (!(this.__activeTurnOutputs instanceof Map)) this.__activeTurnOutputs = new Map();
+    let bucket = this.__activeTurnOutputs.get(tid);
+    if (!bucket) {
+      bucket = {
+        entries: new Map(),
+        latest: new Map(),
+        byPtr: new Map(),
+        totalBytes: 0,
+        evictedCount: 0,
+      };
+      this.__activeTurnOutputs.set(tid, bucket);
+    }
+    return bucket;
+  }
+
+  /** 标记某条活跃回合输出已被合法 step-mask（极端超限下仅允许驱逐此类条目）。 */
+  markToolOutputMasked(turnId, ptrOrKey) {
+    const tid = String(turnId || '').trim();
+    const target = String(ptrOrKey || '').trim();
+    if (!tid || !target || !(this.__activeTurnOutputs instanceof Map)) return false;
+    const bucket = this.__activeTurnOutputs.get(tid);
+    if (!bucket) return false;
+    const byPtrKey = bucket.byPtr.get(target);
+    const entry = (byPtrKey && bucket.entries.get(byPtrKey)) || bucket.entries.get(target);
+    if (entry) {
+      entry.masked = true;
+      return true;
+    }
+    for (const e of bucket.entries.values()) {
+      if (e.toolPtr === target || e.callId === target) {
+        e.masked = true;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 回合结束后将活跃回合隔离桶迁入全局 200 条 / 16 MiB LRU。 */
+  releaseActiveTurnOutputs(turnId) {
+    const tid = String(turnId || '').trim();
+    if (!tid || !(this.__activeTurnOutputs instanceof Map)) return 0;
+    const bucket = this.__activeTurnOutputs.get(tid);
+    if (!bucket) return 0;
+    this.__activeTurnOutputs.delete(tid);
+    let moved = 0;
+    for (const entry of bucket.entries.values()) {
+      this.#insertIntoGlobalToolOutputs(entry);
+      moved += 1;
+    }
+    return moved;
+  }
+
+  #insertIntoGlobalToolOutputs(entry) {
+    if (!entry) return;
+    const sid = String(entry.sessionId);
+    const cid = String(entry.callId);
+    const legacyKey = `${sid}\0${cid}`;
+    const hasScope = Boolean(
+      entry.execKey
+      || entry.turnId
+      || (entry.step !== undefined && entry.step !== null)
+      || (entry.callOrdinal !== undefined && entry.callOrdinal !== null)
+    );
+    const key = hasScope
+      ? `${legacyKey}\0${entry.execKey || `${entry.turnId || ''}:${entry.step ?? ''}:${entry.callOrdinal ?? ''}`}`
+      : legacyKey;
+    const prevEntry = this.__toolOutputs.get(key);
+    if (prevEntry) {
+      this.__toolOutputsTotalBytes = Math.max(0, this.__toolOutputsTotalBytes - (prevEntry.storedBytes || 0));
+      this.__toolOutputs.delete(key);
+    }
+    this.__toolOutputs.set(key, entry);
+    this.__toolOutputsTotalBytes += (entry.storedBytes || 0);
+    this.__toolOutputsLatest.set(legacyKey, key);
+    if (entry.toolPtr) {
+      this.__toolOutputsByPtr.set(entry.toolPtr, key);
+    }
+    while (
+      this.__toolOutputs.size > TOOL_OUTPUT_LRU_MAX
+      || (this.__toolOutputsTotalBytes > TOOL_OUTPUT_LRU_MAX_BYTES && this.__toolOutputs.size > 1)
+    ) {
+      const oldestKey = this.__toolOutputs.keys().next().value;
+      const oldest = this.__toolOutputs.get(oldestKey);
+      this.__toolOutputs.delete(oldestKey);
+      if (oldest) {
+        this.__toolOutputsTotalBytes = Math.max(0, this.__toolOutputsTotalBytes - (oldest.storedBytes || 0));
+        const oldLegacy = `${oldest.sessionId}\0${oldest.callId}`;
+        if (this.__toolOutputsLatest.get(oldLegacy) === oldestKey) {
+          this.__toolOutputsLatest.delete(oldLegacy);
+        }
+        if (oldest.toolPtr && this.__toolOutputsByPtr.get(oldest.toolPtr) === oldestKey) {
+          this.__toolOutputsByPtr.delete(oldest.toolPtr);
+        }
+      }
+    }
+  }
+
+  /** 写入一条完整工具调用输出：活跃回合写入隔离桶（1000 条 / 64 MiB，严禁驱逐未折帧/args），否则写入全局 LRU。 */
   recordToolOutput(record) {
     try {
       if (!record || !record.sessionId || !record.callId) return null;
@@ -576,7 +725,7 @@ export class AgentLoop {
         ...(record.execKey ? { execKey: String(record.execKey) } : {}),
         name: String(record.name || 'tool'),
         tool: String(record.name || 'tool'),
-        args: record.args && typeof record.args === 'object' ? structuredClone(record.args) : (record.args ?? {}),
+        args: record.args && typeof record.args === 'object' ? record.args : (record.args ?? {}),
         ok: Boolean(record.ok),
         content: storedContent,
         output: storedContent,
@@ -591,91 +740,112 @@ export class AgentLoop {
         parallel: Boolean(record.parallel),
         ...(record.turnId ? { turnId: record.turnId } : {}),
         step: Number.isFinite(Number(record.step)) ? Number(record.step) : null,
+        masked: Boolean(record.masked),
         createdAt: record.createdAt || new Date().toISOString(),
       };
-      const prevEntry = this.__toolOutputs.get(key);
-      if (prevEntry) {
-        this.__toolOutputsTotalBytes = Math.max(0, this.__toolOutputsTotalBytes - (prevEntry.storedBytes || 0));
-        this.__toolOutputs.delete(key);
-      }
-      this.__toolOutputs.set(key, entry);
-      this.__toolOutputsTotalBytes += storedBytes;
-      this.__toolOutputsLatest.set(legacyKey, key);
-      if (entry.toolPtr) {
-        this.__toolOutputsByPtr.set(entry.toolPtr, key);
-      }
-      while (
-        this.__toolOutputs.size > TOOL_OUTPUT_LRU_MAX
-        || (this.__toolOutputsTotalBytes > TOOL_OUTPUT_LRU_MAX_BYTES && this.__toolOutputs.size > 1)
-      ) {
-        const oldestKey = this.__toolOutputs.keys().next().value;
-        const oldest = this.__toolOutputs.get(oldestKey);
-        this.__toolOutputs.delete(oldestKey);
-        if (oldest) {
-          this.__toolOutputsTotalBytes = Math.max(0, this.__toolOutputsTotalBytes - (oldest.storedBytes || 0));
-          const oldLegacy = `${oldest.sessionId}\0${oldest.callId}`;
-          if (this.__toolOutputsLatest.get(oldLegacy) === oldestKey) {
-            this.__toolOutputsLatest.delete(oldLegacy);
-          }
-          if (oldest.toolPtr && this.__toolOutputsByPtr.get(oldest.toolPtr) === oldestKey) {
-            this.__toolOutputsByPtr.delete(oldest.toolPtr);
+
+      const tid = record.turnId ? String(record.turnId).trim() : '';
+      const activeBucket = tid && this.__activeTurnOutputs instanceof Map
+        ? this.__activeTurnOutputs.get(tid)
+        : null;
+      if (activeBucket) {
+        const prev = activeBucket.entries.get(key);
+        if (prev) {
+          activeBucket.totalBytes = Math.max(0, activeBucket.totalBytes - (prev.storedBytes || 0));
+          activeBucket.entries.delete(key);
+        }
+        activeBucket.entries.set(key, entry);
+        activeBucket.totalBytes += storedBytes;
+        activeBucket.latest.set(legacyKey, key);
+        if (entry.toolPtr) activeBucket.byPtr.set(entry.toolPtr, key);
+
+        // 极端超限（>1000 条 或 >64 MiB）：仅驱逐已被合法 step-mask 的旧结果正文（绝不驱逐 args 或未折帧！）
+        if (activeBucket.entries.size > ACTIVE_TURN_OUTPUT_MAX || activeBucket.totalBytes > ACTIVE_TURN_OUTPUT_MAX_BYTES) {
+          for (const [oldKey, oldEntry] of activeBucket.entries.entries()) {
+            if (activeBucket.entries.size <= ACTIVE_TURN_OUTPUT_MAX && activeBucket.totalBytes <= ACTIVE_TURN_OUTPUT_MAX_BYTES) break;
+            if (!oldEntry || !oldEntry.masked || oldEntry.contentEvicted || oldKey === key) continue;
+            activeBucket.totalBytes = Math.max(0, activeBucket.totalBytes - (oldEntry.storedBytes || 0));
+            oldEntry.content = '';
+            oldEntry.output = '';
+            oldEntry.storedBytes = 0;
+            oldEntry.contentEvicted = true;
+            activeBucket.evictedCount += 1;
           }
         }
+        return entry;
       }
+
+      this.#insertIntoGlobalToolOutputs(entry);
       return entry;
     } catch {
       return null;
     }
   }
 
-  /** 按 sessionId + callId（可选 turnId/step/execKey/toolPtr 精准定位）读取内存 LRU 中的完整工具输出。 */
+  /** 按 sessionId + callId 读取完整工具输出（优先查活跃回合隔离桶，再查全局 LRU；只读热路径零 structuredClone）。 */
   getToolOutput(sessionId, callId, lookupOpts = null) {
     const sid = String(sessionId || '').trim();
     const cid = String(callId || '').trim();
     if (!sid || !cid) return null;
 
-    let key = null;
-    if (lookupOpts && typeof lookupOpts === 'object') {
-      if (lookupOpts.toolPtr && this.__toolOutputsByPtr.has(String(lookupOpts.toolPtr))) {
-        const candidateKey = this.__toolOutputsByPtr.get(String(lookupOpts.toolPtr));
-        const candidate = this.__toolOutputs.get(candidateKey);
-        if (candidate && candidate.sessionId === sid) key = candidateKey;
-      }
-      if (!key && (lookupOpts.execKey || lookupOpts.turnId || lookupOpts.step != null)) {
-        const legacyPrefix = `${sid}\0${cid}`;
-        if (lookupOpts.execKey && this.__toolOutputs.has(`${legacyPrefix}\0${lookupOpts.execKey}`)) {
-          key = `${legacyPrefix}\0${lookupOpts.execKey}`;
-        } else {
-          for (const [k, v] of this.__toolOutputs.entries()) {
-            if (v.sessionId !== sid || v.callId !== cid) continue;
-            if (lookupOpts.turnId && v.turnId && v.turnId !== lookupOpts.turnId) continue;
-            if (lookupOpts.step != null && v.step != null && v.step !== Number(lookupOpts.step)) continue;
-            key = k;
+    const lookupInContainer = (entriesMap, latestMap, byPtrMap) => {
+      if (!(entriesMap instanceof Map) || entriesMap.size === 0) return null;
+      let key = null;
+      if (lookupOpts && typeof lookupOpts === 'object') {
+        if (lookupOpts.toolPtr && byPtrMap && byPtrMap.has(String(lookupOpts.toolPtr))) {
+          const candidateKey = byPtrMap.get(String(lookupOpts.toolPtr));
+          const candidate = entriesMap.get(candidateKey);
+          if (candidate && candidate.sessionId === sid) key = candidateKey;
+        }
+        if (!key && (lookupOpts.execKey || lookupOpts.turnId || lookupOpts.step != null)) {
+          const legacyPrefix = `${sid}\0${cid}`;
+          if (lookupOpts.execKey && entriesMap.has(`${legacyPrefix}\0${lookupOpts.execKey}`)) {
+            key = `${legacyPrefix}\0${lookupOpts.execKey}`;
+          } else {
+            for (const [k, v] of entriesMap.entries()) {
+              if (v.sessionId !== sid || v.callId !== cid) continue;
+              if (lookupOpts.turnId && v.turnId && v.turnId !== lookupOpts.turnId) continue;
+              if (lookupOpts.step != null && v.step != null && v.step !== Number(lookupOpts.step)) continue;
+              key = k;
+            }
           }
+        }
+      }
+      if (!key) {
+        const legacyKey = `${sid}\0${cid}`;
+        if (entriesMap.has(legacyKey)) {
+          key = legacyKey;
+        } else if (latestMap && latestMap.has(legacyKey)) {
+          const latestKey = latestMap.get(legacyKey);
+          if (entriesMap.has(latestKey)) key = latestKey;
+        }
+      }
+      if (!key) return null;
+      return { key, entry: entriesMap.get(key) };
+    };
+
+    // 1. 优先查活跃回合隔离桶
+    if (this.__activeTurnOutputs instanceof Map && this.__activeTurnOutputs.size > 0) {
+      if (lookupOpts && lookupOpts.turnId) {
+        const b = this.__activeTurnOutputs.get(String(lookupOpts.turnId));
+        if (b) {
+          const hit = lookupInContainer(b.entries, b.latest, b.byPtr);
+          if (hit && hit.entry) return { ...hit.entry };
+        }
+      } else {
+        for (const b of this.__activeTurnOutputs.values()) {
+          const hit = lookupInContainer(b.entries, b.latest, b.byPtr);
+          if (hit && hit.entry) return { ...hit.entry };
         }
       }
     }
 
-    if (!key) {
-      const legacyKey = `${sid}\0${cid}`;
-      if (this.__toolOutputs.has(legacyKey)) {
-        key = legacyKey;
-      } else if (this.__toolOutputsLatest.has(legacyKey)) {
-        const latestKey = this.__toolOutputsLatest.get(legacyKey);
-        if (this.__toolOutputs.has(latestKey)) key = latestKey;
-      }
-    }
-
-    if (!key) return null;
-    const entry = this.__toolOutputs.get(key);
-    if (!entry) return null;
-    // 刷新 LRU 热度
-    this.__toolOutputs.delete(key);
-    this.__toolOutputs.set(key, entry);
-    return {
-      ...entry,
-      args: entry.args && typeof entry.args === 'object' ? structuredClone(entry.args) : entry.args,
-    };
+    // 2. 回退查全局 LRU（刷新热度，零 structuredClone）
+    const hit = lookupInContainer(this.__toolOutputs, this.__toolOutputsLatest, this.__toolOutputsByPtr);
+    if (!hit || !hit.entry) return null;
+    this.__toolOutputs.delete(hit.key);
+    this.__toolOutputs.set(hit.key, hit.entry);
+    return { ...hit.entry };
   }
 
   /** 列出指定会话最近缓存的工具输出摘要。 */
@@ -768,25 +938,87 @@ export class AgentLoop {
     };
   }
 
-  /** 写入指定会话的最新上下文预算快照（有界 64 条 LRU + 向后兼容 __lastBudget）。 */
+  #liveBudgetSidecarPath(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid || sid === '.' || sid === '..' || sid.includes('..') || /[\\/\0%]/.test(sid)) return '';
+    const st = this.store;
+    if (!st) return '';
+    const rootDir = (typeof st.root === 'string' && st.root.trim())
+      ? st.root.trim()
+      : (typeof st.dataDir === 'string' && st.dataDir.trim() ? path.join(st.dataDir.trim(), 'sessions') : '');
+    if (!rootDir) return '';
+    return path.join(rootDir, sid, 'live-budget.json');
+  }
+
+  /** 持久化轻量 per-session liveBudget 快照（避免重启后回落 39% 错估水位）。 */
+  persistSessionBudget(sessionId, budgetSnap) {
+    if (readonlyEnabled()) return false;
+    const fp = this.#liveBudgetSidecarPath(sessionId);
+    if (!fp || !budgetSnap || typeof budgetSnap !== 'object') return false;
+    try {
+      const dir = path.dirname(fp);
+      if (!fs.existsSync(dir)) return false;
+      const lightweight = {
+        sessionId: String(sessionId),
+        kept: Number(budgetSnap.kept) || 0,
+        keptTokens: Number(budgetSnap.keptTokens) || 0,
+        totalTokens: Number(budgetSnap.totalTokens) || 0,
+        calibratedTotalTokens: Number(budgetSnap.calibratedTotalTokens) || 0,
+        budgetTokens: Number(budgetSnap.budgetTokens) || 0,
+        contextWindow: Number(budgetSnap.contextWindow) || 0,
+        contextWindowSource: budgetSnap.contextWindowSource || null,
+        watermarkRatio: Number(budgetSnap.watermarkRatio) || 0,
+        foldedTools: budgetSnap.foldedTools || null,
+        sixSlotBreakdown: budgetSnap.sixSlotBreakdown || null,
+        sixSlots: budgetSnap.sixSlots || null,
+        dsbDecisionSummary: budgetSnap.dsbDecisionSummary || null,
+        foldingState: budgetSnap.foldingState || null,
+        at: budgetSnap.at || new Date().toISOString(),
+      };
+      const tmp = `${fp}.tmp.${process.pid}.${Date.now()}`;
+      fs.writeFileSync(tmp, JSON.stringify(lightweight), 'utf8');
+      fs.renameSync(tmp, fp);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 从磁盘 sidecar 恢复持久化 liveBudget 快照。 */
+  loadPersistedSessionBudget(sessionId) {
+    const fp = this.#liveBudgetSidecarPath(sessionId);
+    if (!fp) return null;
+    try {
+      if (!fs.existsSync(fp)) return null;
+      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || !(Number(parsed.budgetTokens) > 0)) return null;
+      return { ...parsed, persisted: true };
+    } catch {
+      return null;
+    }
+  }
+
+  /** 写入指定会话的最新上下文预算快照（有界 64 条 LRU + 持久化 sidecar + 向后兼容 __lastBudget）。 */
   recordSessionBudget(sessionId, budgetSnap) {
     const sid = String(sessionId || '').trim();
     if (!sid || !budgetSnap || typeof budgetSnap !== 'object') return null;
+    const snapWithAt = budgetSnap.at ? budgetSnap : { ...budgetSnap, at: new Date().toISOString() };
     if (!(this.__sessionBudgets instanceof Map)) this.__sessionBudgets = new Map();
     if (this.__sessionBudgets.has(sid)) this.__sessionBudgets.delete(sid);
-    this.__sessionBudgets.set(sid, budgetSnap);
+    this.__sessionBudgets.set(sid, snapWithAt);
     const maxEntries = Number(this.__maxSessionBudgets) > 0 ? Number(this.__maxSessionBudgets) : 64;
     while (this.__sessionBudgets.size > maxEntries) {
       const oldestKey = this.__sessionBudgets.keys().next().value;
       if (oldestKey === undefined) break;
       this.__sessionBudgets.delete(oldestKey);
     }
-    this.__lastBudget = budgetSnap;
+    this.__lastBudget = snapWithAt;
     this.__budgetSession = sid;
-    return budgetSnap;
+    this.persistSessionBudget(sid, snapWithAt);
+    return snapWithAt;
   }
 
-  /** 按 sessionId 读取最近一次上下文预算快照（优先查有界 Map，回退兼容旧字段 __lastBudget）。 */
+  /** 按 sessionId 读取最近一次上下文预算快照（内存 LRU → 持久化 sidecar → __lastBudget）。 */
   getSessionBudget(sessionId) {
     const sid = String(sessionId || '').trim();
     if (!sid) return null;
@@ -796,7 +1028,52 @@ export class AgentLoop {
     if (this.__lastBudget && this.__budgetSession === sid) {
       return this.__lastBudget;
     }
+    const persisted = this.loadPersistedSessionBudget(sid);
+    if (persisted) {
+      if (!(this.__sessionBudgets instanceof Map)) this.__sessionBudgets = new Map();
+      this.__sessionBudgets.set(sid, persisted);
+      return persisted;
+    }
     return null;
+  }
+
+  /** 记录压缩跳过原因并计算指数退避冷却（修复 loop.mjs:3008 静默吞错）。 */
+  recordCompactSkipBackoff(sessionId, reason, details = {}) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return null;
+    if (!(this.__compactBackoff instanceof Map)) this.__compactBackoff = new Map();
+    const prev = this.__compactBackoff.get(sid) || { consecutiveFailures: 0, lastSkipReason: null };
+    const consecutiveFailures = (Number(prev.consecutiveFailures) || 0) + 1;
+    const cooldownMs = Math.min(COMPACT_BACKOFF_MAX_MS, COMPACT_BACKOFF_BASE_MS * Math.pow(2, Math.min(4, consecutiveFailures - 1)));
+    const cooldownSteps = Math.min(12, 2 * consecutiveFailures);
+    const now = Date.now();
+    const next = {
+      consecutiveFailures,
+      lastSkipReason: String(reason || 'compact_not_applied'),
+      reasonChanged: prev.lastSkipReason !== String(reason || 'compact_not_applied'),
+      lastFailedAt: now,
+      cooldownMs,
+      cooldownUntilMs: now + cooldownMs,
+      cooldownSteps,
+      details: details || null,
+    };
+    this.__compactBackoff.set(sid, next);
+    return next;
+  }
+
+  clearCompactBackoff(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid || !(this.__compactBackoff instanceof Map)) return;
+    this.__compactBackoff.delete(sid);
+  }
+
+  getCompactBackoff(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid || !(this.__compactBackoff instanceof Map)) return null;
+    const st = this.__compactBackoff.get(sid);
+    if (!st) return null;
+    if (Date.now() >= st.cooldownUntilMs) return null;
+    return st;
   }
 
   /** 读取指定会话的实时引擎快照（六槽位 token、缓存命中率、模型与思考强度）；未采样过返回 null，不捏造全 0 遥测。 */
@@ -1566,7 +1843,11 @@ export class AgentLoop {
 
       const keepInlineForLifecycle = Boolean(lcMeta && (lcMeta.scope === 'result' || lcMeta.scope === 'both'));
       const nonDurableInline = !toolPtrDurable ? clipNonDurableInlineContent(content) : content;
-      const frameContent = (folded && !keepInlineForLifecycle) ? pointerText : nonDurableInline;
+      const contextFolded = Boolean(folded && !keepInlineForLifecycle);
+      const previewTruncated = Boolean(truncated);
+      const frameContent = contextFolded ? pointerText : nonDurableInline;
+      const pinRegForArt = this.getSessionPinRegistry(sessionId);
+      const isPinnedForArt = Boolean(pinRegForArt && pinRegForArt.isPinned({ ptr: toolPtr || '', filePath: call.args?.path || call.args?.filePath || '' }));
       const resultFramePayload = {
         callId: call.id,
         name: call.name,
@@ -1576,12 +1857,15 @@ export class AgentLoop {
         ...(toolPtr ? { toolPtr } : {}),
         ...(!toolPtrDurable ? { toolLogDurable: false, toolLogStorageState: 'non-durable-inline' } : {}),
         folded,
+        contextFolded,
+        previewTruncated,
+        ...(isPinnedForArt ? { pinned: true } : {}),
         foldPolicy,
         ...(pointerText ? { pointerText } : {}),
         ...(digestInfo.summary ? { digestSummary: digestInfo.summary } : {}),
         // 动态长度判定 + 持久性门闩：仅 durable:true 且原文长于指针时存轻量指针；durable:false 保留裁剪后内联内容
         content: frameContent,
-        ...(folded && !keepInlineForLifecycle ? {} : { inlineContent: nonDurableInline }),
+        ...(contextFolded ? {} : { inlineContent: nonDurableInline }),
         ...(lcMeta ? { lifecycleKey: lcMeta.key, lifecycleScope: lcMeta.scope } : {}),
         ...(supersedeKey ? { supersedeKey } : {}),
         batchSize,
@@ -1606,6 +1890,9 @@ export class AgentLoop {
         preview,
         durationMs: safeDurationMs,
         truncated,
+        previewTruncated,
+        contextFolded,
+        ...(isPinnedForArt ? { pinned: true } : {}),
         fullLength,
         outputRef,
         ...(toolPtr ? { toolPtr, folded } : {}),
@@ -1804,6 +2091,29 @@ export class AgentLoop {
       const stepMaskBatchStrideCfg = (turnOpts && turnOpts.stepMaskBatchStride !== undefined)
         ? Number(turnOpts.stepMaskBatchStride)
         : (ctxCfg.stepMaskBatchStride !== undefined ? Number(ctxCfg.stepMaskBatchStride) : 3);
+      const stepMaskEnabledCfg = (turnOpts && turnOpts.stepMaskEnabled !== undefined)
+        ? Boolean(turnOpts.stepMaskEnabled)
+        : (ctxCfg.stepMaskEnabled !== undefined ? Boolean(ctxCfg.stepMaskEnabled) : true);
+      const stepMaskKeepStepsCfg = (turnOpts && turnOpts.stepMaskKeepSteps !== undefined)
+        ? Number(turnOpts.stepMaskKeepSteps)
+        : (ctxCfg.stepMaskKeepSteps !== undefined ? Number(ctxCfg.stepMaskKeepSteps) : 3);
+      const stepMaskMinCharsCfg = (turnOpts && turnOpts.stepMaskMinChars !== undefined)
+        ? Number(turnOpts.stepMaskMinChars)
+        : (ctxCfg.stepMaskMinChars !== undefined ? Number(ctxCfg.stepMaskMinChars) : 1200);
+      const stepMaskPressureCharsCfg = (turnOpts && turnOpts.stepMaskPressureChars !== undefined)
+        ? Number(turnOpts.stepMaskPressureChars)
+        : (ctxCfg.stepMaskPressureChars !== undefined ? Number(ctxCfg.stepMaskPressureChars) : 96000);
+      const foldingModeCfg = (turnOpts && turnOpts.foldingMode)
+        || ctxCfg.foldingMode
+        || (prefixCacheModeCfg === 'turn-fold' || prefixCacheModeCfg === 'sliding-fold' || prefixCacheModeCfg === 'sticky-epoch'
+          ? 'fixed'
+          : 'adaptive');
+      const greenRatioCfg = (turnOpts && turnOpts.greenRatio !== undefined)
+        ? Number(turnOpts.greenRatio)
+        : (ctxCfg.greenRatio !== undefined ? Number(ctxCfg.greenRatio) : 0.30);
+      const yellowRatioCfg = (turnOpts && turnOpts.yellowRatio !== undefined)
+        ? Number(turnOpts.yellowRatio)
+        : (ctxCfg.yellowRatio !== undefined ? Number(ctxCfg.yellowRatio) : 0.60);
       const stickyImagesUntilEpochCfg = (turnOpts && turnOpts.stickyImagesUntilEpoch !== undefined)
         ? Boolean(turnOpts.stickyImagesUntilEpoch)
         : (ctxCfg.stickyImagesUntilEpoch !== undefined ? Boolean(ctxCfg.stickyImagesUntilEpoch) : true);
@@ -1820,6 +2130,13 @@ export class AgentLoop {
         prefixCacheModeCfg,
         turnFoldPressureCharsCfg,
         stepMaskBatchStrideCfg,
+        stepMaskEnabledCfg,
+        stepMaskKeepStepsCfg,
+        stepMaskMinCharsCfg,
+        stepMaskPressureCharsCfg,
+        foldingModeCfg,
+        greenRatioCfg,
+        yellowRatioCfg,
         stickyImagesUntilEpochCfg,
       };
     };
@@ -1836,8 +2153,21 @@ export class AgentLoop {
       prefixCacheModeCfg,
       turnFoldPressureCharsCfg,
       stepMaskBatchStrideCfg,
+      stepMaskEnabledCfg,
+      stepMaskKeepStepsCfg,
+      stepMaskMinCharsCfg,
+      stepMaskPressureCharsCfg,
+      foldingModeCfg,
+      greenRatioCfg,
+      yellowRatioCfg,
       stickyImagesUntilEpochCfg,
     } = resolveLiveCtxParams();
+    // ★ v4.0：开启本回合独立工具输出隔离桶 + 绑定会话级 pin 注册表与抖动自愈反馈状态
+    this.beginActiveTurnOutputs(currentTurnId);
+    const turnPinRegistry = this.getSessionPinRegistry(sessionId);
+    const sessionCommittedMasked = this.getSessionCommittedMaskedKeys(sessionId);
+    const foldingFeedbackState = createFoldingFeedbackState();
+    foldingFeedbackState.committedMaskedKeys = sessionCommittedMasked;
     if (!this.__tokenCalibrator) this.__tokenCalibrator = createTokenUsageCalibrator();
     let prevStepMessages = null;
     let prevStepBudget = null;
@@ -2216,12 +2546,27 @@ export class AgentLoop {
           onEvent: emit,
           toolPolicy: activeToolPolicy,
           approved: true,
+          pinRegistry: turnPinRegistry,
+          foldingFeedbackState,
+          isPtrMasked: (ptr) => Boolean(ptr && (sessionCommittedMasked.has(ptr) || foldingFeedbackState.maskedPtrsThisTurn.has(ptr))),
+          onRereadPtr: (ptr, fp) => {
+            recordRereadOfMaskedPtr(foldingFeedbackState, ptr, fp || '', steps);
+          },
           ...(effectiveWorkspace ? { workspace: effectiveWorkspace } : {}),
           ...(turnOpts && turnOpts.readonly === true ? { readonly: true } : {}),
           ...(turnOpts && turnOpts.preset ? { preset: turnOpts.preset, ptcConfig: turnOpts.preset.ptc, readonly: Boolean(turnOpts.preset.readonly || turnOpts.readonly) } : {}),
         });
         if (!r || typeof r !== 'object') {
           r = { ok: false, error: '未知工具返回' };
+        }
+        // Layer 3：追踪本回合 read_file / read_file_range / tool_log_read 读取行为以检测抖动
+        if (call.name === 'read_file' || call.name === 'read_file_range' || call.name === 'tool_log_read') {
+          recordToolReadForFeedback(foldingFeedbackState, {
+            filePath: String((call.args && (call.args.path || call.args.filePath || call.args.file)) || ''),
+            ptr: String((call.args && call.args.ptr) || ''),
+            step: steps,
+            toolName: call.name,
+          });
         }
       } catch (err) {
         r = { ok: false, error: String((err && err.message) || err) };
@@ -2847,6 +3192,13 @@ export class AgentLoop {
         prefixCacheModeCfg,
         turnFoldPressureCharsCfg,
         stepMaskBatchStrideCfg,
+        stepMaskEnabledCfg,
+        stepMaskKeepStepsCfg,
+        stepMaskMinCharsCfg,
+        stepMaskPressureCharsCfg,
+        foldingModeCfg,
+        greenRatioCfg,
+        yellowRatioCfg,
         stickyImagesUntilEpochCfg,
       } = resolveLiveCtxParams());
 
@@ -2902,6 +3254,7 @@ export class AgentLoop {
         ? turnOpts.memoryPairCouplings
         : turnEchoPairCouplings;
 
+      const prevFoldingBand = (this.__sessionFoldingBands instanceof Map && this.__sessionFoldingBands.get(sessionId)) || 'GREEN';
       const buildPrepared = (allowSyncAutoCompact = false) => prepareHarnessContext({
         store: this.store,
         sessionId,
@@ -2917,8 +3270,19 @@ export class AgentLoop {
         tailSections: stepTailSections,
         runtimeTail: true,
         prefixCacheMode: prefixCacheModeCfg,
+        foldingMode: foldingModeCfg,
+        greenRatio: greenRatioCfg,
+        yellowRatio: yellowRatioCfg,
+        prevBand: prevFoldingBand,
+        stepMaskEnabled: stepMaskEnabledCfg,
+        stepMaskKeepSteps: stepMaskKeepStepsCfg,
+        stepMaskMinChars: stepMaskMinCharsCfg,
+        stepMaskPressureChars: stepMaskPressureCharsCfg,
         turnFoldPressureChars: turnFoldPressureCharsCfg,
         stepMaskBatchStride: stepMaskBatchStrideCfg,
+        pinRegistry: turnPinRegistry,
+        foldingFeedbackState,
+        committedMaskedKeys: sessionCommittedMasked,
         stickyImagesUntilEpoch: stickyImagesUntilEpochCfg,
         currentTurnId,
         isLifecycleActive: resolveLifecycleActive,
@@ -2958,6 +3322,18 @@ export class AgentLoop {
 
       // 先做无副作用装配，再结合真实 usage 校准值与切模型窗口变化决定是否触发异步两段式检查点压缩
       let prepared = buildPrepared(false);
+      // 同步记录当前会话自适应水位档位与已遮蔽条目（支撑极端超限只驱逐已折帧）
+      if (prepared.foldingState && prepared.foldingState.band) {
+        if (!(this.__sessionFoldingBands instanceof Map)) this.__sessionFoldingBands = new Map();
+        this.__sessionFoldingBands.set(sessionId, prepared.foldingState.band);
+      }
+      if (prepared.stepMasked && Array.isArray(prepared.stepMasked.items)) {
+        for (const it of prepared.stepMasked.items) {
+          if (it && (it.ptr || it.callId)) {
+            this.markToolOutputMasked(currentTurnId, it.ptr || it.callId);
+          }
+        }
+      }
       let asyncCompacted = null;
       let calibratedTotalTokens = this.__tokenCalibrator.refineEstimate({
         modelId: effectiveProfile.model,
@@ -2984,10 +3360,12 @@ export class AgentLoop {
         compactRatio: compactRatioCfg,
       });
 
+      const activeCompactBackoff = shrunkByModelSwitch ? null : this.getCompactBackoff(sessionId);
       if (
         turnOpts?.autoCompact !== false
         && !readonlyEnabled()
         && epochGate.allow
+        && !activeCompactBackoff
         && prepared.frames.length > keepTailCfg
       ) {
         const preCompactFrames = Array.isArray(prepared.frames) ? prepared.frames.slice(0, Math.max(0, prepared.frames.length - keepTailCfg)) : [];
@@ -3007,6 +3385,9 @@ export class AgentLoop {
         });
         if (cRes && cRes.ok && cRes.compacted) {
           asyncCompacted = cRes;
+          this.clearCompactBackoff(sessionId);
+          // epoch 压缩切换新纪元：清理旧纪元的单调前缀遮蔽锁定表
+          sessionCommittedMasked.clear();
           // P0-07: 换气 × ECHO 双向契约——向工作集传完整 pagedOutBindings（含 epoch/sourceId/namespace/acl/contentHash）而非裸门牌
           if (!this.__pagedOutRegistry) this.__pagedOutRegistry = createPagedOutRegistry();
           const pagedContract = extractPagedOutContract(preCompactFrames, sessionId, {
@@ -3033,6 +3414,42 @@ export class AgentLoop {
             rawEstimated: prepared.totalTokens,
           });
           calibratedWatermark = stepBudgetTokens > 0 ? calibratedTotalTokens / stepBudgetTokens : prepared.watermarkRatio;
+        } else {
+          // ★ P0 修复（原 loop.mjs:3008 静默吞错）：结构化记录 skip 原因、发射诊断事件并启用指数退避冷却
+          const skipReason = (cRes && (cRes.skippedReason || cRes.reason))
+            || (!cRes || !cRes.ok ? ((cRes && cRes.code) || 'compact_error') : 'compact_not_applied');
+          const backoff = this.recordCompactSkipBackoff(sessionId, skipReason, cRes && cRes.fidelityBlockDetails ? cRes.fidelityBlockDetails : null);
+          const diagPayload = {
+            kind: 'context_compact_skipped',
+            type: 'context_compact_skipped',
+            sessionId,
+            step: steps,
+            reason: skipReason,
+            skippedReason: skipReason,
+            watermark: Number(calibratedWatermark.toFixed(4)),
+            consecutiveFailures: backoff ? backoff.consecutiveFailures : 1,
+            cooldownMs: backoff ? backoff.cooldownMs : 0,
+            cooldownUntilMs: backoff ? backoff.cooldownUntilMs : 0,
+            ...(cRes && cRes.fidelityBlockDetails ? { fidelityBlockDetails: cRes.fidelityBlockDetails } : {}),
+            ...(cRes && cRes.error ? { error: String(cRes.error) } : {}),
+          };
+          emit(diagPayload);
+          if (backoff && (backoff.consecutiveFailures === 1 || backoff.reasonChanged)) {
+            console.warn(
+              `[AgentSoul] compactNativeSessionAsync skipped (sid=${sessionId}, step=${steps}, reason=${skipReason}, watermark=${(calibratedWatermark * 100).toFixed(1)}%, backoff=${backoff.cooldownMs}ms)`
+            );
+            try {
+              this.store.append(sessionId, FRAME.EVENT, {
+                kind: 'context-compact-skipped',
+                turnId: currentTurnId,
+                step: steps,
+                skippedReason: skipReason,
+                consecutiveFailures: backoff.consecutiveFailures,
+                cooldownMs: backoff.cooldownMs,
+                watermark: Number(calibratedWatermark.toFixed(4)),
+              });
+            } catch { /* 诊断帧写入失败绝不打断主对话 */ }
+          }
         }
       }
 
@@ -3050,6 +3467,7 @@ export class AgentLoop {
         sixSlotBreakdown: prepared.sixSlotBreakdown,
         sixSlots: prepared.sixSlots || null,
         dsbDecisionSummary: prepared.dsbDecisionSummary || null,
+        foldingState: prepared.foldingState || null,
       });
 
       const compactedInfo = asyncCompacted || prepared.compacted;
@@ -3537,6 +3955,7 @@ export class AgentLoop {
         runtimeTail: tailTelemetry,
         foldedTools: prepared.foldedTools,
         stepMasked: prepared.stepMasked,
+        foldingState: prepared.foldingState || null,
         workingSet: stepWorkingSet,
         latestManifest: recordedManifest,
         focusState: currentFocusState,
@@ -3567,6 +3986,7 @@ export class AgentLoop {
         runtimeTail: tailTelemetry,
         foldedTools: prepared.foldedTools,
         stepMasked: prepared.stepMasked,
+        foldingState: prepared.foldingState || null,
         workingSet: telemetryEvent.workingSet,
         latestManifest: recordedManifest,
         focusState: currentFocusState,
@@ -4190,6 +4610,9 @@ export class AgentLoop {
     } finally {
       // ★ 轮末彻底清零：任何出口路径均立即销毁本轮临时思考缓存与签名（Design §6.4）
       turnThinkingMap.clear();
+      // ★ v4.0：释放活跃回合隔离桶至全局 LRU，并推进显式 pin 跨回合 TTL
+      try { this.releaseActiveTurnOutputs(currentTurnId); } catch { /* ignore */ }
+      try { turnPinRegistry.advanceTurn(); } catch { /* ignore */ }
       // ★ 轮末异步增量维护会话线索 sidecar（绝不阻塞主循环，只读模式不写盘，Design §5.1）
       if (!readonlyEnabled() && this.store && sessionId) {
         const stRef = this.store;

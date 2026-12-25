@@ -1,6 +1,6 @@
 [package]
 name = "agent-soul-desktop"
-version = "4.6.1"
+version = "4.6.2"
 edition = "2021"
 description = "AgentSoul v4 Native GPU-Accelerated Rust Desktop Client (egui/eframe + glow, zero WebView2)"
 
@@ -53,4 +53,5 @@ strip = "symbols"
 panic = "abort"
 
 [patch.crates-io]
+eframe = { path = "../patches/eframe-0.31.1" }
 egui-winit = { path = "egui-ime" }

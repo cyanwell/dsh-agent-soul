@@ -344,11 +344,10 @@ pub fn focus_current_process_native_window() -> bool {
 // 这里用标题前缀 `AgentSoul v` 精确匹配（主窗标题是 `AgentSoul v{APP_VERSION}`），
 // 天然排除 `AgentSoulTrayHost` —— 后者不含 " v"。
 #[cfg(windows)]
-pub fn force_show_main_window() -> bool {
+pub fn find_main_window_hwnd() -> usize {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, EnumWindows, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
     };
 
     struct FindMain {
@@ -375,7 +374,7 @@ pub fn force_show_main_window() -> bool {
         let title = String::from_utf16_lossy(&buf[..copied as usize]);
         if title.trim().starts_with("AgentSoul v") {
             s.hit = hwnd;
-            return 0; // 找到主窗即停止枚举
+            return 0;
         }
         1
     }
@@ -387,13 +386,34 @@ pub fn force_show_main_window() -> bool {
 
     unsafe {
         let _ = EnumWindows(Some(enum_proc), (&mut s as *mut FindMain) as LPARAM);
-        if s.hit.is_null() {
-            return false;
-        }
-        let _ = AllowSetForegroundWindow(s.self_pid);
-        let _ = ShowWindow(s.hit, SW_SHOW);
-        let _ = ShowWindow(s.hit, SW_RESTORE);
-        SetForegroundWindow(s.hit) != 0
+    }
+    s.hit as usize
+}
+
+#[cfg(not(windows))]
+pub fn find_main_window_hwnd() -> usize {
+    0
+}
+
+#[cfg(windows)]
+pub fn force_show_main_window() -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    let raw = find_main_window_hwnd();
+    if raw == 0 {
+        return false;
+    }
+    crate::frame_scheduler::set_main_window_hwnd(raw);
+    crate::frame_scheduler::set_main_window_hidden(false);
+    let hit = raw as HWND;
+    unsafe {
+        let _ = AllowSetForegroundWindow(std::process::id());
+        let _ = ShowWindow(hit, SW_SHOW);
+        let _ = ShowWindow(hit, SW_RESTORE);
+        SetForegroundWindow(hit) != 0
     }
 }
 
@@ -1358,9 +1378,10 @@ impl GlobalHotkeyService {
                         if msg.message == WM_HOTKEY && msg.wParam == LINGXI_HOTKEY_ID as usize {
                             trig_clone.store(true, Ordering::SeqCst);
                             let _ = focus_current_process_native_window();
+                            crate::frame_scheduler::set_main_window_hidden(false);
                             if let Ok(guard) = ctx_clone.lock() {
                                 if let Some(ctx) = guard.as_ref() {
-                                    ctx.request_repaint();
+                                    crate::frame_scheduler::request_repaint_if_visible(ctx);
                                 }
                             }
                         }
@@ -1601,7 +1622,7 @@ fn enqueue_tray_action(action: TrayAction) {
     if let Some(ctx_lock) = TRAY_REPAINT_CTX.get() {
         if let Ok(guard) = ctx_lock.lock() {
             if let Some(ctx) = guard.as_ref() {
-                ctx.request_repaint();
+                crate::frame_scheduler::request_repaint_if_visible(ctx);
             }
         }
     }

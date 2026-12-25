@@ -125,6 +125,9 @@ export function createKernelClient(opts = {}) {
   let stopping = false;
   let startPromise = null;
   let lastError = null;
+  let lastErrorKind = null; // 'timeout' | 'socket_hang_up' | 'network' | null
+  let lastTimeoutAt = 0;
+  let timeoutCount = 0;
   let agent = null;
   let pollTimer = null;
   let pollMode = null; // 'fast' | 'keepalive' | null
@@ -191,8 +194,30 @@ export function createKernelClient(opts = {}) {
     pollTimer.unref?.();
   }
 
+  function clearErrorState() {
+    lastError = null;
+    lastErrorKind = null;
+  }
+
+  function recordSocketError(err) {
+    const msg = String((err && err.message) || err);
+    lastError = msg;
+    lastErrorKind = /hang up|econnreset|epipe|aborted/i.test(msg) ? 'socket_hang_up' : 'network';
+    return msg;
+  }
+
+  function recordTimeoutError(reqPath, timeoutMs) {
+    const msg = `request timeout (${timeoutMs}ms): ${reqPath}`;
+    lastError = msg;
+    lastErrorKind = 'timeout';
+    lastTimeoutAt = Date.now();
+    timeoutCount += 1;
+    return msg;
+  }
+
   function syncMetrics(payload) {
     if (!payload || typeof payload !== 'object' || !payload.ok) return;
+    clearErrorState();
     if (typeof payload.rssMB === 'number' && Number.isFinite(payload.rssMB)) {
       metrics.rssMb = payload.rssMB;
     } else if (typeof payload.rssMb === 'number' && Number.isFinite(payload.rssMb)) {
@@ -248,6 +273,7 @@ export function createKernelClient(opts = {}) {
         ? { 'Content-Type': 'application/json', 'Content-Length': payload.length }
         : undefined;
       let done = false;
+      let timedOut = false;
       const finish = (val) => {
         if (done) return;
         done = true;
@@ -266,11 +292,12 @@ export function createKernelClient(opts = {}) {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
         res.on('error', (e) => {
-          const msg = String((e && e.message) || e);
-          lastError = msg;
-          finish({ ok: false, statusCode: 0, body: null, error: msg });
+          if (timedOut) return;
+          const msg = recordSocketError(e);
+          finish({ ok: false, statusCode: 0, body: null, error: msg, errorKind: lastErrorKind });
         });
         res.on('end', () => {
+          if (timedOut) return;
           const raw = Buffer.concat(chunks).toString('utf8');
           let parsed = null;
           try {
@@ -278,8 +305,10 @@ export function createKernelClient(opts = {}) {
           } catch {
             parsed = { ok: false, error: raw ? raw.slice(0, 240) : `HTTP ${statusCode}` };
           }
+          const ok = statusCode >= 200 && statusCode < 300;
+          if (ok) clearErrorState();
           finish({
-            ok: statusCode >= 200 && statusCode < 300,
+            ok,
             statusCode,
             body: parsed,
             error: statusCode >= 400
@@ -290,13 +319,17 @@ export function createKernelClient(opts = {}) {
       });
 
       req.setTimeout(timeoutMs, () => {
+        if (done) return;
+        timedOut = true;
+        const msg = recordTimeoutError(reqPath, timeoutMs);
         try { req.destroy(); } catch {}
-        finish({ ok: false, statusCode: 0, body: null, error: 'timeout' });
+        finish({ ok: false, statusCode: 0, body: null, error: 'timeout', errorKind: 'timeout', timedOut: true, detail: msg });
       });
       req.on('error', (e) => {
-        const msg = String((e && e.message) || e);
-        lastError = msg;
-        finish({ ok: false, statusCode: 0, body: null, error: msg });
+        // 忽略本地超时主动 req.destroy() 触发的继发 socket hang up，防止粘滞红错
+        if (timedOut) return;
+        const msg = recordSocketError(e);
+        finish({ ok: false, statusCode: 0, body: null, error: msg, errorKind: lastErrorKind });
       });
       if (payload) req.write(payload);
       req.end();
@@ -311,6 +344,7 @@ export function createKernelClient(opts = {}) {
         ? { 'Content-Type': 'application/json', 'Content-Length': payload.length }
         : undefined;
       let done = false;
+      let timedOut = false;
       const finish = (val) => {
         if (done) return;
         done = true;
@@ -325,16 +359,20 @@ export function createKernelClient(opts = {}) {
         agent: ensureAgent(),
         headers,
       }, (res) => {
+        const statusCode = Number(res.statusCode) || 0;
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
         res.on('error', (e) => {
-          lastError = String((e && e.message) || e);
+          if (timedOut) return;
+          recordSocketError(e);
           finish(null);
         });
         res.on('end', () => {
+          if (timedOut) return;
           try {
             const raw = Buffer.concat(chunks).toString('utf8');
             const parsed = raw ? JSON.parse(raw) : null;
+            if (statusCode >= 200 && statusCode < 300) clearErrorState();
             finish(parsed);
           } catch {
             finish(null);
@@ -343,11 +381,15 @@ export function createKernelClient(opts = {}) {
       });
 
       req.setTimeout(timeoutMs, () => {
+        if (done) return;
+        timedOut = true;
+        recordTimeoutError(reqPath, timeoutMs);
         try { req.destroy(); } catch {}
         finish(null);
       });
       req.on('error', (e) => {
-        lastError = String((e && e.message) || e);
+        if (timedOut) return;
+        recordSocketError(e);
         finish(null);
       });
       if (payload) req.write(payload);
@@ -359,6 +401,9 @@ export function createKernelClient(opts = {}) {
     lastHealthAt = Date.now();
     const res = await requestJson('GET', '/kernel/health', null, ms);
     lastHealthAt = Date.now();
+    if (res && res.ok) {
+      clearErrorState();
+    }
     syncMetrics(res);
     if (ready && port && !stopping) {
       ensurePolling();
@@ -373,7 +418,7 @@ export function createKernelClient(opts = {}) {
 
     startPromise = new Promise((resolve) => {
       stopping = false;
-      lastError = null;
+      clearErrorState();
       resetMetrics();
 
       const args = ['--data-dir', String(dataDir), '--port', '0', '--watch-stdin'];
@@ -575,6 +620,9 @@ export function createKernelClient(opts = {}) {
       rows: metrics.rows,
       binPath,
       lastError,
+      lastErrorKind,
+      lastTimeoutAt,
+      timeoutCount,
     };
   }
 

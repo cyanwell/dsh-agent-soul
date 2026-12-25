@@ -25,11 +25,13 @@ import { FRAME } from '../session/frame.mjs';
 import { estimateTokens, frameTokens } from './context-budget.mjs';
 import { buildRuntimeTail, normalizeTailSections } from './runtime-tail.mjs';
 import {
+  TOOL_FOLD_TIERS,
   extractToolDigest,
   renderToolPointer,
   shouldFoldToolOutput,
   foldToolCallArgs,
   resolveKnownToolDigest,
+  resolveToolFoldTier,
   renderSupersededPointer,
 } from '../tools/digest-protocol.mjs';
 import {
@@ -42,6 +44,13 @@ import {
 import { syncSessionThreadsSync, saveThreadSidecar } from './session-threads.mjs';
 import {
   DEFAULT_STEP_MASK_CONFIG,
+  DEFAULT_ADAPTIVE_FOLDING_THRESHOLDS,
+  MAX_PIN_SLOTS,
+  resolveAdaptiveBand,
+  detectTurnArchetype,
+  resolveAdaptiveBandParams,
+  isRefAutoHot,
+  normalizeFilePathKey,
   mapCurrentTurnToolWaves,
   tryStepMaskToolResult,
 } from '../memory/huanqi/step-masker.mjs';
@@ -127,9 +136,13 @@ export const DEFAULT_CONTEXT_MANAGER_OPTS = Object.freeze({
   compactWatermarkRatio: 0.72,
   maxTokens: 40000,
   minHistoryTurns: 1,
+  foldingMode: 'adaptive',
+  greenRatio: DEFAULT_ADAPTIVE_FOLDING_THRESHOLDS.greenToYellow,
+  yellowRatio: DEFAULT_ADAPTIVE_FOLDING_THRESHOLDS.yellowToRed,
   stepMaskEnabled: DEFAULT_STEP_MASK_CONFIG.enabled,
   stepMaskKeepSteps: DEFAULT_STEP_MASK_CONFIG.keepRecentSteps,
   stepMaskMinChars: DEFAULT_STEP_MASK_CONFIG.minMaskChars,
+  stepMaskPressureChars: DEFAULT_STEP_MASK_CONFIG.pressureChars,
   stepMaskBatchStride: DEFAULT_STEP_MASK_CONFIG.batchStride,
   stickyImagesUntilEpoch: true,
   maxStickyImages: 8,
@@ -473,10 +486,106 @@ export function projectTurnFoldFrames(frames, opts = {}) {
   const foldedPtrs = [];
   const activeLockKeysSeen = new Set();
 
+  // ★ v4.0 动态自适应折叠四层栈状态计算（显式 foldingMode === 'adaptive' 启用；默认保留 fixed 兼容性）
+  const adaptiveActive = opts.foldingMode === 'adaptive';
+  const pinRegistry = opts.pinRegistry && typeof opts.pinRegistry.isPinned === 'function' ? opts.pinRegistry : null;
+  const feedbackState = opts.foldingFeedbackState && typeof opts.foldingFeedbackState === 'object'
+    ? opts.foldingFeedbackState
+    : null;
+  const committedMaskedKeys = opts.committedMaskedKeys instanceof Set
+    ? opts.committedMaskedKeys
+    : (feedbackState && feedbackState.committedMaskedKeys instanceof Set ? feedbackState.committedMaskedKeys : null);
+
+  let effectiveUsageRatio = 0;
+  if (Number.isFinite(Number(opts.usageRatio))) {
+    effectiveUsageRatio = Math.max(0, Number(opts.usageRatio));
+  } else if (Number.isFinite(Number(opts.estimatedContextTokens)) && Number(opts.budgetTokens) > 0) {
+    effectiveUsageRatio = Math.max(0, Number(opts.estimatedContextTokens) / Number(opts.budgetTokens));
+  } else if (adaptiveActive && Number(opts.budgetTokens) > 0) {
+    let quickTokens = Number(opts.basePrefixTokens) || 0;
+    for (let i = 0; i < list.length; i++) {
+      const f = list[i];
+      if (!f) continue;
+      if (f.type === FRAME.TOOL_RESULT) {
+        const memRaw = readRawOutput(f);
+        const s = memRaw !== null && memRaw !== undefined ? String(memRaw) : frameToolText(f);
+        quickTokens += Math.ceil(s.length / 2.2);
+      } else {
+        quickTokens += frameTokens(f);
+      }
+    }
+    effectiveUsageRatio = Math.max(0, quickTokens / Number(opts.budgetTokens));
+  }
+
+  const adaptiveThresholds = {
+    greenToYellow: Number.isFinite(Number(opts.greenRatio)) ? Number(opts.greenRatio) : DEFAULT_ADAPTIVE_FOLDING_THRESHOLDS.greenToYellow,
+    yellowToGreen: Number.isFinite(Number(opts.yellowToGreenRatio))
+      ? Number(opts.yellowToGreenRatio)
+      : Math.max(0.05, (Number.isFinite(Number(opts.greenRatio)) ? Number(opts.greenRatio) : DEFAULT_ADAPTIVE_FOLDING_THRESHOLDS.greenToYellow) - 0.05),
+    yellowToRed: Number.isFinite(Number(opts.yellowRatio)) ? Number(opts.yellowRatio) : DEFAULT_ADAPTIVE_FOLDING_THRESHOLDS.yellowToRed,
+    redToYellow: Number.isFinite(Number(opts.redToYellowRatio))
+      ? Number(opts.redToYellowRatio)
+      : Math.max(0.10, (Number.isFinite(Number(opts.yellowRatio)) ? Number(opts.yellowRatio) : DEFAULT_ADAPTIVE_FOLDING_THRESHOLDS.yellowToRed) - 0.08),
+  };
+  const adaptiveBand = adaptiveActive
+    ? resolveAdaptiveBand(effectiveUsageRatio, opts.prevBand || 'GREEN', adaptiveThresholds)
+    : null;
+  const turnArchetype = adaptiveActive ? detectTurnArchetype(list, currentTurnId) : 'general';
+  const bandParams = adaptiveActive
+    ? resolveAdaptiveBandParams(adaptiveBand, turnArchetype, feedbackState, {
+        batchStride: opts.stepMaskBatchStrideOverride ?? undefined,
+        minMaskChars: opts.stepMaskMinCharsOverride ?? undefined,
+      })
+    : null;
+
+  // 计算过往回合距今距离（0 = 最近刚结束的上一回合，1 = 上上回合 ...）
+  const pastTurnDistanceByTurnId = new Map();
+  if (adaptiveActive) {
+    const orderedPastTurns = [];
+    const seenPastTurns = new Set();
+    for (let i = list.length - 1; i >= 0; i--) {
+      const f = list[i];
+      if (!f || !f.turnId) continue;
+      const tid = String(f.turnId);
+      if (currentTurnId && tid === currentTurnId) continue;
+      if (seenPastTurns.has(tid)) continue;
+      seenPastTurns.add(tid);
+      orderedPastTurns.push(tid);
+    }
+    orderedPastTurns.forEach((tid, dist) => pastTurnDistanceByTurnId.set(tid, dist));
+  }
+
+  // 计算同文件 supersede 映射（read_file / read_file_range，后读覆盖或全文件重读则旧帧优先被 supersede）
+  const getFrameFilePath = (f) => {
+    const pairedArgs = (f && f.callId && callArgsByCallId.get(toolCallStepKey(f.turnId, f.step, f.callId))) || {};
+    return String(pairedArgs.path || pairedArgs.filePath || pairedArgs.file || '').trim();
+  };
+  const getFramePtr = (f) => (f && f.toolPtr) ? String(f.toolPtr) : ((sessionId && f && f.seq != null) ? `v4log:${sessionId}#seq=${f.seq}` : '');
+  const getFrameCommitKey = (f) => getFramePtr(f) || String((f && f.callId) || '');
+  const isFrameProtectedPinOrHot = (f) => {
+    const ptr = getFramePtr(f);
+    const filePath = getFrameFilePath(f);
+    const pinned = Boolean(pinRegistry && pinRegistry.isPinned({ ptr, filePath }));
+    const autoHot = Boolean(feedbackState && isRefAutoHot(feedbackState, { ptr, filePath }));
+    return { pinned, autoHot, ptr, filePath };
+  };
+  const latestFileReadByPath = new Map();
+  if (adaptiveActive && bandParams && bandParams.enableSameFileSupersede) {
+    for (let i = 0; i < list.length; i++) {
+      const f = list[i];
+      if (!f || f.type !== FRAME.TOOL_RESULT) continue;
+      if (isToolFrameFailed(f)) continue;
+      if (f.name !== 'read_file' && f.name !== 'read_file_range') continue;
+      const fp = normalizeFilePathKey(getFrameFilePath(f));
+      if (!fp) continue;
+      const pairedArgs = (f.callId && callArgsByCallId.get(toolCallStepKey(f.turnId, f.step, f.callId))) || {};
+      const startL = Number(pairedArgs.startLine || pairedArgs.offset) || 1;
+      const endL = pairedArgs.endLine != null ? Number(pairedArgs.endLine) : (pairedArgs.limit != null ? startL + Number(pairedArgs.limit) - 1 : Infinity);
+      latestFileReadByPath.set(fp, { idx: i, callId: f.callId || `seq_${f.seq ?? i}`, startL, endL, isFull: endL === Infinity });
+    }
+  }
+
   // ★ 换气 v3.1：cache-aware-turn-fold 延迟折卷门控
-  // 当累计过往已完成回合的工具输出原始字符 < turnFoldPressureChars（默认 65536）且未显式强制批量折卷时，
-  // 跨回合保持 100% 逐字节 append-only（不原地把旧回合工具输出改写为指针），消除跨回合 KV Cache 击穿；
-  // 跨过压力线或触发 Stage 2 检查点压缩时，一次性批量折卷全部已完成旧回合。
   const cacheAwareMode = opts.prefixCacheMode === 'cache-aware-turn-fold';
   const turnFoldPressureChars = Number.isFinite(Number(opts.turnFoldPressureChars))
     ? Math.max(0, Math.floor(Number(opts.turnFoldPressureChars)))
@@ -498,22 +607,29 @@ export function projectTurnFoldFrames(frames, opts = {}) {
     }
   }
   const turnFoldDeferred = Boolean(
-    cacheAwareMode
+    !adaptiveActive
+    && cacheAwareMode
     && opts.forceBatchFold !== true
     && pastTurnToolChars < turnFoldPressureChars
   );
 
-  // ★ 换气 v3.0 / v3.1 Stage 1：Cache-Aware 分批步级无损观察遮蔽
-  // 仅当当前回合累计工具观察字符数超过 pressureChars（默认 96KB ≈ 43K tokens）压力线时，才对超过最近 3 步的旧只读大观察
-  // 按 batchStride（默认 3 步一批）启用步级无损指针遮蔽；低水位下严格保持 100% 逐字节 append-only，保护 95%-99% KV Cache。
+  // ★ 换气 v3.0 / v4.0 Stage 1：步级无损观察遮蔽
   const { waveByIdx: currentTurnWaves, totalWaves: currentTurnTotalWaves } = mapCurrentTurnToolWaves(list, currentTurnId);
-  const stepMaskCfg = {
-    enabled: opts.stepMaskEnabled !== false,
-    keepRecentSteps: opts.stepMaskKeepSteps ?? DEFAULT_CONTEXT_MANAGER_OPTS.stepMaskKeepSteps,
-    minMaskChars: opts.stepMaskMinChars ?? DEFAULT_CONTEXT_MANAGER_OPTS.stepMaskMinChars,
-    pressureChars: opts.stepMaskPressureChars ?? DEFAULT_STEP_MASK_CONFIG.pressureChars,
-    batchStride: opts.stepMaskBatchStride ?? DEFAULT_STEP_MASK_CONFIG.batchStride,
-  };
+  const stepMaskCfg = adaptiveActive && bandParams
+    ? {
+        enabled: opts.stepMaskEnabled !== false,
+        keepRecentSteps: bandParams.keepRecentSteps,
+        minMaskChars: bandParams.minMaskCharsTier2,
+        pressureChars: 0, // 自适应模式下由统一窗口水位档位驱动
+        batchStride: bandParams.batchStride,
+      }
+    : {
+        enabled: opts.stepMaskEnabled !== false,
+        keepRecentSteps: opts.stepMaskKeepSteps ?? DEFAULT_CONTEXT_MANAGER_OPTS.stepMaskKeepSteps,
+        minMaskChars: opts.stepMaskMinChars ?? DEFAULT_CONTEXT_MANAGER_OPTS.stepMaskMinChars,
+        pressureChars: opts.stepMaskPressureChars ?? DEFAULT_STEP_MASK_CONFIG.pressureChars,
+        batchStride: opts.stepMaskBatchStride ?? DEFAULT_STEP_MASK_CONFIG.batchStride,
+      };
   let currentTurnToolChars = 0;
   if (stepMaskCfg.enabled && currentTurnWaves.size > 0) {
     for (const waveIdx of currentTurnWaves.keys()) {
@@ -526,7 +642,9 @@ export function projectTurnFoldFrames(frames, opts = {}) {
       currentTurnToolChars += rawText.length;
     }
   }
-  const stepMaskPressureActive = stepMaskCfg.enabled && currentTurnToolChars >= Math.max(0, Number(stepMaskCfg.pressureChars) || 0);
+  const stepMaskPressureActive = adaptiveActive
+    ? stepMaskCfg.enabled
+    : (stepMaskCfg.enabled && currentTurnToolChars >= Math.max(0, Number(stepMaskCfg.pressureChars) || 0));
 
   const out = list.map((f, idx) => {
     if (!f) return f;
@@ -589,28 +707,109 @@ export function projectTurnFoldFrames(frames, opts = {}) {
     if (f.type !== FRAME.TOOL_RESULT) return f;
 
     // 1. 当前回合（除显式 immediate 外）：
-    //    - 最近 stepMaskKeepSteps 步（默认 3 步）及报错/写操作/活跃锁：保留完整原文（超 32KB 做确定性封顶）；
-    //    - 超过 3 步的旧只读大观察：触发换气 v3.1 Stage 1 分批步级无损指针遮蔽（零 LLM 成本、不破前缀纪元、随时可按门牌回页）
+    //    - 最近 keepRecentSteps 步、Tier 0、报错/写操作/活跃锁/pin/autoHotRefs：保留完整原文；
+    //    - 已在先前步骤遮蔽的帧（committedMaskedKeys）：保持单调前缀绝不回滚；
+    //    - 同文件重复读取（coding + YELLOW/RED）：旧读帧优先被 supersede。
     if (isCurrentTurn && f.foldPolicy !== 'immediate') {
       const memRaw = readRawOutput(f);
       const rawText = memRaw !== null && memRaw !== undefined
         ? String(memRaw)
         : (typeof f.inlineContent === 'string' ? f.inlineContent : String(f.content ?? f.pointerText ?? ''));
 
+      const { pinned: isPinned, autoHot: isAutoHot, ptr: framePtr, filePath: frameFilePath } = isFrameProtectedPinOrHot(f);
+      const commitKey = getFrameCommitKey(f);
+      const alreadyCommittedMasked = Boolean(committedMaskedKeys && commitKey && committedMaskedKeys.has(commitKey));
+      const frameTier = resolveToolFoldTier(f.name, {
+        ok: !isToolFrameFailed(f),
+        isPinned,
+        isAutoHot,
+        foldPolicy: f.foldPolicy,
+      });
+
+      // 同文件 supersede（仅在自适应模式下、未 pinned/autoHot、且存在更新的同文件覆盖读时）
+      if (
+        adaptiveActive
+        && bandParams
+        && bandParams.enableSameFileSupersede
+        && !alreadyCommittedMasked
+        && !isPinned
+        && !isAutoHot
+        && frameTier === TOOL_FOLD_TIERS.TIER_1
+        && (f.name === 'read_file' || f.name === 'read_file_range')
+      ) {
+        const normFp = normalizeFilePathKey(frameFilePath);
+        const latestRead = normFp ? latestFileReadByPath.get(normFp) : null;
+        if (latestRead && latestRead.idx > idx) {
+          const pairedArgs = (f.callId && callArgsByCallId.get(toolCallStepKey(f.turnId, f.step, f.callId))) || {};
+          const startL = Number(pairedArgs.startLine || pairedArgs.offset) || 1;
+          const endL = pairedArgs.endLine != null ? Number(pairedArgs.endLine) : (pairedArgs.limit != null ? startL + Number(pairedArgs.limit) - 1 : Infinity);
+          const covered = latestRead.isFull || (latestRead.startL <= startL && latestRead.endL >= endL);
+          const waveInfoSup = currentTurnWaves.get(idx);
+          const outsideRecent = !waveInfoSup || waveInfoSup.wavesFromLatest >= 1;
+          if (covered && outsideRecent) {
+            const supPtr = framePtr || `v4log:${sessionId || 'unknown'}#seq=${f.seq ?? '?'}`;
+            const supText = renderSupersededPointer({
+              supersededByCallId: latestRead.callId,
+              ptr: supPtr,
+              toolName: f.name || 'tool',
+              summary: f.digestSummary || frameFilePath,
+            });
+            if (rawText.length > supText.length) {
+              const delta = Math.max(0, rawText.length - supText.length);
+              foldedCount += 1;
+              supersededCount += 1;
+              savedChars += delta;
+              foldedPtrs.push(supPtr);
+              if (committedMaskedKeys && commitKey) committedMaskedKeys.add(commitKey);
+              if (feedbackState && feedbackState.maskedPtrsThisTurn && supPtr) feedbackState.maskedPtrsThisTurn.add(supPtr);
+              foldedItems.push({
+                kind: 'superseded',
+                tool: f.name || 'tool',
+                seq: f.seq ?? null,
+                ptr: supPtr,
+                savedTokens: Math.ceil(delta / 2.2),
+              });
+              return {
+                ...f,
+                content: supText,
+                __projectedContent: supText,
+                __folded: true,
+                __superseded: true,
+                __contextFolded: true,
+                __pinned: isPinned,
+                __ptr: supPtr,
+              };
+            }
+          }
+        }
+      }
+
       const waveInfo = currentTurnWaves.get(idx);
-      if (waveInfo && stepMaskPressureActive) {
+      if ((waveInfo && stepMaskPressureActive) || alreadyCommittedMasked) {
         const pairedArgs = (f.callId && callArgsByCallId.get(toolCallStepKey(f.turnId, f.step, f.callId))) || {};
+        const effectiveStepMaskCfg = adaptiveActive && bandParams
+          ? {
+              ...stepMaskCfg,
+              minMaskChars: frameTier === TOOL_FOLD_TIERS.TIER_1
+                ? bandParams.minMaskCharsTier1
+                : bandParams.minMaskCharsTier2,
+            }
+          : stepMaskCfg;
         const maskRes = tryStepMaskToolResult({
           frame: f,
           rawText,
-          wavesFromLatest: waveInfo.wavesFromLatest,
-          waveIdx: waveInfo.waveIdx,
+          wavesFromLatest: waveInfo ? waveInfo.wavesFromLatest : 999,
+          waveIdx: waveInfo ? waveInfo.waveIdx : null,
           totalWaves: currentTurnTotalWaves,
           sessionId,
           pairedArgs,
           isFailed: isToolFrameFailed(f),
           isLifecycleActive: lcActive,
-          config: stepMaskCfg,
+          tier: adaptiveActive ? frameTier : null,
+          isPinned,
+          isAutoHot,
+          alreadyCommittedMasked,
+          config: effectiveStepMaskCfg,
         });
         if (maskRes.masked) {
           foldedCount += 1;
@@ -618,6 +817,10 @@ export function projectTurnFoldFrames(frames, opts = {}) {
           savedChars += maskRes.savedChars;
           stepMaskedSavedChars += maskRes.savedChars;
           if (maskRes.ptr) foldedPtrs.push(maskRes.ptr);
+          if (committedMaskedKeys && commitKey) committedMaskedKeys.add(commitKey);
+          if (feedbackState && feedbackState.maskedPtrsThisTurn && maskRes.ptr) {
+            feedbackState.maskedPtrsThisTurn.add(maskRes.ptr);
+          }
           stepMaskedItems.push({
             callId: f.callId || null,
             seq: f.seq ?? null,
@@ -641,7 +844,9 @@ export function projectTurnFoldFrames(frames, opts = {}) {
             content: maskRes.pointerText,
             __projectedContent: maskRes.pointerText,
             __folded: true,
+            __contextFolded: true,
             __stepMasked: true,
+            __pinned: isPinned,
             __origChars: maskRes.origChars,
             __ptr: maskRes.ptr,
           };
@@ -662,9 +867,65 @@ export function projectTurnFoldFrames(frames, opts = {}) {
             savedTokens: Math.ceil(r.savedChars / 2.2),
           });
         }
-        return { ...r.frame, __projectedContent: r.frame.content };
+        return { ...r.frame, __projectedContent: r.frame.content, __pinned: isPinned };
       }
-      return { ...f, content: rawText, __projectedContent: rawText };
+      return { ...f, content: rawText, __projectedContent: rawText, __pinned: isPinned };
+    }
+
+    // 1c. v4.0 过往回合动态保护（Tier 0、活跃 pin、autoHotRefs、以及 GREEN 留最近 2 回合 / YELLOW 留最近 1 回合的 Tier 1 工作集）
+    if (adaptiveActive && bandParams && !isCurrentTurn) {
+      const { pinned: isPinned, autoHot: isAutoHot } = isFrameProtectedPinOrHot(f);
+      const commitKey = getFrameCommitKey(f);
+      const alreadyCommittedMasked = Boolean(committedMaskedKeys && commitKey && committedMaskedKeys.has(commitKey));
+      const frameTier = resolveToolFoldTier(f.name, {
+        ok: !isToolFrameFailed(f),
+        isPinned,
+        isAutoHot,
+        foldPolicy: f.foldPolicy,
+      });
+      const turnDist = f.turnId ? (pastTurnDistanceByTurnId.get(String(f.turnId)) ?? 999) : 999;
+      const keepPastTier1 = frameTier === TOOL_FOLD_TIERS.TIER_1 && turnDist < bandParams.keepPastTurnsTier1;
+      const protectPast = !alreadyCommittedMasked && (
+        isPinned
+        || isAutoHot
+        || frameTier === TOOL_FOLD_TIERS.TIER_0
+        || keepPastTier1
+      );
+      if (protectPast) {
+        const memRaw = readRawOutput(f);
+        const keptText = memRaw !== null && memRaw !== undefined
+          ? String(memRaw)
+          : (typeof f.inlineContent === 'string' && f.inlineContent
+              ? f.inlineContent
+              : (typeof f.content === 'string' ? f.content : String(f.pointerText ?? '')));
+        if (keptText && !keptText.startsWith('[TOOL_REF ') && !keptText.startsWith('[TOOL_SUPERSEDED ')) {
+          return {
+            ...f,
+            content: keptText,
+            __projectedContent: keptText,
+            __contextFolded: false,
+            __pinned: isPinned,
+          };
+        }
+      }
+      // GREEN 档下过往回合的 Tier 2 小于 6KB 也不折
+      if (!alreadyCommittedMasked && frameTier === TOOL_FOLD_TIERS.TIER_2 && adaptiveBand === 'GREEN') {
+        const memRaw = readRawOutput(f);
+        const keptText = memRaw !== null && memRaw !== undefined
+          ? String(memRaw)
+          : (typeof f.inlineContent === 'string' && f.inlineContent
+              ? f.inlineContent
+              : (typeof f.content === 'string' ? f.content : String(f.pointerText ?? '')));
+        if (keptText.length < bandParams.minMaskCharsTier2 && !keptText.startsWith('[TOOL_REF ')) {
+          return {
+            ...f,
+            content: keptText,
+            __projectedContent: keptText,
+            __contextFolded: false,
+            __pinned: isPinned,
+          };
+        }
+      }
     }
 
     // 1b. cache-aware-turn-fold 延迟折卷期（累计历史工具字符 < turnFoldPressureChars）：
@@ -859,6 +1120,44 @@ export function projectTurnFoldFrames(frames, opts = {}) {
   });
 
   activeLifecycleLocks = activeLockKeysSeen.size;
+  const activePinsList = pinRegistry ? pinRegistry.list() : [];
+  const foldingState = adaptiveActive && bandParams
+    ? {
+        mode: 'adaptive',
+        band: bandParams.band,
+        emoji: bandParams.emoji,
+        label: bandParams.label,
+        usageRatio: Number(effectiveUsageRatio.toFixed(4)),
+        archetype: bandParams.archetype,
+        keepRecentSteps: bandParams.keepRecentSteps,
+        batchStride: bandParams.batchStride,
+        minMaskCharsTier1: Number.isFinite(bandParams.minMaskCharsTier1) ? bandParams.minMaskCharsTier1 : null,
+        minMaskCharsTier2: bandParams.minMaskCharsTier2,
+        keepPastTurnsTier1: bandParams.keepPastTurnsTier1,
+        thrashBoostActive: bandParams.thrashBoostActive,
+        thrashEvents: feedbackState ? (Number(feedbackState.thrashEvents) || 0) : 0,
+        autoHotCount: feedbackState && feedbackState.autoHotRefs instanceof Map ? feedbackState.autoHotRefs.size : 0,
+        activePinCount: activePinsList.length,
+        maxPinSlots: pinRegistry ? pinRegistry.maxSlots : MAX_PIN_SLOTS,
+        activePins: activePinsList,
+        supersededCount,
+      }
+    : {
+        mode: 'fixed',
+        band: null,
+        emoji: null,
+        label: '固定模式',
+        usageRatio: Number(effectiveUsageRatio.toFixed(4)),
+        archetype: turnArchetype,
+        keepRecentSteps: stepMaskCfg.keepRecentSteps,
+        batchStride: stepMaskCfg.batchStride,
+        thrashBoostActive: false,
+        autoHotCount: 0,
+        activePinCount: activePinsList.length,
+        maxPinSlots: pinRegistry ? pinRegistry.maxSlots : MAX_PIN_SLOTS,
+        activePins: activePinsList,
+        supersededCount,
+      };
   return {
     frames: out,
     foldedCount,
@@ -877,6 +1176,7 @@ export function projectTurnFoldFrames(frames, opts = {}) {
     pastTurnToolChars,
     turnFoldPressureChars,
     stepMaskBatchStride: stepMaskCfg.batchStride,
+    foldingState,
   };
 }
 
@@ -4771,8 +5071,22 @@ export function prepareHarnessContext({
   tailSections = [],
   runtimeTail = true,
   prefixCacheMode = DEFAULT_CONTEXT_MANAGER_OPTS.prefixCacheMode,
+  foldingMode = undefined,
+  greenRatio = DEFAULT_CONTEXT_MANAGER_OPTS.greenRatio,
+  yellowRatio = DEFAULT_CONTEXT_MANAGER_OPTS.yellowRatio,
+  prevBand = 'GREEN',
+  usageRatio = undefined,
+  stepMaskEnabled = DEFAULT_CONTEXT_MANAGER_OPTS.stepMaskEnabled,
+  stepMaskKeepSteps = DEFAULT_CONTEXT_MANAGER_OPTS.stepMaskKeepSteps,
+  stepMaskMinChars = DEFAULT_CONTEXT_MANAGER_OPTS.stepMaskMinChars,
+  stepMaskPressureChars = DEFAULT_CONTEXT_MANAGER_OPTS.stepMaskPressureChars,
   turnFoldPressureChars = DEFAULT_CONTEXT_MANAGER_OPTS.turnFoldPressureChars,
   stepMaskBatchStride = DEFAULT_CONTEXT_MANAGER_OPTS.stepMaskBatchStride,
+  stepMaskBatchStrideOverride = undefined,
+  stepMaskMinCharsOverride = undefined,
+  pinRegistry = null,
+  foldingFeedbackState = null,
+  committedMaskedKeys = null,
   stickyImagesUntilEpoch = DEFAULT_CONTEXT_MANAGER_OPTS.stickyImagesUntilEpoch,
   maxStickyImages = DEFAULT_CONTEXT_MANAGER_OPTS.maxStickyImages,
   stickyMaxToolChars = DEFAULT_CONTEXT_MANAGER_OPTS.stickyMaxToolChars,
@@ -4833,6 +5147,9 @@ export function prepareHarnessContext({
     : (prefixCacheMode === 'sticky-epoch'
       ? 'sticky-epoch'
       : (prefixCacheMode === 'turn-fold' ? 'turn-fold' : 'cache-aware-turn-fold'));
+  const effectiveFoldingMode = foldingMode !== undefined
+    ? foldingMode
+    : (effectiveCacheMode === 'cache-aware-turn-fold' ? DEFAULT_CONTEXT_MANAGER_OPTS.foldingMode : 'fixed');
 
   const loadAndProject = (forceBatchFold = false) => {
     const paged = readActiveFramesPaged(store, sid);
@@ -4881,8 +5198,24 @@ export function prepareHarnessContext({
               getActiveRawOutput,
               getActiveRawArgs,
               prefixCacheMode: effectiveCacheMode,
+              foldingMode: effectiveFoldingMode,
+              greenRatio,
+              yellowRatio,
+              prevBand,
+              usageRatio,
+              budgetTokens: budget,
+              basePrefixTokens: estimateTokens(String(persona || '') + String(manual || '') + String(index || '')),
+              stepMaskEnabled,
+              stepMaskKeepSteps,
+              stepMaskMinChars,
+              stepMaskPressureChars,
               turnFoldPressureChars,
               stepMaskBatchStride,
+              stepMaskBatchStrideOverride,
+              stepMaskMinCharsOverride,
+              pinRegistry,
+              foldingFeedbackState,
+              committedMaskedKeys,
               forceBatchFold,
               stickyMaxToolChars,
               stickyHeadChars,
@@ -5056,6 +5389,7 @@ export function prepareHarnessContext({
     anchorUserIndex: pass.dialogMeta.anchorUserIndex,
     foldedTools: foldedToolsObj,
     stepMasked: stepMaskedObj,
+    foldingState: pass.folded.foldingState || null,
     workingSet,
     compacted,
     keptTokens: pass.assembled.slotTokens.history + pass.assembled.slotTokens.input,

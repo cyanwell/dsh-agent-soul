@@ -1,5 +1,71 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+static MAIN_WINDOW_HIDDEN: AtomicBool = AtomicBool::new(false);
+static MAIN_WINDOW_HWND: AtomicUsize = AtomicUsize::new(0);
+
+/// Records whether the main native window is hidden to the system tray.
+pub fn set_main_window_hidden(hidden: bool) {
+    MAIN_WINDOW_HIDDEN.store(hidden, Ordering::Release);
+}
+
+/// Registers the Win32 HWND of the main native window so background threads
+/// can verify `IsWindowVisible` even when hidden externally via `SW_HIDE`.
+pub fn set_main_window_hwnd(hwnd: usize) {
+    MAIN_WINDOW_HWND.store(hwnd, Ordering::Release);
+}
+
+/// Returns the cached main window HWND, if registered.
+pub fn main_window_hwnd() -> usize {
+    MAIN_WINDOW_HWND.load(Ordering::Acquire)
+}
+
+/// Returns `true` when the main window is explicitly marked hidden OR Win32
+/// reports `IsWindowVisible(hwnd) == 0`.
+pub fn is_main_window_hidden() -> bool {
+    if MAIN_WINDOW_HIDDEN.load(Ordering::Acquire) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let raw = MAIN_WINDOW_HWND.load(Ordering::Acquire);
+        if raw != 0 {
+            // Safety: HWND is queried read-only via Win32 IsWindowVisible.
+            let visible = unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(
+                    raw as windows_sys::Win32::Foundation::HWND,
+                ) != 0
+            };
+            if !visible {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Shared visibility gate for `ctx.request_repaint()`.
+/// Returns `true` when the repaint was dispatched, or `false` when suppressed
+/// because the main window is hidden.
+pub fn request_repaint_if_visible(ctx: &egui::Context) -> bool {
+    if is_main_window_hidden() {
+        return false;
+    }
+    ctx.request_repaint();
+    true
+}
+
+/// Shared visibility gate for `ctx.request_repaint_after(delay)`.
+/// Returns `true` when the repaint was dispatched, or `false` when suppressed
+/// because the main window is hidden.
+pub fn request_repaint_after_if_visible(ctx: &egui::Context, delay: Duration) -> bool {
+    if is_main_window_hidden() {
+        return false;
+    }
+    ctx.request_repaint_after(delay);
+    true
+}
 
 /// 高刷交互节拍：144 Hz（拖拽、弹簧动画等对跟手度敏感的交互）
 pub const TARGET_FRAME_PERIOD: Duration = Duration::from_micros(6944);

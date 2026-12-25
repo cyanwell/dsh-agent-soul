@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>画笺 · 桌面画层素材册</title>
+<style>
+*{box-sizing:border-box}html{background:#f6f5f1;color:#262f35;font:15px/1.65 "Microsoft YaHei UI",system-ui}body{margin:0 auto;padding:28px 38px 50px;max-width:1470px}
+button,select{font:inherit;color:inherit;cursor:pointer;background:none;border:0}button{padding:0}button:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #307d99;outline-offset:4px}
+header,.heading,.tools,.flex,footer{display:flex;align-items:center;gap:12px}header,.heading,footer{justify-content:space-between}header{border-bottom:1px solid #d8d8cf;padding-bottom:16px}h1,h2,p{margin:0}h1{font:600 31px/1.45 "SimSun",serif;letter-spacing:3px}h1 small{font:14px/1.5 "Microsoft YaHei UI";letter-spacing:2px;color:#5b696a;border-left:1px solid #bfc3ba;padding-left:16px;margin-left:13px}
+.rose{width:36px;height:36px;color:#aa5d30}small,.sub,footer{font-size:13px;color:#5a6466}.count{font:15px Georgia;color:#9b4529;margin-right:4px}
+main{display:grid;grid-template-columns:260px minmax(0,1fr);gap:36px;margin-top:24px}aside{padding-right:27px;border-right:1px solid #dadbd6}h2{font-size:16px;font-weight:600}
+#list{display:grid;grid-template-columns:1fr 1fr;gap:12px 10px;margin:14px 0 0}.swatch{padding:4px;border-radius:12px;text-align:left;position:relative;min-width:0}
+.swatch img{width:100%;display:block;aspect-ratio:1;object-fit:cover;border-radius:9px}.swatch span{display:block;font-size:13px;padding:4px 1px 0 2px;white-space:nowrap}.swatch[aria-pressed=true]{box-shadow:0 0 0 1.6px #805239;background:#fffcf5}
+.swatch[aria-pressed=true]::after{content:"✓";position:absolute;top:9px;right:9px;color:white;background:#25332d;border:1px solid #fff;line-height:20px;width:20px;border-radius:50%;text-align:center;font-size:13px}.swatch:hover{background:white}
+section{min-width:0}.heading{margin-bottom:14px;flex-wrap:wrap}.heading h2{font:600 26px/1.4 "SimSun",serif}#id{font:italic 17px Georgia;color:#687474}
+.segment{display:inline-flex;background:#e9e8e2;padding:3px;border-radius:9px}.segment button{padding:4px 11px;font-size:13px;border-radius:7px}.segment button[aria-pressed=true]{background:white;box-shadow:0 1px 3px #25383619}
+#board{--ground:#e7eae9;--dot:#c8d2d3;position:relative;background-color:var(--ground);background-image:radial-gradient(var(--dot) 1px,transparent 1px);background-size:16px 16px;border-radius:17px;overflow:hidden;min-height:288px;aspect-ratio:2.15;display:flex;align-items:center;justify-content:center;gap:5%;padding:4.5% 5.5%;isolation:isolate}
+#board.dark{--ground:#282d33;--dot:#353e46}
+#cover{width:35%;max-height:100%;aspect-ratio:1;object-fit:cover;border-radius:11%;box-shadow:0 15px 38px #15212324}
+.column{width:57%;position:relative;display:flex;align-items:center;flex-direction:column;gap:17px}
+.note{position:relative;isolation:isolate;width:100%;padding:23px 26px 24px;border-radius:17px;overflow:hidden;background:var(--paper);box-shadow:0 8px 22px #101e2c12;color:var(--ink)}
+#paper{position:absolute;inset:0;width:100%;height:100%;z-index:-1}#frame{position:absolute;inset:0;border:26px solid transparent;z-index:1;pointer-events:none}
+#stamp{width:clamp(64px,8vw,114px);aspect-ratio:1;position:absolute;top:-39px;right:-17px;transform:rotate(6deg);filter:drop-shadow(0 3px 4px #293d421c)}
+.tag{color:var(--accent);font-size:13px;font-weight:bold;letter-spacing:3px;margin-bottom:10px}#title{max-width:88%;font:600 clamp(18px,1.8vw,25px)/1.6 "SimSun",serif;margin-bottom:7px}.copy{font-size:clamp(14px,1.15vw,17px)}
+#rule{height:22px;max-width:80%;object-fit:contain}.controls{margin:22px 0 20px;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px}
+select{width:100%;margin-top:6px;border:1px solid #d4d6d0;border-radius:8px;background:#fffefa;font-size:14px;padding:7px 6px}label{font-size:13px;color:#495752}label small{color:#647273;font-size:12px;margin-left:5px;font-family:Georgia}
+.tools{flex-wrap:wrap}.tools .sub{margin-right:auto}.cta,.plain{background:#213c39;color:white;border-radius:9px;padding:8px 17px;font-size:14px}.plain{color:inherit;background:transparent;border:1px solid #cdd1cc}
+summary{cursor:pointer;font-size:14px;color:#304f4c}details{margin-top:18px;padding-top:13px;border-top:1px solid #dcddd6}pre{white-space:pre-wrap;word-break:break-all;max-height:365px;padding:20px;background:#e8ede9;border-radius:12px;overflow:auto;color:#143936;font:13px/1.65 Consolas,monospace;user-select:all}
+footer{padding-top:16px;gap:10px;flex-wrap:wrap}.hint{font-size:12px;color:#66706d;max-width:610px}
+@media(max-width:1090px){body{padding:22px}main{grid-template-columns:200px minmax(0,1fr);gap:20px}aside{padding-right:15px}.note{padding:20px}#board{aspect-ratio:auto;padding-block:60px 27px}.controls{grid-template-columns:repeat(3,minmax(0,1fr))}label small{display:none}}
+@media(max-width:850px){main{display:block}aside{border:none;padding:0;margin-bottom:18px}#list{grid-template-columns:repeat(8,minmax(0,1fr));gap:6px;margin-top:5px}aside h2{display:none}.swatch span{font-size:12px;padding:2px 0 0}header>.sub{display:none}#stamp{right:-8px}header{padding-bottom:12px}body{padding:17px}}
+@media(max-width:640px){#list{grid-template-columns:repeat(4,minmax(0,1fr))}#board{flex-direction:column;padding:21px 17px;gap:17px}#cover{width:48%}.column{width:100%}#stamp{top:-22px;right:2px}.controls{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.heading h2{font-size:21px}.tools .sub{width:100%}h1{font-size:24px}h1 small{font-size:12px;padding-left:9px;margin-left:7px}.rose{width:29px}footer{font-size:12px}.swatch span{font-size:11px}.swatch{padding:3px}}
+</style>
+<header><div class="flex"><svg class="rose" viewBox="0 0 40 40" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.45"><circle cx="20" cy="20" r="18"/><path d="M20 2Q19 19 2 20Q19 21 20 38Q21 21 38 20Q21 19 20 2Z" fill="currentColor"/><circle cx="20" cy="20" r="3" fill="white"/></svg><h1>画笺<small>桌面画层素材册</small></h1></div><p class="sub"><span class="count">08</span> 种风格　<span class="count">40</span> 件素材　·　离线预览</p></header>
+<main>
+<aside><h2>选择风格</h2><div id="list"></div></aside>
+<section>
+<div class="heading"><div class="flex"><h2 id="name"></h2><span id="id"></span></div><div class="segment" aria-label="预览背景"><button id="light" aria-pressed="true">浅色桌面</button><button id="dark" aria-pressed="false">深色桌面</button></div></div>
+<article id="board"><img id="cover" alt="配图"><div class="column"><div class="note"><img id="paper" alt=""><div id="frame"></div><p class="tag">旅行手记</p><h2 id="title"></h2><p class="copy" id="line"></p></div><img id="stamp" alt="小图"><img id="rule" alt="分隔线"></div></article>
+<div class="controls" id="controls"></div>
+<div class="tools"><p class="sub" id="feedback" role="status">单独更换一件，或从左侧整套选择。</p><button id="reset" class="plain">恢复整套</button><button class="cta" id="copy">复制布局 JSON</button></div>
+<details><summary>查看 surface_draw 参数</summary><pre id="payload" tabindex="0"></pre></details>
+<footer><span class="hint">画面为搭配预览。复制后可交给宿主调用，正文另用 text 发出。实际位置根据屏幕留白选择。</span><span>无网络请求 · 不读取桌面</span></footer>
+</section>
+</main>
+<script>
+'use strict'
+const book={
+ selene:['星港','#111F3C','#F4F4F9','#F9CD75','月光落在船帆上','灯塔亮了一盏，水面便多了一盏。晚归的小船沿着光，慢慢驶进港湾。'],
+ river:['青岚','#F4F8F0','#183A38','#00675F','山色从雾里醒来','竹筏转过河湾，忽然听见一声鸟鸣。远处的青山，在水里又长了一遍。'],
+ maple:['枫渡','#FFF4E0','#442B24','#993B21','桥上有人等秋天','晚风吹落几片红叶。撑伞的人停在石桥上，看它们一片片漂向下游。'],
+ mori:['苔灯','#102F2C','#EFF8EE','#F6D26A','林间那盏小灯','草叶上的露水接住了灯光。再往前走几步，就能看见藏在苔藓里的小径。'],
+ soda:['橘子汽水','#FFF8E9','#492E21','#A53812','给夏天加一块冰','杯壁挂满细小的水珠。阳光穿过橙子，给格子桌布染了一小片金黄。'],
+ pixel:['像素夜航','#171731','#F4F3FF','#7CF4E3','日落还有八分钟','最后一班飞机从屋顶飞过。霓虹灯一格格亮起来，小城换上了夜色。'],
+ bloom:['花信','#FFF6FA','#49253D','#9C3361','今天收到一封花信','玉兰刚开，窗边的小鸟便来报信。它在枝头跳了两下，落了一窗春光。'],
+ bay:['海盐','#F2FAFF','#153156','#005DAA','从灯塔望出去','白帆经过海岬。礁石边的浪花一层叠着一层，像一摞刚裁好的信纸。']
+}
+const $=id=>document.getElementById(id), labels={paper:'底纹',frame:'边饰',scene:'配图',stamp:'小图',rule:'分隔线'}
+const path=(k,r)=>'assets/'+k+'/'+r+'.png'
+let chosen='selene'
+const get=r=>$('s-'+r).value
+function packet(){
+ const pieces=['scene','stamp','rule'].map((r,i)=>({id:r,theme:get(r),size:[[242,242],[108,108],[256,25]][i],min_scale:.68,max_busy:.12,part:{type:'image',fit:'contain',radius:i?0:17,src:'@'+r}}))
+ const reply={id:'letter',size:[438,226],theme:get('paper'),reading:{start:'first'},max_busy:.15}
+ if(get('frame')!==get('paper')){
+   reply.trim='paper'
+   reply.layers=[{slot:'themeFrame',position:'front',src:get('frame')+'.frame',fit:'nine',inset:26}]
+ }
+ return {theme:chosen,pieces,reply}
+}
+function update(){
+ const style=book[get('paper')],b=$('board')
+ const s=b.style;s.setProperty('--paper',style[1]);s.setProperty('--ink',style[2]);s.setProperty('--accent',style[3])
+ for(const role of Object.keys(labels)){
+   const src=path(get(role),role)
+   if(role==='frame')$('frame').style.borderImage='url("'+src+'") 26 stretch'
+   else $(role==='scene'?'cover':role).src=src
+ }
+ const t=book[get('scene')]
+ $('title').textContent=t[4];$('line').textContent=t[5]
+ $('payload').textContent=JSON.stringify(packet(),null,2)
+ const diffs=Object.keys(labels).filter(r=>get(r)!==chosen)
+ $('feedback').textContent=diffs.length?'已混搭 '+diffs.map(r=>labels[r]).join('、'):'可单独替换每件素材。'
+ $('name').textContent=book[chosen][0];$('id').textContent=chosen
+ document.querySelectorAll('.swatch').forEach(e=>e.setAttribute('aria-pressed',String(e.dataset.id===chosen)))
+}
+function select(key){
+ chosen=key;for(const r in labels)$('s-'+r).value=key
+ update()
+}
+for(const [id,info] of Object.entries(book)){
+ const btn=document.createElement('button');btn.className='swatch';btn.dataset.id=id
+ const thumb=new Image();thumb.src=path(id,'scene');thumb.alt=''
+ const text=document.createElement('span');text.textContent=info[0]
+ btn.append(thumb,text);btn.onclick=()=>select(id);$('list').append(btn)
+}
+for(const r in labels){
+ const label=document.createElement('label'),field=document.createElement('select'),en=document.createElement('small')
+ field.id='s-'+r;en.textContent=r
+ for(const [k,v] of Object.entries(book))field.add(new Option(v[0],k))
+ field.onchange=update;label.append(labels[r],en,field);$('controls').append(label)
+}
+for(const shade of ['light','dark'])$(shade).onclick=()=>{
+ $('board').classList.toggle('dark',shade==='dark')
+ for(const key of ['light','dark'])$(key).setAttribute('aria-pressed',String(shade===key))
+}
+$('reset').onclick=()=>select(chosen)
+$('copy').onclick=async()=>{
+ try{await navigator.clipboard.writeText($('payload').textContent);$('feedback').textContent='布局参数已复制。'}
+ catch{document.querySelector('details').open=true;const range=document.createRange();range.selectNodeContents($('payload'));const s=getSelection();s.removeAllRanges();s.addRange(range);$('feedback').textContent='参数已选中，请按 Ctrl + C。'}
+}
+select(chosen)
+</script></html>

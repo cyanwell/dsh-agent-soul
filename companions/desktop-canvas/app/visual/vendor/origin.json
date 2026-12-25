@@ -1,0 +1,57 @@
+[
+  {
+    "name": "d3",
+    "version": "7.9.0",
+    "url": "https://registry.npmjs.org/d3/-/d3-7.9.0.tgz",
+    "integrity": "sha512-e1U46jVP+w7Iut8Jt8ri1YsPOvFpg46k+K8TpCb0P+zjCkjkPnV7WzfDJzMHy1LnA+wj5pLT1wjO901gLXeEhA==",
+    "license": "ISC",
+    "files": {
+      "d3.min.js": "f2094bbf6141b359722c4fe454eb6c4b0f0e42cc10cc7af921fc158fceb86539",
+      "LICENSE-d3.txt": "3e6849627f74ff73c257a3ae1efb574015d94fc1035c05ec3c15805165efcbc4"
+    }
+  },
+  {
+    "name": "@observablehq/plot",
+    "version": "0.6.17",
+    "url": "https://registry.npmjs.org/@observablehq/plot/-/plot-0.6.17.tgz",
+    "integrity": "sha512-/qaXP/7mc4MUS0s4cPPFASDRjtsWp85/TbfsciqDgU1HwYixbSbbytNuInD8AcTYC3xaxACgVX06agdfQy9W+g==",
+    "license": "ISC",
+    "files": {
+      "plot.umd.min.js": "4358086467740777dd788d6b27a95cebdbaefdd50c730a3060117073bd7134cb",
+      "LICENSE-plot.txt": "4b295e011e0e046170041b5b46f1349393aeceb95797793a55bd21dbb543363a"
+    }
+  },
+  {
+    "name": "@floating-ui/core",
+    "version": "1.7.3",
+    "url": "https://registry.npmjs.org/@floating-ui/core/-/core-1.7.3.tgz",
+    "integrity": "sha512-sGnvb5dmrJaKEZ+LDIpguvdX3bDlEllmv4/ClQ9awcmCZrlx5jQyyMWFM5kBI+EyNOCDDiKk8il0zeuX3Zlg/w==",
+    "license": "MIT",
+    "files": {
+      "floating-ui.core.umd.min.js": "6985ce661153c01d97f6be9babb6a9566f923c716c2b7fbead48fbb09f419ba8",
+      "LICENSE-floating-ui-core.txt": "0e4c9a9b6c71019cbbea3bdc20b01223110a9035700f9c960c8fcbf78c2325ce"
+    }
+  },
+  {
+    "name": "@floating-ui/dom",
+    "version": "1.7.4",
+    "url": "https://registry.npmjs.org/@floating-ui/dom/-/dom-1.7.4.tgz",
+    "integrity": "sha512-OOchDgh4F2CchOX94cRVqhvy7b3AFb+/rQXyswmzmGakRfkMgoWVjfnLWkRirfLEfuD4ysVW16eXzwt3jHIzKA==",
+    "license": "MIT",
+    "files": {
+      "floating-ui.dom.umd.min.js": "b8199f76adccb9b17b3ab57124c42585dc19197127d1a5d19307d1983f80bd89",
+      "LICENSE-floating-ui-dom.txt": "0e4c9a9b6c71019cbbea3bdc20b01223110a9035700f9c960c8fcbf78c2325ce"
+    }
+  },
+  {
+    "name": "lucide",
+    "version": "1.17.0",
+    "url": "https://registry.npmjs.org/lucide/-/lucide-1.17.0.tgz",
+    "integrity": "sha512-icbHK+hG15rWoacjNi3aw+UXHRmZ9Ee1fJ6ZSu7lbC4GOig7evVEXYCfK77FvjQHusPgi0D/QN7zTO+5wZ8PwQ==",
+    "license": "ISC",
+    "files": {
+      "lucide.min.js": "5e943127343691a9b640d959bbfbdeb742f4a99e0ebc17a4fa77e94654e5318b",
+      "LICENSE-lucide.txt": "b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57"
+    }
+  }
+]

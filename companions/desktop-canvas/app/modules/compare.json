@@ -1,0 +1,136 @@
+{
+  "description": "两项数值对比，a、b 是 0 到 1 的比例，an、bn 是要展示的数值文本。",
+  "size": [
+    362,
+    232
+  ],
+  "defaults": {
+    "left": "原表",
+    "right": "实际",
+    "a": 0.8,
+    "b": 0.9,
+    "an": "8",
+    "bn": "9",
+    "title": "多出一小时",
+    "caption": "按明细求和"
+  },
+  "parts": [
+    {
+      "type": "box",
+      "rect": [
+        1,
+        1,
+        360,
+        230
+      ],
+      "fill": "@paper",
+      "radius": 18,
+      "line": "@line"
+    },
+    {
+      "type": "text",
+      "rect": [
+        22,
+        16,
+        278,
+        32
+      ],
+      "text": "$title",
+      "size": 20,
+      "color": "@text",
+      "bold": true
+    },
+    {
+      "type": "text",
+      "rect": [
+        22,
+        51,
+        308,
+        23
+      ],
+      "text": "$caption",
+      "size": 13,
+      "color": "@muted"
+    },
+    {
+      "type": "text",
+      "rect": [
+        22,
+        88,
+        240,
+        24
+      ],
+      "text": "$left",
+      "size": 13,
+      "color": "@text"
+    },
+    {
+      "type": "text",
+      "rect": [
+        265,
+        88,
+        75,
+        24
+      ],
+      "text": "$an",
+      "size": 15,
+      "color": "@accent",
+      "align": "right",
+      "bold": true
+    },
+    {
+      "type": "bar",
+      "rect": [
+        22,
+        120,
+        318,
+        8
+      ],
+      "value": "$a",
+      "max": 1,
+      "fill": "@soft",
+      "color": "@accent",
+      "radius": 5
+    },
+    {
+      "type": "text",
+      "rect": [
+        22,
+        150,
+        240,
+        24
+      ],
+      "text": "$right",
+      "size": 13,
+      "color": "@text"
+    },
+    {
+      "type": "text",
+      "rect": [
+        265,
+        150,
+        75,
+        24
+      ],
+      "text": "$bn",
+      "size": 15,
+      "color": "@accent",
+      "align": "right",
+      "bold": true
+    },
+    {
+      "type": "bar",
+      "rect": [
+        22,
+        182,
+        318,
+        8
+      ],
+      "value": "$b",
+      "max": 1,
+      "fill": "@soft",
+      "color": "@accent",
+      "radius": 5
+    }
+  ]
+}

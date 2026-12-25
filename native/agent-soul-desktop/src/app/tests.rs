@@ -297,13 +297,13 @@ mod v25_modal_guard_tests {
 
     #[test]
     fn test_v25_idle_repaint_budget_and_tray_tooltip_tiers() {
-        // 1. 隐藏到托盘且无悬浮桌宠：进入 >= 1000ms 零能耗休眠档
+        // 1. 隐藏到托盘且无悬浮桌宠：彻底停止主窗重绘（返回 None），防 eframe ControlFlow::Poll 死锁
         let tray_sleep = compute_idle_repaint_interval_ms(RepaintBudgetInput {
             hidden_or_minimized: true,
             online: true,
             ..Default::default()
         });
-        assert!(tray_sleep.is_some_and(|ms| ms >= 1000));
+        assert_eq!(tray_sleep, None);
 
         // 2. 隐藏到托盘但悬浮桌宠活跃：仅悬浮视口保持活动调度
         let tray_floating = compute_idle_repaint_interval_ms(RepaintBudgetInput {

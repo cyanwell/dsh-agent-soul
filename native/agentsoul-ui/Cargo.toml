@@ -1,0 +1,16 @@
+[package]
+name = "agentsoul-ui"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Pure Rust zero-WebView GPUI Design System, Harness components, Dev Visual Inspector, and Component Gallery for AgentSoul"
+
+[workspace]
+
+[[bin]]
+name = "component-gallery"
+path = "src/bin/component_gallery.rs"
+
+[dependencies]
+agentsoul-assets = { path = "../agentsoul-assets" }
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }

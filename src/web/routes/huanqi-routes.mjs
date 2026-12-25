@@ -4,6 +4,8 @@
 //   - GET  /api/context/vitals  （返回统一标尺有效预算 + v3.0 热/温/冷三层 workingSet + stepMasked + cacheShield）
 //   - POST /api/context/huanqi  （手动一键换气整理 + 同步登记 pagedOutPtrs 至 ECHO 双向回页契约）
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { resolveEffectiveContextWindow, computeEffectiveContextBudget } from '../../llm/context-window.mjs';
 import { estimateTokens, frameTokens } from '../../agent/context-budget.mjs';
 import { compactNativeSession, buildSixSlotsTelemetry, selectActiveWindowFrames } from '../../agent/context-manager.mjs';
@@ -13,6 +15,24 @@ import {
   extractPagedOutContract,
   createPagedOutRegistry,
 } from '../../memory/huanqi/working-set.mjs';
+
+function readPersistedLiveBudget(store, sessionId) {
+  const sid = safePathId(sessionId);
+  if (!sid || !store) return null;
+  const rootDir = (typeof store.root === 'string' && store.root.trim())
+    ? store.root.trim()
+    : (typeof store.dataDir === 'string' && store.dataDir.trim() ? path.join(store.dataDir.trim(), 'sessions') : '');
+  if (!rootDir) return null;
+  const fp = path.join(rootDir, sid, 'live-budget.json');
+  try {
+    if (!fs.existsSync(fp)) return null;
+    const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || !(Number(parsed.budgetTokens) > 0)) return null;
+    return { ...parsed, persisted: true };
+  } catch {
+    return null;
+  }
+}
 
 const SESSION_VITALS_RE = /^\/api\/sessions\/([^/]+)\/vitals$/;
 const SESSION_CHECKPOINTS_RE = /^\/api\/sessions\/([^/]+)\/checkpoints(?:\/diff|\/([^/]+)\/rewind)?$/;
@@ -126,14 +146,17 @@ export function buildSessionVitalsPayload({ targetSid = '', config, llm, store, 
     } catch { /* ignore */ }
   }
 
-  const liveBudget = resolvedSid && loop
+  let liveBudget = resolvedSid && loop
     ? (typeof loop.getSessionBudget === 'function'
       ? loop.getSessionBudget(resolvedSid)
       : ((loop.__sessionBudgets instanceof Map && loop.__sessionBudgets.get(resolvedSid))
         || (loop.__lastBudget && loop.__budgetSession === resolvedSid ? loop.__lastBudget : null)))
     : null;
+  if (!liveBudget && resolvedSid) {
+    liveBudget = readPersistedLiveBudget(store, resolvedSid);
+  }
   if (liveBudget && Number.isFinite(Number(liveBudget.budgetTokens)) && Number(liveBudget.budgetTokens) > 0) {
-    source = 'live-budget';
+    source = liveBudget.persisted ? 'live-budget-persisted' : 'live-budget';
     windowTokens = Number(liveBudget.contextWindow) >= 2048 ? Number(liveBudget.contextWindow) : windowTokens;
     budgetTokens = Number(liveBudget.budgetTokens);
     contextWindowSource = liveBudget.contextWindowSource || contextWindowSource;
@@ -233,6 +256,7 @@ export function buildSessionVitalsPayload({ targetSid = '', config, llm, store, 
     level,
     workingSet,
     stepMasked: (engineSnap && engineSnap.stepMasked) || { count: 0, savedChars: 0, savedTokens: 0, items: [] },
+    foldingState: (engineSnap && engineSnap.foldingState) || (liveBudget && liveBudget.foldingState) || null,
     cacheHitRatio: engineSnap && engineSnap.usage ? engineSnap.usage.cacheHitRatio : null,
     pagedOutCount,
     sixSlots,

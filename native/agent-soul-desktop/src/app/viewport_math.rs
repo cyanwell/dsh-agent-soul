@@ -247,9 +247,6 @@ pub(crate) fn compute_idle_repaint_interval_ms(i: RepaintBudgetInput) -> Option<
     //    最小化/隐藏托盘时完全事件驱动（返回 None），前台空闲仅保留 >= 2000ms 极低频心跳。
     if i.low_power_lite_mode {
         if i.hidden_or_minimized {
-            if !i.online || i.update_downloading {
-                return Some(2500);
-            }
             return None;
         }
         if i.speaking || i.voice_playing {
@@ -265,10 +262,7 @@ pub(crate) fn compute_idle_repaint_interval_ms(i: RepaintBudgetInput) -> Option<
     }
 
     if i.hidden_or_minimized {
-        if i.floating_companion_open {
-            return None;
-        }
-        return Some(5000);
+        return None;
     }
 
     if i.springs_or_morph_active && i.motion_mode != theme::MotionMode::Off {

@@ -560,7 +560,7 @@ fn request_chat_image_decode_if_room_fields(
             if let Err(error) = tx.send(result) {
                 eprintln!("聊天图片解码结果未能交付给 UI: {error}");
             }
-            repaint_ctx.request_repaint();
+            crate::frame_scheduler::request_repaint_if_visible(&repaint_ctx);
         });
     if let Err(error) = spawn_result {
         inflight_count.fetch_sub(1, Ordering::SeqCst);
@@ -828,12 +828,19 @@ struct MessageFlowLayout {
     tail_limit: usize,
     width_bits: u32,
     theme: Option<ThemeId>,
+    messages_epoch: u64,
     message_count: usize,
+    dirty: bool,
     items: Vec<VirtualFlowItem>,
     heights: FenwickHeightIndex,
 }
 
 impl MessageFlowLayout {
+    fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn sync(
         &mut self,
         messages: &[ChatEntry],
@@ -842,18 +849,23 @@ impl MessageFlowLayout {
         tail_limit: usize,
         width: f32,
         theme: ThemeId,
+        messages_epoch: u64,
     ) {
         let width_bits = width.to_bits();
-        let reset = self.session_id.as_deref() != session_id
+        let reset = self.dirty
+            || self.session_id.as_deref() != session_id
             || self.tail_limit != tail_limit
             || self.width_bits != width_bits
             || self.theme != Some(theme)
+            || self.messages_epoch != messages_epoch
             || messages.len() < self.message_count;
         if reset {
+            self.dirty = false;
             self.session_id = session_id.map(str::to_owned);
             self.tail_limit = tail_limit;
             self.width_bits = width_bits;
             self.theme = Some(theme);
+            self.messages_epoch = messages_epoch;
             self.items.clear();
             self.heights.reset(std::iter::empty());
             let segments = group_message_flow(messages, durations);
@@ -922,6 +934,27 @@ impl MessageFlowLayout {
         let last = self.heights.find_index(offset + height.max(1.0));
         first.saturating_sub(overscan)..(last + 1 + overscan).min(self.items.len())
     }
+}
+
+/// Safely extracts a `ToolGroupSpan` for a virtual layout item.
+/// Returns `None` instead of panicking if `messages` mutated out from under the cached layout.
+fn resolve_tool_group_span(
+    messages: &[ChatEntry],
+    durations: &HashMap<String, u64>,
+    item: VirtualFlowItem,
+) -> Option<tool_group::ToolGroupSpan> {
+    if item.start >= item.end || item.end > messages.len() {
+        return None;
+    }
+    let mut span = group_message_flow(&messages[item.start..item.end], durations)
+        .into_iter()
+        .find_map(|segment| match segment {
+            FlowRenderSegment::ToolGroup(span) => Some(span),
+            FlowRenderSegment::Single(_) => None,
+        })?;
+    span.start = item.start;
+    span.end = item.end;
+    Some(span)
 }
 
 fn estimated_message_height(entry: &ChatEntry, width: f32) -> f32 {
@@ -1085,6 +1118,7 @@ pub struct ChatPanelState {
 
     // 中栏：当前选中会话对话流 & SSE 实时状态（并由 `session_streams` 隔离全部后台会话）
     pub messages: Vec<ChatEntry>,
+    messages_epoch: u64,
     message_layout: MessageFlowLayout,
     pub streaming: bool,
     pub streaming_session_id: Option<String>,
@@ -1285,6 +1319,7 @@ impl Default for ChatPanelState {
             frames_tail_limit: 300,
             frames_truncated: false,
             messages: Vec::new(),
+            messages_epoch: 0,
             message_layout: MessageFlowLayout::default(),
             streaming: false,
             streaming_session_id: None,
@@ -2163,7 +2198,7 @@ impl ChatPanelState {
         self.clear_session_image_cache();
 
         if let Some(cached) = self.session_streams.get(&target_id).cloned() {
-            self.messages = cached.messages;
+            self.replace_messages(cached.messages);
             self.streaming = cached.streaming;
             self.streaming_session_id = if cached.streaming {
                 Some(target_id.clone())
@@ -2187,7 +2222,7 @@ impl ChatPanelState {
                 api.fetch_session_frames(target_id.clone(), self.frames_tail_limit);
             }
         } else {
-            self.messages.clear();
+            self.clear_messages();
             self.streaming = false;
             self.streaming_session_id = None;
             self.current_step = 0;
@@ -2334,7 +2369,7 @@ impl ChatPanelState {
             .spawn(move || {
                 let res = read_and_encode_clipboard_image_blocking(silent_if_no_image);
                 let _ = tx.send(res);
-                repaint_ctx.request_repaint();
+                crate::frame_scheduler::request_repaint_if_visible(&repaint_ctx);
             })
             .is_err()
         {
@@ -2642,7 +2677,7 @@ impl ChatPanelState {
                     if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
                         self.selected_session_id = None;
                         self.selected_session_title = None;
-                        self.messages.clear();
+                        self.clear_messages();
                         self.tool_trace.clear();
                         self.clear_session_image_cache();
                     }
@@ -2694,7 +2729,7 @@ impl ChatPanelState {
                     if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
                         self.selected_session_id = None;
                         self.selected_session_title = None;
-                        self.messages.clear();
+                        self.clear_messages();
                         self.tool_trace.clear();
                         self.clear_session_image_cache();
                     }
@@ -2848,7 +2883,7 @@ impl ChatPanelState {
                             self.selected_session_id = Some(sid.clone());
                             self.selected_session_title =
                                 Some(format!("新会话 ({})", short_session_id(&sid)));
-                            self.messages.clear();
+                            self.clear_messages();
                             self.tool_trace.clear();
                             self.streaming = false;
                             self.streaming_session_id = None;
@@ -2919,7 +2954,7 @@ impl ChatPanelState {
                         }
                         if !self.streaming {
                             let (entries, traces) = build_entries_from_frames(&resp.frames);
-                            self.messages = entries;
+                            self.replace_messages(entries);
                             self.tool_trace = traces;
                             if !self.user_scrolled_up {
                                 self.auto_scroll_bottom = true;
@@ -3320,7 +3355,7 @@ impl ChatPanelState {
                             r.compacted_frames, r.kept_tail_frames, r.saved_tokens
                         );
                         self.last_compact_note = Some(note.clone());
-                        self.messages.push(ChatEntry::SystemNotice {
+                        self.push_message(ChatEntry::SystemNotice {
                             kind: NoticeKind::Success,
                             title: "换气检查点压缩已完成".to_string(),
                             detail: note.clone(),
@@ -3854,6 +3889,9 @@ impl ChatPanelState {
                 truncated,
                 full_length,
                 output_ref,
+                context_folded,
+                pinned,
+                preview_truncated,
             } => {
                 tool_ui.record_tool_meta(
                     call_id.as_deref(),
@@ -3861,6 +3899,12 @@ impl ChatPanelState {
                     *truncated,
                     *full_length,
                     output_ref.as_deref(),
+                );
+                tool_ui.record_tool_folding_meta(
+                    call_id.as_deref(),
+                    *context_folded,
+                    *pinned,
+                    *preview_truncated,
                 );
                 let summary = truncate_chars(content.trim(), 900);
                 let mut matched = false;
@@ -4095,7 +4139,7 @@ impl ChatPanelState {
                     self.tool_group_ui.clear_active_ptc();
                 }
                 let args_summary = summarize_json(args, 260);
-                self.messages.push(ChatEntry::ToolCall {
+                self.push_message(ChatEntry::ToolCall {
                     call_id: call_id.clone(),
                     name: name.clone(),
                     args_summary: args_summary.clone(),
@@ -4137,6 +4181,9 @@ impl ChatPanelState {
                 truncated,
                 full_length,
                 output_ref,
+                context_folded,
+                pinned,
+                preview_truncated,
             } => {
                 self.tool_group_ui.record_tool_meta(
                     call_id.as_deref(),
@@ -4144,6 +4191,12 @@ impl ChatPanelState {
                     *truncated,
                     *full_length,
                     output_ref.as_deref(),
+                );
+                self.tool_group_ui.record_tool_folding_meta(
+                    call_id.as_deref(),
+                    *context_folded,
+                    *pinned,
+                    *preview_truncated,
                 );
                 let mut res_summary = truncate_chars(content.trim(), 900);
                 if let Some(ms) = duration_ms {
@@ -4175,7 +4228,7 @@ impl ChatPanelState {
                     }
                 }
                 if !matched {
-                    self.messages.push(ChatEntry::ToolCall {
+                    self.push_message(ChatEntry::ToolCall {
                         call_id: call_id.clone(),
                         name: name.clone(),
                         args_summary: String::new(),
@@ -4261,7 +4314,7 @@ impl ChatPanelState {
                 let lbl = title.as_deref().unwrap_or(artifact_id.as_str());
                 let k = kind.as_deref().unwrap_or("artifact");
                 let st = status.as_deref().unwrap_or("updated");
-                self.messages.push(ChatEntry::SystemNotice {
+                self.push_message(ChatEntry::SystemNotice {
                     kind: NoticeKind::Info,
                     title: format!("产物已更新 · {lbl}"),
                     detail: format!("类型 {k} · 状态 {st}（可在右翼「产物」Tab 审阅并 Proceed）"),
@@ -4295,7 +4348,7 @@ impl ChatPanelState {
                 } else {
                     texts.join(" | ")
                 };
-                self.messages.push(ChatEntry::SystemNotice {
+                self.push_message(ChatEntry::SystemNotice {
                     kind: NoticeKind::Success,
                     title: format!("{} 已收到 ({count})", self.sending_target_label()),
                     detail,
@@ -4320,7 +4373,7 @@ impl ChatPanelState {
                         max_steps.unwrap_or(self.active_max_steps)
                     )
                 });
-                self.messages.push(ChatEntry::SystemNotice {
+                self.push_message(ChatEntry::SystemNotice {
                     kind: NoticeKind::Warn,
                     title: "步数预算接近上限".to_string(),
                     detail,
@@ -4362,7 +4415,7 @@ impl ChatPanelState {
                 topic_shifted,
                 ..
             } => {
-                self.messages.push(ChatEntry::HmmPush {
+                self.push_message(ChatEntry::HmmPush {
                     ptr: ptr.clone(),
                     snippet: snippet.clone(),
                     weight: *weight,
@@ -4378,7 +4431,7 @@ impl ChatPanelState {
                 let extra = chars
                     .map(|c| format!(" (检测长度 {c} 字符)"))
                     .unwrap_or_default();
-                self.messages.push(ChatEntry::SystemNotice {
+                self.push_message(ChatEntry::SystemNotice {
                     kind: NoticeKind::Warn,
                     title: "换气护栏触发".to_string(),
                     detail: format!("{reason}{extra}"),
@@ -4407,7 +4460,7 @@ impl ChatPanelState {
                     format!(" [工具: {}]", tools.join(", "))
                 };
                 let step_str = step.map(|s| format!("第 {s} 步: ")).unwrap_or_default();
-                self.messages.push(ChatEntry::SystemNotice {
+                self.push_message(ChatEntry::SystemNotice {
                     kind: if *is_break {
                         NoticeKind::Error
                     } else {
@@ -4438,7 +4491,7 @@ impl ChatPanelState {
                     .as_deref()
                     .map(|v| format!("({v}) "))
                     .unwrap_or_default();
-                self.messages.push(ChatEntry::SystemNotice {
+                self.push_message(ChatEntry::SystemNotice {
                     kind: NoticeKind::Warn,
                     title: "回合已中止".to_string(),
                     detail: format!("{st}{sg}{reason}"),
@@ -4473,7 +4526,7 @@ impl ChatPanelState {
                     }
                 }
                 self.affective.on_turn_success(true);
-                self.messages.push(ChatEntry::SystemNotice {
+                self.push_message(ChatEntry::SystemNotice {
                     kind: NoticeKind::Error,
                     title: "流式执行异常".to_string(),
                     detail: message.clone(),
@@ -4645,7 +4698,7 @@ impl ChatPanelState {
                     }
                 }
                 if !merged_into_existing {
-                    self.messages.push(ChatEntry::SystemNotice {
+                    self.push_message(ChatEntry::SystemNotice {
                         kind: NoticeKind::Info,
                         title: "上下文换气整理".to_string(),
                         detail,
@@ -4726,6 +4779,29 @@ impl ChatPanelState {
         }
     }
 
+    fn replace_messages(&mut self, messages: Vec<ChatEntry>) {
+        self.messages = messages;
+        self.messages_epoch = self.messages_epoch.wrapping_add(1);
+    }
+
+    fn clear_messages(&mut self) {
+        self.messages.clear();
+        self.messages_epoch = self.messages_epoch.wrapping_add(1);
+    }
+
+    fn push_message(&mut self, entry: ChatEntry) {
+        self.messages.push(entry);
+        self.messages_epoch = self.messages_epoch.wrapping_add(1);
+    }
+
+    fn pop_message(&mut self) -> Option<ChatEntry> {
+        let popped = self.messages.pop();
+        if popped.is_some() {
+            self.messages_epoch = self.messages_epoch.wrapping_add(1);
+        }
+        popped
+    }
+
     fn ensure_streaming_assistant(&mut self) {
         let already = matches!(
             self.messages.last(),
@@ -4735,7 +4811,7 @@ impl ChatPanelState {
             })
         );
         if !already {
-            self.messages.push(ChatEntry::Assistant {
+            self.push_message(ChatEntry::Assistant {
                 text: String::new(),
                 reasoning: String::new(),
                 reasoning_open: false,
@@ -4746,33 +4822,42 @@ impl ChatPanelState {
     }
 
     fn finish_streaming_assistant(&mut self) {
-        if let Some(ChatEntry::Assistant {
-            text,
-            reasoning,
-            streaming,
-            ..
-        }) = self.messages.last_mut()
-        {
-            *streaming = false;
-            if text.is_empty() && reasoning.is_empty() {
-                self.messages.pop();
+        let should_pop = match self.messages.last_mut() {
+            Some(ChatEntry::Assistant {
+                text,
+                reasoning,
+                streaming,
+                ..
+            }) => {
+                *streaming = false;
+                text.is_empty() && reasoning.is_empty()
             }
+            _ => false,
+        };
+        if should_pop {
+            self.pop_message();
         }
     }
 
     fn finish_streaming_assistant_if_nonempty(&mut self) {
-        if let Some(ChatEntry::Assistant {
-            text,
-            reasoning,
-            streaming,
-            ..
-        }) = self.messages.last_mut()
-        {
-            if !text.is_empty() || !reasoning.is_empty() {
-                *streaming = false;
-            } else {
-                self.messages.pop();
+        let should_pop = match self.messages.last_mut() {
+            Some(ChatEntry::Assistant {
+                text,
+                reasoning,
+                streaming,
+                ..
+            }) => {
+                if !text.is_empty() || !reasoning.is_empty() {
+                    *streaming = false;
+                    false
+                } else {
+                    true
+                }
             }
+            _ => false,
+        };
+        if should_pop {
+            self.pop_message();
         }
     }
 
@@ -4857,7 +4942,7 @@ impl ChatPanelState {
                 text.clone(),
                 project_index::now_iso_compact(),
             );
-            self.messages.push(ChatEntry::User {
+            self.push_message(ChatEntry::User {
                 text: text.clone(),
                 time: Some(format!("现在告诉 {target_label}")),
                 is_steer: true,
@@ -5045,13 +5130,13 @@ impl ChatPanelState {
             });
         }
 
-        self.messages.push(ChatEntry::User {
+        self.push_message(ChatEntry::User {
             text: text.clone(),
             time: None,
             is_steer: false,
             images: sent_images,
         });
-        self.messages.push(ChatEntry::Assistant {
+        self.push_message(ChatEntry::Assistant {
             text: String::new(),
             reasoning: String::new(),
             reasoning_open: false,
@@ -5891,7 +5976,7 @@ pub fn render_chat_panel_with_companion(
                 state.save_current_to_stream_cache();
                 state.viewing_archived_session = None;
                 state.selected_session_id = None;
-                state.messages.clear();
+                state.clear_messages();
                 state.streaming = false;
                 state.left_rail_ui.draft_workspace_choice =
                     state.left_rail_ui.pending_draft_ws.take();
@@ -6267,9 +6352,11 @@ fn render_center_column(
         state.frames_tail_limit,
         content_col_w,
         active_theme(),
+        state.messages_epoch,
     );
     let mut flow_measurements = Vec::new();
     let mut flow_anchor_index = 0usize;
+    let mut needs_layout_resync = false;
 
     let mut scroll_out = ScrollArea::vertical()
         .id_salt(if state.messages.is_empty() {
@@ -6349,29 +6436,50 @@ fn render_center_column(
                                 let item = flow_layout.items[item_index];
                                 let row_top = ui.cursor().top();
                                 if item.tool_group {
-                                    let mut span = group_message_flow(
-                                        &state.messages[item.start..item.end],
+                                    if let Some(span) = resolve_tool_group_span(
+                                        &state.messages,
                                         &state.tool_group_ui.durations_by_call,
-                                    )
-                                    .into_iter()
-                                    .find_map(|segment| match segment {
-                                        FlowRenderSegment::ToolGroup(span) => Some(span),
-                                        FlowRenderSegment::Single(_) => None,
-                                    })
-                                    .expect("tool group layout range must contain a tool call");
-                                    span.start = item.start;
-                                    span.end = item.end;
-                                    let sid = state.selected_session_id.clone();
-                                    render_tool_group_card(
-                                        ui,
-                                        api,
-                                        sid.as_deref(),
-                                        &span,
-                                        &mut state.messages,
-                                        &mut state.tool_group_ui,
-                                        elapsed,
-                                    );
-                                    ui.add_space(8.0);
+                                        item,
+                                    ) {
+                                        let sid = state.selected_session_id.clone();
+                                        render_tool_group_card(
+                                            ui,
+                                            api,
+                                            sid.as_deref(),
+                                            &span,
+                                            &mut state.messages,
+                                            &mut state.tool_group_ui,
+                                            elapsed,
+                                        );
+                                        ui.add_space(8.0);
+                                    } else {
+                                        // Layout drifted out of sync with `state.messages`; degrade gracefully
+                                        // to per-message rendering and force a full layout rebuild next pass.
+                                        needs_layout_resync = true;
+                                        let safe_end = item.end.min(state.messages.len());
+                                        for msg_idx in item.start..safe_end {
+                                            let (img_click, q_txt, spk) = render_single_message(
+                                                ui,
+                                                api,
+                                                state,
+                                                msg_idx,
+                                                text_col_w,
+                                                content_col_w,
+                                                health.is_some_and(|h| h.ok),
+                                                elapsed,
+                                            );
+                                            if img_click.is_some() {
+                                                open_img_req = img_click;
+                                            }
+                                            if q_txt.is_some() {
+                                                quote_req = q_txt;
+                                            }
+                                            if spk.is_some() {
+                                                speak_req = spk;
+                                            }
+                                            ui.add_space(10.0);
+                                        }
+                                    }
                                 } else {
                                     let (img_click, q_txt, spk) = render_single_message(
                                         ui,
@@ -6543,6 +6651,9 @@ fn render_center_column(
     if state.user_scrolled_up && anchor_shift.abs() >= 0.05 {
         scroll_out.state.offset.y = (scroll_out.state.offset.y + anchor_shift).max(0.0);
         scroll_out.state.store(ui.ctx(), scroll_out.id);
+    }
+    if needs_layout_resync {
+        flow_layout.invalidate();
     }
     state.message_layout = flow_layout;
 

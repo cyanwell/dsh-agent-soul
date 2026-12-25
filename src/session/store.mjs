@@ -219,7 +219,7 @@ export class SessionStore {
    *   不给就直接按时间戳造一个。
    *   给了但已经存在 → 返回已存在的那个（不覆盖）。
    */
-  create(cwd, preset, opts) {
+  create(cwd, preset, opts, internalSource) {
     const o = opts || {};
     const id = o.id ? String(o.id) : newSessionId();
 
@@ -267,7 +267,70 @@ export class SessionStore {
       console.warn('[session/store] 新建会话元信息 overlay 落盘失败:', String((err && err.message) || err).slice(0, 160));
     }
 
+    if (['delegation', 'system', 'scheduled'].includes(internalSource)) {
+      // Only a new local container can acquire a trusted negative. No request
+      // field, imported identifier, title, role or existing frame can supply it.
+      try {
+        const map = this.#loadOverlayMap(true);
+        const token = newSessionId();
+        this.#writeParticipation(id, {
+          v: 1,
+          id,
+          token,
+          localRoot: path.resolve(this.root),
+          origin: internalSource,
+          participated: false,
+          bytes: headerBytes,
+          lastReply: 0,
+        });
+        map.set(id, { ...map.get(id), localRoutingToken: token });
+        this.#saveOverlayMap();
+      } catch { /* absent evidence stays visible */ }
+    }
     return header;
+  }
+
+  // Keep evidence independent of transcripts and of editable session metadata.
+  // A failed write or an unobserved change to the frame length invalidates a
+  // negative. An accepted direct input is sticky across later automation.
+  #participationPath(id, archived) {
+    const { targetAbs } = this.#resolveSafeSessionDir(archived ? this.archiveRoot : this.root, id);
+    return path.join(targetAbs, 'participation.v1.json');
+  }
+
+  #writeParticipation(id, record) {
+    if (process.env.AGENT_SOUL_READONLY === '1') return;
+    const file = this.#participationPath(id, false);
+    const tmp = file + '.tmp.' + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify(record), { flag: 'wx' });
+    try { fs.renameSync(tmp, file); } finally { try { fs.unlinkSync(tmp); } catch {} }
+  }
+
+  #participation(id, archived, token, beforeSize) {
+    if (!token || typeof token !== 'string') return null;
+    try {
+      const file = this.#participationPath(id, archived);
+      const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (record.v !== 1 || record.id !== id || record.token !== token || record.localRoot !== path.resolve(this.root)) return null;
+      const size = beforeSize ?? fs.statSync(path.join(path.dirname(file), 'frames.jsonl')).size;
+      if (record.bytes !== size && record.participated !== true) record.participated = null;
+      return record;
+    } catch { return null; }
+  }
+
+  #advanceParticipation(id, actor, frame, size, written) {
+    try {
+      const token = this.#loadOverlayMap().get(id)?.localRoutingToken;
+      const info = this.#participation(id, false, token, size);
+      if (!info) return;
+      if (actor === 'operator') info.participated = true;
+      else if (info.participated !== true && ((frame.type === FRAME.USER && actor !== 'internal') || actor === 'uncertain')) {
+        info.participated = null;
+      }
+      if (frame.type === FRAME.ASSISTANT && Number.isSafeInteger(frame.seq)) info.lastReply = frame.seq;
+      info.bytes = size + written;
+      this.#writeParticipation(id, info);
+    } catch { /* continuity fails closed to unknown on the next stat */ }
   }
 
   /** 列出现有会话（读每个目录的 frames.jsonl 第一行即可） */
@@ -1262,12 +1325,24 @@ export class SessionStore {
    * 轻量尾读最近 n 帧（含 header），绝不整读几百 MB 的 frames.jsonl。
    * @returns {{ header: object|null, frames: Array<object>, truncated: boolean, totalBytes: number }|null}
    */
-  tailFrames(id, n = 200) {
+  // Archive reads must never reuse a live cache or fall back to the live path.
+  tailFrames(id, n = 200, archived = false) {
     const limit = Math.max(1, Math.min(2000, Number(n) || 200));
-    const f = path.join(this.dir(id), 'frames.jsonl');
+    let f;
+    if (archived) {
+      const { rootAbs, targetAbs } = this.#resolveSafeSessionDir(this.archiveRoot, id);
+      f = path.join(targetAbs, 'frames.jsonl');
+      try {
+        this.#assertNotSymlink(rootAbs, '归档根目录');
+        this.#assertNotSymlink(targetAbs, '归档目录');
+        if (!this.#assertNotSymlink(f, '会话文件').isFile()) return null;
+      } catch { return null; }
+    } else {
+      f = path.join(this.dir(id), 'frames.jsonl');
+    }
     let size = 0;
     try { size = fs.statSync(f).size; } catch { return null; }
-    const cached = this.cache.get(id);
+    const cached = !archived && this.cache.get(id);
     if (cached && cached.stamp === this.#stamp(id)) {
       cached.used = Date.now();
       return {
@@ -1277,7 +1352,7 @@ export class SessionStore {
         totalBytes: size,
       };
     }
-    if (size < 2 * 1024 * 1024) {
+    if (!archived && size < 2 * 1024 * 1024) {
       const s = this.load(id);
       if (!s) return null;
       return {
@@ -1373,7 +1448,7 @@ export class SessionStore {
   }
 
   /** 追加一帧 + 立刻写索引（同一次调用） */
-  append(id, type, payload) {
+  append(id, type, payload, actor) {
     // ★ payload 里显式写了 undefined 的键要剔掉 ——
     //   否则 { ...payload } 会把 seq / t / type 抹成 undefined，
     //   然后 extractText 拿到 undefined 走 default，索引一条都不写，而且不报错。
@@ -1419,6 +1494,7 @@ export class SessionStore {
 
     const frame = { seq, t: nowMs(), type, ...clean };
     const writtenBytes = this.#appendFrame(id, frame);
+    this.#advanceParticipation(id, actor, frame, sz, writtenBytes);
     if (useTailSeq) {
       this.tailSeqCache.delete(id);
       this.tailSeqCache.set(id, { size: sz + writtenBytes, nextSeq: seq + 1 });
@@ -1619,6 +1695,24 @@ export class SessionStore {
    * 删除前必定先 closeSession 释放 Windows 句柄，并拒绝操作任何符号链接。
    * @returns {boolean} 不存在返回 false；删除成功返回 true。
    */
+  deleteIdentity(id, archived = false) {
+    try {
+      const { rootAbs, targetAbs } = this.#resolveSafeSessionDir(archived ? this.archiveRoot : this.root, id);
+      const file = path.join(targetAbs, 'frames.jsonl');
+      const d = fs.lstatSync(targetAbs, { bigint: true });
+      const st = fs.lstatSync(file, { bigint: true });
+      if (!d.isDirectory() || !st.isFile() || fs.lstatSync(rootAbs).isSymbolicLink()) return null;
+      return [archived ? 'archive' : 'live', d.dev, d.ino, d.birthtimeNs, st.ino, st.birthtimeNs, st.mtimeNs, st.size].join('-');
+    } catch { return null; }
+  }
+
+  // Re-check immediately before the synchronous operation. Never try the other area.
+  removeConfirmed(id, from, identity) {
+    if (!['live', 'archive'].includes(from) || !identity || this.deleteIdentity(id, from === 'archive') !== identity
+      || this.deleteIdentity(id, from !== 'archive') !== null) return false;
+    return from === 'archive' ? this.removeArchived(id) : this.remove(id);
+  }
+
   remove(id, opts = {}) {
     const { sid, targetAbs: liveDir } = this.#resolveSafeSessionDir(this.root, id);
     if (fs.existsSync(liveDir)) {
@@ -1916,6 +2010,7 @@ export class SessionStore {
       const fp = path.join(targetAbs, 'meta.json');
       if (!fs.existsSync(fp)) return null;
       const obj = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      if (obj && typeof obj === 'object') delete obj.localRoutingToken;
       return obj && typeof obj === 'object' ? obj : null;
     } catch {
       return null;
@@ -1930,7 +2025,8 @@ export class SessionStore {
       if (!fs.existsSync(targetAbs)) return;
       const fp = path.join(targetAbs, 'meta.json');
       const tmp = fp + '.tmp.' + process.pid;
-      const payload = JSON.stringify(metaObj, null, 2) + '\n';
+      const { localRoutingToken, ...publicMeta } = metaObj;
+      const payload = JSON.stringify(publicMeta, null, 2) + '\n';
       fs.writeFileSync(tmp, payload, 'utf8');
       try {
         fs.renameSync(tmp, fp);
@@ -1964,7 +2060,10 @@ export class SessionStore {
     if (!sid) return {};
     const map = this.#loadOverlayMap();
     const hit = map.get(sid);
-    if (hit) return { ...hit };
+    if (hit) {
+      const { localRoutingToken, ...publicMeta } = hit;
+      return publicMeta;
+    }
     const sidecar = this.#readSidecarMeta(sid, false) || this.#readSidecarMeta(sid, true);
     if (sidecar) {
       map.set(sid, { ...sidecar });
@@ -2009,7 +2108,8 @@ export class SessionStore {
     this.#saveOverlayMap();
     this.heuristicTitleCache.delete(sid);
     this.listCache = null;
-    return { ...next };
+    const { localRoutingToken, ...publicMeta } = next;
+    return publicMeta;
   }
 
   /** 从首条用户消息兜底生成启发式标题（带 mtime 缓存，不阻塞主线程）。 */
@@ -2091,9 +2191,18 @@ export class SessionStore {
       ? Number(raw.messageCount)
       : (Number.isFinite(framesNum) && framesNum > 0 ? Math.max(0, framesNum - 1) : 0);
 
+    const info = this.#participation(sid, archived, ov.localRoutingToken);
     return {
       ...raw,
       id: sid,
+      deleteIdentity: this.deleteIdentity(sid, archived),
+      activityEvidence: info ? {
+        version: 1,
+        sessionId: sid,
+        origin: info.origin,
+        participated: info.participated,
+        lastReply: info.lastReply,
+      } : null,
       source: cls.source,
       isNative: cls.isNative,
       title: title || null,

@@ -1,0 +1,149 @@
+{
+  "size": [
+    414,
+    282
+  ],
+  "description": "长文字自动分页，用户可以回翻，点跟随继续追读。",
+  "defaults": {
+    "tag": "画笺   /   来信",
+    "title": "本轮回复",
+    "body": "",
+    "prev": "上一页",
+    "next": "下一页",
+    "follow": "跟随"
+  },
+  "parts": [
+    {
+      "type": "box",
+      "rect": [
+        1,
+        1,
+        412,
+        280
+      ],
+      "fill": "@paper",
+      "radius": 19,
+      "line": "@line"
+    },
+    {
+      "type": "oval",
+      "rect": [
+        22,
+        21,
+        8,
+        8
+      ],
+      "fill": "@warm"
+    },
+    {
+      "type": "text",
+      "rect": [
+        40,
+        10,
+        284,
+        28
+      ],
+      "text": "$tag",
+      "size": 12,
+      "color": "@muted",
+      "bold": true
+    },
+    {
+      "type": "text",
+      "rect": [
+        22,
+        43,
+        350,
+        34
+      ],
+      "text": "$title",
+      "size": 20,
+      "color": "@text",
+      "bold": true
+    },
+    {
+      "type": "text",
+      "rect": [
+        23,
+        88,
+        365,
+        126
+      ],
+      "text": "$body",
+      "size": 15,
+      "color": "@text",
+      "valign": "top",
+      "wrap": true,
+      "paged": true
+    },
+    {
+      "type": "box",
+      "rect": [
+        20,
+        216,
+        373,
+        1
+      ],
+      "fill": "@line",
+      "radius": 0
+    },
+    {
+      "type": "text",
+      "rect": [
+        22,
+        230,
+        100,
+        34
+      ],
+      "text": "@pages",
+      "size": 14,
+      "color": "@muted",
+      "face": "mono"
+    },
+    {
+      "type": "button",
+      "rect": [
+        136,
+        230,
+        81,
+        34
+      ],
+      "action": "page_prev",
+      "text": "$prev",
+      "size": 12,
+      "radius": 10,
+      "fill": "@soft",
+      "color": "@text"
+    },
+    {
+      "type": "button",
+      "rect": [
+        225,
+        230,
+        81,
+        34
+      ],
+      "action": "page_next",
+      "text": "$next",
+      "size": 12,
+      "radius": 10,
+      "fill": "@soft",
+      "color": "@text"
+    },
+    {
+      "type": "button",
+      "rect": [
+        314,
+        230,
+        78,
+        34
+      ],
+      "action": "page_tail",
+      "text": "$follow",
+      "size": 12,
+      "radius": 10,
+      "fill": "@accent",
+      "color": "@onAccent"
+    }
+  ]
+}

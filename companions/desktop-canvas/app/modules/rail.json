@@ -1,0 +1,88 @@
+{
+  "description": "五个操作按钮，最后的清屏按钮会立即删除当前宿主的所有对象。",
+  "size": [
+    492,
+    62
+  ],
+  "defaults": {
+    "one": "再写一次",
+    "two": "换笔",
+    "three": "换布局",
+    "paper": "隐去纸张",
+    "close": "清屏"
+  },
+  "parts": [
+    {
+      "type": "box",
+      "rect": [
+        1,
+        1,
+        490,
+        60
+      ],
+      "fill": "@paper",
+      "radius": 15,
+      "line": "@line"
+    },
+    {
+      "type": "button",
+      "rect": [
+        12,
+        12,
+        104,
+        38
+      ],
+      "action": "replay",
+      "text": "$one",
+      "size": 13,
+      "radius": 10,
+      "fill": "@accent",
+      "color": "@onAccent"
+    },
+    {
+      "type": "button",
+      "rect": [
+        124,
+        12,
+        72,
+        38
+      ],
+      "action": "pen",
+      "text": "$two",
+      "size": 13,
+      "radius": 10,
+      "fill": "@soft",
+      "color": "@text"
+    },
+    {
+      "type": "button",
+      "rect": [
+        204,
+        12,
+        86,
+        38
+      ],
+      "action": "arrange",
+      "text": "$three",
+      "size": 13,
+      "radius": 10,
+      "fill": "@soft",
+      "color": "@text"
+    },
+    {
+      "type": "button",
+      "rect": [
+        298,
+        12,
+        98,
+        38
+      ],
+      "action": "paper",
+      "text": "$paper",
+      "size": 13,
+      "radius": 10,
+      "fill": "@soft",
+      "color": "@text"
+    }
+  ]
+}

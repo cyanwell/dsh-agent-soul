@@ -408,7 +408,15 @@ mod virtual_message_layout_tests {
             })
             .collect::<Vec<_>>();
         let mut layout = MessageFlowLayout::default();
-        layout.sync(&messages, &HashMap::new(), Some("session-a"), 2000, 720.0, ThemeId::default());
+        layout.sync(
+            &messages,
+            &HashMap::new(),
+            Some("session-a"),
+            2000,
+            720.0,
+            ThemeId::default(),
+            0,
+        );
         let mid_offset = layout.heights.prefix_sum(1000) + 12.0;
         let visible = layout.visible_range(mid_offset, 640.0, 4);
         assert!(visible.start <= 1000 && visible.end > 1000);
@@ -662,6 +670,177 @@ mod workspace_v45_core_tests {
             .expect("must emit toast");
         assert!(green3, "real compaction should emit green toast");
         assert!(msg3.contains("16") && msg3.contains("1280"));
+    }
+}
+
+#[cfg(test)]
+mod tool_group_layout_epoch_tests {
+    use super::super::*;
+    use crate::theme::ThemeId;
+
+    fn user_msg(text: &str) -> ChatEntry {
+        ChatEntry::User {
+            text: text.to_string(),
+            time: None,
+            is_steer: false,
+            images: Vec::new(),
+        }
+    }
+
+    fn tool_msg(cid: &str, name: &str) -> ChatEntry {
+        ChatEntry::ToolCall {
+            call_id: Some(cid.to_string()),
+            name: name.to_string(),
+            args_summary: "{}".to_string(),
+            result_summary: Some("ok".to_string()),
+            ok: Some(true),
+            parallel: false,
+            expanded: false,
+        }
+    }
+
+    fn assistant_streaming_empty() -> ChatEntry {
+        ChatEntry::Assistant {
+            text: String::new(),
+            reasoning: String::new(),
+            reasoning_open: false,
+            streaming: true,
+            time: None,
+        }
+    }
+
+    #[test]
+    fn crash_path_1_sliding_window_overwrite_triggers_layout_reset() {
+        let mut state = ChatPanelState::default();
+        let durs = HashMap::new();
+        state.selected_session_id = Some("sess-win".to_string());
+        state.replace_messages(vec![
+            user_msg("u0"),
+            tool_msg("t1", "shell_exec"),
+            tool_msg("t2", "read_file"),
+        ]);
+        let mut layout = MessageFlowLayout::default();
+        layout.sync(
+            &state.messages,
+            &durs,
+            state.selected_session_id.as_deref(),
+            300,
+            740.0,
+            ThemeId::ObsidianPrism,
+            state.messages_epoch,
+        );
+        assert!(layout.items.iter().any(|i| i.tool_group));
+
+        // 300-frame sliding window shifts / overwrites with same length but no tool calls at old indices
+        let epoch_before = state.messages_epoch;
+        state.replace_messages(vec![user_msg("u1"), user_msg("u2"), user_msg("u3")]);
+        assert!(state.messages_epoch > epoch_before);
+        layout.sync(
+            &state.messages,
+            &durs,
+            state.selected_session_id.as_deref(),
+            300,
+            740.0,
+            ThemeId::ObsidianPrism,
+            state.messages_epoch,
+        );
+        assert!(
+            layout.items.iter().all(|i| !i.tool_group),
+            "layout must reset on messages_epoch change even when len is unchanged"
+        );
+    }
+
+    #[test]
+    fn crash_path_2_cached_session_swap_then_async_overwrite_resyncs() {
+        let mut state = ChatPanelState::default();
+        let durs = HashMap::new();
+        state.selected_session_id = Some("sess-aurabot".to_string());
+        state.replace_messages(vec![user_msg("cached-0"), tool_msg("c1", "soul_health")]);
+
+        let mut layout = MessageFlowLayout::default();
+        layout.sync(
+            &state.messages,
+            &durs,
+            state.selected_session_id.as_deref(),
+            300,
+            740.0,
+            ThemeId::ObsidianPrism,
+            state.messages_epoch,
+        );
+        assert_eq!(layout.items.len(), 2);
+        assert!(layout.items[1].tool_group);
+
+        // Async reload returns >= cached.len() entries with completely different frame types
+        state.replace_messages(vec![
+            user_msg("fresh-0"),
+            user_msg("fresh-1"),
+            user_msg("fresh-2"),
+        ]);
+        layout.sync(
+            &state.messages,
+            &durs,
+            state.selected_session_id.as_deref(),
+            300,
+            740.0,
+            ThemeId::ObsidianPrism,
+            state.messages_epoch,
+        );
+        assert_eq!(layout.items.len(), 3);
+        assert!(layout.items.iter().all(|i| !i.tool_group));
+    }
+
+    #[test]
+    fn crash_path_3_same_frame_pop_push_and_stale_layout_never_panic() {
+        let mut state = ChatPanelState::default();
+        let durs = HashMap::new();
+        state.selected_session_id = Some("sess-pop".to_string());
+        state.replace_messages(vec![user_msg("u0"), tool_msg("t1", "read_file")]);
+
+        let mut layout = MessageFlowLayout::default();
+        layout.sync(
+            &state.messages,
+            &durs,
+            state.selected_session_id.as_deref(),
+            300,
+            740.0,
+            ThemeId::ObsidianPrism,
+            state.messages_epoch,
+        );
+        let stale_item = layout.items[1];
+        assert!(stale_item.tool_group);
+
+        // Same-frame pop() + push() keeping len identical while changing frame type
+        let ep0 = state.messages_epoch;
+        let _ = state.pop_message();
+        assert_eq!(state.messages_epoch, ep0 + 1);
+        state.push_message(assistant_streaming_empty());
+        assert_eq!(state.messages_epoch, ep0 + 2);
+        assert_eq!(state.messages.len(), 2);
+
+        // Even if someone held a stale layout item directly, resolve_tool_group_span never panics
+        assert!(resolve_tool_group_span(&state.messages, &durs, stale_item).is_none());
+        assert!(resolve_tool_group_span(
+            &state.messages,
+            &durs,
+            VirtualFlowItem {
+                start: 5,
+                end: 7,
+                tool_group: true
+            }
+        )
+        .is_none());
+
+        // Syncing with updated epoch cleanly rebuilds the layout with no stale tool_group item
+        layout.sync(
+            &state.messages,
+            &durs,
+            state.selected_session_id.as_deref(),
+            300,
+            740.0,
+            ThemeId::ObsidianPrism,
+            state.messages_epoch,
+        );
+        assert!(layout.items.iter().all(|i| !i.tool_group));
     }
 }
 

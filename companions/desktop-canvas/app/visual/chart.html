@@ -1,0 +1,78 @@
+<div id="desk-chart" lang="zh-CN">
+  <header><h3 id="dk-title"></h3><span id="dk-unit" class="text-small text-muted"></span></header>
+  <div id="dk-series" class="viz-row" role="group" aria-label="切换数据系列"></div>
+  <div id="dk-figure" data-visualize-await-ready></div>
+  <output id="dk-value" class="tabular-nums" aria-live="polite"></output>
+</div>
+<style>
+#desk-chart{padding:14px 16px 10px;font-family:"Segoe UI","Microsoft YaHei UI",sans-serif}
+#desk-chart header{display:flex;gap:8px;align-items:center;justify-content:space-between}
+#desk-chart header h3,#desk-chart #dk-value{display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;line-height:24px}
+#desk-chart #dk-unit{flex:none}
+#dk-series{margin-top:8px}
+#dk-series:empty{display:none}
+#dk-series button span{display:inline-block;max-width:16ch;vertical-align:middle;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#dk-figure{margin-top:4px}
+#dk-value{font-size:13px;text-align:center}
+</style>
+<script type="application/json" id="dk-data"><!--DATA--></script>
+<script type="module">
+import * as Plot from "canvas:plot"
+const root=document.getElementById("desk-chart")
+const elem=id=>root.querySelector("#dk-"+id)
+const host=elem("figure"),controls=elem("series"),value=elem("value")
+let model,chosen,plot
+const formats=new Intl.NumberFormat("zh-CN",{maximumSignificantDigits:7})
+const short=s=>Array.from(s).length<7?s:Array.from(s).slice(0,5).join("")+"…"
+function refresh(next){
+  model=next
+  if(!next.series.some(x=>x.name===chosen))chosen=next.series[0].name
+  const {title,labels,unit="",series,kind="line"}=next
+  elem("title").textContent=title
+  elem("title").dataset.tooltip=title
+  elem("unit").textContent=unit
+  controls.replaceChildren()
+  const count=series.length
+  if(count>1)for(const s of series){
+    const button=document.createElement("button")
+    const name=document.createElement("span")
+    button.type="button";button.className="btn"
+    button.setAttribute("aria-pressed",String(s.name===chosen))
+    name.style.maxWidth=Math.max(26,Math.floor(host.clientWidth/count)-42)+"px"
+    name.textContent=s.name;button.dataset.tooltip=s.name
+    button.append(name)
+    button.addEventListener("click",()=>{chosen=s.name;refresh(model)})
+    controls.append(button)
+  }
+  const index=series.findIndex(s=>s.name===chosen)
+  const color="var(--viz-series-"+(index+1)+")"
+  const rows=labels.map((x,i)=>({x,i,y:series[index].values[i]}))
+  const all=series.flatMap(s=>s.values)
+  const upper=Math.max(0,...all),lower=Math.min(0,...all)
+  const spacing=Math.max(1,Math.ceil(labels.length/Math.max(2,Math.floor((host.clientWidth-60)/Math.min(86,Math.max(40,...labels.map(x=>x.length*14+7)))))))
+  const height=innerHeight-Math.ceil(host.getBoundingClientRect().top)-36
+  const fields={x:"i",y:"y"}
+  const marks=[Plot.ruleY([0],{stroke:"var(--border)"})]
+  if(kind==="bar"){
+    marks.push(Plot.barY(rows,{...fields,fill:color,insetLeft:1,insetRight:1}))
+  }else{
+    if(kind==="area")marks.push(Plot.areaY(rows,{...fields,fill:color,fillOpacity:.17}))
+    marks.push(Plot.lineY(rows,{...fields,stroke:color,strokeWidth:2.4}))
+    if(rows.length<22)marks.push(Plot.dot(rows,{...fields,r:3.7,fill:color}))
+  }
+  marks.push(Plot.dot(rows,Plot.pointerX({...fields,r:5,fill:color})))
+  const props={height,marginLeft:49,marginRight:20,marginTop:13,marginBottom:27,
+    x:{type:kind==="bar"?"band":"point",domain:rows.map(r=>r.i),ticks:rows.filter(r=>r.i%spacing===0).map(r=>r.i),
+      tickFormat:i=>short(labels[i]),label:null,tickSize:0,tickPadding:9},
+    y:{label:null,domain:[lower,upper===lower?1:upper],ticks:height>170?5:3,grid:true,tickSize:0,tickPadding:7,tickFormat:"~s"},
+    marks}
+  if(plot)plot.update(props)
+  else plot=Plot.mount(host,props)
+  function detail(row){value.textContent=chosen+"　"+row.x+"　"+formats.format(row.y)+(unit?" "+unit:"")}
+  detail(rows.at(-1))
+  const chart=host.firstElementChild
+  chart.addEventListener("input",()=>detail(chart.value||rows.at(-1)))
+}
+refresh(JSON.parse(document.getElementById("dk-data").textContent))
+window.addEventListener("canvas:data",e=>refresh(e.detail))
+</script>

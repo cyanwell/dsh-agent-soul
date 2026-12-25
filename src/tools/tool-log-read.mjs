@@ -1,22 +1,46 @@
-// 专用工具日志回查工具：tool_log_read（Design §7.6 / v4.2.9 防落空加固）
+// 专用工具日志回查工具：tool_log_read（Design §7.6 / v4.2.9 防落空加固 / v4.0 动态自适应折叠扩展）
 //
 // 只读、并行安全，自身声明 foldPolicy: 'never'（禁止二次套娃折叠成新 [TOOL_REF]）。
-// 同时支持新协议 Domain 5 门牌（tool:<shardId>:<sid>#call=<cid>）与老帧虚拟折叠门牌（v4log:<sid>#seq=<n>）。
+// v4.0 扩展：
+//   - mode="pin" / mode="unpin"（5 槽位 LRU + 跨 3 回合 TTL，已折老帧走尾部 append-only 带出不改历史前缀）
+//   - mode="slice" / mode="grep" 支持可选 pin: true 一步到位回读并钉住
+//   - 单行超大 JSON 自动按字节游标 offsetBytes/nextOffsetBytes 无损续读（也支持 prettyPrint: true）
+//   - grep 取消行首硬切 512B，改为以命中位置为中心的上下文窗口（前 240B + 命中 + 后 240B）
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { getActiveToolLogClient, tryParseToolPtr, FOLDED_ARG_SENTINEL_RE } from './digest-protocol.mjs';
 import { FRAME } from '../session/frame.mjs';
+import {
+  createSessionPinRegistry,
+  MAX_PIN_BYTES,
+  recordRereadOfMaskedPtr,
+} from '../memory/huanqi/step-masker.mjs';
 
 export const TOOL_LOG_READ_MANUAL_NOTE =
   '【折叠工具回查协议】历史上下文中的 `[TOOL_REF tool:...]`、`[TOOL_REF v4log:...]` 或 `[FOLDED_ARG:... ref=...]` 为确定性折叠指针。' +
-  '需查看原文、检索细节、回看大入参或钻取 PTC 子调用时，调用 `tool_log_read(ptr, mode="slice"|"grep"|"args"|"children"|"search")`；' +
+  '需查看原文、检索细节、回看大入参、钻取 PTC 子调用或钉住关键材料时，调用 `tool_log_read(ptr, mode="slice"|"grep"|"args"|"children"|"search"|"pin"|"unpin")`；' +
   '严禁把 `[FOLDED_ARG:...]` 占位符直接当真实参数传给任何写入工具。';
 
 const MAX_SLICE_LIMIT = 200;
 const MAX_SLICE_BYTES = 16 * 1024;
 const MAX_ARGS_CHARS = 16 * 1024;
 const V4LOG_PTR_RE = /^v4log:([A-Za-z0-9._~-]{1,128})#seq=(\d{1,12})(?::args\.([A-Za-z0-9_.-]{1,128}))?$/;
+
+export { createSessionPinRegistry };
+
+function getFallbackPinRegistry(sessionId = 'default') {
+  const sid = String(sessionId || 'default').trim() || 'default';
+  if (!(globalThis.__agentSoulPinRegistries instanceof Map)) {
+    globalThis.__agentSoulPinRegistries = new Map();
+  }
+  let reg = globalThis.__agentSoulPinRegistries.get(sid);
+  if (!reg) {
+    reg = createSessionPinRegistry();
+    globalThis.__agentSoulPinRegistries.set(sid, reg);
+  }
+  return reg;
+}
 
 /**
  * 严格解析老帧只读门牌 v4log:<sessionId>#seq=<seq>[:args.<key>]（防路径穿越）。
@@ -53,13 +77,163 @@ function truncateUtf8Safe(str, maxBytes) {
   return out.join('');
 }
 
-function sliceTextUtf8ByLines(text, { startLine = 1, limit = 100, maxBytes = MAX_SLICE_BYTES } = {}) {
+/**
+ * 从 UTF-8 Buffer 中按字符边界安全切出 [startByte, startByte + maxBytes) 窗口，确保 100% 字节无损续读不劈开多字节字符。
+ */
+export function sliceUtf8ByBytes(text, { offsetBytes = null, offsetChars = null, maxBytes = MAX_SLICE_BYTES } = {}) {
   const raw = String(text ?? '');
+  const buf = Buffer.from(raw, 'utf8');
+  const totalBytes = buf.length;
+  const cap = Math.max(256, Math.min(MAX_SLICE_BYTES, Math.floor(Number(maxBytes) || MAX_SLICE_BYTES)));
+
+  let start = 0;
+  if (offsetBytes !== null && offsetBytes !== undefined && Number.isFinite(Number(offsetBytes))) {
+    start = Math.max(0, Math.floor(Number(offsetBytes)));
+  } else if (offsetChars !== null && offsetChars !== undefined && Number(offsetChars) > 0) {
+    const prefix = raw.slice(0, Math.floor(Number(offsetChars)));
+    start = Buffer.byteLength(prefix, 'utf8');
+  }
+  // 退回到 UTF-8 字符起始边界
+  while (start > 0 && start < totalBytes && (buf[start] & 0xc0) === 0x80) {
+    start -= 1;
+  }
+  if (start >= totalBytes) {
+    return {
+      text: '',
+      offsetBytes: totalBytes,
+      endOffsetBytes: totalBytes,
+      nextOffsetBytes: null,
+      totalBytes,
+      totalLines: raw ? raw.split(/\r?\n/).length : 0,
+      truncated: false,
+      singleLineBytePaged: true,
+    };
+  }
+
+  let end = Math.min(totalBytes, start + cap);
+  // 避免劈开末尾多字节 UTF-8 字符
+  if (end < totalBytes) {
+    while (end > start && (buf[end] & 0xc0) === 0x80) {
+      end -= 1;
+    }
+    // 防极端单字符 > cap
+    if (end === start) {
+      end = Math.min(totalBytes, start + cap);
+    }
+  }
+  const chunk = buf.subarray(start, end).toString('utf8');
+  const hasMore = end < totalBytes;
+  return {
+    text: chunk,
+    offsetBytes: start,
+    endOffsetBytes: end,
+    nextOffsetBytes: hasMore ? end : null,
+    totalBytes,
+    totalLines: raw ? raw.split(/\r?\n/).length : 0,
+    truncated: hasMore,
+    singleLineBytePaged: true,
+  };
+}
+
+/**
+ * 尝试将单行超大 JSON 漂亮格式化。
+ */
+function tryPrettyPrintJson(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return null;
+  try {
+    return JSON.stringify(JSON.parse(trimmed), null, 2);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 以命中位置为中心的 UTF-8 安全上下文窗口（前 240B + 命中 + 后 240B）。
+ */
+export function extractCenteredMatchSnippet(line, matchIndex, matchLength = 1, { beforeBytes = 240, afterBytes = 240 } = {}) {
+  const s = String(line ?? '');
+  const totalBytes = Buffer.byteLength(s, 'utf8');
+  if (totalBytes <= beforeBytes + afterBytes + 32) return s;
+
+  const idx = Math.max(0, Math.min(s.length, Math.floor(Number(matchIndex) || 0)));
+  const mLen = Math.max(0, Math.floor(Number(matchLength) || 0));
+  const matchEnd = Math.min(s.length, idx + mLen);
+
+  // 向左取 beforeBytes 字节
+  let leftBytes = 0;
+  let leftStart = idx;
+  while (leftStart > 0) {
+    const cp = s.codePointAt(leftStart - 1);
+    const chLen = (leftStart >= 2 && (s.charCodeAt(leftStart - 1) & 0xfc00) === 0xdc00 && (s.charCodeAt(leftStart - 2) & 0xfc00) === 0xd800) ? 2 : 1;
+    const ch = s.slice(leftStart - chLen, leftStart);
+    const b = Buffer.byteLength(ch, 'utf8');
+    if (leftBytes + b > beforeBytes) break;
+    leftBytes += b;
+    leftStart -= chLen;
+    if (cp === undefined) break;
+  }
+
+  // 向右取 afterBytes 字节
+  let rightBytes = 0;
+  let rightEnd = matchEnd;
+  while (rightEnd < s.length) {
+    const cp = s.codePointAt(rightEnd);
+    const ch = String.fromCodePoint(cp);
+    const b = Buffer.byteLength(ch, 'utf8');
+    if (rightBytes + b > afterBytes) break;
+    rightBytes += b;
+    rightEnd += ch.length;
+  }
+
+  const prefix = leftStart > 0 ? '…' : '';
+  const suffix = rightEnd < s.length ? '…' : '';
+  return `${prefix}${s.slice(leftStart, rightEnd)}${suffix}`;
+}
+
+function sliceTextUtf8ByLines(text, {
+  startLine = 1,
+  limit = 100,
+  maxBytes = MAX_SLICE_BYTES,
+  offsetBytes = null,
+  offsetChars = null,
+  prettyPrint = false,
+} = {}) {
+  let raw = String(text ?? '');
+  const origLines = raw ? raw.split(/\r?\n/) : [];
+  const origTotalBytes = Buffer.byteLength(raw, 'utf8');
+  const cap = Math.max(256, Math.min(MAX_SLICE_BYTES, Math.floor(Number(maxBytes) || MAX_SLICE_BYTES)));
+
+  // 显式字节/字符续读游标：无损字节分页（不加行号前缀）
+  const hasByteOffset = (offsetBytes !== null && offsetBytes !== undefined && Number(offsetBytes) >= 0)
+    || (offsetChars !== null && offsetChars !== undefined && Number(offsetChars) > 0);
+  if (hasByteOffset && !prettyPrint) {
+    return sliceUtf8ByBytes(raw, { offsetBytes, offsetChars, maxBytes: cap });
+  }
+
+  // 单行超大 JSON 自动处理：
+  //   - 若请求 prettyPrint: true 或 startLine > 1：自动漂亮展开后按行分页；
+  //   - 默认（startLine <= 1）：走字节无损续读并返回 nextOffsetBytes，确保循环翻页 100% 拼回完整字节！
+  const isSingleLineLarge = origLines.length <= 3 && origTotalBytes > cap;
+  if (isSingleLineLarge) {
+    const pretty = tryPrettyPrintJson(raw);
+    if (prettyPrint && pretty) {
+      raw = pretty;
+    } else if (!prettyPrint && (Number(startLine) || 1) <= 1) {
+      const byteSlice = sliceUtf8ByBytes(raw, { offsetBytes: 0, maxBytes: cap });
+      return {
+        ...byteSlice,
+        ...(pretty ? { singleLineLargeJson: true, prettyPrintAvailable: true } : { singleLineLarge: true }),
+      };
+    } else if (pretty) {
+      raw = pretty;
+    }
+  }
+
   const lines = raw ? raw.split(/\r?\n/) : [];
   const totalLines = lines.length;
   const st = Math.max(1, Math.floor(Number(startLine) || 1));
   const lim = Math.max(1, Math.min(MAX_SLICE_LIMIT, Math.floor(Number(limit) || 100)));
-  const cap = Math.max(256, Math.min(MAX_SLICE_BYTES, Math.floor(Number(maxBytes) || MAX_SLICE_BYTES)));
 
   const out = [];
   let bytes = 0;
@@ -86,9 +260,11 @@ function sliceTextUtf8ByLines(text, { startLine = 1, limit = 100, maxBytes = MAX
     text: out.join('\n'),
     startLine: st,
     endLine,
+    ...(truncated && endLine < totalLines ? { nextStartLine: endLine + 1 } : {}),
     totalLines,
     totalBytes: Buffer.byteLength(raw, 'utf8'),
     truncated,
+    ...(isSingleLineLarge && prettyPrint ? { prettyPrinted: true } : {}),
   };
 }
 
@@ -98,26 +274,34 @@ function grepTextByLines(text, { pattern, contextLines = 2, maxHits = 50 } = {})
   const ctx = Math.max(0, Math.min(10, Math.floor(Number(contextLines ?? 2))));
   const lim = Math.max(1, Math.min(100, Math.floor(Number(maxHits) || 50)));
 
-  let matcher;
+  let findMatch;
   try {
     const re = new RegExp(pattern, 'i');
-    matcher = (line) => re.test(line);
+    findMatch = (line) => {
+      const m = re.exec(line);
+      return m ? { index: m.index, length: Math.max(1, m[0].length) } : null;
+    };
   } catch {
     const needle = String(pattern).toLowerCase();
-    matcher = (line) => line.toLowerCase().includes(needle);
+    findMatch = (line) => {
+      const idx = line.toLowerCase().indexOf(needle);
+      return idx >= 0 ? { index: idx, length: Math.max(1, needle.length) } : null;
+    };
   }
 
   const matches = [];
   let totalHits = 0;
   for (let i = 0; i < lines.length; i++) {
-    if (!matcher(lines[i])) continue;
+    const hit = findMatch(lines[i]);
+    if (!hit) continue;
     totalHits += 1;
     if (matches.length < lim) {
       const beforeStart = Math.max(0, i - ctx);
       const afterEnd = Math.min(lines.length, i + 1 + ctx);
       matches.push({
         line: i + 1,
-        text: truncateUtf8Safe(lines[i], 512),
+        matchIndex: hit.index,
+        text: extractCenteredMatchSnippet(lines[i], hit.index, hit.length, { beforeBytes: 240, afterBytes: 240 }),
         before: lines.slice(beforeStart, i).map((l, idx) => `${beforeStart + idx + 1}: ${truncateUtf8Safe(l, 256)}`),
         after: lines.slice(i + 1, afterEnd).map((l, idx) => `${i + 2 + idx}: ${truncateUtf8Safe(l, 256)}`),
       });
@@ -215,6 +399,53 @@ function formatUnavailable(res, ptr) {
 }
 
 /**
+ * 尽可能取回某个 ptr 的原始全文（供单行大 JSON 续读/match-centered grep/pin 已折老帧 append-only 带出复用）。
+ */
+async function fetchRawOutputForPtr(ptr, { client, store, dataDir }) {
+  const v4Parsed = tryParseV4LogPtr(ptr);
+  if (v4Parsed) {
+    const frames = await loadSessionFramesReadonlyAsync(store, v4Parsed.sessionId, dataDir);
+    if (!frames) return null;
+    const target = frames.find((f) => f && Number(f.seq) === v4Parsed.seq);
+    if (!target) return null;
+    return {
+      text: String(target.content ?? target.text ?? ''),
+      toolName: target.name || target.type || 'frame',
+      source: 'v4log',
+      basePtr: v4Parsed.basePtr,
+    };
+  }
+  const parsed = tryParseToolPtr(ptr);
+  if (!parsed) return null;
+  if (client && typeof client.get === 'function') {
+    try {
+      const g = await client.get({ ptr: parsed.basePtr });
+      if (g && g.ok && g.record && typeof g.record.rawOutput === 'string') {
+        return {
+          text: g.record.rawOutput,
+          toolName: g.record.toolName || 'tool',
+          source: 'tool-log',
+          basePtr: parsed.basePtr,
+        };
+      }
+    } catch { /* fall through */ }
+  }
+  const frames = await loadSessionFramesReadonlyAsync(store, parsed.sessionId, dataDir);
+  if (Array.isArray(frames)) {
+    const resFrame = frames.find((f) => f && f.type === FRAME.TOOL_RESULT && (f.toolPtr === parsed.basePtr || f.toolPtr === ptr));
+    if (resFrame) {
+      const txt = typeof resFrame.inlineContent === 'string' && isVerifiableInlineResult(resFrame.inlineContent)
+        ? resFrame.inlineContent
+        : (typeof resFrame.content === 'string' && isVerifiableInlineResult(resFrame.content) ? resFrame.content : null);
+      if (txt !== null) {
+        return { text: txt, toolName: resFrame.name || 'tool', source: 'frames-fallback', basePtr: parsed.basePtr };
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * 当 tool: 主查询未命中时，检查同一会话 frames.jsonl 中是否存在 toolPtr === ptr
  * 且含可验证原始结果的帧作为安全回退。
  */
@@ -273,6 +504,9 @@ async function tryFallbackToolPtrFromFrames(parsed, rawPtr, mode, args, { store,
       startLine: args.startLine,
       limit: args.limit,
       maxBytes: args.maxBytes,
+      offsetBytes: args.offsetBytes,
+      offsetChars: args.offsetChars,
+      prettyPrint: args.prettyPrint === true,
     });
     return {
       ok: true,
@@ -401,6 +635,9 @@ async function handleV4LogRead(v4Ptr, mode, args, { store, dataDir }) {
       startLine: args.startLine,
       limit: args.limit,
       maxBytes: args.maxBytes,
+      offsetBytes: args.offsetBytes,
+      offsetChars: args.offsetChars,
+      prettyPrint: args.prettyPrint === true,
     });
     return {
       ok: true,
@@ -436,46 +673,117 @@ export function createToolLogReadDef({
   store = null,
   getStore = null,
   dataDir = null,
+  getPinRegistry = null,
 } = {}) {
   const resolveClient = () => (typeof getClient === 'function' ? getClient() : getClient) || getActiveToolLogClient();
   const resolveStore = () => (typeof getStore === 'function' ? getStore() : store) || globalThis.__agentSoulStore || null;
+  const resolvePinRegistry = (execCtx) => {
+    if (execCtx && execCtx.pinRegistry && typeof execCtx.pinRegistry.pin === 'function') {
+      return execCtx.pinRegistry;
+    }
+    if (typeof getPinRegistry === 'function') {
+      const r = getPinRegistry(execCtx?.sessionId);
+      if (r) return r;
+    }
+    return getFallbackPinRegistry(execCtx?.sessionId || 'default');
+  };
 
   return {
     name: 'tool_log_read',
     description:
-      '按 tool: 或老会话 v4log: 门牌回查被折叠的工具原始输出、历史大入参、PTC 子调用树，或跨分卷倒序检索历史工具摘要（只读）。',
+      '按 tool: 或老会话 v4log: 门牌回查被折叠的工具原始输出、历史大入参、PTC 子调用树，跨分卷检索，或显式钉住/解除钉住（pin/unpin）重要材料（只读）。',
     parameters: {
       type: 'object',
       properties: {
         ptr: {
           type: 'string',
-          description: '工具门牌 tool:<shardId>:<sessionId>#call=<callId>[:args.<key>] 或老帧门牌 v4log:<sessionId>#seq=<seq>[:args.<key>]（mode="search" 时可省）',
+          description: '工具门牌 tool:<shardId>:<sessionId>#call=<callId>[:args.<key>] 或老帧门牌 v4log:<sessionId>#seq=<seq>[:args.<key>]',
+        },
+        filePath: {
+          type: 'string',
+          description: 'mode="pin"/"unpin" 时可选传入文件路径进行钉住或解除钉住',
         },
         mode: {
           type: 'string',
-          enum: ['slice', 'grep', 'args', 'children', 'search'],
-          description: '回查模式：slice（默认行号分页，上限200行/16KB）| grep | args | children | search',
+          enum: ['slice', 'grep', 'args', 'children', 'search', 'pin', 'unpin'],
+          description: '回查/控折模式：slice（默认，支持 offsetBytes 续读）| grep（命中居中窗口）| args | children | search | pin | unpin',
         },
         startLine: { type: 'integer', description: 'slice/args 起始行号（1-based，默认 1）' },
         limit: { type: 'integer', description: 'slice/search 最多返回行数或条数（slice 上限 200）' },
         maxBytes: { type: 'integer', description: 'slice 字节上限（默认 16384，上限 16384）' },
+        offsetBytes: { type: 'integer', description: 'slice 字节续读游标（0-based，配合 nextOffsetBytes 完整翻阅单行超大 JSON）' },
+        offsetChars: { type: 'integer', description: 'slice 字符续读游标（0-based）' },
+        prettyPrint: { type: 'boolean', description: 'slice 遇到单行超大 JSON 时是否自动漂亮展开按行分页' },
         pattern: { type: 'string', description: 'grep 或 search 的检索关键词' },
         contextLines: { type: 'integer', description: 'grep 上下文行数（默认 2，上限 10）' },
         argKey: { type: 'string', description: 'mode="args" 时指定要回查的单个入参键名' },
         onlyFailed: { type: 'boolean', description: 'children 或 search 时是否仅看失败记录' },
         sessionId: { type: 'string', description: 'mode="search" 时可选限定会话 ID' },
         toolName: { type: 'string', description: 'mode="search" 时可选限定工具名' },
+        pin: { type: 'boolean', description: 'mode="slice"/"grep" 时顺手钉住该目标（默认 false）' },
+        reason: { type: 'string', description: 'mode="pin" 时可选说明钉住原因' },
+        ttlTurns: { type: 'integer', description: 'mode="pin" 跨回合存活数（默认 3，上限 3）' },
+        all: { type: 'boolean', description: 'mode="unpin" 时传 true 清空全部 pin 槽位' },
       },
     },
     digest: {
       kind: 'text',
-      targetArgs: ['ptr', 'mode', 'pattern'],
+      targetArgs: ['ptr', 'filePath', 'mode', 'pattern'],
       foldPolicy: 'never',
+      tier: 0,
     },
-    handler: async (args = {}) => {
+    handler: async (args = {}, execCtx = null) => {
       const client = resolveClient();
+      const activeStore = resolveStore();
       const rawMode = args.mode != null ? String(args.mode).trim().toLowerCase() : '';
       const ptr = String(args.ptr || '').trim();
+      const filePath = String(args.filePath || '').trim();
+      const pinReg = resolvePinRegistry(execCtx);
+
+      // ── Layer 4: pin / unpin 显式主权 ────────────────────────────────────
+      if (rawMode === 'unpin') {
+        const res = pinReg.unpin({ ptr, filePath, all: args.all === true });
+        return { ...res, mode: 'unpin' };
+      }
+
+      if (rawMode === 'pin') {
+        if (!ptr && !filePath) {
+          return { ok: false, code: 'INVALID_ARGS', error: 'mode="pin" 需要传入 ptr 或 filePath' };
+        }
+        const alreadyMasked = Boolean(
+          ptr && (
+            (execCtx && typeof execCtx.isPtrMasked === 'function' && execCtx.isPtrMasked(ptr))
+            || (execCtx && execCtx.foldingFeedbackState && execCtx.foldingFeedbackState.committedMaskedKeys?.has?.(ptr))
+          )
+        );
+        // 单调前缀规则：若目标在历史前缀里已经被折成 [TOOL_REF]，绝不改写历史旧帧，
+        // 而是由本次 pin 返回值在尾部以 append-only 形式带出核心原文片段（上限 24KB）。
+        let appendOnlyText = null;
+        let appendOnlyTruncated = false;
+        if (alreadyMasked && ptr) {
+          const fetched = await fetchRawOutputForPtr(ptr, { client, store: activeStore, dataDir });
+          if (fetched && typeof fetched.text === 'string') {
+            const cap = pinReg.maxBytes || MAX_PIN_BYTES;
+            appendOnlyTruncated = Buffer.byteLength(fetched.text, 'utf8') > cap;
+            appendOnlyText = truncateUtf8Safe(fetched.text, cap);
+          }
+        }
+        const pinRes = pinReg.pin({
+          ptr,
+          filePath,
+          reason: args.reason || '',
+          ttlTurns: args.ttlTurns,
+          alreadyMasked,
+          appendOnlyRef: alreadyMasked && appendOnlyText ? `append:${ptr}` : null,
+        });
+        return {
+          ...pinRes,
+          mode: 'pin',
+          alreadyMasked,
+          ...(alreadyMasked ? { appendOnly: true } : {}),
+          ...(appendOnlyText !== null ? { text: appendOnlyText, truncated: appendOnlyTruncated } : {}),
+        };
+      }
 
       if (rawMode === 'search') {
         const query = String(args.pattern || args.query || '').trim();
@@ -493,11 +801,39 @@ export function createToolLogReadDef({
         return { ok: false, code: 'INVALID_TOOL_PTR', error: `mode="${rawMode || 'slice'}" 需要传入有效 ptr 门牌` };
       }
 
+      // Layer 3: 抖动自愈通知（若回读了本回合刚被遮蔽的 ptr）
+      const notifyReread = (targetPtr) => {
+        if (execCtx && typeof execCtx.onRereadPtr === 'function') {
+          try { execCtx.onRereadPtr(targetPtr, filePath); } catch { /* ignore */ }
+        } else if (execCtx && execCtx.foldingFeedbackState) {
+          recordRereadOfMaskedPtr(execCtx.foldingFeedbackState, targetPtr, filePath, execCtx.step || 0);
+        }
+      };
+
+      const attachPinIfRequested = (result, targetPtr) => {
+        if (!result || !result.ok || args.pin !== true) return result;
+        const pinRes = pinReg.pin({
+          ptr: targetPtr || ptr,
+          filePath,
+          reason: args.reason || 'pinned_on_read',
+          ttlTurns: args.ttlTurns,
+          alreadyMasked: false,
+        });
+        return {
+          ...result,
+          pinned: pinRes.pinned || null,
+          evicted: pinRes.evicted || null,
+          activePins: pinRes.activePins || [],
+        };
+      };
+
       // 兼容老帧运行期虚拟折叠门牌 v4log:<sessionId>#seq=<seq>[:args.<key>]
       const v4Parsed = tryParseV4LogPtr(ptr);
       if (v4Parsed) {
         const effMode = rawMode || (v4Parsed.argKey ? 'args' : 'slice');
-        return await handleV4LogRead(v4Parsed, effMode, args, { store: resolveStore(), dataDir });
+        if (effMode === 'slice' || effMode === 'grep') notifyReread(v4Parsed.basePtr);
+        const res = await handleV4LogRead(v4Parsed, effMode, args, { store: activeStore, dataDir });
+        return (effMode === 'slice' || effMode === 'grep') ? attachPinIfRequested(res, v4Parsed.basePtr) : res;
       }
 
       const parsed = tryParseToolPtr(ptr);
@@ -506,16 +842,73 @@ export function createToolLogReadDef({
       }
 
       const mode = rawMode || (parsed.argKey ? 'args' : 'slice');
+      if (mode === 'slice' || mode === 'grep') notifyReread(parsed.basePtr);
 
       if (mode === 'slice') {
         const limit = Math.max(1, Math.min(MAX_SLICE_LIMIT, Number(args.limit) || 100));
         const maxBytes = Math.max(256, Math.min(MAX_SLICE_BYTES, Number(args.maxBytes) || MAX_SLICE_BYTES));
         const startLine = Math.max(1, Number(args.startLine) || 1);
+        const wantsBytePaging = (args.offsetBytes !== undefined && args.offsetBytes !== null)
+          || (args.offsetChars !== undefined && args.offsetChars !== null)
+          || args.prettyPrint === true;
+
+        if (wantsBytePaging) {
+          const fetched = await fetchRawOutputForPtr(parsed.basePtr, { client, store: activeStore, dataDir });
+          if (fetched) {
+            const sliced = sliceTextUtf8ByLines(fetched.text, {
+              startLine,
+              limit,
+              maxBytes,
+              offsetBytes: args.offsetBytes,
+              offsetChars: args.offsetChars,
+              prettyPrint: args.prettyPrint === true,
+            });
+            return attachPinIfRequested({
+              ok: true,
+              ptr: parsed.basePtr,
+              source: fetched.source,
+              toolName: fetched.toolName,
+              ...sliced,
+            }, parsed.basePtr);
+          }
+        }
+
         const res = await client.slice(parsed.basePtr, { startLine, limit, maxBytes });
-        if (res && res.ok) return res;
+        if (res && res.ok) {
+          // 检测返回结果为单行超大 JSON 被行首硬截断的情况，自动升级为字节无损续读分页
+          const isSingleLineClipped = Number(res.totalLines) <= 3 && Number(res.totalBytes) > maxBytes && res.truncated;
+          if (isSingleLineClipped) {
+            const fetched = await fetchRawOutputForPtr(parsed.basePtr, { client, store: activeStore, dataDir });
+            if (fetched) {
+              const sliced = sliceTextUtf8ByLines(fetched.text, {
+                startLine,
+                limit,
+                maxBytes,
+                offsetBytes: args.offsetBytes,
+                offsetChars: args.offsetChars,
+                prettyPrint: args.prettyPrint === true,
+              });
+              return attachPinIfRequested({
+                ok: true,
+                ptr: parsed.basePtr,
+                source: fetched.source,
+                toolName: fetched.toolName || res.toolName,
+                ...sliced,
+              }, parsed.basePtr);
+            }
+          }
+          return attachPinIfRequested(res, parsed.basePtr);
+        }
         if (!isAmbiguousResponse(res) && !isPrunedOrArchivedResponse(res)) {
-          const fb = await tryFallbackToolPtrFromFrames(parsed, ptr, 'slice', { startLine, limit, maxBytes }, { store: resolveStore(), dataDir });
-          if (fb) return fb;
+          const fb = await tryFallbackToolPtrFromFrames(parsed, ptr, 'slice', {
+            startLine,
+            limit,
+            maxBytes,
+            offsetBytes: args.offsetBytes,
+            offsetChars: args.offsetChars,
+            prettyPrint: args.prettyPrint === true,
+          }, { store: activeStore, dataDir });
+          if (fb) return attachPinIfRequested(fb, parsed.basePtr);
         }
         return formatUnavailable(res, ptr);
       }
@@ -525,11 +918,25 @@ export function createToolLogReadDef({
         if (!pattern) return { ok: false, code: 'INVALID_ARGS', error: 'mode="grep" 需要非空 pattern' };
         const contextLines = Math.max(0, Math.min(10, Number(args.contextLines ?? 2)));
         const maxHits = Math.max(1, Math.min(100, Number(args.limit) || 50));
+
+        // 先尝试取回完整原文做居中窗口匹配（避免单行大 JSON 在 Rust 端从行首 512B 截断丢失行尾关键词）
+        const fetched = await fetchRawOutputForPtr(parsed.basePtr, { client, store: activeStore, dataDir });
+        if (fetched && typeof fetched.text === 'string' && fetched.text.length > 0) {
+          const gr = grepTextByLines(fetched.text, { pattern, contextLines, maxHits });
+          return attachPinIfRequested({
+            ok: true,
+            ptr: parsed.basePtr,
+            source: fetched.source,
+            toolName: fetched.toolName,
+            ...gr,
+          }, parsed.basePtr);
+        }
+
         const res = await client.grep(parsed.basePtr, { pattern, contextLines, maxHits });
-        if (res && res.ok) return res;
+        if (res && res.ok) return attachPinIfRequested(res, parsed.basePtr);
         if (!isAmbiguousResponse(res) && !isPrunedOrArchivedResponse(res)) {
-          const fb = await tryFallbackToolPtrFromFrames(parsed, ptr, 'grep', { pattern, contextLines, limit: maxHits }, { store: resolveStore(), dataDir });
-          if (fb) return fb;
+          const fb = await tryFallbackToolPtrFromFrames(parsed, ptr, 'grep', { pattern, contextLines, limit: maxHits }, { store: activeStore, dataDir });
+          if (fb) return attachPinIfRequested(fb, parsed.basePtr);
         }
         return formatUnavailable(res, ptr);
       }
@@ -538,7 +945,7 @@ export function createToolLogReadDef({
         const res = await client.get({ ptr: parsed.basePtr });
         if (!res || !res.ok || !res.record) {
           if (!isAmbiguousResponse(res) && !isPrunedOrArchivedResponse(res)) {
-            const fb = await tryFallbackToolPtrFromFrames(parsed, ptr, 'args', args, { store: resolveStore(), dataDir });
+            const fb = await tryFallbackToolPtrFromFrames(parsed, ptr, 'args', args, { store: activeStore, dataDir });
             if (fb) return fb;
           }
           return formatUnavailable(res, ptr);

@@ -1,0 +1,135 @@
+{
+  "description": "横幅插画和短消息，两个可自定义文字的操作按钮。",
+  "size": [
+    376,
+    344
+  ],
+  "defaults": {
+    "art": "selene.scene",
+    "badge": "M O O N   /   0 1",
+    "title": "灯塔亮了",
+    "body": "有一艘小船，正沿着光回到岸边。",
+    "primary": "换一幅",
+    "secondary": "写一笔"
+  },
+  "parts": [
+    {
+      "type": "box",
+      "rect": [
+        3,
+        5,
+        371,
+        338
+      ],
+      "fill": "#153B3825",
+      "radius": 23
+    },
+    {
+      "type": "box",
+      "rect": [
+        1,
+        1,
+        372,
+        339
+      ],
+      "fill": "@paper",
+      "radius": 22,
+      "line": "@line",
+      "thickness": 1
+    },
+    {
+      "type": "image",
+      "rect": [
+        10,
+        10,
+        354,
+        163
+      ],
+      "src": "$art",
+      "radius": 15,
+      "fit": "cover"
+    },
+    {
+      "type": "box",
+      "rect": [
+        22,
+        22,
+        132,
+        24
+      ],
+      "fill": "@overlay",
+      "radius": 12
+    },
+    {
+      "type": "text",
+      "rect": [
+        24,
+        22,
+        128,
+        24
+      ],
+      "text": "$badge",
+      "size": 10.5,
+      "color": "#FFFFFF",
+      "bold": true,
+      "align": "center"
+    },
+    {
+      "type": "text",
+      "rect": [
+        24,
+        183,
+        333,
+        36
+      ],
+      "text": "$title",
+      "size": 22,
+      "color": "@text",
+      "bold": true
+    },
+    {
+      "type": "text",
+      "rect": [
+        25,
+        224,
+        326,
+        43
+      ],
+      "text": "$body",
+      "size": 14,
+      "color": "@muted",
+      "wrap": true,
+      "valign": "top"
+    },
+    {
+      "type": "button",
+      "rect": [
+        22,
+        282,
+        159,
+        38
+      ],
+      "action": "swap",
+      "text": "$primary",
+      "size": 13,
+      "radius": 10,
+      "fill": "@accent",
+      "color": "@onAccent"
+    },
+    {
+      "type": "button",
+      "rect": [
+        191,
+        282,
+        160,
+        38
+      ],
+      "action": "write",
+      "text": "$secondary",
+      "size": 13,
+      "radius": 10,
+      "fill": "@soft",
+      "color": "@text"
+    }
+  ]
+}

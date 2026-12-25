@@ -1,0 +1,269 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentsoul.local/schemas/tokens.schema.json",
+  "title": "AgentSoul Regular-Army Theme Tokens Schema",
+  "description": "Declarative contract uniting OKLCH 3-variable theme seeds, APCA (Lc) contrast gates, 4 ThemeArchetype families, DesktopCanvas-3.7.0 10-slot semantic palettes & 5-slot decor textures, 3-font chord, monotonic 4-beat motion, and font license/fvar guards.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "id",
+    "label",
+    "archetype",
+    "mode",
+    "seed",
+    "palette",
+    "surface",
+    "geometry",
+    "typography",
+    "motion",
+    "apcaThresholds",
+    "decorSlots",
+    "fontPolicy"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+    },
+    "label": {
+      "type": "string",
+      "minLength": 1
+    },
+    "archetype": {
+      "type": "string",
+      "enum": [
+        "IonFrameless",
+        "CharacterTactical",
+        "AtmosphericGlass",
+        "EditorialPaper"
+      ]
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["dark", "light"]
+    },
+    "seed": {
+      "type": "object",
+      "required": ["base", "accent", "contrast"],
+      "additionalProperties": false,
+      "properties": {
+        "base": { "$ref": "#/$defs/oklch" },
+        "accent": { "$ref": "#/$defs/oklch" },
+        "contrast": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "description": "Global contrast tension parameter (0.0 soft .. 1.0 crisp)."
+        }
+      }
+    },
+    "palette": {
+      "type": "object",
+      "description": "DesktopCanvas-3.7.0 10-slot semantic palette contract.",
+      "required": [
+        "paper",
+        "text",
+        "muted",
+        "accent",
+        "onAccent",
+        "soft",
+        "line",
+        "warm",
+        "mark",
+        "overlay"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "paper": { "$ref": "#/$defs/hexColor" },
+        "text": { "$ref": "#/$defs/hexColor" },
+        "muted": { "$ref": "#/$defs/hexColor" },
+        "accent": { "$ref": "#/$defs/hexColor" },
+        "onAccent": { "$ref": "#/$defs/hexColor" },
+        "soft": { "$ref": "#/$defs/hexColor" },
+        "line": { "$ref": "#/$defs/hexColor" },
+        "warm": { "$ref": "#/$defs/hexColor" },
+        "mark": { "$ref": "#/$defs/hexColor" },
+        "overlay": { "$ref": "#/$defs/hexColorAlpha" }
+      }
+    },
+    "surface": {
+      "type": "object",
+      "description": "LG-002 single-layer glass contract. Only L1 outer shells may enable blur.",
+      "required": [
+        "tiers",
+        "outerShellBlurPx",
+        "refraction",
+        "saturate",
+        "noiseAmount",
+        "doubleRimInsetPx",
+        "floatingIsland",
+        "embeddedReliefAlphaMin",
+        "embeddedBlurMix"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "tiers": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/hexColor" },
+          "minItems": 5,
+          "maxItems": 5
+        },
+        "outerShellBlurPx": { "type": "number", "minimum": 0, "maximum": 48 },
+        "refraction": { "type": "number", "minimum": 0, "maximum": 0.06 },
+        "saturate": { "type": "number", "minimum": 1.0, "maximum": 1.8 },
+        "noiseAmount": { "type": "number", "minimum": 0, "maximum": 0.0078 },
+        "doubleRimInsetPx": { "type": "number", "minimum": 0, "maximum": 6 },
+        "floatingIsland": { "type": "boolean" },
+        "styleOverride": {
+          "type": "string",
+          "enum": ["glass", "liquidGlass", "paper", "chamfer", "bookmark", "doubleRim", "solid", "tacticalHud"]
+        },
+        "embeddedReliefAlphaMin": { "type": "integer", "minimum": 196, "maximum": 255 },
+        "embeddedBlurMix": { "type": "number", "const": 0.0 }
+      }
+    },
+    "geometry": {
+      "type": "object",
+      "required": ["gridUnitPx", "useChamfer", "chamferSizePx", "chamferCorners", "radiiPx"],
+      "additionalProperties": false,
+      "properties": {
+        "gridUnitPx": { "type": "integer", "const": 4 },
+        "useChamfer": { "type": "boolean" },
+        "chamferSizePx": { "type": "number", "minimum": 0, "maximum": 24 },
+        "chamferCorners": {
+          "type": "object",
+          "required": ["tl", "tr", "br", "bl"],
+          "additionalProperties": false,
+          "properties": {
+            "tl": { "type": "number", "minimum": 0, "maximum": 24 },
+            "tr": { "type": "number", "minimum": 0, "maximum": 24 },
+            "br": { "type": "number", "minimum": 0, "maximum": 24 },
+            "bl": { "type": "number", "minimum": 0, "maximum": 24 }
+          }
+        },
+        "radiiPx": {
+          "type": "object",
+          "required": ["none", "xs", "sm", "md", "lg", "xl", "capsule"],
+          "additionalProperties": false,
+          "properties": {
+            "none": { "type": "number", "const": 0 },
+            "xs": { "type": "number", "minimum": 0, "maximum": 12 },
+            "sm": { "type": "number", "minimum": 0, "maximum": 16 },
+            "md": { "type": "number", "minimum": 0, "maximum": 20 },
+            "lg": { "type": "number", "minimum": 0, "maximum": 24 },
+            "xl": { "type": "number", "minimum": 0, "maximum": 28 },
+            "capsule": { "type": "number", "minimum": 18, "maximum": 9999 }
+          }
+        }
+      }
+    },
+    "typography": {
+      "type": "object",
+      "description": "3-font physical chord (display/ui, body/reading, mono/code) with 12px hard floor.",
+      "required": ["uiFontFamily", "bodyFontFamily", "monoFontFamily", "uiSizePx", "bodySizePx", "bufferSizePx", "minReadableSizePx", "bodyLineHeight", "readingMeasureCh"],
+      "additionalProperties": false,
+      "properties": {
+        "uiFontFamily": { "type": "string", "minLength": 1 },
+        "bodyFontFamily": { "type": "string", "minLength": 1 },
+        "monoFontFamily": { "type": "string", "minLength": 1 },
+        "uiSizePx": { "type": "number", "minimum": 12 },
+        "bodySizePx": { "type": "number", "minimum": 12 },
+        "bufferSizePx": { "type": "number", "minimum": 12 },
+        "minReadableSizePx": { "type": "number", "minimum": 12 },
+        "bodyLineHeight": { "type": "number", "minimum": 1.4, "maximum": 2.2 },
+        "readingMeasureCh": { "type": "integer", "minimum": 45, "maximum": 80 }
+      }
+    },
+    "motion": {
+      "type": "object",
+      "description": "Monotonic 4-beat motion contract; idle strictly 0Hz.",
+      "required": ["feedbackMs", "recallMs", "commitMs", "concurrentCapMs", "ringMs", "errorPreemptMs", "reducedFadeMs", "idleHz"],
+      "additionalProperties": false,
+      "properties": {
+        "feedbackMs": { "type": "integer", "minimum": 0, "maximum": 200 },
+        "recallMs": { "type": "integer", "minimum": 0, "maximum": 500 },
+        "commitMs": { "type": "integer", "minimum": 0, "maximum": 600 },
+        "concurrentCapMs": { "type": "integer", "minimum": 0, "maximum": 600 },
+        "ringMs": { "type": "integer", "minimum": 0, "maximum": 800 },
+        "errorPreemptMs": { "type": "integer", "minimum": 0, "maximum": 60 },
+        "reducedFadeMs": { "type": "integer", "minimum": 0, "maximum": 120 },
+        "idleHz": { "type": "integer", "const": 0 }
+      }
+    },
+    "apcaThresholds": {
+      "type": "object",
+      "required": ["bodyLc", "mutedLc", "largeControlLc"],
+      "additionalProperties": false,
+      "properties": {
+        "bodyLc": { "type": "number", "minimum": 75 },
+        "mutedLc": { "type": "number", "minimum": 60 },
+        "largeControlLc": { "type": "number", "minimum": 45 }
+      }
+    },
+    "decorSlots": {
+      "type": "object",
+      "description": "DesktopCanvas-3.7.0 5-slot decor texture contract.",
+      "required": ["scene", "stamp", "paper", "frame", "rule"],
+      "additionalProperties": false,
+      "properties": {
+        "scene": { "$ref": "#/$defs/assetRef" },
+        "stamp": { "$ref": "#/$defs/assetRef" },
+        "paper": { "$ref": "#/$defs/assetRef" },
+        "frame": { "$ref": "#/$defs/assetRef" },
+        "rule": { "$ref": "#/$defs/assetRef" }
+      }
+    },
+    "fontPolicy": {
+      "type": "object",
+      "required": ["blockVariableFonts", "blockedSha256", "allowAbsolutePaths"],
+      "additionalProperties": false,
+      "properties": {
+        "blockVariableFonts": { "type": "boolean", "const": true },
+        "blockedSha256": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[A-F0-9]{64}$" },
+          "minItems": 1
+        },
+        "allowAbsolutePaths": { "type": "boolean", "const": false }
+      }
+    }
+  },
+  "$defs": {
+    "oklch": {
+      "type": "object",
+      "required": ["l", "c", "h"],
+      "additionalProperties": false,
+      "properties": {
+        "l": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "c": { "type": "number", "minimum": 0.0, "maximum": 0.4 },
+        "h": { "type": "number", "minimum": 0.0, "maximum": 360.0 }
+      }
+    },
+    "hexColor": {
+      "type": "string",
+      "pattern": "^#[0-9A-Fa-f]{6}$"
+    },
+    "hexColorAlpha": {
+      "type": "string",
+      "pattern": "^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$"
+    },
+    "assetRef": {
+      "type": "object",
+      "required": ["path", "role"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "role": { "type": "string", "enum": ["scene", "stamp", "paper", "frame", "rule"] },
+        "sha256": { "type": "string", "pattern": "^[A-Fa-f0-9]{64}$" },
+        "license": { "type": "string" },
+        "sourceUrl": { "type": "string" },
+        "author": { "type": "string" }
+      }
+    }
+  }
+}

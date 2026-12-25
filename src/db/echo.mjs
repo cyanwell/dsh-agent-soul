@@ -175,13 +175,33 @@ export function assertEchoAligned(db) {
 function planTerms(terms) {
   const plans = terms.map(function (t) {
     const p = buildQueryPlan(t);
-    return { term: t, needle: p.needle, matchMode: p.matchMode, expression: p.expression };
+    return { term: t, needle: p.needle, matchMode: p.matchMode, expression: p.expression, tokens: p.tokens };
   });
   const fts = plans.length > 0 && plans.every(function (p) { return p.matchMode === 'bigram' && p.expression; });
+  // ★ 混合词预筛（2026-12-24）：只要查询里含有 bigram 词，就用这些 bigram 的 FTS AND 做超集预筛。
+  //   子串命中 => 其所有 bigram 必命中 => 所有 bigram 的 FTS AND 是严格超集（零漏报），
+  //   剩下的非 bigram 词（英文/单字等）仍由 scanSurface 里的 allTermsMatch 逐条精确核对。
+  //   没有可用 bigram 时才退回 raw-scan。
+  const bigramExprs = [];
+  for (const p of plans) {
+    if (p.matchMode === 'bigram' && p.expression) {
+      if (bigramExprs.indexOf(p.expression) === -1) bigramExprs.push(p.expression);
+      continue;
+    }
+    if (Array.isArray(p.tokens)) {
+      for (const tok of p.tokens) {
+        if (tok && tok.kind === 'bigram' && tok.t) {
+          const expr = '"' + String(tok.t).replace(/"/g, '""') + '"';
+          if (bigramExprs.indexOf(expr) === -1) bigramExprs.push(expr);
+        }
+      }
+    }
+  }
   return {
     plans,
     fts,
-    expression: fts ? plans.map(function (p) { return p.expression; }).join(' ') : null,
+    prefilterOnly: !fts && bigramExprs.length > 0,
+    expression: fts ? plans.map(function (p) { return p.expression; }).join(' ') : (bigramExprs.length > 0 ? bigramExprs.join(' ') : null),
   };
 }
 
@@ -202,10 +222,10 @@ const SURFACE_SPECS = Object.freeze({
     //   ★ 语义不变：仍按 bm25 顺序逐行检查过滤与子串，够数就停、候选耗尽才 exhausted。
     ftsSql: [
       'select f.rowid as rid, f.echo_source_id as echo_source_id, f.word_ord as word_ord,',
-      '       f.session as session, f.seq as seq, bm25(echo_words_fts) as score',
+      '       f.session as session, f.seq as seq, rank as score',
       'from echo_words_fts f where echo_words_fts match ?',
     ].join(' '),
-    ftsOrder: 'score, f.echo_source_id, f.word_ord',
+    ftsOrder: 'rank, f.rowid',
     // 这一批命中的正文（按 rowid 取；实测 echo_words_fts.rowid 与 echo_words.rowid 逐行对齐）。
     // ★ 来源状态与 filters 仍在**这一层**判，所以批次内部的语义与旧写法完全一致。
     rowSql: [
@@ -229,10 +249,10 @@ const SURFACE_SPECS = Object.freeze({
     // 同上：摘要面同样先取键、再取正文。
     ftsSql: [
       'select f.rowid as rid, f.echo_source_id as echo_source_id, f.cmp_id as cmp_id,',
-      '       bm25(echo_summaries_fts) as score',
+      '       rank as score',
       'from echo_summaries_fts f where echo_summaries_fts match ?',
     ].join(' '),
-    ftsOrder: 'score, f.echo_source_id, f.cmp_id',
+    ftsOrder: 'rank, f.rowid',
     rowSql: [
       'select s.rowid as rid, s.echo_source_id as echo_source_id, s.cmp_id as cmp_id, s.t as t, s.session as session, s.ws as ws,',
       '       s.status as status, s.shadowed_tokens as shadowed_tokens, s.shadowed_chars as shadowed_chars,',
@@ -346,7 +366,7 @@ function prepareFtsKeyStmt(db, spec) {
     // 兼容极简 External-Content FTS5（仅保留 rowid + search_text 列）
     if (spec.surface === 'words' && /no such column/i.test(String((err && err.message) || err))) {
       return db.prepare(
-        'select f.rowid as rid, bm25(echo_words_fts) as score from echo_words_fts f where echo_words_fts match ? order by score, f.rowid limit ? offset ?',
+        'select f.rowid as rid, bm25(echo_words_fts) as score from echo_words_fts f where echo_words_fts match ? order by rank, f.rowid limit ? offset ?',
       );
     }
     throw err;
@@ -382,8 +402,8 @@ function scanSurface(db, spec, plans, needles, filters, limit, out, ctx, deadlin
   const rowSqlBase = spec.rowSql.replace('%AUDIENCE_COLS%', audienceCols);
   const rawSqlBase = spec.rawSql.replace('%AUDIENCE_COLS%', audienceCols);
   const overBudget = () => deadlineAt > 0 && Date.now() >= deadlineAt;
-  if (plans.fts) {
-    // 第一级：FTS 层排序取键 —— 只碰倒排索引，**不物化正文**。
+  if (plans.fts || plans.prefilterOnly) {
+    // 第一级：FTS 层排序取键（prefilterOnly 时仅作超集预筛，下方 allTermsMatch 仍核对全部原词） —— 只碰倒排索引，**不物化正文**。
     const keyStmt = prepareFtsKeyStmt(db, spec);
     let offset = 0;
     for (;;) {
@@ -663,7 +683,7 @@ export function searchEchoSurface(db, surface, terms, options) {
     filters: { sources: filters.sources, since: filters.since, until: filters.until, includeNonDialogue: filters.includeNonDialogue },
     matchMode: ctx.matchMode,
     termPlans: plans.plans.map(function (p) { return { term: p.term, matchMode: p.matchMode }; }),
-    scanPath: plans.fts ? 'bigram-fts' : 'raw-scan',
+    scanPath: plans.fts ? 'bigram-fts' : (plans.prefilterOnly ? 'fts-prefilter' : 'raw-scan'),
     index,
     candidates: 0,
     scanned: 0,

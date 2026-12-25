@@ -483,7 +483,8 @@ export async function handleHarnessApi(req, res, pathname, { harnessRuntime = nu
         sendJson(res, 400, { ok: false, error: '缺少 sessionId 或 text' });
         return true;
       }
-      const r = harnessRuntime.steer(sid, text, body.meta || {});
+      const actor = req.headers?.['x-agentsoul-input'] === 'desktop-composer' ? 'operator' : 'uncertain';
+      const r = harnessRuntime.steer(sid, text, body.meta || {}, actor);
       sendJson(res, r && r.ok !== false ? 200 : 400, r || { ok: true });
       return true;
     }

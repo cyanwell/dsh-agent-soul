@@ -1,0 +1,77 @@
+{
+  "description": "带关闭按钮的短消息，较长内容请改用 reader。",
+  "size": [
+    336,
+    186
+  ],
+  "defaults": {
+    "tag": "画笺",
+    "title": "这是一条旁注",
+    "body": "宿主可以把一段回答逐字送到这里。"
+  },
+  "parts": [
+    {
+      "type": "box",
+      "rect": [
+        1,
+        2,
+        334,
+        182
+      ],
+      "fill": "@paper",
+      "radius": 18,
+      "line": "@line"
+    },
+    {
+      "type": "box",
+      "rect": [
+        20,
+        21,
+        7,
+        7
+      ],
+      "fill": "@accent",
+      "radius": 3.5
+    },
+    {
+      "type": "text",
+      "rect": [
+        36,
+        11,
+        235,
+        27
+      ],
+      "text": "$tag",
+      "size": 12,
+      "color": "@accent",
+      "bold": true
+    },
+    {
+      "type": "text",
+      "rect": [
+        20,
+        43,
+        294,
+        35
+      ],
+      "text": "$title",
+      "size": 20,
+      "color": "@text",
+      "bold": true
+    },
+    {
+      "type": "text",
+      "rect": [
+        21,
+        84,
+        294,
+        86
+      ],
+      "text": "$body",
+      "size": 14,
+      "color": "@muted",
+      "wrap": true,
+      "valign": "top"
+    }
+  ]
+}

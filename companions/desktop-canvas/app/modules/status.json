@@ -1,0 +1,81 @@
+{
+  "description": "状态或进度，value 取 0 到 1 的比例，metric 是简短的数值文本。",
+  "size": [
+    376,
+    104
+  ],
+  "defaults": {
+    "title": "正在核对",
+    "body": "信息会随宿主输出更新",
+    "value": 0,
+    "metric": "0%"
+  },
+  "parts": [
+    {
+      "type": "box",
+      "rect": [
+        1,
+        1,
+        374,
+        102
+      ],
+      "fill": "@paper",
+      "radius": 16,
+      "line": "@line"
+    },
+    {
+      "type": "text",
+      "rect": [
+        20,
+        12,
+        238,
+        25
+      ],
+      "text": "$title",
+      "size": 15,
+      "color": "@text",
+      "bold": true
+    },
+    {
+      "type": "text",
+      "rect": [
+        260,
+        13,
+        95,
+        22
+      ],
+      "text": "$metric",
+      "size": 14,
+      "color": "@accent",
+      "align": "right",
+      "face": "mono",
+      "bold": true
+    },
+    {
+      "type": "text",
+      "rect": [
+        20,
+        40,
+        336,
+        26
+      ],
+      "text": "$body",
+      "size": 12.5,
+      "color": "@muted"
+    },
+    {
+      "type": "bar",
+      "rect": [
+        20,
+        77,
+        336,
+        6
+      ],
+      "value": "$value",
+      "max": 1,
+      "fill": "@soft",
+      "color": "@accent",
+      "radius": 5
+    }
+  ]
+}

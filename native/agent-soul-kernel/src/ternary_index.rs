@@ -3872,8 +3872,7 @@ impl TernaryIndexManager {
             if let Some(cur) = read_current_pointer(cache_dir) {
                 let wm_ok = match expected_wm {
                     Some(ewm) => {
-                        cur.source_gen == ewm.source_gen
-                            && cur.rebuild_rev == ewm.rebuild_rev
+                        cur.rebuild_rev == ewm.rebuild_rev
                             && cur.win_rev <= ewm.win_rev
                             && cur.dim == key.dim
                     }
@@ -4000,6 +3999,18 @@ impl TernaryIndexManager {
             .map_err(|e| format!("delta begin deferred tx failed: {}", e))?;
 
         let tx_res: Result<_, String> = (|| {
+            let db_rebuild_rev: i64 = match conn.query_row(
+                "SELECT rebuild_revision FROM echo_window_state WHERE echo_source_id=?1 AND model_key=?2",
+                params![&entry.key.echo_source_id, &entry.key.model_key],
+                |r| r.get(0),
+            ) {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            };
+            if db_rebuild_rev != snap.base.watermark.rebuild_rev {
+                return Ok(None);
+            }
+
             let db_total: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM echo_word_windows WHERE echo_source_id=?1 AND model_key=?2",
@@ -4312,20 +4323,14 @@ impl TernaryIndexManager {
         let base_wm = snap.base.watermark;
         let cur_rev = snap.delta.win_rev;
 
-        // 情况 A：水位完全一致 → 0 SQL 无锁直扫
-        if base_wm.source_gen == meta.source_generation
-            && base_wm.rebuild_rev == meta.rebuild_revision
-            && cur_rev == meta.revision
-        {
+        // 情况 A：rebuild_rev 与 window revision 一致 → 0 SQL 无锁直扫（不因 source_gen 前进丢弃分片）
+        if base_wm.rebuild_rev == meta.rebuild_revision && cur_rev == meta.revision {
             let out = execute_search_on_snapshot(&snap.base, &snap.delta, query, meta.limit, None)?;
             return Ok(SearchOutcome::Ready(out));
         }
 
-        // 情况 B：仅 revision 前进 → 增量同步到 DeltaTail
-        if base_wm.source_gen == meta.source_generation
-            && base_wm.rebuild_rev == meta.rebuild_revision
-            && meta.revision > cur_rev
-        {
+        // 情况 B：rebuild_rev 未变、仅 revision 前进（即使 source_gen 已随新消息增长）→ 增量同步到 DeltaTail
+        if base_wm.rebuild_rev == meta.rebuild_revision && meta.revision > cur_rev {
             match self.try_incremental_delta_sync(&entry, meta.revision) {
                 Ok(true) => {
                     let fresh_snap = entry.snapshot.read().clone();
@@ -4361,7 +4366,7 @@ impl TernaryIndexManager {
             }
         }
 
-        // 情况 C：source_gen 或 rebuild_rev 漂移 → 立即返回 warming 并后台重建
+        // 情况 C：rebuild_rev 漂移或 revision 回退 → 立即返回 warming 并后台重建
         let ewm = Watermark {
             source_gen: meta.source_generation,
             win_rev: meta.revision,
@@ -4428,13 +4433,11 @@ impl TernaryIndexManager {
             }));
         }
 
-        // 若内存已有且非强重建且水位一致，直接命中或增量同步
+        // 若内存已有且非强重建且 rebuild_rev 一致，直接命中或增量同步（允许 source_gen 正常递增）
         if !req.force_rebuild {
             if let Some(existing) = self.shards.read().get(&key).cloned() {
                 let snap = existing.snapshot.read().clone();
-                if snap.base.watermark.source_gen == wm.source_gen
-                    && snap.base.watermark.rebuild_rev == wm.rebuild_rev
-                {
+                if snap.base.watermark.rebuild_rev == wm.rebuild_rev {
                     if snap.delta.win_rev == wm.win_rev {
                         return Ok(serde_json::json!({
                             "ok": true,
@@ -5162,6 +5165,138 @@ mod tests {
         }
 
         all_rows.clear();
+        drop(entry);
+        drop(mgr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_source_gen_advance_uses_delta_tail_and_rebuild_rev_still_rebuilds() {
+        let dir = make_temp_dir("src-gen-decouple");
+        let db_path = dir.join("meta.sqlite");
+        let dim = 512usize;
+        let mut seed = 9091u64;
+        let bias = vec![0.08f32; dim];
+
+        let all_rows: Vec<(i32, i32, i32, i32, Vec<f32>)> = (0..120)
+            .map(|i| (i, 0, 0, 100, normalized_vec(dim, &mut seed, &bias)))
+            .collect();
+        create_test_window_db(&db_path, "src_g", "mod_g", dim, &all_rows[..100], 321, 10, 2);
+
+        let mgr = TernaryIndexManager::new(dir.join("fallback"));
+        mgr.sync_shard(&TernarySyncRequest {
+            db_path: db_path.to_string_lossy().to_string(),
+            vec_db_path: None,
+            library_dir: Some(dir.to_string_lossy().to_string()),
+            echo_source_id: "src_g".into(),
+            model_key: "mod_g".into(),
+            dim: Some(dim),
+            source_generation: Some(321),
+            revision: Some(10),
+            rebuild_revision: Some(2),
+            gamma: None,
+            wait: true,
+            force_rebuild: false,
+        })
+        .expect("initial sync");
+
+        // Case A: source_generation 推进 321 -> 324，但 rebuild_rev 与 revision 未变 → 0 SQL 直接命中 Ready
+        let q = all_rows[42].4.clone();
+        let meta_same_rev = TernarySearchMeta {
+            db_path: db_path.to_string_lossy().to_string(),
+            vec_db_path: None,
+            library_dir: Some(dir.to_string_lossy().to_string()),
+            echo_source_id: "src_g".into(),
+            model_key: "mod_g".into(),
+            dim,
+            limit: 5,
+            source_generation: 324,
+            revision: 10,
+            rebuild_revision: 2,
+            gamma: None,
+        };
+        match mgr.search(&meta_same_rev, &q).expect("search same rev") {
+            SearchOutcome::Ready(o) => {
+                assert_eq!(o.scanned, 100);
+                assert_eq!(o.results[0].word_ord, 42);
+            }
+            SearchOutcome::Warming { reason } => {
+                panic!("expected Ready on source_gen bump with same rev, got Warming({})", reason)
+            }
+        }
+
+        // Case B: source_generation 推进 324 -> 327 且 revision 10 -> 11（增量追加 20 行）→ DeltaTail Ready
+        create_test_window_db(&db_path, "src_g", "mod_g", dim, &all_rows, 327, 11, 2);
+        let q2 = all_rows[115].4.clone();
+        let meta_delta = TernarySearchMeta {
+            source_generation: 327,
+            revision: 11,
+            ..meta_same_rev.clone()
+        };
+        match mgr.search(&meta_delta, &q2).expect("search delta") {
+            SearchOutcome::Ready(o) => {
+                assert_eq!(o.delta_scanned, 20);
+                assert_eq!(o.scanned, 120);
+                assert_eq!(o.results[0].word_ord, 115);
+            }
+            SearchOutcome::Warming { reason } => {
+                panic!("expected Ready via DeltaTail on source_gen+rev bump, got Warming({})", reason)
+            }
+        }
+
+        // Case C: sync_shard 在 source_gen 推进但 rebuild_rev 未变时应走 memory-hit 而非 sqlite-build
+        let sync_res = mgr
+            .sync_shard(&TernarySyncRequest {
+                db_path: db_path.to_string_lossy().to_string(),
+                vec_db_path: None,
+                library_dir: Some(dir.to_string_lossy().to_string()),
+                echo_source_id: "src_g".into(),
+                model_key: "mod_g".into(),
+                dim: Some(dim),
+                source_generation: Some(330),
+                revision: Some(11),
+                rebuild_revision: Some(2),
+                gamma: None,
+                wait: true,
+                force_rebuild: false,
+            })
+            .expect("sync with bumped source_gen");
+        assert_eq!(sync_res.get("source").and_then(|v| v.as_str()), Some("memory-hit"));
+
+        // Case D: 若 echo_window_state.rebuild_revision 在 DB 中变更但调用方传入旧值 → try_incremental_delta_sync 拒绝
+        create_test_window_db(&db_path, "src_g", "mod_g", dim, &all_rows, 330, 12, 3);
+        let key = ShardKey {
+            db_path_sha256: canonical_db_path_sha256(&db_path),
+            echo_source_id: "src_g".into(),
+            model_key: "mod_g".into(),
+            dim,
+        };
+        let entry = mgr.shards.read().get(&key).cloned().expect("shard loaded");
+        let delta_ok = mgr.try_incremental_delta_sync(&entry, 12).expect("delta guard");
+        assert!(!delta_ok, "delta sync must reject when db rebuild_revision diverged");
+
+        // Case E: rebuild_revision 推进 2 -> 3 → 仍严格触发 Warming 重建
+        let meta_rebuild = TernarySearchMeta {
+            source_generation: 330,
+            revision: 12,
+            rebuild_revision: 3,
+            ..meta_same_rev
+        };
+        match mgr.search(&meta_rebuild, &q2).expect("search rebuild") {
+            SearchOutcome::Warming { reason } => {
+                assert_eq!(reason, "watermark_changed_rebuilding");
+            }
+            SearchOutcome::Ready(_) => panic!("expected Warming when rebuild_revision changes"),
+        }
+
+        // 等待后台预热线程收尾，避免临时目录删除竞态
+        for _ in 0..50 {
+            if mgr.warming.lock().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
         drop(entry);
         drop(mgr);
         let _ = fs::remove_dir_all(&dir);

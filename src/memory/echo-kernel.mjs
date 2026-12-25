@@ -1575,7 +1575,7 @@ export function createEchoMemoryKernel(options = {}) {
         created.promise = Promise.resolve().then(() => embedderFactory(effectiveTier,spec)).then((inst) => {
           if (created.evicted || cachedEmbedderByTier.get(cacheKey) !== created) {
             disposeModelSafely(inst);
-            return inst;
+            return null;
           }
           created.instance = inst || null;
           created.lastUsedAt = Date.now();
@@ -2031,18 +2031,29 @@ export function createEchoMemoryKernel(options = {}) {
             resolvedEmbedder = cachedWarm.instance;
           } else if (selection?.hasVecs) {
             const loadWithinBudget = async () => {
-              const elapsed = Date.now()-t0;
-              const available = Math.min(effectiveL1BudgetMs-elapsed-50, Math.floor(effectiveL1BudgetMs*.60));
-              if (available<=0) {
-                embedderDeferredToBackground=Boolean(cachedWarm?.promise && !cachedWarm.instance);
+              const elapsed = Date.now() - t0;
+              // 为 FTS / Ledger / CRAG 预留至少 50%（上限 1200ms）预算，防止冷加载饿死基础召回
+              const ftsLedgerReserveMs = Math.min(Math.max(50, Math.floor(effectiveL1BudgetMs * 0.50)), 1200);
+              const capMs = Math.floor(effectiveL1BudgetMs * 0.35);
+              const available = Math.min(effectiveL1BudgetMs - elapsed - ftsLedgerReserveMs, capMs);
+              if (available <= 0) {
+                const liveWarm = selection?.tier ? cachedEmbedderByTier.get(selection.cacheKey) : null;
+                if (!liveWarm?.promise && !liveWarm?.instance) {
+                  // 非阻塞触发后台预热，供下轮零等待复用
+                  resolveActiveEmbedder(db, null, selectedVectorDb, selection).catch(() => null);
+                }
+                embedderDeferredToBackground = true;
                 return null;
               }
-              const promise = resolveActiveEmbedder(db,null,selectedVectorDb,selection);
+              const promise = resolveActiveEmbedder(db, null, selectedVectorDb, selection);
               let timer;
               const outcome = await awaitEchoAbortable(Promise.race([
-                promise.then(out=>({ready:true,embedder:out?.embedder})),
-                new Promise(resolve=>{timer=setTimeout(()=>resolve({ready:false}),available);}),
-              ]),signal).finally(()=>clearTimeout(timer));
+                promise.then(
+                  (out) => ({ ready: true, embedder: out?.embedder || null }),
+                  () => ({ ready: true, embedder: null }),
+                ),
+                new Promise((resolve) => { timer = setTimeout(() => resolve({ ready: false, embedder: null }), available); }),
+              ]), signal).finally(() => clearTimeout(timer));
               embedderDeferredToBackground = !outcome?.ready;
               return outcome?.embedder || null;
             };
@@ -2122,18 +2133,24 @@ export function createEchoMemoryKernel(options = {}) {
       signal?.throwIfAborted();
 
       // Step 2.3 修复：当 L1（含 L1_amygdala）判定 ambiguous 时，真正触发可选 ONNX Reranker 精排二审！
+      const MIN_AMBIG_RERANK_BUDGET_MS = 50;
       const preStage = String(res?.levelUsed || res?.level || res?.stage || '').toUpperCase();
       const preVerdict = res?.verdict || res?.crag?.verdict || null;
-      const hasBudgetForAmbigRerank = isDeep || (!res?.timedOut && (Date.now() - t0) < effectiveL1BudgetMs);
+      const hasBudgetForAmbigRerank = isDeep || (!res?.timedOut && (effectiveL1BudgetMs - (Date.now() - t0)) >= MIN_AMBIG_RERANK_BUDGET_MS);
       if (preStage.startsWith('L1') && preVerdict === 'ambiguous' && hasBudgetForAmbigRerank) {
         const ambigReranker = await awaitEchoAbortable(resolveOptionalRerankerFn('L1', 'ambiguous'), signal);
-        if (typeof ambigReranker === 'function') {
+        const ambigRemainingMs = !isDeep ? (effectiveL1BudgetMs - (Date.now() - t0)) : undefined;
+        if (typeof ambigReranker === 'function' && (isDeep || ambigRemainingMs >= MIN_AMBIG_RERANK_BUDGET_MS)) {
           try {
+            const rerankBudgetOpts = !isDeep
+              ? { budgetMs: ambigRemainingMs, timeoutMs: ambigRemainingMs }
+              : {};
             const rerankedL1 = await echoHybridSearch(db, q, {
               limit: Math.max(limit + activeSet.size, limit),
               embedder: resolvedEmbedder,
               ...vectorOptions,
               offload: true,
+              ...rerankBudgetOpts,
               signal,
               rerankerFn: ambigReranker,
               l0Hits: res.l0Hits,
@@ -2146,6 +2163,19 @@ export function createEchoMemoryKernel(options = {}) {
               ...(options.cragThresholds ? { cragThresholds: options.cragThresholds } : {}),
             });
             if (rerankedL1?.abstainReason === 'ECHO_QUERY_BUSY') return degradedRecall('ECHO_QUERY_BUSY');
+            const baseTimings = res?.stageTimings || res?.trace?.stageTimings || null;
+            const extraTimings = rerankedL1?.stageTimings || rerankedL1?.trace?.stageTimings || null;
+            const sumNum = (a, b) => Number(((Number(a) || 0) + (Number(b) || 0)).toFixed(3));
+            const mergedStageTimings = (baseTimings || extraTimings) ? {
+              embedderResolveMs: sumNum(baseTimings?.embedderResolveMs ?? embedderResolveMs, extraTimings?.embedderResolveMs),
+              ftsMs: sumNum(baseTimings?.ftsMs, extraTimings?.ftsMs),
+              vectorMs: sumNum(baseTimings?.vectorMs, extraTimings?.vectorMs),
+              ledgerMs: sumNum(baseTimings?.ledgerMs, extraTimings?.ledgerMs),
+              cragMs: sumNum(baseTimings?.cragMs, extraTimings?.cragMs),
+              workerFallback: Boolean(baseTimings?.workerFallback || extraTimings?.workerFallback),
+              timedOut: Boolean(baseTimings?.timedOut),
+              ...(extraTimings?.timedOut || rerankedL1?.timedOut ? { rerankTimedOut: true } : {}),
+            } : null;
             if (rerankedL1?.reranker?.applied || rerankedL1?.meta?.ledgerChanged) {
               res = {
                 ...res,
@@ -2162,7 +2192,18 @@ export function createEchoMemoryKernel(options = {}) {
                 reranker: rerankedL1.reranker,
                 results: rerankedL1.results,
                 items: rerankedL1.items,
-                trace: { ...(res.trace || {}), reranked: rerankedL1.reranker.applied },
+                ...(mergedStageTimings ? { stageTimings: mergedStageTimings } : {}),
+                trace: {
+                  ...(res.trace || {}),
+                  reranked: rerankedL1.reranker.applied,
+                  ...(mergedStageTimings ? { stageTimings: mergedStageTimings } : {}),
+                },
+              };
+            } else if (mergedStageTimings) {
+              res = {
+                ...res,
+                stageTimings: mergedStageTimings,
+                trace: { ...(res.trace || {}), stageTimings: mergedStageTimings },
               };
             }
           } catch { /* 精排二审异常不影响原 L1 结果 */ }

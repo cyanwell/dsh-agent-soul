@@ -2529,12 +2529,12 @@ impl AgentSoulApp {
         self.hidden_to_tray = true;
         self.allow_close = false;
         self.close_prompt_open = false;
+        frame_scheduler::set_main_window_hidden(true);
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.sync_tray_tooltip();
         if !silent {
             self.show_toast("已最小化到系统托盘（点托盘图标或 Alt+Space 唤回）", true);
         }
-        ctx.request_repaint();
     }
 
     /// 从系统托盘或最小化态唤回并置顶聚焦主窗口，若此前处于壁纸挂载或休眠态则立刻解除并恢复正常心跳。
@@ -2546,6 +2546,7 @@ impl AgentSoulApp {
         let was_hidden = self.hidden_to_tray || self.was_sleeping_in_tray;
         self.hidden_to_tray = false;
         self.was_sleeping_in_tray = false;
+        frame_scheduler::set_main_window_hidden(false);
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -2559,7 +2560,7 @@ impl AgentSoulApp {
         if was_hidden {
             self.sync_realtime_now();
         }
-        ctx.request_repaint();
+        frame_scheduler::request_repaint_if_visible(ctx);
     }
 
     /// 根据当前在线态、延迟、休眠态与新版本发现状态，去重同步 Win32 托盘悬停 Tooltip（状态未变时 0 堆分配）。
@@ -4390,8 +4391,16 @@ impl eframe::App for AgentSoulApp {
         }
 
         // 1b. 检测托盘隐藏/最小化休眠态：15s 低功耗心跳 + 挂起主窗 UI 与 Live2D/粒子渲染
+        #[cfg(windows)]
+        if frame_scheduler::main_window_hwnd() == 0 {
+            let hwnd = lifecycle::find_main_window_hwnd();
+            if hwnd != 0 {
+                frame_scheduler::set_main_window_hwnd(hwnd);
+            }
+        }
         let main_sleeping =
             self.hidden_to_tray || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        frame_scheduler::set_main_window_hidden(self.hidden_to_tray);
         self.api.set_background_sleeping(main_sleeping);
         if self.was_sleeping_in_tray && !main_sleeping {
             self.was_sleeping_in_tray = false;
@@ -4453,9 +4462,9 @@ impl eframe::App for AgentSoulApp {
             });
             if let Some(ms) = interval_ms {
                 if ms == 0 {
-                    ctx.request_repaint();
+                    frame_scheduler::request_repaint_if_visible(ctx);
                 } else {
-                    ctx.request_repaint_after(Duration::from_millis(ms));
+                    frame_scheduler::request_repaint_after_if_visible(ctx, Duration::from_millis(ms));
                 }
             }
             self.frame_profiler.end_frame(profile_start, true);
@@ -4472,7 +4481,7 @@ impl eframe::App for AgentSoulApp {
                 if self.floating_companion_open {
                     self.render_floating_companion_viewport(ctx, dt, false);
                 }
-                ctx.request_repaint_after(Duration::from_millis(500));
+                frame_scheduler::request_repaint_after_if_visible(ctx, Duration::from_millis(500));
                 self.frame_profiler.end_frame(profile_start, true);
                 return;
             }
@@ -4781,7 +4790,7 @@ impl eframe::App for AgentSoulApp {
             .has_activity_or_deadline(frame_scheduler::MAIN_VIEWPORT_KEY, now);
         drop(scheduler);
         if let Some(delay) = repaint_delay {
-            ctx.request_repaint_after(delay);
+            frame_scheduler::request_repaint_after_if_visible(ctx, delay);
         }
 
         // ── 迷你桌面伴随态分支（AlwaysOnTop 精简 Live2D + 一行速聊） ────────
@@ -6940,7 +6949,7 @@ impl eframe::App for AgentSoulApp {
                     || self.setup_wizard.is_embedder_downloading()))
                 || self.panels.echo_v3.is_embedder_job_active()
             {
-                ctx.request_repaint_after(Duration::from_millis(500));
+                frame_scheduler::request_repaint_after_if_visible(ctx, Duration::from_millis(500));
             }
             if let Some(wiz_act) = render_setup_wizard_modal(
                 ctx,

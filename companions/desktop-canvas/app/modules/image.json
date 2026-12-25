@@ -1,0 +1,24 @@
+{
+  "description": "一张可替换的圆角插图，art 填本地插图名或内存素材名。",
+  "size": [
+    300,
+    190
+  ],
+  "defaults": {
+    "art": "selene.stamp"
+  },
+  "parts": [
+    {
+      "type": "image",
+      "rect": [
+        0,
+        0,
+        300,
+        190
+      ],
+      "src": "$art",
+      "radius": 16,
+      "fit": "cover"
+    }
+  ]
+}
