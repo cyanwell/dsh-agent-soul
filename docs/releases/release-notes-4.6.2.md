@@ -99,7 +99,7 @@
 
 | 文件 | 大小（bytes） | SHA-256 |
 | --- | ---: | --- |
-| `AgentSoul-Setup-4.6.2.exe` | `186301844` | `58019c394cb28320c55f5ea71bec9436dfb6acbe30894f519d7180029c5cff7d` |
-| `AgentSoul-4.6.2-portable.zip` | `186118014` | `7e199ddc4ce4af87c6ad2965e2462ec55426e2d22363b4273510344dfdc1d28c` |
+| `AgentSoul-Setup-4.6.2.exe` | `186336576` | `dd33e17ed1211e4dab54fc9003e488d547bfb806fb68753be0da4e5b291af8e0` |
+| `AgentSoul-4.6.2-portable.zip` | `186144077` | `c51067644063dbd6fd9a294883a719436fccc63e7279539fb04bab561663fed7` |
 | `AgentSoul-4.6.2-htmlpatch.zip` | `1934400` | `ce2792c3e7728c4d204dbb1379bd78df375a076cbb1d3677754146b180e209a0` |
-| `SHA256SUMS-4.6.2.txt` | `453` | `56e8af9d892778b3786cbe1fb3f0b7919eee6103ad5bd0b35aaf8e10db14dab8` |
+| `SHA256SUMS-4.6.2.txt` | `429` | `8be93b2f7b00608682377ca5ba5c618a728d23dec4f29b6d4e32314d30c18586` |
