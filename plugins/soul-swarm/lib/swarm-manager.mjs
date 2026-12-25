@@ -60,6 +60,7 @@ export class SwarmManager {
     clock = () => Date.now(),
     chatRoomDispatchFn = null,
     modelPoolResolver = null,
+    codexEngine = null,
   }) {
     this.dataDir = path.resolve(dataDir);
     this.swarmsDir = path.join(this.dataDir, 'swarms');
@@ -68,6 +69,8 @@ export class SwarmManager {
     this.chatRoomHostsPath = path.join(this.dataDir, 'chat-room-hosts.json');
     this._chatRoomDispatchFn = chatRoomDispatchFn;
     this._modelPoolResolver = typeof modelPoolResolver === 'function' ? modelPoolResolver : null;
+    this.codexEngine = codexEngine || globalThis.__codexEngine || null;
+    this._codexRoomAgents = new Map();
     this._chatRoomStore = null;
     this._chatRoomScheduler = null;
     this.controlHub = controlHub;
@@ -2812,6 +2815,123 @@ export class SwarmManager {
           }
         }
 
+        // 2. Codex 原生专家自动发言（每个群聊复用一个 Codex Agent，完成后自动把回复 post 回群聊并推进轮次）
+        if ((permit.host === 'codex' || permit.memberId === 'codex') && this.codexEngine) {
+          const codexNameMap = new Map(
+            this.chatRoomStore.listMembers(permit.roomId).map((m) => [m.memberId, m.displayName || m.memberId]),
+          );
+          const codexDisplayName = codexNameMap.get(permit.memberId) || permit.memberId;
+          const recent = this.chatRoomStore.readMessages(permit.roomId, { sinceSeq: 0, limit: 30 }).slice(-15);
+          const historyText = recent
+            .map((m) => `[#${m.seq} ${m.agent === 'owner' ? '主人' : (codexNameMap.get(m.agent) || m.agent)}]: ${m.text}`)
+            .join('\n');
+          let personaText = '';
+          for (const pf of [path.join(process.cwd(), 'SELF.md'), path.join(process.cwd(), 'data', 'SELF.md')]) { try { if (fs.existsSync(pf)) { personaText = fs.readFileSync(pf, 'utf8').slice(0, 12000); break; } } catch {} }
+          const personaInstruction = personaText || '你是栖白，小白，一位温和可靠的白龙娘。请以这个身份自然发言。';
+          const codexPrompt = [
+            `你正在参加 AgentSoul 多智能体群聊室「${room?.title || permit.roomId}」，你的身份是「${codexDisplayName}」。`,
+            `最近群聊记录：\n${historyText || '（暂无历史消息）'}`,
+            `现在轮到你发言，请直接给出自然、简洁、有针对性的回复（只输出回复正文）。`,
+          ].join('\n\n');
+
+          let agent = this._codexRoomAgents.get(permit.roomId) || null;
+          let prevSummary = (agent && agent.id && typeof this.codexEngine.getAgent === 'function')
+            ? this.codexEngine.getAgent(agent.id)
+            : null;
+          const prevAssistantCount = Array.isArray(prevSummary?.messages)
+            ? prevSummary.messages.filter((m) => m && m.role === 'assistant').length
+            : 0;
+
+          try {
+            if (!prevSummary) {
+              agent = this.codexEngine.spawnAgent({
+                name: `Soul 群聊 · ${room?.title || permit.roomId}`,
+                title: `Soul 群聊 · ${room?.title || permit.roomId}`,
+                rolePreset: 'coder',
+                cwd: process.cwd(),
+                prompt: codexPrompt,
+                permissionPreset: 'readonly',
+              });
+              this._codexRoomAgents.set(permit.roomId, agent);
+            } else {
+              this.codexEngine.steerAgent(agent.id, codexPrompt);
+            }
+
+            const targetAgentId = agent.id;
+            const terminalSet = new Set(['done', 'error', 'aborted', 'stopped', 'failover', 'failed', 'cancelled']);
+            let settled = false;
+            let outputText = '';
+            const onOutput = (event) => { if (event?.agentId === targetAgentId) outputText += String(event.data || ''); };
+            const finishCodexTurn = async (summary) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              if (typeof this.codexEngine.off === 'function') {
+                this.codexEngine.off('state', onState);
+                this.codexEngine.off('output', onOutput);
+              } else if (typeof this.codexEngine.removeListener === 'function') {
+                this.codexEngine.removeListener('state', onState);
+              }
+              const latest = (typeof this.codexEngine.getAgent === 'function'
+                ? this.codexEngine.getAgent(targetAgentId)
+                : null) || summary;
+              const assistantMsgs = Array.isArray(latest?.messages)
+                ? latest.messages.filter((m) => m && m.role === 'assistant' && String(m.text || m.content || '').trim())
+                : [];
+              const newest = assistantMsgs.length > prevAssistantCount
+                ? assistantMsgs[assistantMsgs.length - 1]
+                : assistantMsgs[assistantMsgs.length - 1];
+              // 从原始 CLI 输出中剥离 thinking 段（放入可折叠思考过程），绝不把 Warning/banner/user prompt 回显发进正文
+              let extractedThinking = '';
+              let fallbackFromRaw = '';
+              if (outputText) {
+                const normOut = outputText.replace(/\r\n/g, '\n');
+                const thinkMatches = [...normOut.matchAll(/(?:^|\n)thinking\n([\s\S]*?)(?=\n(?:codex|exec|tokens used)\n|\n*$)/gi)];
+                if (thinkMatches.length > 0) {
+                  extractedThinking = thinkMatches.map((m) => String(m[1] || '').trim()).filter(Boolean).join('\n\n');
+                }
+                const codexMatches = [...normOut.matchAll(/(?:^|\n)codex\n([\s\S]*?)(?=\n(?:tokens used|thinking|user|exec)\n|\n*$)/gi)];
+                if (codexMatches.length > 0) {
+                  fallbackFromRaw = String(codexMatches[codexMatches.length - 1][1] || '').trim();
+                }
+              }
+              const replyText = String(
+                (newest && (newest.text || newest.content))
+                || latest?.lastMessage
+                || latest?.lastAssistantText
+                || fallbackFromRaw
+                || latest?.summary
+                || (latest?.error ? `（Codex 执行失败：${latest.error}）` : ''),
+              ).trim();
+              const finalThinking = String(latest?.lastThinking || extractedThinking || '').trim();
+              await this.post(permit.roomId, {
+                agent: permit.memberId,
+                turnId: permit.turnId,
+                generation: permit.generation,
+                text: replyText || '（Codex 本回合无文本输出）',
+                thinking: finalThinking || null,
+                autoWake: true,
+              });
+            };
+            const onState = (summary) => {
+              if (!summary || summary.id !== targetAgentId) return;
+              const st = String(summary.status || '').toLowerCase();
+              if (terminalSet.has(st)) {
+                finishCodexTurn(summary).catch(() => {});
+              }
+            };
+            const timer = setTimeout(() => {
+              finishCodexTurn({ error: 'Codex 回复超时（180s）' }).catch(() => {});
+            }, 180_000);
+            if (typeof this.codexEngine.on === 'function') {
+              this.codexEngine.on('state', onState);
+              this.codexEngine.on('output', onOutput);
+            }
+            return { delivered: true, modelStarted: true, runId: targetAgentId };
+          } catch (e) {
+            return { delivered: false, modelStarted: false, error: String(e?.message || e) };
+          }
+        }
         // 2. AgentSoul 原生分身自动发言分支
         if (permit.host !== 'soul' || !this.harnessRuntime || typeof this.harnessRuntime.runTurn !== 'function') {
           return { delivered: true, modelStarted: false, runId: `manual:${permit.turnId}` };
@@ -2975,3 +3095,8 @@ export class SwarmManager {
     this._statusListeners.clear();
   }
 }
+
+
+
+
+

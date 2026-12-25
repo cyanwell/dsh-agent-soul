@@ -385,6 +385,28 @@ function resolveCodexBinary(override = null) {
     }
   }
 
+  // 兼容 Microsoft Store 版 OpenAI Codex 桌面端内置的 codex.exe（未加入 PATH）
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          "(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue | Select-Object -First 1).InstallLocation",
+        ],
+        { encoding: 'utf8', windowsHide: true, timeout: 4000 }
+      ).trim();
+      if (out) {
+        const storeExe = path.join(out, 'app', 'resources', 'codex.exe');
+        if (fs.existsSync(storeExe)) {
+          return { found: true, file: storeExe, kind: 'native' };
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
   return { found: false, file: null, kind: 'missing' };
 }
 
@@ -2435,6 +2457,8 @@ export class CodexEngine extends EventEmitter {
       ? turnIndex
       : Math.max(agent.turnCount || 1, agent._currentTurnIndex || 1) + 1;
     agent._turnLastMessage = '';
+    agent._turnThinkingParts = [];
+    agent.lastThinking = '';
 
     this._pushTimeline(
       agent,
@@ -3157,6 +3181,14 @@ export class CodexEngine extends EventEmitter {
             const errMsg = String(p.message || p.error || '');
             this._pushTimeline(agent, 'error', 'SSLL-GPT 错误', errMsg);
             changed = true;
+          } else if (p.type === 'agent_reasoning' && p.text) {
+            const rt = String(p.text || '').trim();
+            if (rt) {
+              if (!Array.isArray(agent._turnThinkingParts)) agent._turnThinkingParts = [];
+              if (!agent._turnThinkingParts.includes(rt)) agent._turnThinkingParts.push(rt);
+              agent.lastThinking = this._redact(agent._turnThinkingParts.join('\n\n')).slice(0, 4000);
+              changed = true;
+            }
           } else if (p.type === 'task_complete') {
             agent.turnCount += 1;
             const turnIdx = agent._currentTurnIndex || agent.turnCount || 1;
@@ -3198,6 +3230,15 @@ export class CodexEngine extends EventEmitter {
             }
           } else if (ev.payload.type === 'reasoning') {
             agent.lastActivityAt = Date.now();
+            const sumArr = Array.isArray(ev.payload.summary) ? ev.payload.summary : [];
+            for (const item of sumArr) {
+              const stxt = String((item && (item.text || item.summary_text)) || (typeof item === 'string' ? item : '')).trim();
+              if (stxt) {
+                if (!Array.isArray(agent._turnThinkingParts)) agent._turnThinkingParts = [];
+                if (!agent._turnThinkingParts.includes(stxt)) agent._turnThinkingParts.push(stxt);
+                agent.lastThinking = this._redact(agent._turnThinkingParts.join('\n\n')).slice(0, 4000);
+              }
+            }
             this._pushTimeline(agent, 'thinking', '深度推理');
             if (agent.child && agent.status === 'running') {
               agent.phase = 'thinking';
@@ -3858,6 +3899,7 @@ export class CodexEngine extends EventEmitter {
       costCny: cost.costCny,
       savedCny: cost.savedCny,
       lastMessage: agent.lastMessage ? agent.lastMessage.slice(0, 1600) : '',
+      lastThinking: agent.lastThinking ? agent.lastThinking.slice(0, 3200) : '',
       messages: this._buildSummaryMessages(agent),
       outputTail: this.getCleanOutputTail(agent.id, 16),
       timeline: Array.isArray(agent.timeline) ? agent.timeline.slice(-MAX_TIMELINE_EVENTS) : [],

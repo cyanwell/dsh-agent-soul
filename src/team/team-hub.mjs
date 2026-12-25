@@ -566,6 +566,7 @@ export function createTeamHub(deps = {}) {
               dataDir: swDir,
               controlHub: controlHub || globalThis.__controlHub || null,
               harnessRuntime: harnessRuntime || null,
+              codexEngine: codexEngine || null,
               store: store || null,
               emitEvent: (ev, payload) => {
                 if (bus && typeof bus.emit === 'function') {
@@ -2495,3 +2496,4 @@ export function createTeamHub(deps = {}) {
     dispose,
   };
 }
+
