@@ -753,7 +753,7 @@ test('Wave1-4c: stable channel accepts formal v4main releases (v4.6.1) over olde
       }),
     });
 
-    const result = await checker.checkForUpdate({ force: true, channel: 'stable' });
+    const result = await checker.checkUpdate({ force: true, channel: 'stable' });
     assert.equal(result.ok, true);
     assert.equal(result.latestVersion, '4.6.1');
     assert.equal(result.hasUpdate, true);
