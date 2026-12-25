@@ -704,3 +704,60 @@ test('Wave1-5: server exposes ledger config group, /api/update/* endpoints with 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Wave1-4c: stable channel accepts formal v4main releases (v4.6.1) over older ASstable (v4.4.0) while still rejecting preview tags', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-w1-v4main-stable-'));
+  try {
+    const mockReleases = [
+      {
+        tag_name: 'v4.7.0-preview.1',
+        name: 'AgentSoul v4.7.0-preview.1',
+        draft: false,
+        prerelease: false,
+        target_commitish: 'v4main',
+        html_url: 'https://github.com/cyanwell/dsh-agent-soul/releases/tag/v4.7.0-preview.1',
+        published_at: '2026-12-25T01:00:00Z',
+        assets: [],
+      },
+      {
+        tag_name: 'v4.6.1',
+        name: 'AgentSoul v4.6.1',
+        draft: false,
+        prerelease: false,
+        target_commitish: 'v4main',
+        html_url: 'https://github.com/cyanwell/dsh-agent-soul/releases/tag/v4.6.1',
+        published_at: '2026-12-24T09:03:16Z',
+        assets: [],
+      },
+      {
+        tag_name: 'v4.4.0',
+        name: 'AgentSoul v4.4.0',
+        draft: false,
+        prerelease: false,
+        target_commitish: 'ASstable',
+        html_url: 'https://github.com/cyanwell/dsh-agent-soul/releases/tag/v4.4.0',
+        published_at: '2026-12-21T04:12:56Z',
+        assets: [],
+      },
+    ];
+
+    const checker = createUpdateChecker({
+      dataDir: dir,
+      currentVersion: '4.5.0',
+      releaseApiUrl: 'https://api.github.com/repos/cyanwell/dsh-agent-soul/releases?per_page=100',
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => '"etag-v4main"' },
+        json: async () => mockReleases,
+      }),
+    });
+
+    const result = await checker.checkForUpdate({ force: true, channel: 'stable' });
+    assert.equal(result.ok, true);
+    assert.equal(result.latestVersion, '4.6.1');
+    assert.equal(result.hasUpdate, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
