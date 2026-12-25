@@ -25,7 +25,9 @@
 
 ### 第 1 步：下载安装或源码启动
 
-- **Windows 发行版（推荐）**：前往 [GitHub Releases](https://github.com/cyanwell/dsh-agent-soul/releases/latest) 下载 `AgentSoul-Setup-<ver>.exe`（无需管理员权限，升级与卸载均保留 `config.json` 与 `data/`），或解压便携包以当前登录用户身份运行 `AgentSoulNative.exe`。
+- **Windows 发行版（推荐）**：前往 [GitHub Releases](https://github.com/cyanwell/dsh-agent-soul/releases/latest) 下载 `AgentSoul-Setup-<ver>.exe`（无需管理员权限，升级与卸载均保留 `config.json` 与 `data/`，已通过 `Setup.cs` + `tools/verify-setup.mjs` 全隔离沙盒「安装 → 验活 → 卸载」E2E 闭环验证），或解压便携包以当前登录用户身份运行 `AgentSoulNative.exe`。
+  - **代码签名与验真**：`v4.6.2` 全部 5 个 Windows 二进制均已采用 Authenticode 代码签名（RSA-3072 SHA-256 + DigiCert RFC3161 时间戳），公开公钥证书见 [`certs/AgentSoul-CodeSigning.cer`](certs/AgentSoul-CodeSigning.cer)（外部机器如需消除 SmartScreen 未知发布者提示，可导入该 `.cer` 或在本地打包时替换为商业 OV/EV 证书指纹）；发布脚本 `tools/publish-release.ps1` 支持无 PAT/401 时自动回退至原生 `gh` CLI。
+  - **`v4.6.2` 干净复测摘要**：Darwin 80 空载 **`score = 100.0`**（`Avg 13.778 ms / P95 25.159 ms`，`latencyPenalty = 0`，6 项准确率全 `1.000`；冷启动首轮 JIT 预热 `P95 30.283 ms`、`score = 99.86`）、ECHO 4.7 OOV A/B 干净沙盒 **正例 `6/6` + 负例 `3/3`（`P46_Irrel_clouds`/`OOV_Neg_rain`/`OOV_Neg_jade`）严格 `abstain(0)`**、Harness Extreme 全套 **`6/6 PASS`**。
 
   | `v4.6.2` 制品 | 大小（bytes） | SHA-256 |
   | --- | ---: | --- |

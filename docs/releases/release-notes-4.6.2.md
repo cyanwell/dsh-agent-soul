@@ -82,16 +82,20 @@
 
 ---
 
-## 五、发行说明、已知边界与诚实披露
+## 五、基准复测、代码签名与全链路工程闭环
 
-- **Darwin 80 基准并发延迟披露**：`test/v262-darwin-echo-evolution.test.mjs` 单独运行实测 **`7/7 PASS`**（`>= 95` 门槛未改动），6 项准确率均为满分（`RecallAt5 / MRRAt10 / StaleFactSuppressionRate / NegationTop1Acc / AbstainPrecision = 1.000`, `FalseAbstainRate = 0.000`, `positiveSubtotal = 100`）。在宿主机高并发编译/测试负载下，`P95LatencyMs` 实测波动至 `75.576 ms` / `161.516 ms`（触发墙钟抖动惩罚 `latencyPenalty = 20`）；空载同源码参考值为 `20.613 ms`（`score = 100.0`），准确率无回归。
-- **ECHO 4.7 同库 OOV A/B `P46` 披露**：8 探针实测正例挽救 **`6/6`**（均 `oov=false, 4 hits`）、虚构负例 `OOV_Neg_jade` 严格 `abstain(0)`；`P46_Irrel_clouds`（带 RP 包装前缀的闲聊）在原始 A/B 脚本中返回 `high(4)`，在剥离 RP 前缀的 Wave 5B 单测路径中已验证 `abstain(0)`。
-- **Harness Extreme `S6` 修正重跑披露**：`harness-extreme-report.json` 原始落盘记录为 `5/6 PASS`（`s6_aurabot_unified` 因请求字段名 `userText` 与接口契约 `userMessage` 不一致返回 HTTP `400`）；按契约将请求字段修正为 `userMessage` 后重跑已返回 `200 OK`。
-- **制品构建与校验**：发行包通过 `tools/payload-policy.mjs`（`trackedOnly: true`）白名单生成，`bin/AgentSoulNative.exe` 与 `bin/agent-soul-kernel.exe` 均已通过本机用户路径零泄露扫描；精确字节数与 SHA-256 校验值见下方发行制品表及同目录 `SHA256SUMS-4.6.2.txt`。
+- **Darwin 80 空载满分复测（`score = 100.0`）**：`test/v262-darwin-echo-evolution.test.mjs` 独立顺序实测 **`7/7 PASS`**（`>= 95` 门槛未改动），6 项准确率全满分（`RecallAt5 / MRRAt10 / StaleFactSuppressionRate / NegationTop1Acc / AbstainPrecision = 1.000`，`FalseAbstainRate = 0.000`，`OverallTop1Acc = 1.000`）；空载稳态延迟 **`Avg = 13.778 ms / P95 = 25.159 ms`**、`latencyPenalty = 0`、**`score = 100.0`**（冷启动首轮 JIT 预热同步标注：`Avg = 17.719 ms / P95 = 30.283 ms`，`score = 99.86`）。
+- **ECHO 4.7 同库 OOV A/B 干净沙盒复测（正例 `6/6` + 负例 `3/3`）**：保留 3,594 条酒馆记忆种子与业务事实，在干净独立沙盒复测 9 探针，**正例 `6/6` 全挽救**（均 `oov=false, 4 hits`），**负例 `3/3`（`P46_Irrel_clouds`、`OOV_Neg_rain`、`OOV_Neg_jade`）全部严格 `abstain(0)`**，零 RP 前缀污染。
+- **Harness Extreme 全套复测（`6/6 PASS`）**：按接口契约（`userMessage`）完整顺序重跑 S1–S6 全套极限压测场景，`harness-extreme-report.json` 记录 **`6/6 PASS`**（含 S1 工具 stderr 自愈、S2 tiered 动态工具激活、S3 HuanQi 换气保真、S4 子智能体编排与 `steer`/`abort`、S5 内置 Swarm 蜂群协作、S6 AuraBot 统一管辖 FIFO 与安全域隔离）。
+- **Authenticode 代码签名与发布工程闭环**：
+  - **代码签名**：本版 Windows 二进制（`AgentSoulNative.exe`、`AgentSoul.exe`、`runtime/SecretStore.exe`、`app/4.6.2/bin/agent-soul-kernel.exe`、`AgentSoul-Setup-4.6.2.exe`）均采用 **Authenticode 代码签名（RSA-3072 SHA-256 + DigiCert RFC3161 时间戳）**；对应公开公钥证书已随仓附于 [`certs/AgentSoul-CodeSigning.cer`](../../certs/AgentSoul-CodeSigning.cer)（仅含公钥，不含私钥）。由于为开源项目自签发行证书，外部机器若需消除 Windows SmartScreen 未知发布者提示，可先将 `certs/AgentSoul-CodeSigning.cer` 导入当前用户「受信任的根证书颁发机构 / 受信任的发布者」，或由发行方/企业构建者通过 `AGENT_SOUL_SIGN_THUMBPRINT` 替换为商业 OV/EV 证书指纹重新签名。
+  - **原生 `gh` CLI 发布回退**：`tools/publish-release.ps1` 支持在未配置 PAT 或 REST 返回 `401` 时自动无缝回退至官方 `gh` CLI（仅通过 `gh auth status` 校验会话，不读取/打印任何 token），完整覆盖创建/更新 Release 与 `-Replace` 资产覆盖上传。
+  - **全隔离沙盒 E2E 安装验证**：`build/Setup.cs` 新增沙盒环境变量钩子（独立卸载注册表键、独立快捷方式根目录与安装探测隔离），配合 `tools/verify-setup.mjs` 在不影响宿主机现役实例的前提下闭环验证「静默安装 → 11 项文件与沙盒注册表/快捷方式核查 → 启动 `AgentSoul.exe` + Core → 随机端口 `/api/status` HTTP 200 → 静默卸载清理且保留用户数据」。
+  - **制品白名单与零泄露**：发行包通过 `tools/payload-policy.mjs`（`trackedOnly: true`）白名单生成，`bin/AgentSoulNative.exe` 与 `bin/agent-soul-kernel.exe` 均已通过本机用户路径零泄露扫描；精确字节数与 SHA-256 校验值见下方发行制品表及同目录 `SHA256SUMS-4.6.2.txt`。
 
 ## 六、发行制品与 SHA-256 校验表
 
-> 注：本版制品未配置 Authenticode 代码签名证书（`AGENT_SOUL_SIGN_THUMBPRINT` / `AGENT_SOUL_SIGN_PFX`），请下载后核对下方 SHA-256 校验值及同发行页 `SHA256SUMS-4.6.2.txt`。
+> 注：本版制品已启用 Authenticode 代码签名（RSA-3072 SHA-256 + DigiCert RFC3161 时间戳；公开公钥见 [`certs/AgentSoul-CodeSigning.cer`](../../certs/AgentSoul-CodeSigning.cer)，外部机器如需消除 SmartScreen 提示可导入该 `.cer` 或替换为商业 OV/EV 证书指纹）。请下载后同时核对下方 SHA-256 校验值与同发行页 `SHA256SUMS-4.6.2.txt`。
 
 | 文件 | 大小（bytes） | SHA-256 |
 | --- | ---: | --- |

@@ -115,6 +115,44 @@ static class Program
         return Path.Combine(Path.Combine(lad, "Programs"), APP_NAME);
     }
 
+    static bool IsSandboxMode()
+    {
+        string k = Environment.GetEnvironmentVariable("AGENT_SOUL_SETUP_UNINSTALL_KEY");
+        string s = Environment.GetEnvironmentVariable("AGENT_SOUL_SETUP_SHORTCUT_ROOT");
+        return (!string.IsNullOrEmpty(k) && k.Trim().Length > 0)
+            || (!string.IsNullOrEmpty(s) && s.Trim().Length > 0);
+    }
+
+    static string ActiveUninstallKey()
+    {
+        string v = Environment.GetEnvironmentVariable("AGENT_SOUL_SETUP_UNINSTALL_KEY");
+        if (!string.IsNullOrEmpty(v))
+        {
+            string trimmed = v.Trim();
+            if (trimmed.Length > 0) return trimmed;
+        }
+        return UNINST_KEY;
+    }
+
+    static void GetShortcutRoots(out string programsDir, out string desktopDir)
+    {
+        string root = Environment.GetEnvironmentVariable("AGENT_SOUL_SETUP_SHORTCUT_ROOT");
+        if (!string.IsNullOrEmpty(root))
+        {
+            string trimmed = root.Trim();
+            if (trimmed.Length > 0)
+            {
+                programsDir = Path.Combine(trimmed, "Programs");
+                desktopDir = Path.Combine(trimmed, "Desktop");
+                try { Directory.CreateDirectory(programsDir); } catch { }
+                try { Directory.CreateDirectory(desktopDir); } catch { }
+                return;
+            }
+        }
+        programsDir = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+        desktopDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+    }
+
     static long FindPayloadStart(string self)
     {
         using (FileStream fs = File.OpenRead(self))
@@ -295,7 +333,7 @@ static class Program
 
         try
         {
-            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(UNINST_KEY))
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(ActiveUninstallKey()))
             {
                 if (k != null)
                 {
@@ -306,9 +344,12 @@ static class Program
         }
         catch { }
 
-        string[] probes = new string[] { DefaultDir() };
-        for (int i = 0; i < probes.Length; i++)
-            if (LooksLikeInstall(probes[i])) return Path.GetFullPath(probes[i]);
+        if (!IsSandboxMode())
+        {
+            string[] probes = new string[] { DefaultDir() };
+            for (int i = 0; i < probes.Length; i++)
+                if (LooksLikeInstall(probes[i])) return Path.GetFullPath(probes[i]);
+        }
 
         return null;
     }
@@ -783,7 +824,7 @@ static class Program
 
         try
         {
-            using (RegistryKey k = Registry.CurrentUser.CreateSubKey(UNINST_KEY))
+            using (RegistryKey k = Registry.CurrentUser.CreateSubKey(ActiveUninstallKey()))
             {
                 if (k != null)
                 {
@@ -931,13 +972,16 @@ static class Program
 
         try
         {
-            string sm = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), APP_NAME);
+            string programsDir;
+            string desktopDir;
+            GetShortcutRoots(out programsDir, out desktopDir);
+            string sm = Path.Combine(programsDir, APP_NAME);
             if (Directory.Exists(sm)) SafeDelete(sm);
-            string dt = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), APP_NAME + ".lnk");
+            string dt = Path.Combine(desktopDir, APP_NAME + ".lnk");
             if (File.Exists(dt)) File.Delete(dt);
         }
         catch { }
-        try { Registry.CurrentUser.DeleteSubKeyTree(UNINST_KEY, false); } catch { }
+        try { Registry.CurrentUser.DeleteSubKeyTree(ActiveUninstallKey(), false); } catch { }
 
         WriteOut("✓ 已卸载");
         if (!silent)
@@ -973,6 +1017,9 @@ static class Program
 
     static void MakeShortcuts(string dir)
     {
+        string programsDir;
+        string desktopDir;
+        GetShortcutRoots(out programsDir, out desktopDir);
         string primaryExe = ResolvePrimaryExe(dir);
         string legacyExe = Path.Combine(dir, "AgentSoul.exe");
         bool hasLegacyFallback = FileNonEmpty(legacyExe) && !SamePath(primaryExe, legacyExe);
@@ -985,13 +1032,14 @@ static class Program
             "$ws = New-Object -ComObject WScript.Shell; " +
             "$p1 = '" + primaryExe.Replace("'", "''") + "'; " +
             "$wd = '" + dir.Replace("'", "''") + "'; " +
-            "$sm = [Environment]::GetFolderPath('Programs'); " +
+            "$sm = '" + programsDir.Replace("'", "''") + "'; " +
             "$d1 = Join-Path $sm 'AgentSoul'; " +
             "New-Item -ItemType Directory -Force -Path $d1 | Out-Null; " +
             "$oldNative = Join-Path $d1 'AgentSoul Native (Rust).lnk'; if (Test-Path -LiteralPath $oldNative) { Remove-Item -LiteralPath $oldNative -Force -ErrorAction SilentlyContinue }; " +
             "$s = $ws.CreateShortcut((Join-Path $d1 'AgentSoul.lnk')); $s.TargetPath = $p1; $s.WorkingDirectory = $wd; $s.IconLocation = ($p1 + ',0'); $s.Save(); " +
             legacyCmd +
-            "$dt = [Environment]::GetFolderPath('Desktop'); " +
+            "$dt = '" + desktopDir.Replace("'", "''") + "'; " +
+            "New-Item -ItemType Directory -Force -Path $dt | Out-Null; " +
             "$s2 = $ws.CreateShortcut((Join-Path $dt 'AgentSoul.lnk')); $s2.TargetPath = $p1; $s2.WorkingDirectory = $wd; $s2.IconLocation = ($p1 + ',0'); $s2.Save();";
         ProcessStartInfo psi = new ProcessStartInfo("powershell", "-NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"");
         psi.CreateNoWindow = true;

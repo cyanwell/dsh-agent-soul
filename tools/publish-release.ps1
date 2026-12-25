@@ -1,15 +1,13 @@
 ﻿<#
-  publish-release.ps1 — 一条命令发 GitHub Release（PAT 直连，不走 gh）
-
-  为什么不用 gh：
-    · gh 要求 token 带 read:org scope，我们只需要 repo
-    · 这台机器 github.com 的 POST（device flow 换 token）不通；api.github.com 与 uploads.github.com 通
+  publish-release.ps1 — 一条命令发 GitHub Release（优先 PAT REST 直连，无有效令牌或 401 时自动回退到本机 gh CLI）
 
   用法：
     .\tools\publish-release.ps1 -Tag 1.0.64 -NotesFile .\notes.md -Title "AgentSoul v4 1.0.64" ^
       -Files @("dist\AgentSoul-Setup-1.0.64.exe","dist\AgentSoul-1.0.64-portable.zip")
 
-  令牌：支持环境变量 GITHUB_TOKEN / GITHUB_TOKEN_FILE，或 %USERPROFILE%\.config\agent-soul\github-token（只当前用户可读，脚本内部不打印内容）
+  鉴权优先级（脚本内部绝不打印任何凭据，绝不调用 gh auth token）：
+    1. 环境变量 GITHUB_TOKEN / GITHUB_TOKEN_FILE，或 %USERPROFILE%\.config\agent-soul\github-token（长度 ≥ 20）
+    2. 无有效令牌或首次 REST 请求报 HTTP 401 时，自动回退到本机官方 gh CLI（需 gh auth status 退出码为 0）
 #>
 param(
   [Parameter(Mandatory=$true)][AllowEmptyString()][string]$Tag,
@@ -17,28 +15,14 @@ param(
   [string]$NotesFile,
   [string]$Title,
   [string]$Repo = "cyanwell/dsh-agent-soul",
-  # ★ 覆盖模式：先删同名旧附件，再上传新的。默认 false（同名跳过），
+  # ★ 覆盖模式：先删同名旧附件（或 gh --clobber），再上传新的。默认 false（同名跳过），
   #   因为「重跑一次不该悄悄替换线上东西」——要替换得你明说。
   [switch]$Replace
 )
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$token = $env:GITHUB_TOKEN
-if ([string]::IsNullOrWhiteSpace($token)) {
-  $tokenPath = if ($env:GITHUB_TOKEN_FILE) { $env:GITHUB_TOKEN_FILE } else { Join-Path $env:USERPROFILE ".config\agent-soul\github-token" }
-  if (-not (Test-Path $tokenPath)) { throw "找不到令牌文件: $tokenPath（或设置 GITHUB_TOKEN / GITHUB_TOKEN_FILE）" }
-  $token = [System.IO.File]::ReadAllText($tokenPath).Trim()
-}
-if ($token.Length -lt 20) { throw "令牌文件内容不像 token（长度 $($token.Length)）" }
-
-$headers = @{
-  Authorization = "token $token"
-  "User-Agent" = "agent-soul-release"
-  Accept = "application/vnd.github+json"
-}
-
-# Validate and resolve every local input before any public API request.
+# Validate and resolve every local input before any auth check or public API request.
 if ([string]::IsNullOrWhiteSpace([string]$Tag)) { throw "Tag must not be empty or whitespace." }
 if ($null -eq $Files -or $Files.Count -eq 0) { throw "At least one attachment file is required." }
 
@@ -51,6 +35,7 @@ foreach ($file in $Files) {
 }
 
 $hasNotesFile = $PSBoundParameters.ContainsKey("NotesFile")
+$resolvedNotesFile = $null
 $notes = $null
 if ($hasNotesFile) {
   if ([string]::IsNullOrWhiteSpace($NotesFile)) { throw "NotesFile must not be empty when specified." }
@@ -59,6 +44,8 @@ if ($hasNotesFile) {
   $notes = [System.IO.File]::ReadAllText($resolvedNotesFile, [System.Text.Encoding]::UTF8)
 }
 
+$hasTitle = $PSBoundParameters.ContainsKey("Title") -and -not [string]::IsNullOrWhiteSpace($Title)
+$effectiveTitle = if ($hasTitle) { $Title } else { $Tag }
 $escapedTag = [uri]::EscapeDataString([string]$Tag)
 
 function Get-GhHttpErrorDetails($ErrorRecord) {
@@ -101,7 +88,8 @@ function Invoke-GhRestMethod {
     [string]$ContentType,
     [string]$InFile,
     [int]$TimeoutSec,
-    [switch]$Allow404
+    [switch]$Allow404,
+    [switch]$Allow401
   )
   $irmArguments = @{ Method = $Method; Uri = $Uri; Headers = $Headers; ErrorAction = "Stop" }
   if ($PSBoundParameters.ContainsKey("Body")) { $irmArguments.Body = $Body }
@@ -113,6 +101,7 @@ function Invoke-GhRestMethod {
   } catch {
     $httpError = Get-GhHttpErrorDetails $_
     if ($httpError.StatusCode -eq 404 -and $Allow404) { return [pscustomobject]@{ __GhNotFound = $true } }
+    if ($httpError.StatusCode -eq 401 -and $Allow401) { return [pscustomobject]@{ __GhUnauthorized = $true } }
     if ($null -ne $httpError.StatusCode) {
       throw ($Method + " " + $Uri + " -> HTTP " + $httpError.StatusCode + " " + $httpError.Body)
     }
@@ -120,11 +109,178 @@ function Invoke-GhRestMethod {
   }
 }
 
+function Resolve-GhExecutable {
+  $cmd = Get-Command gh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source) -and (Test-Path -LiteralPath $cmd.Source -PathType Leaf)) {
+    return $cmd.Source
+  }
+  $fallback = "C:\Program Files\GitHub CLI\gh.exe"
+  if (Test-Path -LiteralPath $fallback -PathType Leaf) {
+    return $fallback
+  }
+  return $null
+}
+
+function Invoke-GhCli {
+  param(
+    [Parameter(Mandatory=$true)][string]$GhExe,
+    [Parameter(Mandatory=$true)][string[]]$Arguments
+  )
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    $raw = & $GhExe @Arguments 2>&1
+    $exitCode = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
+  $stdoutLines = New-Object "System.Collections.Generic.List[string]"
+  $stderrLines = New-Object "System.Collections.Generic.List[string]"
+  foreach ($item in @($raw)) {
+    if ($item -is [System.Management.Automation.ErrorRecord]) {
+      $stderrLines.Add([string]$item.ToString())
+    } elseif ($null -ne $item) {
+      $stdoutLines.Add([string]$item)
+    }
+  }
+  return [pscustomobject]@{
+    ExitCode = $exitCode
+    StdOut = ($stdoutLines -join "`n").Trim()
+    StdErr = ($stderrLines -join "`n").Trim()
+  }
+}
+
+# 0. 检查本地令牌（不打印内容）；无令牌或长度不足时不抛错，后续自动回退到 gh CLI
+$token = $env:GITHUB_TOKEN
+if ([string]::IsNullOrWhiteSpace($token)) {
+  $tokenPath = if ($env:GITHUB_TOKEN_FILE) { $env:GITHUB_TOKEN_FILE } else { Join-Path $env:USERPROFILE ".config\agent-soul\github-token" }
+  if (Test-Path -LiteralPath $tokenPath -PathType Leaf) {
+    $token = [System.IO.File]::ReadAllText($tokenPath).Trim()
+  }
+}
+$hasValidToken = (-not [string]::IsNullOrWhiteSpace($token)) -and ($token.Length -ge 20)
+
+$useGhCli = $false
+$headers = $null
+$releaseLookup = $null
+
+if ($hasValidToken) {
+  $headers = @{
+    Authorization = "token $token"
+    "User-Agent" = "agent-soul-release"
+    Accept = "application/vnd.github+json"
+  }
+  # 首次 REST 探测 Release；若令牌报 HTTP 401 则自动回退到 gh CLI
+  $releaseLookup = Invoke-GhRestMethod -Method Get -Uri "https://api.github.com/repos/$Repo/releases/tags/$escapedTag" -Headers $headers -Allow404 -Allow401
+  if ($releaseLookup -and $releaseLookup.PSObject.Properties["__GhUnauthorized"] -and $releaseLookup.__GhUnauthorized) {
+    Write-Output "REST 令牌返回 HTTP 401，自动回退到本机 gh CLI…"
+    $useGhCli = $true
+  }
+} else {
+  $useGhCli = $true
+}
+
+if ($useGhCli) {
+  $ghExe = Resolve-GhExecutable
+  if ([string]::IsNullOrWhiteSpace($ghExe)) {
+    throw "未配置有效 GITHUB_TOKEN（或令牌文件），且本机找不到 gh CLI（请安装 GitHub CLI 或设置 GITHUB_TOKEN）"
+  }
+
+  # 仅通过 gh auth status 校验登录状态（严禁调用 gh auth token 或打印任何凭据）
+  $authRes = Invoke-GhCli -GhExe $ghExe -Arguments @("auth", "status")
+  if ($authRes.ExitCode -ne 0) {
+    throw ("gh auth status 校验失败（退出码 " + $authRes.ExitCode + "），请先运行 gh auth login 或配置 GITHUB_TOKEN")
+  }
+  Write-Output ("使用本机 gh CLI 发布（" + $ghExe + "）")
+
+  # 1. 探测 Release 是否已存在
+  $viewRes = Invoke-GhCli -GhExe $ghExe -Arguments @("release", "view", $Tag, "--repo", $Repo, "--json", "id,name,assets")
+  $existing = @{}
+  if ($viewRes.ExitCode -ne 0) {
+    if ($viewRes.StdErr -match "release not found") {
+      Write-Output "release 不存在，创建中…"
+      $createArgs = New-Object "System.Collections.Generic.List[string]"
+      foreach ($a in @("release", "create", $Tag, "--repo", $Repo, "--title", $effectiveTitle)) { $createArgs.Add($a) }
+      if ($hasNotesFile) {
+        $createArgs.Add("--notes-file")
+        $createArgs.Add($resolvedNotesFile)
+      } else {
+        # 兼容 Windows PowerShell 5.1 参数传递（避免独立空字符串参数被吞）
+        $createArgs.Add("--notes=")
+      }
+      $createRes = Invoke-GhCli -GhExe $ghExe -Arguments $createArgs.ToArray()
+      if ($createRes.ExitCode -ne 0) {
+        throw ("gh release create 失败（退出码 " + $createRes.ExitCode + "）: " + $createRes.StdErr)
+      }
+      Write-Output ("已创建 release: " + $effectiveTitle + " (tag " + $Tag + ")")
+    } else {
+      throw ("gh release view 失败（退出码 " + $viewRes.ExitCode + "）: " + $viewRes.StdErr)
+    }
+  } else {
+    $ghRelease = $null
+    if (-not [string]::IsNullOrWhiteSpace($viewRes.StdOut)) {
+      $ghRelease = $viewRes.StdOut | ConvertFrom-Json
+    }
+    $relName = if ($ghRelease -and $ghRelease.name) { [string]$ghRelease.name } else { $Tag }
+    $relId = if ($ghRelease -and $ghRelease.id) { [string]$ghRelease.id } else { "unknown" }
+    Write-Output ("找到已存在的 release: " + $relName + " (id " + $relId + ")")
+
+    if ($ghRelease -and $ghRelease.assets) {
+      foreach ($a in @($ghRelease.assets)) {
+        if ($a -and $a.name) { $existing[[string]$a.name] = $true }
+      }
+    }
+
+    # 2. 已存在且传了 -NotesFile 或 -Title 时更新说明/标题
+    if ($hasNotesFile -or $hasTitle) {
+      $editArgs = New-Object "System.Collections.Generic.List[string]"
+      foreach ($a in @("release", "edit", $Tag, "--repo", $Repo)) { $editArgs.Add($a) }
+      if ($hasTitle) {
+        $editArgs.Add("--title")
+        $editArgs.Add($Title)
+      }
+      if ($hasNotesFile) {
+        $editArgs.Add("--notes-file")
+        $editArgs.Add($resolvedNotesFile)
+      }
+      $editRes = Invoke-GhCli -GhExe $ghExe -Arguments $editArgs.ToArray()
+      if ($editRes.ExitCode -ne 0) {
+        throw ("gh release edit 失败（退出码 " + $editRes.ExitCode + "）: " + $editRes.StdErr)
+      }
+      if ($hasNotesFile) { Write-Output ("已更新说明（" + $notes.Length + " 字符）") }
+      if ($hasTitle) { Write-Output ("已更新标题：" + $Title) }
+    }
+  }
+
+  # 3. 上传附件（同名默认跳过，传 -Replace 或不存在时 --clobber 上传）
+  Write-Output ("  现有附件 " + $existing.Count + " 个: " + (($existing.Keys) -join ', '))
+  foreach ($f in $resolvedFiles) {
+    $name = Split-Path $f -Leaf
+    if ($existing.ContainsKey($name) -and -not $Replace) {
+      Write-Output ("已存在，跳过: " + $name + "（要覆盖请加 -Replace）")
+      continue
+    }
+    if ($existing.ContainsKey($name) -and $Replace) {
+      Write-Output ("  覆盖上传: " + $name + " (--clobber)")
+    }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $uploadRes = Invoke-GhCli -GhExe $ghExe -Arguments @("release", "upload", $Tag, $f, "--repo", $Repo, "--clobber")
+    if ($uploadRes.ExitCode -ne 0) {
+      throw ("gh release upload 失败 " + $name + "（退出码 " + $uploadRes.ExitCode + "）: " + $uploadRes.StdErr)
+    }
+    $existing[$name] = $true
+    Write-Output ("上传成功 " + $name + "  " + [math]::Round($sw.Elapsed.TotalSeconds, 1) + "s")
+  }
+
+  Write-Output ("完成: https://github.com/$Repo/releases/tag/$Tag")
+  exit 0
+}
+
+# ── 原有 PAT REST 直连路径 ────────────────────────────────────────────────────
 # 1. 取 release（没有就建）
-$releaseLookup = Invoke-GhRestMethod -Method Get -Uri "https://api.github.com/repos/$Repo/releases/tags/$escapedTag" -Headers $headers -Allow404
-if ($releaseLookup -and $releaseLookup.__GhNotFound) {
+if ($releaseLookup -and $releaseLookup.PSObject.Properties["__GhNotFound"] -and $releaseLookup.__GhNotFound) {
   Write-Output "release 不存在，创建中…"
-  $payload = @{ tag_name = $Tag; name = $(if ($Title) { $Title } else { $Tag }); draft = $false; prerelease = $false } | ConvertTo-Json -Compress
+  $payload = @{ tag_name = $Tag; name = $effectiveTitle; draft = $false; prerelease = $false } | ConvertTo-Json -Compress
   $release = Invoke-GhRestMethod -Method Post -Uri "https://api.github.com/repos/$Repo/releases" -Headers $headers -Body $payload -ContentType "application/json; charset=utf-8"
   Write-Output ("已创建 release id=" + $release.id)
 } else {
