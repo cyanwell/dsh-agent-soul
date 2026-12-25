@@ -285,7 +285,7 @@
     font-size: 12px;
     font-weight: 500;
     cursor: pointer;
-    transition: border-color 150ms var(--ease-out), background 150ms var(--ease-out), color 150ms var(--ease-out), transform 160ms var(--ease-spring);
+    transition: border-color 150ms var(--ease-out), transform 160ms var(--ease-spring);
   }
 
   .tc-chip:hover {
@@ -304,6 +304,38 @@
     font-family: var(--font-mono);
     font-size: 11.5px;
     color: var(--text-muted);
+  }
+
+  [data-color-scheme="light"] .tc-chip,
+  [data-theme="paper"] .tc-chip,
+  [data-theme="light"] .tc-chip {
+    background: rgba(255, 253, 248, 0.94);
+    border-color: var(--border-default);
+    color: var(--text-secondary, #2F3947);
+  }
+  [data-color-scheme="light"] .tc-chip.active,
+  [data-theme="paper"] .tc-chip.active,
+  [data-theme="light"] .tc-chip.active {
+    background: rgba(20, 73, 177, 0.12);
+    border-color: var(--accent-ice, #1449B1);
+    color: var(--accent-ice, #1449B1);
+    box-shadow: 0 0 0 1px rgba(20, 73, 177, 0.22);
+    font-weight: 600;
+  }
+  [data-color-scheme="light"] .tc-chip.active .cnt,
+  [data-theme="paper"] .tc-chip.active .cnt,
+  [data-theme="light"] .tc-chip.active .cnt {
+    color: var(--accent-ice, #1449B1);
+  }
+  [data-color-scheme="light"] .tc-search,
+  [data-theme="paper"] .tc-search,
+  [data-theme="light"] .tc-search,
+  [data-color-scheme="light"] .tc-surface-select,
+  [data-theme="paper"] .tc-surface-select,
+  [data-theme="light"] .tc-surface-select {
+    background: #FFFFFF;
+    color: var(--text-primary, #0F1622);
+    border-color: var(--border-default);
   }
 
   .tc-toolbar-right {
@@ -405,7 +437,6 @@
     border-radius: var(--radius-pill);
     cursor: pointer;
     white-space: nowrap;
-    transition: background 160ms var(--ease-out), color 160ms var(--ease-out);
   }
   .p3r-style-btn::after {
     content: '';
@@ -471,7 +502,39 @@
     text-align: left;
     cursor: pointer;
     overflow: hidden;
-    transition: border-color 150ms var(--ease-out), background 150ms var(--ease-out), transform 150ms var(--ease-spring), color 150ms var(--ease-out);
+    transition: border-color 150ms var(--ease-out), transform 150ms var(--ease-spring);
+  }
+  [data-color-scheme="light"] .p3r-roster-item,
+  [data-theme="paper"] .p3r-roster-item,
+  [data-theme="light"] .p3r-roster-item {
+    background: rgba(255, 253, 248, 0.94);
+    border-color: var(--border-subtle);
+    color: var(--text-secondary, #2F3947);
+  }
+  [data-color-scheme="light"] .p3r-roster-item:hover,
+  [data-theme="paper"] .p3r-roster-item:hover,
+  [data-theme="light"] .p3r-roster-item:hover {
+    background: #FFFFFF;
+    color: var(--text-primary, #0F1622);
+  }
+  [data-color-scheme="light"] .p3r-roster-item.selected,
+  [data-theme="paper"] .p3r-roster-item.selected,
+  [data-theme="light"] .p3r-roster-item.selected {
+    background: linear-gradient(135deg, color-mix(in srgb, var(--p3r-accent, var(--accent-ice)) 14%, #FFFFFF), #FFFFFF);
+    color: var(--text-primary, #0F1622);
+  }
+  [data-color-scheme="light"] .p3r-roster-name,
+  [data-theme="paper"] .p3r-roster-name,
+  [data-theme="light"] .p3r-roster-name {
+    color: var(--text-primary, #0F1622);
+  }
+  [data-color-scheme="light"] .p3r-roster-en,
+  [data-theme="paper"] .p3r-roster-en,
+  [data-theme="light"] .p3r-roster-en,
+  [data-color-scheme="light"] .p3r-roster-scheme,
+  [data-theme="paper"] .p3r-roster-scheme,
+  [data-theme="light"] .p3r-roster-scheme {
+    color: var(--text-muted, #4E5968);
   }
   .p3r-roster-item::before {
     content: '';
@@ -589,8 +652,8 @@
     max-height: 440px;
     border-radius: 12px;
     overflow: hidden;
-    border: 1px solid var(--border-glow);
-    background-color: var(--bg-void);
+    border: 1px dashed var(--border-default);
+    background-color: transparent;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -1385,9 +1448,9 @@
     <div class="tc-section-label" id="tcGridSectionLabel" style="display:none"></div>
 
     <div class="tc-grid" id="tcGrid">
-      <div class="as-card"><div class="as-skeleton" style="height:260px"></div></div>
-      <div class="as-card"><div class="as-skeleton" style="height:260px"></div></div>
-      <div class="as-card"><div class="as-skeleton" style="height:260px"></div></div>
+      <div class="as-card" style="border-style:dashed;border-color:var(--border-subtle)"><div class="as-skeleton" style="height:260px"></div></div>
+      <div class="as-card" style="border-style:dashed;border-color:var(--border-subtle)"><div class="as-skeleton" style="height:260px"></div></div>
+      <div class="as-card" style="border-style:dashed;border-color:var(--border-subtle)"><div class="as-skeleton" style="height:260px"></div></div>
     </div>
   </section>
 
@@ -1789,6 +1852,43 @@ function renderCategoryChips() {
     .join('');
 }
 
+function computeApcaLc(fgHex, bgHex) {
+  const parse = (h) => {
+    const s = String(h || '').trim().replace(/^#/, '');
+    const full = s.length === 3 ? s.split('').map((c) => c + c).join('') : s;
+    if (!/^[0-9a-f]{6}$/i.test(full)) return null;
+    return [
+      parseInt(full.slice(0, 2), 16) / 255,
+      parseInt(full.slice(2, 4), 16) / 255,
+      parseInt(full.slice(4, 6), 16) / 255,
+    ];
+  };
+  const f = parse(fgHex);
+  const b = parse(bgHex);
+  if (!f || !b) return null;
+  const lum = (rgb) => 0.2126729 * Math.pow(rgb[0], 2.4) + 0.7151522 * Math.pow(rgb[1], 2.4) + 0.0721750 * Math.pow(rgb[2], 2.4);
+  let yT = lum(f);
+  let yB = lum(b);
+  if (yT < 0.022) yT += Math.pow(0.022 - yT, 1.414);
+  if (yB < 0.022) yB += Math.pow(0.022 - yB, 1.414);
+  if (Math.abs(yB - yT) < 0.0005) return 0;
+  let sapc = 0;
+  if (yB > yT) {
+    sapc = (Math.pow(yB, 0.56) - Math.pow(yT, 0.57)) * 1.14;
+    return sapc < 0.1 ? 0 : (sapc - 0.027) * 100;
+  }
+  sapc = (Math.pow(yB, 0.65) - Math.pow(yT, 0.62)) * 1.14;
+  return sapc > -0.1 ? 0 : (sapc + 0.027) * 100;
+}
+
+function formatDualContrast(themeObj, wcag) {
+  const fg = themeObj?.tokens?.text?.primary || '#EAF3FA';
+  const bg = themeObj?.tokens?.surface?.card || themeObj?.tokens?.surface?.canvas || '#091424';
+  const lc = computeApcaLc(fg, bg);
+  const lcPart = lc === null ? '' : ` · APCA Lc ${lc.toFixed(0)}`;
+  return `WCAG ${wcag.grade} ${wcag.ratio}:1${lcPart}`;
+}
+
 function renderHero() {
   const act = themeEngine.getActive();
   const t = act.theme;
@@ -1807,7 +1907,7 @@ function renderHero() {
     stPill.className = 'as-pill ok';
     stPill.textContent = '● 当前生效';
   }
-  $('heroWcagPill').textContent = `WCAG ${wcag.grade} · ${wcag.ratio}:1`;
+  $('heroWcagPill').textContent = formatDualContrast(t, wcag);
   $('heroCountPill').textContent = `${all.length} 套可用${act.serverAvailable ? '' : ' · 离线内置'}`;
   $('heroName').textContent = (t.meta && t.meta.name) || t.id;
   $('heroId').textContent = t.id;
@@ -2437,7 +2537,7 @@ function renderStudioControls() {
   $('valFontScale').textContent = `${fsPct}%`;
 
   const wcag = themeEngine.getWcag(baseTheme);
-  $('studioLiveWcag').textContent = `WCAG ${wcag.grade} · ${wcag.ratio}:1`;
+  $('studioLiveWcag').textContent = formatDualContrast(baseTheme, wcag);
   $('studioLivePreviewMount').innerHTML = buildMiniStageHtml(baseTheme, false, true, curAccent || null, curSurf);
 }
 

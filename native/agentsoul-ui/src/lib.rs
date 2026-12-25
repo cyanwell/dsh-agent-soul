@@ -14,11 +14,14 @@ pub mod waker;
 
 pub use components::{
     DiffHunk, DiffHunkDecision, DiffLine, DiffLineKind, DiffReviewCard, FloatingIslandTopBar,
-    FoldingBadge, IonComposer, ThinkingCapsule, ToolCallEntry, ToolGroupCard, WatermarkLevel,
-    WatermarkPill,
+    FoldingBadge, HarnessPrimitive, IonComposer, PauseTakeoverBar, PermissionDecision,
+    PermissionGateCard, PermissionRisk, TakeoverState, ThinkingCapsule, ToolCallEntry,
+    ToolGroupCard, WatermarkLevel, WatermarkPill,
 };
 pub use inspector::{AsyncPreviewMode, DevInspectorState};
+pub use optical::OpticalSpec;
 pub use tokens::{
-    snap_to_grid_4px, AsyncState, Density, MotionBeat, MotionClock, MotionMode, UiTheme,
+    snap_to_grid_4px, wcag_contrast_ratio, AsyncState, DashedBaselineSpec, Density,
+    FocusRingStyle, InteractionState, MotionBeat, MotionClock, MotionMode, StateStyle, UiTheme,
 };
 pub use waker::{AtomicUiWaker, NoopUiWaker, UiWaker};

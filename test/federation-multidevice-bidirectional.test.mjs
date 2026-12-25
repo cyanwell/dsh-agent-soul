@@ -195,7 +195,11 @@ test('3. Dual-track to Antigravity: normal message/reply attaches zero-noise _fe
     assert.equal(agyCreates.length, 0, '普通消息绝不能在 Antigravity 侧栏刷出新对话');
 
     // 3b) 活跃 Antigravity 调读类 MCP 工具时，首次零打扰附着 _federationInbox，二次同指纹 0 重复，签收后 0 字节
-    assert.equal(TOOLS.length, 42);
+    // 45 = 原 42 + soul_echo_topic_card (v4.5.0) + soul_echo_pulse (v4.5.2) + soul_companion_bus (v4.5.x)
+    assert.equal(TOOLS.length, 45);
+    for (const added of ['soul_echo_topic_card', 'soul_echo_pulse', 'soul_companion_bus']) {
+      assert.ok(TOOLS.some((t) => t.name === added), `missing expected MCP tool: ${added}`);
+    }
     resetFederationInboxNoticeCache();
     setMcpToolDeps({ federationMesh: mesh });
     const store = new SessionStore(dir);

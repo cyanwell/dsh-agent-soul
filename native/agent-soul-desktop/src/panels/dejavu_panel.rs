@@ -25,8 +25,8 @@ fn host_label_zh(host: &str) -> &'static str {
 
 fn short_time(iso: &str) -> String {
     let s = iso.trim();
-    if s.len() >= 16 {
-        s[5..16].replace('T', " ")
+    if s.chars().count() >= 16 {
+        crate::panels::safe_char_slice(s, 5, 16).replace('T', " ")
     } else if s.is_empty() {
         "-".to_string()
     } else {

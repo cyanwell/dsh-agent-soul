@@ -34,7 +34,7 @@
     "text": {
       "primary": "#EFF8FF",
       "secondary": "#B5CCE5",
-      "muted": "#8FAFCC",
+      "muted": "#A8BACB",
       "code": "#DCF6FF"
     },
     "accent": {
@@ -71,7 +71,7 @@
         "border": "#55F4F1",
         "hoverBackground": "#9CFFFD",
         "pressedBackground": "#3CCBD3",
-        "disabledForeground": "#8FAFCC",
+        "disabledForeground": "#A8BACB",
         "disabledBackground": "#112641"
       },
       "buttonSecondary": {
@@ -80,7 +80,7 @@
         "border": "#648DB1",
         "hoverBackground": "#173859",
         "pressedBackground": "#0A1C36",
-        "disabledForeground": "#8FAFCC",
+        "disabledForeground": "#A8BACB",
         "disabledBackground": "#112641"
       },
       "buttonDanger": {
@@ -89,27 +89,27 @@
         "border": "#FF95A1",
         "hoverBackground": "#FFC4CB",
         "pressedBackground": "#EF798D",
-        "disabledForeground": "#8FAFCC",
+        "disabledForeground": "#A8BACB",
         "disabledBackground": "#112641"
       },
       "input": {
         "foreground": "#EFF8FF",
         "background": "#06152D",
         "border": "#648DB1",
-        "placeholder": "#8FAFCC",
+        "placeholder": "#A8BACB",
         "hoverBackground": "#0B213C",
         "pressedBackground": "#091D37",
-        "disabledForeground": "#8FAFCC",
+        "disabledForeground": "#A8BACB",
         "disabledBackground": "#112641"
       },
       "dropdown": {
         "foreground": "#EFF8FF",
         "background": "#0A1C36",
         "border": "#648DB1",
-        "placeholder": "#8FAFCC",
+        "placeholder": "#A8BACB",
         "hoverBackground": "#102949",
         "pressedBackground": "#06152D",
-        "disabledForeground": "#8FAFCC",
+        "disabledForeground": "#A8BACB",
         "disabledBackground": "#112641"
       },
       "dropdownSelected": {
@@ -118,7 +118,7 @@
         "border": "#55F4F1",
         "hoverBackground": "#184264",
         "pressedBackground": "#102949",
-        "disabledForeground": "#8FAFCC",
+        "disabledForeground": "#A8BACB",
         "disabledBackground": "#112641"
       },
       "focusRing": "#55F4F1"

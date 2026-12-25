@@ -262,7 +262,7 @@ fn looks_failed(s: &str) -> bool {
         .nth(400)
         .map(|(idx, _)| idx)
         .unwrap_or(s.len());
-    let slice = &s[..end];
+    let slice = s.get(..end).unwrap_or(s);
     for line in slice.lines() {
         let tr = line.trim_start();
         if tr.starts_with('✗')

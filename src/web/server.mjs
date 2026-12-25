@@ -118,7 +118,12 @@ import { safeErrorText } from '../llm/client.mjs';
 import { inspectTieredStorageHealth, runDatabaseMaintenance } from '../db/tiered-storage.mjs';
 import { exportSoulArk, verifySoulArk, importSoulArk } from '../organs/soul-ark.mjs';
 import { createUpdateChecker } from './update-checker.mjs';
-import { createUpdateRouter } from '../update/dual-channel-updater.mjs';
+import {
+  createUpdateRouter,
+  UPDATE_PREFS_FILENAME,
+  loadUpdatePrefs,
+  saveUpdatePrefsAtomic,
+} from '../update/dual-channel-updater.mjs';
 import { createCompanionRouter } from '../companion/index.mjs';
 import { handleHarnessApi } from '../harness/http.mjs';
 import { handleVmHttp } from '../vm/http.mjs';
@@ -762,16 +767,44 @@ const CFG_RESTART_WHY = {
   context: '配置只在进程启动时 load 一次 —— 文件改了，进程里那份对象不会跟着变。',
   persona: '人格层在启动时把文件读进内存，预算也是那一刻的快照。',
   events: '调度器的 tick 间隔与两条规则在启动时定下。',
-  organs: '换气阈值在会话第一次调用时读取；思考退化的四项是启动时 spread 进 DegradationTracker 的（index.mjs:216-219）—— 两组都是构造那一刻拍快照，已经在跑的检测器不回看配置，改了都要重启才生效。',
+  organs: 'organs.huanqi.enabled 支持实时热生效；但 stallThreshold、containmentMin、autoPatrolMinutes 与思考退化（organs.degradation.*）五项均为启动/构造期拍快照，当前无 reconfigure() 回调，修改后需重启才生效。',
   autonomy: '自主循环支持通过 Autonomy.reconfigure() 原地热重载（含开关启停、阈值、勿扰时段与每日预算），修改后即时生效，无需重启。',
   soul: '书房索引第一次用到时建好并常驻，不会自己重建。',
   server: '监听地址在 server.listen() 那一刻定死；SessionStore 也只在启动时拿一次数据目录。',
   integrations: 'DSH/MCP Hub/heartbeat地址在Core启动时装配进集成客户端；POST只写磁盘，运行中的实例不会热更新。',
-  harness: '默认步数上限与死循环守卫在启动时读取配置；对话页可随时按单回合实时覆盖步数上限。',
+  harness: 'harness.maxSteps、loopRepeatLimit、parallelReadOnlyTools 每轮动态读取配置（可热生效）；harness.bridgeSoulTools 在启动注册阶段一次性拍快照，修改后需重启生效。',
+  hmm: 'hmm.enabled 动态读取配置（可热生效）；hmm.milestoneDeltaThreshold 在启动构建 tracker 时拍快照，当前无 reconfigure() 回调，修改后需重启生效。',
+  update: 'update.channel 与双轨更新偏好 update-prefs.json 保持单一真相源双向同步，修改后即时生效。',
 };
 
-/** 支持原地热生效的配置组（GET /api/config 据此标注 restart: false，POST /api/config 落盘后同步热更新内存 config / llm）。 */
-const HOT_RELOAD_GROUPS = new Set(['llm', 'context', 'organs', 'huanqi', 'harness', 'hmm', 'autonomy', 'update']);
+/** 精确字段级热生效判定 —— 消除整组误报热生效，确保 GET /api/config 与 POST /api/config 口径 100% 一致。 */
+const HOT_RELOAD_GROUPS = new Set(['llm', 'context', 'huanqi', 'autonomy', 'update']);
+const HOT_RELOAD_FIELD_ALLOW = new Set([
+  'organs.huanqi.enabled',
+  'harness.maxSteps',
+  'harness.loopRepeatLimit',
+  'harness.parallelReadOnlyTools',
+  'hmm.enabled',
+]);
+const HOT_RELOAD_FIELD_DENY = new Set([
+  'organs.huanqi.autoPatrolMinutes',
+  'organs.huanqi.stallThreshold',
+  'organs.huanqi.containmentMin',
+  'organs.degradation.lowOutputTokens',
+  'organs.degradation.sameTurnGrowthMin',
+  'organs.degradation.watchAt',
+  'organs.degradation.interveneAt',
+  'organs.degradation.breakZeroStreak',
+  'hmm.milestoneDeltaThreshold',
+  'harness.bridgeSoulTools',
+]);
+function isFieldHotReloadable(fd) {
+  if (!fd || !fd.key) return false;
+  if (HOT_RELOAD_FIELD_DENY.has(fd.key)) return false;
+  if (HOT_RELOAD_FIELD_ALLOW.has(fd.key)) return true;
+  if (HOT_RELOAD_GROUPS.has(fd.group)) return true;
+  return fd.restart === false;
+}
 
 /**
  * 字段表 —— 参数页和设置页都由它渲染。
@@ -869,26 +902,26 @@ const CFG_GROUPS = [
   },
   {
     id: 'organs', name: '器官 · 换气与退化守门',
-    note: '换气空转熔断、自动巡航周期与思考退化器官的实时判据阈值（全部项均已接线生效）。',
+    note: '换气总开关支持实时热生效；空转/复读/巡航阈值与思考退化五项为启动快照（修改后需重启生效）。',
     fields: [
       { key: 'organs.huanqi.enabled', label: '启用换气器官总开关', type: 'bool', restart: false,
-        note: '总控换气空转检测、流式复读过程守卫与后台自动巡航（默认开启）。' },
-      { key: 'organs.huanqi.stallThreshold', label: '连续空转阈值', type: 'int', min: 1, max: 50, unit: 'times', restart: false,
-        note: '连续几次没产出就中断这一回合。太小会误杀，太大就是白烧。' },
-      { key: 'organs.huanqi.containmentMin', label: '复读包含度阈值', type: 'float', min: 0.50, max: 0.99, step: 0.02, restart: false,
-        note: '推理复读判定包含度下限（默认 0.85），越低越敏感。' },
-      { key: 'organs.huanqi.autoPatrolMinutes', label: '后台换气巡航周期', type: 'int', min: 5, max: 1440, unit: 'minutes', restart: false,
-        note: '后台自动扫描活跃会话并按红线干预的周期（默认 30 分钟）。' },
-      { key: 'organs.degradation.lowOutputTokens', label: '低产出阈值', type: 'int', min: 0, max: 100000, unit: 'tokens', restart: false,
-        note: '一轮的 outputTokens ≤ 它就算「低产出」，连续几轮才升级。' },
-      { key: 'organs.degradation.sameTurnGrowthMin', label: '同轮膨胀阈值', type: 'int', min: 0, max: 10000000, unit: 'tokens', restart: false,
-        note: '同一轮里上下文净增长 ≥ 它、且该轮累计产出为 0，才判「在往里塞东西」。' },
-      { key: 'organs.degradation.watchAt', label: '观察档分数', type: 'int', min: 1, max: 100, unit: '分', restart: false,
-        note: '证据权重加起来到几分进 watch（黄）。' },
-      { key: 'organs.degradation.interveneAt', label: '干预档分数', type: 'int', min: 1, max: 100, unit: '分', restart: false,
-        note: '到几分进 intervene（红），必须严格大于观察档分数。' },
-      { key: 'organs.degradation.breakZeroStreak', label: '连续零产出熔断次数', type: 'int', min: 1, max: 20, unit: 'times', restart: false,
-        note: '连续多少轮零有效产出触发退化熔断（默认 3）。' },
+        note: '总控换气空转检测、流式复读过程守卫与后台自动巡航（默认开启，热生效）。' },
+      { key: 'organs.huanqi.stallThreshold', label: '连续空转阈值', type: 'int', min: 1, max: 50, unit: 'times', restart: true,
+        note: '连续几次没产出就中断这一回合。启动时构造快照，修改后需重启生效。' },
+      { key: 'organs.huanqi.containmentMin', label: '复读包含度阈值', type: 'float', min: 0.50, max: 0.99, step: 0.02, restart: true,
+        note: '推理复读判定包含度下限（默认 0.85），越低越敏感。启动时构造快照，修改后需重启生效。' },
+      { key: 'organs.huanqi.autoPatrolMinutes', label: '后台换气巡航周期', type: 'int', min: 5, max: 1440, unit: 'minutes', restart: true,
+        note: '后台自动扫描活跃会话并按红线干预的周期（默认 30 分钟）。启动时建立定时器，修改后需重启生效。' },
+      { key: 'organs.degradation.lowOutputTokens', label: '低产出阈值', type: 'int', min: 0, max: 100000, unit: 'tokens', restart: true,
+        note: '一轮的 outputTokens ≤ 它就算「低产出」。启动时拍快照，修改后需重启生效。' },
+      { key: 'organs.degradation.sameTurnGrowthMin', label: '同轮膨胀阈值', type: 'int', min: 0, max: 10000000, unit: 'tokens', restart: true,
+        note: '同一轮里上下文净增长 ≥ 它、且该轮累计产出为 0，才判「在往里塞东西」。启动时拍快照，修改后需重启生效。' },
+      { key: 'organs.degradation.watchAt', label: '观察档分数', type: 'int', min: 1, max: 100, unit: '分', restart: true,
+        note: '证据权重加起来到几分进 watch（黄）。启动时拍快照，修改后需重启生效。' },
+      { key: 'organs.degradation.interveneAt', label: '干预档分数', type: 'int', min: 1, max: 100, unit: '分', restart: true,
+        note: '到几分进 intervene（红），必须严格大于观察档分数。启动时拍快照，修改后需重启生效。' },
+      { key: 'organs.degradation.breakZeroStreak', label: '连续零产出熔断次数', type: 'int', min: 1, max: 20, unit: 'times', restart: true,
+        note: '连续多少轮零有效产出触发退化熔断（默认 3）。启动时拍快照，修改后需重启生效。' },
     ],
   },
   {
@@ -998,14 +1031,14 @@ const CFG_GROUPS = [
     id: 'harness', name: '原生 Harness 引擎',
     note: '内置完全体 AgentLoop 的默认步数上限、死循环守卫、只读并发与灵魂全工具桥接。',
     fields: [
-      { key: 'harness.maxSteps', label: '单回合步数上限', type: 'int', min: 0, max: 500, unit: 'steps', restart: true,
+      { key: 'harness.maxSteps', label: '单回合步数上限', type: 'int', min: 0, max: 500, unit: 'steps', restart: false,
         note: '默认 120 步；填 0 进入无限续航模式（内置 500 步防失控兜底）。对话页支持单回合实时切换。' },
-      { key: 'harness.loopRepeatLimit', label: '死循环提醒阈值', type: 'int', min: 0, max: 50, unit: 'times', restart: true,
+      { key: 'harness.loopRepeatLimit', label: '死循环提醒阈值', type: 'int', min: 0, max: 50, unit: 'times', restart: false,
         note: '连续多次以完全相同的工具与参数调用且无新进展时先提醒换策略，再持续 2 次安全熔断；0 表示关闭。' },
-      { key: 'harness.parallelReadOnlyTools', label: '只读工具并发批处理', type: 'bool', restart: true,
+      { key: 'harness.parallelReadOnlyTools', label: '只读工具并发批处理', type: 'bool', restart: false,
         note: '同轮多个纯只读工具调用并行执行并严格按原顺序落帧，含写工具时自动保持串行。' },
       { key: 'harness.bridgeSoulTools', label: '桥接全部灵魂工具', type: 'bool', restart: true,
-        note: '自动将全部 42 个 AgentSoul v4 MCP 工具、多会话编排工具与热重载插件工具接入内置 Harness。' },
+        note: '启动注册阶段将全部 AgentSoul v4 MCP 工具、多会话编排工具与热重载插件工具接入内置 Harness（需重启生效）。' },
     ],
   },
   {
@@ -1025,9 +1058,9 @@ const CFG_GROUPS = [
         note: '设为 true 时仅允许只读查询，禁止追加《墨》记录。' },
       { key: 'ledger.enabled', label: '启用 SQLite《墨》主动记忆', type: 'bool', restart: true,
         note: '开启后启用 SQLite mo_ledger 权威主动记忆账本（默认 true）。' },
-      { key: 'ledger.backend', label: '账本后端', type: 'string', restart: true,
+      { key: 'ledger.backend', label: '账本后端', type: 'string', restart: true, wired: false,
         pattern: /^(sqlite|jsonl)$/i, patternMessage: '只能是 sqlite 或 jsonl',
-        note: '默认 sqlite（权威 mo_ledger 表）。' },
+        note: '已收敛至 SQLite（mo_ledger 唯一权威真源）；JSONL 仅作历史只读档案，此字段当前为只读兼容标记，不可切回 JSONL 写入。' },
     ],
   },
   {
@@ -1046,12 +1079,12 @@ const CFG_GROUPS = [
   },
   {
     id: 'hmm', name: 'HMM 主动记忆脉冲',
-    note: 'ECHO 图记忆活跃会话观察与里程碑脉冲阈值（支持热生效）。',
+    note: 'hmm.enabled 动态热生效；milestoneDeltaThreshold 为启动快照（修改后需重启生效）。',
     fields: [
       { key: 'hmm.enabled', label: '启用 HMM 主动脉冲', type: 'bool', restart: false,
-        note: '开启后在对话与灵境中计算图记忆关联脉冲（默认开启）。' },
-      { key: 'hmm.milestoneDeltaThreshold', label: '里程碑跃迁阈值', type: 'float', min: 0.05, max: 0.90, step: 0.02, restart: false,
-        note: '主题概率变化超过该阈值时记为认知里程碑并可触发主动提示（默认 0.22）。' },
+        note: '开启后在对话与灵境中计算图记忆关联脉冲（默认开启，热生效）。' },
+      { key: 'hmm.milestoneDeltaThreshold', label: '里程碑跃迁阈值', type: 'float', min: 0.05, max: 0.90, step: 0.02, restart: true,
+        note: '主题概率变化超过该阈值时记为认知里程碑并可触发主动提示（默认 0.22）。启动时构建 tracker 拍快照，修改后需重启生效。' },
     ],
   },
 ];
@@ -1184,11 +1217,12 @@ function loadEffective() {
 }
 
 function describeField(fd, fileData, eff) {
-  const needsRestart = fd.restart !== false && !HOT_RELOAD_GROUPS.has(fd.group);
+  const hotReload = isFieldHotReloadable(fd);
+  const needsRestart = !hotReload;
   const out = {
     key: fd.key, label: fd.label, type: fd.type, note: fd.note, description: fd.note,
     restart: needsRestart,
-    hotReload: !needsRestart,
+    hotReload,
     restartWhy: CFG_RESTART_WHY[fd.group] || '',
     wired: fd.wired !== false,
     envVar: CONFIG_ENV[fd.key] || null,
@@ -2362,6 +2396,13 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
     isLoopbackReq,
     checkAuth: (reqObj, urlObj) => auth.ok(reqObj, urlObj),
     currentVersion: HEALTH_APP_VERSION || undefined,
+    config,
+    onChannelChange: (nextChannel) => {
+      if (config && typeof config === 'object') {
+        if (!config.update || typeof config.update !== 'object') config.update = {};
+        config.update.channel = nextChannel;
+      }
+    },
   });
 
 
@@ -4836,7 +4877,8 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
             label: fd ? fd.label : k,
             before: safeDisplayOf(fd, prev),
             after: afterShown,
-            restart: fd ? fd.restart !== false : true,
+            restart: fd ? !isFieldHotReloadable(fd) : true,
+            hotReload: fd ? isFieldHotReloadable(fd) : false,
           };
           if (isSensitiveField(fd)) {
             // 给页面一个明确标记：这一项已经脱敏过 —— settings.html 据此再兜一层，
@@ -4881,7 +4923,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
                 llm.probeUpstreamContextWindow({ timeoutMs: 3000 }).catch(() => null);
               }
               for (const item of changed) {
-                if (item.key && item.key.startsWith('llm.')) { item.restart = false; item.hotReloaded = true; }
+                if (item.key && item.key.startsWith('llm.')) { item.restart = false; item.hotReload = true; item.hotReloaded = true; }
               }
             }
             if (touchedCtxKeys.length > 0 && fresh && fresh.context && config && typeof config === 'object') {
@@ -4889,11 +4931,14 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
             }
           } catch {
             // 热重载异常时不伪造热生效标记，保持 restart: true 让运维可见
+            for (const item of changed) {
+              if (item.key && item.key.startsWith('llm.')) { item.restart = true; item.hotReload = false; item.hotReloaded = false; }
+            }
           }
         }
         const hotRuntimeKeys = Object.keys(clean).filter((k) => {
           const fd = CFG_FIELD_INDEX.get(k);
-          return fd && HOT_RELOAD_GROUPS.has(fd.group) && fd.group !== 'llm';
+          return fd && isFieldHotReloadable(fd) && fd.group !== 'llm';
         });
         if (hotRuntimeKeys.length > 0 && config && typeof config === 'object') {
           for (const k of hotRuntimeKeys) {
@@ -4908,11 +4953,41 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
               autonomyHotOk = false;
             }
           }
+          let updatePrefsSyncOk = true;
+          if (hotRuntimeKeys.includes('update.channel')) {
+            try {
+              const nextCh = String(clean['update.channel'] || '').trim().toLowerCase() === 'preview' ? 'preview' : 'stable';
+              const prefsPatch = { channel: nextCh, enablePreviewUpdates: nextCh === 'preview' };
+              if (dualUpdateRouter && dualUpdateRouter.updater && typeof dualUpdateRouter.updater.updatePrefs === 'function') {
+                dualUpdateRouter.updater.updatePrefs(prefsPatch);
+              } else if (config.dataDir) {
+                const prefsPath = path.join(config.dataDir, UPDATE_PREFS_FILENAME);
+                const curPrefs = loadUpdatePrefs(prefsPath);
+                saveUpdatePrefsAtomic(prefsPath, { ...curPrefs, ...prefsPatch });
+              } else {
+                updatePrefsSyncOk = false;
+              }
+            } catch {
+              updatePrefsSyncOk = false;
+            }
+          }
           runtimeHotReloaded = true;
           for (const item of changed) {
             if (item.key && hotRuntimeKeys.includes(item.key)) {
-              if (item.key.startsWith('autonomy.') && !autonomyHotOk) continue;
+              if (item.key.startsWith('autonomy.') && !autonomyHotOk) {
+                item.restart = true;
+                item.hotReload = false;
+                item.hotReloaded = false;
+                continue;
+              }
+              if (item.key === 'update.channel' && !updatePrefsSyncOk) {
+                item.restart = true;
+                item.hotReload = false;
+                item.hotReloaded = false;
+                continue;
+              }
               item.restart = false;
+              item.hotReload = true;
               item.hotReloaded = true;
             }
           }
@@ -5561,6 +5636,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           tools,
           config,
           kernel,
+          harnessRuntime,
           log: (m) => { if (!config || !config.quiet) console.log('  ' + m); },
         });
         const statusCode = Number(turnRes && turnRes.httpStatus) || (turnRes && turnRes.ok ? 200 : 500);

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { getSharedCpuWorkerPool, normalizeVectorsBatchSync } from '../src/runtime/cpu-worker-pool.mjs';
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const MODEL_ID = 'BAAI/bge-small-zh-v1.5';
@@ -191,6 +192,48 @@ export function truncateAndNormalizeMatryoshka(sourceVector, targetDim) {
     out[i] = out[i] / norm;
   }
   return out;
+}
+
+/**
+ * Batch L2 normalization routed through the bounded CpuWorkerPool for large
+ * batches and a zero-extra-allocation TypedArray fast path for small batches.
+ */
+export async function normalizeVectorsBatch(data, dim, options = {}) {
+  const rowCount = options.rowCount !== undefined ? options.rowCount : Math.floor(data.length / dim);
+  if (options.syncOnly === true) {
+    return normalizeVectorsBatchSync({
+      data,
+      dim,
+      rowCount,
+      targetDim: options.targetDim ?? dim,
+      checkUnitNorm: Boolean(options.checkUnitNorm),
+      unitNormTolerance: options.unitNormTolerance ?? 0.02,
+    });
+  }
+  const pool = options.pool || getSharedCpuWorkerPool();
+  return pool.normalizeVectorsBatch({
+    data,
+    dim,
+    rowCount,
+    targetDim: options.targetDim ?? dim,
+    checkUnitNorm: Boolean(options.checkUnitNorm),
+    unitNormTolerance: options.unitNormTolerance ?? 0.02,
+    transferInput: Boolean(options.transferInput),
+    shardCount: options.shardCount,
+    timeoutMs: options.timeoutMs,
+    signal: options.signal || null,
+    forceWorker: Boolean(options.forceWorker),
+  });
+}
+
+export function truncateAndNormalizeMatryoshkaBatch(data, sourceDim, targetDim, options = {}) {
+  const dim = normalizeMatryoshkaDim(targetDim, sourceDim);
+  if (dim > sourceDim) {
+    const err = new Error(`MATRYOSHKA_DIM_EXCEEDS_SOURCE: requested ${dim} > source ${sourceDim}`);
+    err.code = 'EMBED_DIMENSION_MISMATCH';
+    throw err;
+  }
+  return normalizeVectorsBatch(data, sourceDim, { ...options, targetDim: dim, checkUnitNorm: false });
 }
 
 export function getElasticSubtierProfile(subtier = 'tier-balanced-q4') {
@@ -754,26 +797,74 @@ export async function createBgeEmbedder(options = {}) {
   }
   // 后端如实上报（调用方可据此判断「到底有没有在用显卡」）。
 
-  async function embed(texts, kind) {
-    if (disposed || !pipe) throw new Error('EMBEDDER_DISPOSED');
-    if (!Array.isArray(texts) || texts.length === 0 || texts.some((x) => typeof x !== 'string' || !x.trim())) throw new TypeError('texts must be a non-empty array of non-blank strings');
-    if (kind !== 'query' && kind !== 'document') throw new TypeError("kind must be 'query' or 'document'");
-    const prepared = texts.map((text) => {
+  const configuredMaxBatchSize = Number.isInteger(options.maxBatchSize) && options.maxBatchSize > 0
+    ? options.maxBatchSize
+    : 0;
+
+  async function embedSingleBatch(batchTexts, kind) {
+    const prepared = batchTexts.map((text) => {
       const cut = text.length > actual.maxInputChars ? text.slice(0, actual.maxInputChars) : text;
       return kind === 'query' ? QUERY_PREFIX + cut : cut;
     });
     const out = await pipe(prepared, { pooling: 'mean', normalize: true });
     const dim = out.dims[out.dims.length - 1];
-    if (dim !== DIM || out.data.length !== texts.length * DIM) throw new Error('EMBED_DIMENSION_MISMATCH');
-    const vectors = [];
-    for (let i = 0; i < texts.length; i += 1) {
-      const vector = Float32Array.from(out.data.slice(i * DIM, (i + 1) * DIM));
-      let normSq = 0;
-      for (const v of vector) { if (!Number.isFinite(v)) throw new Error('EMBED_NONFINITE'); normSq += v * v; }
-      if (Math.abs(Math.sqrt(normSq) - 1) > 0.02) throw new Error('EMBED_NOT_NORMALIZED');
-      vectors.push(vector);
+    if (dim !== DIM || out.data.length !== batchTexts.length * DIM) throw new Error('EMBED_DIMENSION_MISMATCH');
+    const results = new Array(batchTexts.length);
+    const usePool = ArrayBuffer.isView(out.data) && batchTexts.length * DIM >= 128 * 1024;
+    if (usePool) {
+      const flat = await getSharedCpuWorkerPool().normalizeVectorsBatch({
+        data: out.data,
+        dim: DIM,
+        rowCount: batchTexts.length,
+        targetDim: DIM,
+        checkUnitNorm: true,
+        unitNormTolerance: 0.02,
+      });
+      for (let i = 0; i < batchTexts.length; i += 1) {
+        results[i] = {
+          vector: flat.subarray(i * DIM, (i + 1) * DIM),
+          kind,
+          modelFingerprint: actual,
+          inputSha256: sha256(Buffer.from(prepared[i], 'utf8')),
+        };
+      }
+      return results;
     }
-    return vectors.map((vector, i) => ({ vector, kind, modelFingerprint: actual, inputSha256: sha256(Buffer.from(prepared[i], 'utf8')) }));
+    const isF32 = out.data instanceof Float32Array;
+    for (let i = 0; i < batchTexts.length; i += 1) {
+      const off = i * DIM;
+      const vector = new Float32Array(DIM);
+      if (isF32) vector.set(out.data.subarray(off, off + DIM));
+      else {
+        for (let j = 0; j < DIM; j += 1) vector[j] = out.data[off + j];
+      }
+      let normSq = 0;
+      for (let j = 0; j < DIM; j += 1) {
+        const v = vector[j];
+        if (!Number.isFinite(v)) throw new Error('EMBED_NONFINITE');
+        normSq += v * v;
+      }
+      if (Math.abs(Math.sqrt(normSq) - 1) > 0.02) throw new Error('EMBED_NOT_NORMALIZED');
+      results[i] = { vector, kind, modelFingerprint: actual, inputSha256: sha256(Buffer.from(prepared[i], 'utf8')) };
+    }
+    return results;
+  }
+
+  async function embed(texts, kind) {
+    if (disposed || !pipe) throw new Error('EMBEDDER_DISPOSED');
+    if (!Array.isArray(texts) || texts.length === 0 || texts.some((x) => typeof x !== 'string' || !x.trim())) throw new TypeError('texts must be a non-empty array of non-blank strings');
+    if (kind !== 'query' && kind !== 'document') throw new TypeError("kind must be 'query' or 'document'");
+    if (!configuredMaxBatchSize || texts.length <= configuredMaxBatchSize) {
+      return embedSingleBatch(texts, kind);
+    }
+    const all = new Array(texts.length);
+    for (let start = 0; start < texts.length; start += configuredMaxBatchSize) {
+      if (disposed || !pipe) throw new Error('EMBEDDER_DISPOSED');
+      const chunk = texts.slice(start, start + configuredMaxBatchSize);
+      const part = await embedSingleBatch(chunk, kind);
+      for (let i = 0; i < part.length; i += 1) all[start + i] = part[i];
+    }
+    return all;
   }
   // ★ device 上报：调用方（向量化脚本 / MCP 工具）据此判断「到底在不在用显卡」。
   //   不报的话，GPU 悄悄回退到 CPU 也会显示一切正常 —— 那是假绿。
@@ -1026,6 +1117,8 @@ export async function createEchoEmbedder(options = {}) {
       device: bge.device,
       embedQueries: bge.embedQueries,
       embedDocuments: bge.embedDocuments,
+      dispose: bge.dispose,
+      release: bge.release,
     });
   }
 
@@ -1154,6 +1247,72 @@ export async function createEchoEmbedder(options = {}) {
     return disposePromise;
   }
 
+  const configuredMaxBatchSize = Number.isInteger(options.maxBatchSize) && options.maxBatchSize > 0
+    ? options.maxBatchSize
+    : 0;
+
+  async function embedSingleBatch(batchTexts, kind) {
+    const prepared = batchTexts.map((text) => {
+      const cut = text.length > actual.maxInputChars ? text.slice(0, actual.maxInputChars) : text;
+      return kind === 'query' ? resolvedQueryPrefix + cut : cut;
+    });
+    const out = await pipe(prepared, { pooling: profile.pooling, normalize: true });
+    const rawDim = out.dims[out.dims.length - 1];
+    if (!Number.isInteger(rawDim) || rawDim < dimExpected || out.data.length !== batchTexts.length * rawDim) {
+      throw new Error('EMBED_DIMENSION_MISMATCH');
+    }
+    const needsMatryoshkaTrunc = rawDim > dimExpected;
+    const usePool = ArrayBuffer.isView(out.data) && batchTexts.length * rawDim >= 128 * 1024;
+    const results = new Array(batchTexts.length);
+    if (usePool) {
+      const flat = await getSharedCpuWorkerPool().normalizeVectorsBatch({
+        data: out.data,
+        dim: rawDim,
+        rowCount: batchTexts.length,
+        targetDim: dimExpected,
+        checkUnitNorm: !needsMatryoshkaTrunc,
+        unitNormTolerance: 0.02,
+      });
+      for (let i = 0; i < batchTexts.length; i += 1) {
+        results[i] = {
+          vector: flat.subarray(i * dimExpected, (i + 1) * dimExpected),
+          kind,
+          modelFingerprint: actual,
+          inputSha256: sha256(Buffer.from(prepared[i], 'utf8')),
+        };
+      }
+      return results;
+    }
+    const isF32 = out.data instanceof Float32Array;
+    for (let i = 0; i < batchTexts.length; i += 1) {
+      const off = i * rawDim;
+      let vector;
+      if (needsMatryoshkaTrunc) {
+        vector = truncateAndNormalizeMatryoshka(out.data.subarray(off, off + rawDim), dimExpected);
+      } else {
+        vector = new Float32Array(dimExpected);
+        if (isF32) vector.set(out.data.subarray(off, off + dimExpected));
+        else {
+          for (let j = 0; j < dimExpected; j += 1) vector[j] = out.data[off + j];
+        }
+        let normSq = 0;
+        for (let j = 0; j < dimExpected; j += 1) {
+          const v = vector[j];
+          if (!Number.isFinite(v)) throw new Error('EMBED_NONFINITE');
+          normSq += v * v;
+        }
+        if (Math.abs(Math.sqrt(normSq) - 1) > 0.02) throw new Error('EMBED_NOT_NORMALIZED');
+      }
+      results[i] = {
+        vector,
+        kind,
+        modelFingerprint: actual,
+        inputSha256: sha256(Buffer.from(prepared[i], 'utf8')),
+      };
+    }
+    return results;
+  }
+
   async function embed(texts, kind) {
     if (disposed || !pipe) {
       throw new Error('EMBEDDER_DISPOSED');
@@ -1164,39 +1323,17 @@ export async function createEchoEmbedder(options = {}) {
     if (kind !== 'query' && kind !== 'document') {
       throw new TypeError("kind must be 'query' or 'document'");
     }
-    const prepared = texts.map((text) => {
-      const cut = text.length > actual.maxInputChars ? text.slice(0, actual.maxInputChars) : text;
-      return kind === 'query' ? resolvedQueryPrefix + cut : cut;
-    });
-    const out = await pipe(prepared, { pooling: profile.pooling, normalize: true });
-    const rawDim = out.dims[out.dims.length - 1];
-    if (!Number.isInteger(rawDim) || rawDim < dimExpected || out.data.length !== texts.length * rawDim) {
-      throw new Error('EMBED_DIMENSION_MISMATCH');
+    if (!configuredMaxBatchSize || texts.length <= configuredMaxBatchSize) {
+      return embedSingleBatch(texts, kind);
     }
-    const needsMatryoshkaTrunc = rawDim > dimExpected;
-    const vectors = [];
-    for (let i = 0; i < texts.length; i += 1) {
-      const rawSlice = out.data.slice(i * rawDim, (i + 1) * rawDim);
-      let vector;
-      if (needsMatryoshkaTrunc) {
-        vector = truncateAndNormalizeMatryoshka(rawSlice, dimExpected);
-      } else {
-        vector = Float32Array.from(rawSlice);
-        let normSq = 0;
-        for (const v of vector) {
-          if (!Number.isFinite(v)) throw new Error('EMBED_NONFINITE');
-          normSq += v * v;
-        }
-        if (Math.abs(Math.sqrt(normSq) - 1) > 0.02) throw new Error('EMBED_NOT_NORMALIZED');
-      }
-      vectors.push(vector);
+    const all = new Array(texts.length);
+    for (let start = 0; start < texts.length; start += configuredMaxBatchSize) {
+      if (disposed || !pipe) throw new Error('EMBEDDER_DISPOSED');
+      const chunk = texts.slice(start, start + configuredMaxBatchSize);
+      const part = await embedSingleBatch(chunk, kind);
+      for (let i = 0; i < part.length; i += 1) all[start + i] = part[i];
     }
-    return vectors.map((vector, i) => ({
-      vector,
-      kind,
-      modelFingerprint: actual,
-      inputSha256: sha256(Buffer.from(prepared[i], 'utf8')),
-    }));
+    return all;
   }
 
   const modelSpec = buildVectorSpecFromFingerprint(actual);
@@ -1226,8 +1363,12 @@ async function main() {
   for await (const chunk of process.stdin) input += chunk;
   const texts = JSON.parse(input);
   const embedder = await createBgeEmbedder({ modelDir, expectedModelFingerprint: expected });
-  const results = kind === 'query' ? await embedder.embedQueries(texts) : await embedder.embedDocuments(texts);
-  process.stdout.write(JSON.stringify({ fingerprint: embedder.fingerprint, results: results.map((x) => ({ vector: Array.from(x.vector), kind: x.kind, inputSha256: x.inputSha256 })) }) + '\n');
+  try {
+    const results = kind === 'query' ? await embedder.embedQueries(texts) : await embedder.embedDocuments(texts);
+    process.stdout.write(JSON.stringify({ fingerprint: embedder.fingerprint, results: results.map((x) => ({ vector: Array.from(x.vector), kind: x.kind, inputSha256: x.inputSha256 })) }) + '\n');
+  } finally {
+    await embedder.dispose();
+  }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {

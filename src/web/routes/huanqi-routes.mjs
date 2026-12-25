@@ -8,7 +8,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveEffectiveContextWindow, computeEffectiveContextBudget } from '../../llm/context-window.mjs';
 import { estimateTokens, frameTokens } from '../../agent/context-budget.mjs';
-import { compactNativeSession, buildSixSlotsTelemetry, selectActiveWindowFrames } from '../../agent/context-manager.mjs';
+import {
+  compactNativeSession,
+  buildSixSlotsTelemetry,
+  selectActiveWindowFrames,
+  prepareHarnessContext,
+  computeManualHuanqiDualMetrics,
+} from '../../agent/context-manager.mjs';
 import { createCheckpoint, diffCheckpoints, listCheckpoints, rewindToCheckpoint } from '../../agent/checkpoint-timeline.mjs';
 import {
   computeWorkingSetBreakdown,
@@ -308,13 +314,61 @@ export function invalidateSessionBudgetCache(loop, sessionId) {
   return cleared;
 }
 
+const inFlightHuanqiSessions = new Map();
+
+export function isHuanqiInFlight(sessionId) {
+  return inFlightHuanqiSessions.has(String(sessionId || '').trim());
+}
+
+/** 获取按 sessionId 隔离的手动换气 in-flight 互斥锁（测试与并发防重入共用）。 */
+export function tryAcquireHuanqiLock(sessionId) {
+  const sid = String(sessionId || '').trim();
+  if (!sid || inFlightHuanqiSessions.has(sid)) return null;
+  inFlightHuanqiSessions.set(sid, Date.now());
+  return () => { inFlightHuanqiSessions.delete(sid); };
+}
+
+function measureNextTurnPreparedTokens({ store, sessionId, budgetTokens, tools, loop, keepTailFrames }) {
+  try {
+    if (!store || !sessionId) return null;
+    const sysText = (loop && typeof loop.systemPrompt === 'function')
+      ? String(loop.systemPrompt(sessionId, { tools }) || '')
+      : '';
+    const specs = (tools && typeof tools.specs === 'function') ? tools.specs() : [];
+    const prepared = prepareHarnessContext({
+      store,
+      sessionId,
+      persona: sysText,
+      maxTokens: budgetTokens,
+      keepTailFrames,
+      autoCompact: false,
+      readonly: true,
+      tools: Array.isArray(specs) ? specs : [],
+    });
+    return Number.isFinite(Number(prepared?.totalTokens)) ? Math.round(Number(prepared.totalTokens)) : null;
+  } catch {
+    return null;
+  }
+}
+
 export function formatHuanqiCompactMessage(cRes) {
   if (!cRes || cRes.ok === false) {
     return (cRes && (cRes.error || cRes.message)) || '换气整理未执行';
   }
+  if (cRes.inFlight === true) {
+    return '换气整理正在进行中，已忽略重复点击（不重复写入检查点）';
+  }
   if (cRes.compacted === true) {
-    const saved = Math.max(0, Number(cRes.savedTokens || 0));
+    const saved = Math.max(0, Number(cRes.compactorSavedTokens ?? cRes.savedTokens ?? 0));
     const folded = Math.max(0, Number(cRes.compactedFrames || 0));
+    const hasDual = cRes.nextTurnNetFreedTokens !== undefined && cRes.nextTurnNetFreedTokens !== null && cRes.nextTurnBeforeTokens !== null;
+    if (hasDual) {
+      const net = Number(cRes.nextTurnNetFreedTokens);
+      const backfillHint = cRes.backfilledByCandidateHistory
+        ? '（部分空间已被候选历史回填，可设置目标水位/预留空间）'
+        : '';
+      return `换气整理完成：折叠 ${folded} 帧，历史整理节省约 ${saved} tokens，下一轮净释放 ${net} tokens${backfillHint}`;
+    }
     return `换气整理完成：折叠 ${folded} 帧，释放约 ${saved} tokens`;
   }
   const rawReason = cRes.reason && !INTERNAL_COMPACT_TRIGGER_REASONS.has(String(cRes.reason))
@@ -331,6 +385,9 @@ export function formatHuanqiCompactMessage(cRes) {
   }
   if (skippedReason === 'below-min-frames') {
     return '换气未保存：当前对话帧数较少，无需压缩，本次释放 0 tokens';
+  }
+  if (skippedReason === 'no-net-savings') {
+    return '换气未保存：当前会话仍较紧凑，生成检查点的开销不低于可释放空间，本次已自动跳过换气，避免上下文倒涨（释放 0 tokens）';
   }
   if (skippedReason === 'low-savings') {
     return '换气未保存：预计可释放空间过小（low-savings），本次释放 0 tokens';
@@ -468,113 +525,193 @@ export async function handleHuanqiRoutes(req, res, url, deps = {}) {
       json(res, 400, { ok: false, error: '缺少 sessionId' });
       return true;
     }
-    const ctxCfg = (config && config.context) || {};
-    const keepTailFrames = Number.isFinite(Number(body && body.keepTailFrames))
-      ? Math.max(2, Math.floor(Number(body.keepTailFrames)))
-      : (Number(ctxCfg.keepTailFrames) || 12);
-    const rawRatio = body && body.compactRatio !== undefined ? body.compactRatio : (body && body.ratio);
-    const compactRatio = Number.isFinite(Number(rawRatio))
-      ? Math.max(0.2, Math.min(0.85, Number(rawRatio)))
-      : (Number(ctxCfg.compactRatio) || 0.50);
-
-    const sessionModelCfg = (loop && typeof loop.getSessionModelConfig === 'function')
-      ? loop.getSessionModelConfig(sessionId)
-      : null;
-    const winInfo = resolveEffectiveContextWindow({
-      config,
-      llm,
-      providerId: (sessionModelCfg && sessionModelCfg.provider) || undefined,
-      modelId: (sessionModelCfg && sessionModelCfg.model) || undefined,
-    });
-    const explicitCfgBudget = Number(ctxCfg.maxTokens) > 0 ? Math.floor(Number(ctxCfg.maxTokens)) : null;
-    const calcBudget = computeEffectiveContextBudget({
-      contextWindow: winInfo.contextWindow,
-      maxOutputTokens: Number(config && config.llm && config.llm.maxTokens) || 4096,
-      userMaxTokens: explicitCfgBudget,
-      budgetRatio: ctxCfg.budgetRatio,
-      safetyMargin: ctxCfg.safetyMargin,
-    });
-    const liveBudgetForCompact = loop
-      ? (typeof loop.getSessionBudget === 'function'
-        ? loop.getSessionBudget(sessionId)
-        : ((loop.__sessionBudgets instanceof Map && loop.__sessionBudgets.get(sessionId))
-          || (loop.__lastBudget && loop.__budgetSession === sessionId ? loop.__lastBudget : null)))
-      : null;
-    const requestedBudgetTokens = Number(body && body.budgetTokens);
-    const effectiveBudgetTokens = Number.isFinite(requestedBudgetTokens) && requestedBudgetTokens > 0
-      ? Math.floor(requestedBudgetTokens)
-      : (liveBudgetForCompact && Number(liveBudgetForCompact.budgetTokens) > 0
-        ? Math.floor(Number(liveBudgetForCompact.budgetTokens))
-        : calcBudget.budgetTokens);
-
-    let preCompactFrames = [];
-    try {
-      if (store && typeof store.recent === 'function') {
-        const recent = store.recent(sessionId, 200);
-        if (Array.isArray(recent) && recent.length > keepTailFrames) {
-          preCompactFrames = recent.slice(0, recent.length - keepTailFrames);
-        }
-      }
-    } catch { /* ignore */ }
-
-    const dryRun = Boolean(body && body.dryRun);
-    const cRes = compactNativeSession({
-      store,
-      sessionId,
-      reason: String((body && body.reason) || 'manual-lung-huanqi').slice(0, 64),
-      keepTailFrames,
-      ratio: compactRatio,
-      compactRatio,
-      budgetTokens: effectiveBudgetTokens,
-      force: body && body.force !== undefined ? Boolean(body.force) : true,
-      dryRun,
-    });
-
-    let pagedOutRecorded = 0;
-    if (cRes && cRes.ok && cRes.compacted && loop) {
-      invalidateSessionBudgetCache(loop, sessionId);
-      if (!loop.__pagedOutRegistry) loop.__pagedOutRegistry = createPagedOutRegistry();
-      const coveredToSeq = Number(cRes.coveredToSeq);
-      const actualCompactedFrames = Number.isFinite(coveredToSeq)
-        ? preCompactFrames.filter((f) => !f || !Number.isFinite(Number(f.seq)) || Number(f.seq) <= coveredToSeq)
-        : preCompactFrames;
-      const contract = extractPagedOutContract(actualCompactedFrames, sessionId);
-      pagedOutRecorded = loop.__pagedOutRegistry.record(sessionId, contract.pagedOutPtrs);
+    if (inFlightHuanqiSessions.has(sessionId)) {
+      const msg = formatHuanqiCompactMessage({ ok: true, inFlight: true });
+      json(res, 200, {
+        ok: true,
+        inFlight: true,
+        sessionId,
+        compacted: false,
+        wouldCommit: false,
+        skipped: true,
+        skippedReason: 'in_flight',
+        savedTokens: 0,
+        compactorSavedTokens: 0,
+        nextTurnNetFreedTokens: 0,
+        backfilledByCandidateHistory: false,
+        message: msg,
+      });
+      return true;
     }
 
-    const compacted = Boolean(cRes && cRes.compacted === true);
-    const wouldCommit = Boolean(cRes && (cRes.wouldCommit !== undefined ? cRes.wouldCommit : compacted));
-    const skipped = Boolean(cRes && cRes.ok && !compacted && !dryRun);
-    const skippedReason = (cRes && cRes.skippedReason)
-      || (skipped && cRes && cRes.reason && !INTERNAL_COMPACT_TRIGGER_REASONS.has(String(cRes.reason)) ? String(cRes.reason) : null);
-    const fidelityBlockDetails = (cRes && cRes.fidelityBlockDetails) || null;
-    const reportedSavedTokens = (compacted || (dryRun && wouldCommit))
-      ? Math.max(0, Number((cRes && cRes.savedTokens) || 0))
-      : 0;
-    const message = formatHuanqiCompactMessage({
-      ...cRes,
-      compacted,
-      wouldCommit,
-      dryRun,
-      skippedReason,
-      fidelityBlockDetails,
-      savedTokens: reportedSavedTokens,
-    });
+    inFlightHuanqiSessions.set(sessionId, Date.now());
+    try {
+      const ctxCfg = (config && config.context) || {};
+      const keepTailFrames = Number.isFinite(Number(body && body.keepTailFrames))
+        ? Math.max(2, Math.floor(Number(body.keepTailFrames)))
+        : (Number(ctxCfg.keepTailFrames) || 12);
+      const rawRatio = body && body.compactRatio !== undefined ? body.compactRatio : (body && body.ratio);
+      let compactRatio = Number.isFinite(Number(rawRatio))
+        ? Math.max(0.2, Math.min(0.85, Number(rawRatio)))
+        : (Number(ctxCfg.compactRatio) || 0.50);
 
-    json(res, cRes && cRes.ok ? 200 : 400, {
-      ...cRes,
-      ok: Boolean(cRes && cRes.ok),
-      sessionId,
-      pagedOutRecorded,
-      compacted,
-      wouldCommit,
-      skipped,
-      skippedReason,
-      fidelityBlockDetails,
-      savedTokens: reportedSavedTokens,
-      message,
-    });
-    return true;
+      const sessionModelCfg = (loop && typeof loop.getSessionModelConfig === 'function')
+        ? loop.getSessionModelConfig(sessionId)
+        : null;
+      const winInfo = resolveEffectiveContextWindow({
+        config,
+        llm,
+        providerId: (sessionModelCfg && sessionModelCfg.provider) || undefined,
+        modelId: (sessionModelCfg && sessionModelCfg.model) || undefined,
+      });
+      const explicitCfgBudget = Number(ctxCfg.maxTokens) > 0 ? Math.floor(Number(ctxCfg.maxTokens)) : null;
+      const calcBudget = computeEffectiveContextBudget({
+        contextWindow: winInfo.contextWindow,
+        maxOutputTokens: Number(config && config.llm && config.llm.maxTokens) || 4096,
+        userMaxTokens: explicitCfgBudget,
+        budgetRatio: ctxCfg.budgetRatio,
+        safetyMargin: ctxCfg.safetyMargin,
+      });
+      const liveBudgetForCompact = loop
+        ? (typeof loop.getSessionBudget === 'function'
+          ? loop.getSessionBudget(sessionId)
+          : ((loop.__sessionBudgets instanceof Map && loop.__sessionBudgets.get(sessionId))
+            || (loop.__lastBudget && loop.__budgetSession === sessionId ? loop.__lastBudget : null)))
+        : null;
+      const requestedBudgetTokens = Number(body && body.budgetTokens);
+      const effectiveBudgetTokens = Number.isFinite(requestedBudgetTokens) && requestedBudgetTokens > 0
+        ? Math.floor(requestedBudgetTokens)
+        : (liveBudgetForCompact && Number(liveBudgetForCompact.budgetTokens) > 0
+          ? Math.floor(Number(liveBudgetForCompact.budgetTokens))
+          : calcBudget.budgetTokens);
+
+      const rawTargetWatermark = body && body.targetWatermark !== undefined ? Number(body.targetWatermark) : null;
+      const targetWatermark = rawTargetWatermark !== null && Number.isFinite(rawTargetWatermark)
+        ? Math.min(0.95, Math.max(0.1, rawTargetWatermark))
+        : null;
+      const rawReserveTokens = body && body.reserveTokens !== undefined ? Number(body.reserveTokens) : null;
+      const reserveTokens = rawReserveTokens !== null && Number.isFinite(rawReserveTokens) && rawReserveTokens >= 0
+        ? Math.round(rawReserveTokens)
+        : null;
+
+      let preCompactFrames = [];
+      try {
+        if (store && typeof store.recent === 'function') {
+          const recent = store.recent(sessionId, 200);
+          if (Array.isArray(recent) && recent.length > keepTailFrames) {
+            preCompactFrames = recent.slice(0, recent.length - keepTailFrames);
+          }
+        }
+      } catch { /* ignore */ }
+
+      const beforeNextTurnTokens = measureNextTurnPreparedTokens({
+        store,
+        sessionId,
+        budgetTokens: effectiveBudgetTokens,
+        tools,
+        loop,
+        keepTailFrames,
+      });
+
+      // If caller specified targetWatermark or reserveTokens and no explicit ratio override,
+      // derive a bounded compactRatio targeting that headroom (never bypassing fidelity gates).
+      if (rawRatio === undefined && (targetWatermark !== null || reserveTokens !== null) && beforeNextTurnTokens !== null && effectiveBudgetTokens > 0) {
+        const wmCeiling = targetWatermark !== null ? Math.floor(effectiveBudgetTokens * targetWatermark) : effectiveBudgetTokens;
+        const rsvCeiling = reserveTokens !== null ? Math.max(0, effectiveBudgetTokens - reserveTokens) : effectiveBudgetTokens;
+        const ceiling = Math.min(wmCeiling, rsvCeiling);
+        if (beforeNextTurnTokens > ceiling && beforeNextTurnTokens > 0) {
+          const desiredDropRatio = (beforeNextTurnTokens - ceiling) / beforeNextTurnTokens;
+          compactRatio = Math.max(compactRatio, Math.min(0.85, Math.max(0.2, desiredDropRatio)));
+        }
+      }
+
+      const dryRun = Boolean(body && body.dryRun);
+      const allowNegativeSavings = body && body.allowNegativeSavings === true;
+      const cRes = compactNativeSession({
+        store,
+        sessionId,
+        reason: String((body && body.reason) || 'manual-lung-huanqi').slice(0, 64),
+        keepTailFrames,
+        ratio: compactRatio,
+        compactRatio,
+        budgetTokens: effectiveBudgetTokens,
+        force: body && body.force !== undefined ? Boolean(body.force) : true,
+        rejectNonPositiveSavings: !allowNegativeSavings,
+        dryRun,
+      });
+
+      let pagedOutRecorded = 0;
+      if (cRes && cRes.ok && cRes.compacted && loop) {
+        invalidateSessionBudgetCache(loop, sessionId);
+        if (!loop.__pagedOutRegistry) loop.__pagedOutRegistry = createPagedOutRegistry();
+        const coveredToSeq = Number(cRes.coveredToSeq);
+        const actualCompactedFrames = Number.isFinite(coveredToSeq)
+          ? preCompactFrames.filter((f) => !f || !Number.isFinite(Number(f.seq)) || Number(f.seq) <= coveredToSeq)
+          : preCompactFrames;
+        const contract = extractPagedOutContract(actualCompactedFrames, sessionId);
+        pagedOutRecorded = loop.__pagedOutRegistry.record(sessionId, contract.pagedOutPtrs);
+      }
+
+      const compacted = Boolean(cRes && cRes.compacted === true);
+      const wouldCommit = Boolean(cRes && (cRes.wouldCommit !== undefined ? cRes.wouldCommit : compacted));
+      const skipped = Boolean(cRes && cRes.ok && !compacted && !dryRun);
+      const skippedReason = (cRes && cRes.skippedReason)
+        || (skipped && cRes && cRes.reason && !INTERNAL_COMPACT_TRIGGER_REASONS.has(String(cRes.reason)) ? String(cRes.reason) : null);
+      const fidelityBlockDetails = (cRes && cRes.fidelityBlockDetails) || null;
+      const reportedSavedTokens = (compacted || (dryRun && wouldCommit))
+        ? Math.max(0, Number((cRes && cRes.savedTokens) || 0))
+        : 0;
+
+      const afterNextTurnTokens = compacted
+        ? measureNextTurnPreparedTokens({
+            store,
+            sessionId,
+            budgetTokens: effectiveBudgetTokens,
+            tools,
+            loop,
+            keepTailFrames,
+          })
+        : beforeNextTurnTokens;
+
+      const dualMetrics = computeManualHuanqiDualMetrics({
+        compactorSavedTokens: reportedSavedTokens,
+        beforeNextTurnTokens,
+        afterNextTurnTokens,
+        budgetTokens: effectiveBudgetTokens,
+        targetWatermark,
+        reserveTokens,
+      });
+
+      const message = formatHuanqiCompactMessage({
+        ...cRes,
+        compacted,
+        wouldCommit,
+        dryRun,
+        skippedReason,
+        fidelityBlockDetails,
+        savedTokens: reportedSavedTokens,
+        ...dualMetrics,
+      });
+
+      json(res, cRes && cRes.ok ? 200 : 400, {
+        ...cRes,
+        ok: Boolean(cRes && cRes.ok),
+        sessionId,
+        inFlight: false,
+        pagedOutRecorded,
+        compacted,
+        wouldCommit,
+        skipped,
+        skippedReason,
+        fidelityBlockDetails,
+        savedTokens: reportedSavedTokens,
+        ...dualMetrics,
+        message,
+      });
+      return true;
+    } finally {
+      inFlightHuanqiSessions.delete(sessionId);
+    }
   }
 
   return false;
@@ -585,6 +722,8 @@ export default {
   extractSessionVitalsId,
   buildSessionVitalsPayload,
   invalidateSessionBudgetCache,
+  isHuanqiInFlight,
+  tryAcquireHuanqiLock,
   formatHuanqiCompactMessage,
   handleHuanqiRoutes,
 };

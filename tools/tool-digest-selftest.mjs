@@ -50,7 +50,7 @@ try {
 
   check('全部生产工具成功注册且通过 digest 强校验', reg.tools.size >= 60, `共 ${reg.tools.size} 个工具`);
   check('42+ 个灵魂 MCP 工具全部注册', bridge.registeredSoulTools.length >= 42, `${bridge.registeredSoulTools.length} 个`);
-  check('4 个原生编排工具全部注册', bridge.registeredHarnessTools.length === 4, `${bridge.registeredHarnessTools.length}/4`);
+  check('6 个原生编排工具全部注册', bridge.registeredHarnessTools.length === 6, `${bridge.registeredHarnessTools.length}/6`);
   check('tool_log_read 回读正文不可重复折叠', reg.tools.get('tool_log_read')?.digest?.foldPolicy === 'never');
   check('ask_user 声明 foldPolicy=never', reg.tools.get('ask_user')?.digest?.foldPolicy === 'never');
   check('job_start 声明 foldPolicy=lifecycle', reg.tools.get('job_start')?.digest?.foldPolicy === 'lifecycle');

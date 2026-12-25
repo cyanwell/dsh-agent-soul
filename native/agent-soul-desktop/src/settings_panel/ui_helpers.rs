@@ -208,7 +208,8 @@ pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
 pub(super) fn render_compact_theme_summary_bar(ui: &mut Ui, state: &mut SettingsPanelState, elapsed: f32) {
     let cur = active_theme();
     let tp = active_palette();
-    let ov = crate::theme::active_theme_overrides();
+    let (font_scale, motion_mode) =
+        crate::theme::with_active_theme_overrides(|ov| (ov.font_scale, ov.motion_mode));
     let swatches = [
         tp.surface_0,
         tp.accent_primary,
@@ -239,8 +240,8 @@ pub(super) fn render_compact_theme_summary_bar(ui: &mut Ui, state: &mut Settings
                 ));
                 let meta = format!(
                     "字号 {:.0}% · 动效 {:?}",
-                    ov.font_scale * 100.0,
-                    ov.motion_mode
+                    font_scale * 100.0,
+                    motion_mode
                 );
                 ui.label(
                     RichText::new(meta)

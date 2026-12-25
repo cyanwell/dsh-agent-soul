@@ -1939,6 +1939,13 @@ impl AgentSoulApp {
             app.saved_ui_prefs = loaded_ui_prefs;
         }
         app.apply_start_view_from_env(&cc.egui_ctx);
+        if is_automated_capture_mode() {
+            app.spotlight_tour.completed = true;
+            app.spotlight_tour.prompted_this_launch = true;
+            app.setup_wizard_auto_prompted = true;
+            app.setup_wizard.open = false;
+            app.settings.wizard_open = false;
+        }
         app
     }
 
@@ -2636,6 +2643,10 @@ impl AgentSoulApp {
 
     /// 零打扰首次自动弹出判定：仅当本地偏好未完成、Core 已在线、且尚未配置可用模型 Key 时自动温和弹出。
     fn maybe_auto_open_setup_wizard(&mut self) {
+        if is_automated_capture_mode() {
+            self.setup_wizard_auto_prompted = true;
+            return;
+        }
         let Some(st) = self.latest_setup_status.as_ref() else {
             return;
         };
@@ -4180,8 +4191,7 @@ impl AgentSoulApp {
     }
 
     fn is_ion_reading_context(&self) -> bool {
-        let overrides = theme::active_theme_overrides();
-        if !overrides.reading_dim_backdrop {
+        if !theme::with_active_theme_overrides(|ov| ov.reading_dim_backdrop) {
             return false;
         }
         if self.tab == WorkspaceTab::Stage && self.stage_sub_tab == StageSubTab::Live2D {
@@ -4489,7 +4499,7 @@ impl eframe::App for AgentSoulApp {
 
         // 1c. 若开启绕边情绪流光，每 25 秒低功耗静默同步一次 Always-On 主导情绪态
         if self.online
-            && active_theme_overrides().mood_border_beam
+            && theme::with_active_theme_overrides(|ov| ov.mood_border_beam)
             && self.last_always_on_poll.elapsed() >= Duration::from_secs(25)
         {
             self.last_always_on_poll = Instant::now();
@@ -4766,7 +4776,7 @@ impl eframe::App for AgentSoulApp {
             let health_deadline = self.last_poll + self.recovery.poll_interval();
             deadline = Some(deadline.map_or(health_deadline, |current| current.min(health_deadline)));
         }
-        if self.online && active_theme_overrides().mood_border_beam {
+        if self.online && theme::with_active_theme_overrides(|ov| ov.mood_border_beam) {
             let mood_deadline = self.last_always_on_poll + Duration::from_secs(25);
             deadline = Some(deadline.map_or(mood_deadline, |current| current.min(mood_deadline)));
         }
@@ -4852,15 +4862,15 @@ impl eframe::App for AgentSoulApp {
                 ThemeId::TideLetterR2 | ThemeId::HorizonVoid | ThemeId::HorizonPorcelain
             ) {
             let cur_theme = active_theme();
-            let overrides = active_theme_overrides();
             if cur_theme == ThemeId::P3rReload {
-                let p3r_entry = overrides
-                    .p3r_wallpaper_slug
+                let (slug_opt, cast_opt) = theme::with_active_theme_overrides(|ov| {
+                    (ov.p3r_wallpaper_slug.clone(), ov.p3r_cast_id.clone())
+                });
+                let p3r_entry = slug_opt
                     .as_deref()
                     .and_then(|slug| self.p3r_wallpapers.find_by_slug(slug))
                     .or_else(|| {
-                        overrides
-                            .p3r_cast_id
+                        cast_opt
                             .as_deref()
                             .and_then(|cast| self.find_p3r_wallpaper_for_cast(cast))
                     })
@@ -4878,7 +4888,7 @@ impl eframe::App for AgentSoulApp {
                             ctx,
                             &self.v22_assets,
                             cur_theme,
-                            overrides.p3r_cast_id.as_deref(),
+                            cast_opt.as_deref(),
                         )
                     })
             } else {
@@ -5044,7 +5054,19 @@ impl eframe::App for AgentSoulApp {
                 self.last_panel_rect = panel_full_rect;
                 let screen_rect = ctx.screen_rect();
                 let cur_theme = active_theme();
-                let overrides = active_theme_overrides();
+                let (
+                    backdrop_opacity_raw,
+                    backdrop_mode,
+                    glass_blur_px,
+                    reading_dim_backdrop,
+                ) = theme::with_active_theme_overrides(|ov| {
+                    (
+                        ov.effective_backdrop_opacity(false),
+                        ov.backdrop_mode,
+                        ov.glass_blur_px,
+                        ov.reading_dim_backdrop,
+                    )
+                });
                 let (theme_bg_src, p3r_bg_visual) = if self.low_power_lite_mode || ion_focus_solid {
                     // 纯白极简低功耗模式 / ION Focus 纯色实底态：物理隐藏一切壁纸与环境动效
                     (None, None)
@@ -5058,13 +5080,14 @@ impl eframe::App for AgentSoulApp {
                     // HORIZON 系列严禁叠加任何古风/回退照片底图，仅渲染纯正宇宙径向渐变 + V8 真黑洞引力奇点
                     (None, None)
                 } else if cur_theme == ThemeId::P3rReload {
-                    let p3r_entry = overrides
-                        .p3r_wallpaper_slug
+                    let (slug_opt, cast_opt) = theme::with_active_theme_overrides(|ov| {
+                        (ov.p3r_wallpaper_slug.clone(), ov.p3r_cast_id.clone())
+                    });
+                    let p3r_entry = slug_opt
                         .as_deref()
                         .and_then(|slug| self.p3r_wallpapers.find_by_slug(slug))
                         .or_else(|| {
-                            overrides
-                                .p3r_cast_id
+                            cast_opt
                                 .as_deref()
                                 .and_then(|cid| self.find_p3r_wallpaper_for_cast(cid))
                         })
@@ -5081,7 +5104,7 @@ impl eframe::App for AgentSoulApp {
                                     ctx,
                                     &self.v22_assets,
                                     cur_theme,
-                                    overrides.p3r_cast_id.as_deref(),
+                                    cast_opt.as_deref(),
                                 )
                         })
                         .or_else(|| {
@@ -5165,11 +5188,10 @@ impl eframe::App for AgentSoulApp {
                         | WorkspaceTab::PluginsHub
                 ) || self.tools_governance_active;
                 // 单源透明度：禁止与 `effective_backdrop_opacity(true)` 二次相乘导致过暗！
-                let bg_opacity = (overrides.effective_backdrop_opacity(false)
-                    * ion_backdrop_scale)
+                let bg_opacity = (backdrop_opacity_raw * ion_backdrop_scale)
                     .clamp(0.0, 1.0);
                 let use_bg_image =
-                    !ion_focus_solid && overrides.backdrop_mode == BackdropMode::Image && bg_opacity > 0.01;
+                    !ion_focus_solid && backdrop_mode == BackdropMode::Image && bg_opacity > 0.01;
                 // Only the right-hand live stage owns the moonlit photograph.
                 // Quiet reflected light keeps the conversation and its orbit legible.
                 let ion_reading = cur_theme == ThemeId::IonTide && self.tab == WorkspaceTab::Chat
@@ -5184,7 +5206,7 @@ impl eframe::App for AgentSoulApp {
                 //    注入程序化多色柔光渐变纹理，彻底杜绝 L1 退化成死单色块！
                 if !self.low_power_lite_mode
                     && !ion_focus_solid
-                    && overrides.glass_blur_px != Some(0)
+                    && glass_blur_px != Some(0)
                     && !self.theme_xfade.active
                 {
                     let l1_blur_src = if use_bg_image && theme_bg_src.is_some() {
@@ -5196,8 +5218,7 @@ impl eframe::App for AgentSoulApp {
                         ))
                     };
                     let veil = palette::with_alpha(tp.bg_void, if tp.is_light { 36 } else { 48 });
-                    let blur_radius = overrides
-                        .glass_blur_px
+                    let blur_radius = glass_blur_px
                         .map(|px| (px as f32 / 10.0).clamp(0.45, 3.4))
                         .unwrap_or(if tp.id == ThemeId::IonTide { 2.7 } else { 2.5 });
                     soul_gfx::ensure_l1_stage_backdrop_blur(
@@ -5348,7 +5369,7 @@ impl eframe::App for AgentSoulApp {
                     } else if self.low_power_lite_mode {
                         bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.surface_0);
                     } else {
-                    let micro_tex_id = if overrides.backdrop_mode != BackdropMode::None
+                    let micro_tex_id = if backdrop_mode != BackdropMode::None
                         && matches!(cur_theme, ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory | ThemeId::WeaveLinenDay | ThemeId::WeaveIndigoNight) {
                         self.v22_tex_cache.load_theme_micro_texture(ctx, &self.v22_assets, cur_theme)
                     } else { None };
@@ -5358,7 +5379,7 @@ impl eframe::App for AgentSoulApp {
                     let is_horizon =
                         matches!(cur_theme, ThemeId::HorizonVoid | ThemeId::HorizonPorcelain);
 
-                    if overrides.backdrop_mode == BackdropMode::None {
+                    if backdrop_mode == BackdropMode::None {
                         if is_horizon {
                             soul_gfx::aesthetics::paint_horizon_radial_backdrop_gradient(
                                 &bg_painter,
@@ -5368,7 +5389,7 @@ impl eframe::App for AgentSoulApp {
                         } else {
                             bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
                         }
-                    } else if overrides.backdrop_mode == BackdropMode::Minimal {
+                    } else if backdrop_mode == BackdropMode::Minimal {
                         if is_horizon {
                             soul_gfx::aesthetics::paint_horizon_radial_backdrop_gradient(
                                 &bg_painter,
@@ -5378,7 +5399,7 @@ impl eframe::App for AgentSoulApp {
                         } else {
                             bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
                         }
-                    } else if overrides.backdrop_mode == BackdropMode::Ambient && !is_horizon {
+                    } else if backdrop_mode == BackdropMode::Ambient && !is_horizon {
                         bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
                         crate::ui_kit::paint_ambient_panel_backdrop(
                             &bg_painter,
@@ -5404,7 +5425,7 @@ impl eframe::App for AgentSoulApp {
                                     _ => 0.0,
                                 };
                                 let horizon_intensity = (if is_reading_surface
-                                    && overrides.reading_dim_backdrop
+                                    && reading_dim_backdrop
                                 {
                                     0.48_f32
                                 } else {
@@ -5428,7 +5449,7 @@ impl eframe::App for AgentSoulApp {
                                     true,
                                 );
                                 let horizon_intensity = (if is_reading_surface
-                                    && overrides.reading_dim_backdrop
+                                    && reading_dim_backdrop
                                 {
                                     0.56_f32
                                 } else {
@@ -5677,10 +5698,10 @@ impl eframe::App for AgentSoulApp {
                                     panel_full_rect,
                                     &tp,
                                     is_reading_surface,
-                                    overrides.reading_dim_backdrop,
+                                    reading_dim_backdrop,
                                 );
                                 if let Some((bg_id, bg_sz)) = effective_bg_src {
-                                    let wp_vis = if is_reading_surface && overrides.reading_dim_backdrop
+                                    let wp_vis = if is_reading_surface && reading_dim_backdrop
                                     {
                                         0.58_f32
                                     } else if is_reading_surface {
@@ -5722,7 +5743,7 @@ impl eframe::App for AgentSoulApp {
                                         panel_full_rect,
                                         &tp,
                                         is_reading_surface,
-                                        overrides.reading_dim_backdrop,
+                                        reading_dim_backdrop,
                                     );
                                 }
                                 // ION Style v3.0: 24px 工业微栅格与十字准星刻度
@@ -6803,7 +6824,8 @@ impl eframe::App for AgentSoulApp {
 
         // ── v2.6.0 / v3.2.0 实时情绪流光边框（MoodBorderBeam）& 320ms 棱镜虹光斜扫换魂转场 ──
         if !wallpaper_zen && !self.low_power_lite_mode && !ion_focus_solid {
-            let ov = active_theme_overrides();
+            let mood_border_beam =
+                theme::with_active_theme_overrides(|ov| ov.mood_border_beam);
             let cur_theme_fg = active_theme();
             let any_modal_open = self.kernel_diag_open
                 || self.github_feedback.open
@@ -6820,7 +6842,7 @@ impl eframe::App for AgentSoulApp {
                     | ThemeId::WeaveLinenDay
                     | ThemeId::WeaveIndigoNight
             );
-            if ov.mood_border_beam && !any_modal_open && !is_paper_theme {
+            if mood_border_beam && !any_modal_open && !is_paper_theme {
                 let mood_label = self.panels.current_mood_label();
                 let beam_state = soul_gfx::aesthetics::MoodBeamState::from_str_loose(mood_label);
                 let eff_beam_motion = if beam_state == soul_gfx::aesthetics::MoodBeamState::Calm {
@@ -6971,7 +6993,8 @@ impl eframe::App for AgentSoulApp {
                 self.spotlight_tour.anchors.workspace_toolbar =
                     self.chat.left_rail_ui.last_workspace_toolbar_rect;
             }
-            let other_modal_open = self.setup_wizard.open
+            let other_modal_open = is_automated_capture_mode()
+                || self.setup_wizard.open
                 || self.settings.wizard_open
                 || self.update_ui.modal_open
                 || self.github_feedback.open
@@ -7170,6 +7193,18 @@ pub(crate) fn sync_v452_cross_module_links(
     }
 }
 
+pub(crate) fn is_automated_capture_mode_value(val: Option<&str>) -> bool {
+    val.is_some_and(|s| !s.trim().is_empty())
+}
+
+pub(crate) fn is_automated_capture_mode() -> bool {
+    is_automated_capture_mode_value(
+        std::env::var("AGENT_SOUL_VERIFY_SCREENSHOTS_DIR")
+            .ok()
+            .as_deref(),
+    )
+}
+
 const CRASH_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 fn resolve_crash_log_path(exe: Option<&std::path::Path>, local_app_data: Option<&std::path::Path>) -> Option<PathBuf> {
@@ -7288,8 +7323,7 @@ fn main() {
         CoreLifecycle::offline("已禁用自动拉起 (--no-autostart)")
     };
 
-    let inspecting =
-        std::env::var("AGENT_SOUL_VERIFY_SCREENSHOTS_DIR").is_ok_and(|s| !s.trim().is_empty());
+    let inspecting = is_automated_capture_mode();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("AgentSoul v{APP_VERSION}"))
         .with_inner_size(Vec2::new(1360.0, 860.0))

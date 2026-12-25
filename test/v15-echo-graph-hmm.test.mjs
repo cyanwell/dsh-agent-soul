@@ -643,7 +643,7 @@ test('4. handleEchoQueryHttp 全套 HTTP 契约：真实 ECHO 检索与帧库分
     assert.ok(obs2.json.pushed && obs2.json.pushed.ptr, 'HTTP 第 2 轮应触发 Top-1 主动推送');
     assert.ok(Array.isArray(obs2.json.pushed.reasoningTrace) && obs2.json.pushed.reasoningTrace.length >= 2);
 
-    const stateRes = await httpReq(port, 'GET', '/api/echo/hmm/state?session=http-s1');
+    const stateRes = await httpReq(port, 'GET', '/api/echo/hmm/state?session=http-s1', { headers: authHeaders });
     assert.equal(stateRes.status, 200);
     assert.equal(stateRes.json.exists, true);
     assert.equal(stateRes.json.totalPushes, 1);
@@ -681,7 +681,7 @@ test('4. handleEchoQueryHttp 全套 HTTP 契约：真实 ECHO 检索与帧库分
     });
     assert.equal(resetRes.status, 200);
     assert.equal(resetRes.json.existed, true);
-    const stateAfterReset = await httpReq(port, 'GET', '/api/echo/hmm/state?session=http-s1');
+    const stateAfterReset = await httpReq(port, 'GET', '/api/echo/hmm/state?session=http-s1', { headers: authHeaders });
     assert.equal(stateAfterReset.json.exists, false);
     assert.equal(stateAfterReset.json.activeNodeCount, 0);
   } finally {

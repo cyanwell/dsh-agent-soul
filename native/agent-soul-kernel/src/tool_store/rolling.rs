@@ -22,6 +22,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const FRAME_MAGIC: &[u8; 4] = b"ASTL";
@@ -180,15 +181,44 @@ impl IdxEntry {
         }
     }
 
+    fn write_searchable_lower(&self, buf: &mut String) {
+        buf.clear();
+        let push_lc = |dst: &mut String, src: &str| {
+            if src.is_ascii() {
+                for b in src.bytes() {
+                    dst.push(b.to_ascii_lowercase() as char);
+                }
+            } else {
+                for c in src.chars() {
+                    for lc in c.to_lowercase() {
+                        dst.push(lc);
+                    }
+                }
+            }
+        };
+        push_lc(buf, &self.tool_name);
+        buf.push(' ');
+        push_lc(buf, &self.target_args);
+        buf.push(' ');
+        push_lc(buf, &self.digest_text);
+        buf.push(' ');
+        push_lc(buf, &self.error_head);
+    }
+
     fn searchable_lower(&self) -> String {
-        format!(
-            "{} {} {} {}",
-            self.tool_name, self.target_args, self.digest_text, self.error_head
-        )
-        .to_lowercase()
+        let mut buf = String::with_capacity(
+            self.tool_name.len()
+                + self.target_args.len()
+                + self.digest_text.len()
+                + self.error_head.len()
+                + 3,
+        );
+        self.write_searchable_lower(&mut buf);
+        buf
     }
 }
 
+#[derive(Clone)]
 struct LoadedShardIndex {
     entries: Vec<IdxEntry>,
     by_key: HashMap<(String, String), usize>,
@@ -307,7 +337,8 @@ struct InnerState {
     manifest_len: u64,
     manifest_mtime: Option<SystemTime>,
     /// In-memory index cache: active shard + up to `max_lru_shards` sealed shards.
-    shard_cache: HashMap<String, LoadedShardIndex>,
+    /// Wrapped in `Arc` so multi-shard `search_digests` snapshots release the mutex immediately.
+    shard_cache: HashMap<String, Arc<LoadedShardIndex>>,
     tick: u64,
 }
 
@@ -365,8 +396,12 @@ impl RollingPackToolStore {
                 shard_id
             )));
         }
-        let ym = &shard_id[..6];
-        let part = &shard_id[6..]; // e.g. "p1"
+        let (Some(ym), Some(part)) = (shard_id.get(..6), shard_id.get(6..)) else {
+            return Err(ToolStoreError::InvalidPtr(format!(
+                "invalid shard id: {}",
+                shard_id
+            )));
+        };
         Ok((
             format!("tool-logs-{}-{}.pack", ym, part),
             format!("tool-logs-{}-{}.idx", ym, part),
@@ -477,11 +512,11 @@ impl RollingPackToolStore {
         self.reload_manifest_from_disk(st)
     }
 
-    fn ensure_shard_fresh<'a>(
+    fn ensure_shard_fresh(
         &self,
-        st: &'a mut InnerState,
+        st: &mut InnerState,
         shard_id: &str,
-    ) -> Result<&'a mut LoadedShardIndex, ToolStoreError> {
+    ) -> Result<Arc<LoadedShardIndex>, ToolStoreError> {
         st.tick = st.tick.wrapping_add(1);
         let tick = st.tick;
 
@@ -495,15 +530,14 @@ impl RollingPackToolStore {
         let current_mtime = idx_meta.as_ref().and_then(|m| m.modified().ok());
 
         let mut need_full_reload = false;
-        if let Some(cached) = st.shard_cache.get_mut(shard_id) {
+        if let Some(cached_arc) = st.shard_cache.get_mut(shard_id) {
+            let cached = Arc::make_mut(cached_arc);
             cached.last_access = tick;
             if !current_exists {
                 if cached.idx_exists || pack_path.exists() {
                     need_full_reload = true;
                 } else {
-                    return st.shard_cache.get_mut(shard_id).ok_or_else(|| {
-                        ToolStoreError::Io(format!("shard cache lookup failed: {}", shard_id))
-                    });
+                    return Ok(Arc::clone(cached_arc));
                 }
             } else if current_len < cached.loaded_bytes {
                 // File shrunk (rebuilt/rotated externally): drop cache and full reload.
@@ -521,12 +555,7 @@ impl RollingPackToolStore {
                             cached.loaded_bytes = new_offset;
                             cached.last_mtime = current_mtime;
                             cached.idx_exists = true;
-                            return st.shard_cache.get_mut(shard_id).ok_or_else(|| {
-                                ToolStoreError::Io(format!(
-                                    "shard cache lookup failed: {}",
-                                    shard_id
-                                ))
-                            });
+                            return Ok(Arc::clone(cached_arc));
                         }
                     }
                     Err(_) => {
@@ -537,9 +566,7 @@ impl RollingPackToolStore {
                 // Same size as already parsed offset; keep cached index hot.
                 cached.last_mtime = current_mtime;
                 cached.idx_exists = true;
-                return st.shard_cache.get_mut(shard_id).ok_or_else(|| {
-                    ToolStoreError::Io(format!("shard cache lookup failed: {}", shard_id))
-                });
+                return Ok(Arc::clone(cached_arc));
             }
         }
 
@@ -589,10 +616,10 @@ impl RollingPackToolStore {
             }
         }
 
-        st.shard_cache.insert(shard_id.to_string(), loaded);
+        let arc = Arc::new(loaded);
         st.shard_cache
-            .get_mut(shard_id)
-            .ok_or_else(|| ToolStoreError::Io(format!("shard cache insert failed: {}", shard_id)))
+            .insert(shard_id.to_string(), Arc::clone(&arc));
+        Ok(arc)
     }
 
     fn rebuild_idx_from_pack(
@@ -1041,6 +1068,188 @@ impl RollingPackToolStore {
             }),
         }
     }
+
+    fn scan_shard_digests(
+        loaded: &LoadedShardIndex,
+        query: &SearchQuery,
+        terms: &[String],
+        query_grams: &[String],
+        limit: usize,
+    ) -> Vec<ToolDigestRow> {
+        let candidate_indices: Vec<usize> = if !query_grams.is_empty() {
+            let mut counts: HashMap<usize, usize> = HashMap::new();
+            for g in query_grams {
+                if let Some(list) = loaded.postings.get(g) {
+                    for &idx in list {
+                        *counts.entry(idx).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut scored: Vec<(usize, usize)> = counts.into_iter().collect();
+            // Higher gram overlap first, then newest entry first
+            scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+            scored.into_iter().map(|(idx, _)| idx).collect()
+        } else {
+            (0..loaded.entries.len()).rev().collect()
+        };
+
+        let mut hits = Vec::with_capacity(limit.min(32));
+        let mut seen_calls: HashSet<(&str, &str)> = HashSet::new();
+        let mut hay_buf = String::with_capacity(256);
+
+        for idx in candidate_indices {
+            if hits.len() >= limit {
+                break;
+            }
+            let Some(e) = loaded.entries.get(idx) else {
+                continue;
+            };
+            if !seen_calls.insert((e.session_id.as_str(), e.call_id.as_str())) {
+                continue;
+            }
+            if let Some(ref want_sess) = query.session_id {
+                if !want_sess.is_empty() && e.session_id != *want_sess {
+                    continue;
+                }
+            }
+            if let Some(ref want_tool) = query.tool_name {
+                if !want_tool.is_empty() && e.tool_name != *want_tool {
+                    continue;
+                }
+            }
+            if query.only_failed && e.ok {
+                continue;
+            }
+            if !terms.is_empty() {
+                e.write_searchable_lower(&mut hay_buf);
+                if !terms.iter().all(|t| hay_buf.contains(t.as_str())) {
+                    continue;
+                }
+            }
+            hits.push(e.to_digest_row());
+        }
+        hits
+    }
+
+    fn search_digests_inner(
+        &self,
+        query: &SearchQuery,
+        force_serial: bool,
+    ) -> Result<SearchResult, ToolStoreError> {
+        let t0 = Instant::now();
+        let q_raw = query.query.trim();
+        let q_lower = q_raw.to_lowercase();
+        let limit = query.limit.clamp(1, 200);
+        let terms: Vec<String> = q_lower
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        let query_grams = tokenize_2grams(&q_lower);
+
+        let shard_ids: Vec<String> = {
+            let mut st = self.inner.lock();
+            self.refresh_manifest_if_changed(&mut st);
+            st.manifest
+                .shards
+                .iter()
+                .rev()
+                .map(|s| s.shard_id.clone())
+                .collect()
+        };
+
+        let mut hits = Vec::new();
+        let mut shards_scanned = 0usize;
+        let max_threads = crate::kernel_max_threads();
+        let wave_size = self.max_lru_shards.max(1);
+        const PARALLEL_MIN_ENTRIES: usize = 512;
+
+        for wave in shard_ids.chunks(wave_size) {
+            if hits.len() >= limit {
+                break;
+            }
+            let remaining = limit - hits.len();
+
+            // Snapshot this wave of shard indexes as Arcs and immediately release `self.inner`.
+            let snapshots: Vec<Arc<LoadedShardIndex>> = {
+                let mut st = self.inner.lock();
+                let mut out = Vec::with_capacity(wave.len());
+                for sid in wave {
+                    out.push(self.ensure_shard_fresh(&mut st, sid)?);
+                }
+                out
+            };
+
+            let total_entries: usize = snapshots.iter().map(|s| s.entries.len()).sum();
+            let use_parallel = !force_serial
+                && snapshots.len() >= 2
+                && total_entries >= PARALLEL_MIN_ENTRIES
+                && max_threads > 1;
+
+            if use_parallel {
+                let threads = max_threads.min(snapshots.len());
+                let chunk_size = (snapshots.len() + threads - 1) / threads;
+                let chunk_results: Vec<Vec<Vec<ToolDigestRow>>> = std::thread::scope(|s| {
+                    let terms_ref = terms.as_slice();
+                    let grams_ref = query_grams.as_slice();
+                    let mut handles = Vec::with_capacity(threads);
+                    for chunk in snapshots.chunks(chunk_size) {
+                        handles.push(s.spawn(move || {
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for snap in chunk {
+                                out.push(Self::scan_shard_digests(
+                                    snap,
+                                    query,
+                                    terms_ref,
+                                    grams_ref,
+                                    remaining,
+                                ));
+                            }
+                            out
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok())
+                        .collect()
+                });
+
+                for group in chunk_results {
+                    for part in group {
+                        if hits.len() >= limit {
+                            break;
+                        }
+                        shards_scanned += 1;
+                        let need = limit - hits.len();
+                        hits.extend(part.into_iter().take(need));
+                    }
+                }
+            } else {
+                for snap in snapshots {
+                    if hits.len() >= limit {
+                        break;
+                    }
+                    shards_scanned += 1;
+                    let need = limit - hits.len();
+                    hits.extend(Self::scan_shard_digests(
+                        &snap,
+                        query,
+                        &terms,
+                        &query_grams,
+                        need,
+                    ));
+                }
+            }
+        }
+
+        Ok(SearchResult {
+            ok: true,
+            query: q_raw.to_string(),
+            shards_scanned,
+            hits,
+            took_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
 }
 
 impl ToolLogStore for RollingPackToolStore {
@@ -1217,9 +1426,10 @@ impl ToolLogStore for RollingPackToolStore {
         // otherwise delegate to `ensure_shard_fresh` so cross-process writes are never duplicated or skipped.
         let fast_updated = {
             let inner = &mut *st;
-            if let Some(cached) = inner.shard_cache.get_mut(&shard_id) {
-                if cached.loaded_bytes.saturating_add(written_idx_bytes) == new_idx_bytes {
+            if let Some(cached_arc) = inner.shard_cache.get_mut(&shard_id) {
+                if cached_arc.loaded_bytes.saturating_add(written_idx_bytes) == new_idx_bytes {
                     inner.tick = inner.tick.wrapping_add(1);
+                    let cached = Arc::make_mut(cached_arc);
                     cached.insert_entry(idx_entry);
                     cached.loaded_bytes = new_idx_bytes;
                     cached.last_mtime = new_idx_mtime;
@@ -1587,96 +1797,7 @@ impl ToolLogStore for RollingPackToolStore {
     }
 
     fn search_digests(&self, query: &SearchQuery) -> Result<SearchResult, ToolStoreError> {
-        let t0 = Instant::now();
-        let q_raw = query.query.trim();
-        let q_lower = q_raw.to_lowercase();
-        let limit = query.limit.clamp(1, 200);
-        let terms: Vec<String> = q_lower
-            .split_whitespace()
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect();
-        let query_grams = tokenize_2grams(&q_lower);
-
-        let mut st = self.inner.lock();
-        self.refresh_manifest_if_changed(&mut st);
-        let shard_ids: Vec<String> = st
-            .manifest
-            .shards
-            .iter()
-            .rev()
-            .map(|s| s.shard_id.clone())
-            .collect();
-
-        let mut hits = Vec::new();
-        let mut shards_scanned = 0usize;
-
-        for sid in shard_ids {
-            if hits.len() >= limit {
-                break;
-            }
-            shards_scanned += 1;
-            let loaded = self.ensure_shard_fresh(&mut st, &sid)?;
-
-            // Use 2-gram inverted index when query has >=1 gram, else scan newest entries first
-            let candidate_indices: Vec<usize> = if !query_grams.is_empty() {
-                let mut counts: HashMap<usize, usize> = HashMap::new();
-                for g in &query_grams {
-                    if let Some(list) = loaded.postings.get(g) {
-                        for &idx in list {
-                            *counts.entry(idx).or_insert(0) += 1;
-                        }
-                    }
-                }
-                let mut scored: Vec<(usize, usize)> = counts.into_iter().collect();
-                // Higher gram overlap first, then newest entry first
-                scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
-                scored.into_iter().map(|(idx, _)| idx).collect()
-            } else {
-                (0..loaded.entries.len()).rev().collect()
-            };
-
-            let mut seen_calls: HashSet<(&str, &str)> = HashSet::new();
-            for idx in candidate_indices {
-                if hits.len() >= limit {
-                    break;
-                }
-                let Some(e) = loaded.entries.get(idx) else {
-                    continue;
-                };
-                if !seen_calls.insert((e.session_id.as_str(), e.call_id.as_str())) {
-                    continue;
-                }
-                if let Some(ref want_sess) = query.session_id {
-                    if !want_sess.is_empty() && e.session_id != *want_sess {
-                        continue;
-                    }
-                }
-                if let Some(ref want_tool) = query.tool_name {
-                    if !want_tool.is_empty() && e.tool_name != *want_tool {
-                        continue;
-                    }
-                }
-                if query.only_failed && e.ok {
-                    continue;
-                }
-                if !terms.is_empty() {
-                    let hay = e.searchable_lower();
-                    if !terms.iter().all(|t| hay.contains(t.as_str())) {
-                        continue;
-                    }
-                }
-                hits.push(e.to_digest_row());
-            }
-        }
-
-        Ok(SearchResult {
-            ok: true,
-            query: q_raw.to_string(),
-            shards_scanned,
-            hits,
-            took_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        })
+        self.search_digests_inner(query, false)
     }
 
     fn enforce_quota(&self, policy: &QuotaPolicy) -> Result<EvictReport, ToolStoreError> {
@@ -2152,7 +2273,9 @@ fn extract_year_month(iso: &str) -> Option<String> {
         && b[4] == b'-'
         && b[5..7].iter().all(|c| c.is_ascii_digit())
     {
-        return Some(format!("{}{}", &iso[0..4], &iso[5..7]));
+        if let (Some(y), Some(m)) = (iso.get(0..4), iso.get(5..7)) {
+            return Some(format!("{}{}", y, m));
+        }
     }
     None
 }
@@ -2893,6 +3016,94 @@ mod tests {
             .err()
             .expect("must refuse to fall back to default manifest when .pack files exist");
         assert_eq!(err.code(), "TOOL_STORE_IO_ERROR");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bench_tool_store_multi_shard_search_serial_vs_parallel() {
+        let dir = temp_store_dir("bench-multi-shard");
+        // Realistic cached multi-shard layout: ~8 shards fitting inside max_lru_shards=8
+        let store = RollingPackToolStore::open_with_config(dir.clone(), 48_000, 8)
+            .expect("open multi-shard store");
+
+        let total_records = 1_600usize;
+        let payload = "x".repeat(120);
+        for i in 0..total_records {
+            let digest = if i % 200 == 0 {
+                format!("shard multi_thread_needle_hit idx={}", i)
+            } else {
+                format!("ordinary tool log digest record number {}", i)
+            };
+            store
+                .put(ToolRecordInput {
+                    session_id: format!("s_{}", i % 4),
+                    turn_id: None,
+                    call_id: format!("c_{}", i),
+                    provider_call_id: None,
+                    parent_call_id: None,
+                    child_seq: None,
+                    pin_shard_id: None,
+                    frame_seq: None,
+                    tool_name: "run_shell".to_string(),
+                    ok: true,
+                    status: "ok".to_string(),
+                    duration_ms: 1.0,
+                    created_at: None,
+                    target_args: "cmd=\"test\"".to_string(),
+                    digest_text: digest,
+                    error_head: String::new(),
+                    raw_args_json: "{}".to_string(),
+                    raw_output: payload.clone(),
+                })
+                .expect("put");
+        }
+
+        let st = store.stats().expect("stats");
+        assert!(st.total_shards >= 4, "expected >=4 shards, got {}", st.total_shards);
+
+        let q = SearchQuery {
+            query: "multi_thread_needle_hit".to_string(),
+            session_id: None,
+            tool_name: None,
+            only_failed: false,
+            limit: 20,
+        };
+        // Warm cache once before measuring serial vs parallel scan
+        let ser_res = store.search_digests_inner(&q, true).expect("serial");
+        let par_res = store.search_digests_inner(&q, false).expect("parallel");
+        assert_eq!(ser_res.shards_scanned, par_res.shards_scanned);
+        assert_eq!(ser_res.hits.len(), par_res.hits.len());
+        for (a, b) in ser_res.hits.iter().zip(par_res.hits.iter()) {
+            assert_eq!(a.ptr, b.ptr);
+        }
+
+        let iters = 50;
+        let t_ser = Instant::now();
+        for _ in 0..iters {
+            let r = store.search_digests_inner(&q, true).expect("ser iter");
+            assert_eq!(r.hits.len(), ser_res.hits.len());
+        }
+        let ser_ms = t_ser.elapsed().as_secs_f64() * 1000.0;
+
+        let t_par = Instant::now();
+        for _ in 0..iters {
+            let r = store.search_digests_inner(&q, false).expect("par iter");
+            assert_eq!(r.hits.len(), par_res.hits.len());
+        }
+        let par_ms = t_par.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "[BENCH tool_store::search_digests] shards={} records={} hits={} max_threads={} iters={} serial_ms={:.2} parallel_ms={:.2} speedup={:.2}x",
+            st.total_shards,
+            total_records,
+            par_res.hits.len(),
+            crate::kernel_max_threads(),
+            iters,
+            ser_ms,
+            par_ms,
+            ser_ms / par_ms.max(1e-6),
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

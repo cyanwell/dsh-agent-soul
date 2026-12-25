@@ -1,6 +1,6 @@
 # AgentSoul
 
-**v4.6.1 · 干净 UI 全栈打磨与独显稳帧**　[本版说明](https://github.com/cyanwell/dsh-agent-soul/blob/v4.6.1/docs/releases/release-notes-4.6.1.md) · [下载 4.6.1 稳定版](https://github.com/cyanwell/dsh-agent-soul/releases/tag/v4.6.1) · [AgentSoul 官网](https://agentsoul.ink/)
+**v4.6.2 · 性能优化、工程闭环与 150 轮 ECHO 压测收口**　[本版发行说明](docs/releases/release-notes-4.6.2.md) · [下载 4.6.2 稳定版](https://github.com/cyanwell/dsh-agent-soul/releases/tag/v4.6.2) · [AgentSoul 官网](https://agentsoul.ink/)
 
 在「记忆 → 记忆观测台」输入问题，查看命中的原件和待核实的关系。例如，问开业年份时，关闭年份不能直接拿来作答。图脉冲可核对待办、草稿与反馈，换气后仍能沿来源查回受保护的原句。4.4 默认保留可读原文，对有疑点的关系给出核实提示。强制拦截仅供隔离研究。
 
@@ -71,7 +71,7 @@
 | **ECHO 分层记忆与纯数理内核** | 4 层索引 + `echo-graph.db` / `ge_conflict` / `historical_bridge` + 软白化与统一来源限定谓词 + 四时间双时态解析 + SCC-safe 拓扑线性化 + `GeneVault` 只追加版本仓 | [`docs/ECHO-ARCHITECTURE.md`](docs/ECHO-ARCHITECTURE.md) · [`v4.3 数理与换气 RFC`](docs/v4/echo-v43-unified-math-and-mingjian-rfc.md) |
 | **换气（HuanQi）× VCTX 虚拟上下文** | Cache-Aware 步级无损遮蔽、逻辑 5 段式 CCP 上下文编译、Blume-Capel `dSB` 三态打包、ECHO × 换气单一代际预算账户与 4 步无损 Round-Trip、VCTX-100M 零新工具虚拟分页 | [`docs/v4/echo-mathematical-foundations.md`](docs/v4/echo-mathematical-foundations.md) · [`docs/v4/echo-v43-unified-math-and-mingjian-rfc.md`](docs/v4/echo-v43-unified-math-and-mingjian-rfc.md) |
 | **只追加账本与安全守卫** | SQLite `mo_ledger` 主动记忆（`promise` 强制双闸人工确认）、检索前计数与交付前原文一致性门禁（失配 fail-closed）、声明式 `L1/L2/L3` 能力门禁与只读模式 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/已知限制.md`](docs/已知限制.md) |
-| **多宿主、事件层与原生端** | 42 个核心 MCP 工具 + 5 主平台 / 2 兼容入口自接入与 Ed25519 审批协调；「灵犀（`presence`）」跨进程事件层；原生 Rust GPU 桌面端（7 栏工作台 + `.soultheme` 动态主题 + 像素穿透桌宠）、Web 控制台与 Android 移动端 | [`docs/BOOTSTRAP-PROMPTS.md`](docs/BOOTSTRAP-PROMPTS.md) · [`mobile/UI-CONTRACT.md`](mobile/UI-CONTRACT.md) |
+| **多宿主、事件层与原生端** | 45 个核心 MCP 工具 + 5 主平台 / 2 兼容入口自接入与 Ed25519 审批协调；「灵犀（`presence`）」跨进程事件层；原生 Rust GPU 桌面端（7 栏工作台 + `.soultheme` 动态主题 + 像素穿透桌宠）、Web 控制台与 Android 移动端 | [`docs/BOOTSTRAP-PROMPTS.md`](docs/BOOTSTRAP-PROMPTS.md) · [`mobile/UI-CONTRACT.md`](mobile/UI-CONTRACT.md) |
 
 ### 多端形态
 

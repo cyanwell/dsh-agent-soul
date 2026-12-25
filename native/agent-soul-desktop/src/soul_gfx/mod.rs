@@ -168,17 +168,18 @@ impl SdfSurfaceStyle {
         top_shimmer: bool,
         mouse_pos: Option<Pos2>,
     ) -> Self {
-        let ov = crate::theme::active_theme_overrides();
-        Self::from_theme_with_overrides(
-            tp,
-            &ov,
-            radius_override,
-            base_fill,
-            accent,
-            left_bar,
-            top_shimmer,
-            mouse_pos,
-        )
+        crate::theme::with_active_theme_overrides(|ov| {
+            Self::from_theme_with_overrides(
+                tp,
+                ov,
+                radius_override,
+                base_fill,
+                accent,
+                left_bar,
+                top_shimmer,
+                mouse_pos,
+            )
+        })
     }
 
     /// 显式按给定 `ThemeOverrides` 派生七大表面材质工艺 (`SurfaceStyleOverride`) 完整几何与光学参数。
@@ -824,9 +825,12 @@ impl SdfSurfaceStyle {
             }
             return self;
         }
-        let ov = crate::theme::active_theme_overrides();
+        let (glass_blur_px, has_surface_override) =
+            crate::theme::with_active_theme_overrides(|ov| {
+                (ov.glass_blur_px, ov.surface_style.is_some())
+            });
         if crate::theme::is_low_power_lite_mode()
-            || ov.glass_blur_px == Some(0)
+            || glass_blur_px == Some(0)
             || tp.glass_refraction <= 0.005
         {
             self.ion_frost = 0.0;
@@ -837,18 +841,16 @@ impl SdfSurfaceStyle {
         }
 
         let norm_glass = (tp.glass_refraction / 0.06).clamp(0.0, 1.0);
-        let blur_scale = ov
-            .glass_blur_px
+        let blur_scale = glass_blur_px
             .map(|px| (px.min(48) as f32 / 24.0).clamp(0.35, 1.25))
             .unwrap_or(1.0);
 
         let mix_val = if tp.id == crate::theme::ThemeId::IonTide {
-            let amount = ov
-                .glass_blur_px
+            let amount = glass_blur_px
                 .map(|px| px.min(48) as f32 / 48.0)
                 .unwrap_or((tp.glass_refraction / 0.06).clamp(0.45, 1.0));
-            if ov.surface_style.is_none() {
-                self.ion_frost = amount.clamp(0.35, 1.0);
+            if !has_surface_override {
+                self.ion_frost = amount.clamp(0.35, 0.62);
             }
             (0.36 + 0.12 * amount).clamp(0.34, 0.50)
         } else {
@@ -883,10 +885,13 @@ impl SdfSurfaceStyle {
     #[inline]
     pub fn with_inner_l1_glass(mut self, tp: &ThemePalette, strength_scale: f32) -> Self {
         let ion_mode = crate::theme::active_ion_window_mode();
-        let ov = crate::theme::active_theme_overrides();
+        let (glass_blur_px, has_surface_override) =
+            crate::theme::with_active_theme_overrides(|ov| {
+                (ov.glass_blur_px, ov.surface_style.is_some())
+            });
         if crate::ion::is_focus_solid_canvas(ion_mode)
             || crate::theme::is_low_power_lite_mode()
-            || ov.glass_blur_px == Some(0)
+            || glass_blur_px == Some(0)
             || tp.glass_refraction <= 0.005
         {
             self.ion_frost = 0.0;
@@ -897,8 +902,7 @@ impl SdfSurfaceStyle {
         }
         let scale = strength_scale.clamp(0.35, 1.25);
         let norm_glass = (tp.glass_refraction / 0.06).clamp(0.0, 1.0);
-        let blur_scale = ov
-            .glass_blur_px
+        let blur_scale = glass_blur_px
             .map(|px| (px.min(48) as f32 / 24.0).clamp(0.35, 1.25))
             .unwrap_or(1.0);
         self.blur_layer = BlurSourceLayer::L1StageBackdrop;
@@ -906,8 +910,8 @@ impl SdfSurfaceStyle {
         self.blur_mix = ((0.22 + 0.14 * norm_glass) * scale * blur_scale).clamp(0.18, 0.38);
         self.glass_gloss = self.glass_gloss.max(0.45);
         self.top_border_boost = self.top_border_boost.max(0.70);
-        if tp.id == crate::theme::ThemeId::IonTide && ov.surface_style.is_none() {
-            self.ion_frost = (0.42 * scale).clamp(0.20, 0.65);
+        if tp.id == crate::theme::ThemeId::IonTide && !has_surface_override {
+            self.ion_frost = (0.42 * scale).clamp(0.20, 0.62);
         }
         self
     }
@@ -1172,6 +1176,15 @@ pub fn effective_gl_refraction_gain(style: &SdfSurfaceStyle, has_blur_tex: bool)
     }
 }
 
+/// 解析送入 `FRAG_SDF_SURFACE` 的暗底自适应边缘散射霜化系数 (`u_ion_frost`)，严格锁死 `[0.0, 0.62]`（JOUSKA 4.6.1）。
+#[inline]
+pub fn effective_gl_ion_frost(style: &SdfSurfaceStyle, has_blur_tex: bool) -> f32 {
+    if effective_gl_blur_mix(style, has_blur_tex) <= 0.002 {
+        return 0.0;
+    }
+    style.ion_frost.clamp(0.0, 0.62)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn emit_gl_sdf_draw(
     gl: &glow::Context,
@@ -1382,15 +1395,9 @@ pub(crate) unsafe fn emit_gl_sdf_draw(
     }
     let eff_blur_mix = effective_gl_blur_mix(style, blur_tex_opt.is_some());
     let eff_refract = effective_gl_refraction_gain(style, blur_tex_opt.is_some());
+    let eff_ion_frost = effective_gl_ion_frost(style, blur_tex_opt.is_some());
     if let Some(loc) = &u.ion_frost {
-        gl.uniform_1_f32(
-            Some(loc),
-            if eff_blur_mix > 0.002 {
-                style.ion_frost.clamp(0.0, 1.0)
-            } else {
-                0.0
-            },
-        );
+        gl.uniform_1_f32(Some(loc), eff_ion_frost);
     }
     if let Some(loc) = &u.refract_gain {
         gl.uniform_1_f32(Some(loc), eff_refract);
@@ -1763,5 +1770,46 @@ mod tests {
 
         // 恢复 Together 避免污染并行单测
         set_active_ion_window_mode(IonWindowMode::Together);
+    }
+
+    #[test]
+    fn v462_optical_bounds_zero_clip_shadow_ion_frost_and_vibrancy() {
+        use crate::ion::IonWindowMode;
+        use crate::theme::{set_active_ion_window_mode, ThemeId};
+
+        set_active_ion_window_mode(IonWindowMode::Together);
+        let tp = ThemeId::IonTide.palette();
+        let outer = SdfSurfaceStyle::for_surface(&tp, SurfaceRole::OuterShell, None, None, None, None);
+
+        // 1. u_ion_frost clamped strictly to [0.0, 0.62]
+        let mut high_frost = outer;
+        high_frost.ion_frost = 1.5;
+        assert!((effective_gl_ion_frost(&high_frost, true) - 0.62).abs() < 1e-6);
+        assert_eq!(effective_gl_ion_frost(&high_frost, false), 0.0);
+        let mut neg_frost = outer;
+        neg_frost.ion_frost = -0.3;
+        assert_eq!(effective_gl_ion_frost(&neg_frost, true), 0.0);
+
+        // 2. Zero-clip shadow pad covers full blur + offset
+        let mut shadowed = outer;
+        shadowed.shadow_blur = 16.0;
+        shadowed.shadow_offset = vec2(2.0, 6.0);
+        shadowed.shadow_color = Color32::from_rgba_unmultiplied(0, 0, 0, 128);
+        let pad = shadow_pad_points(&shadowed);
+        assert!(
+            pad >= shadowed.shadow_blur * 2.0 + shadowed.shadow_offset.y.abs() - 0.01
+                && pad <= 44.0,
+            "shadow_pad_points={pad} must cover shadow reach within [2, 44]"
+        );
+
+        // 3. Noise and refraction caps + shader contains JOUSKA 4.6.1 optical contracts
+        assert!(outer.noise_amount <= 0.0078);
+        assert!(outer.refraction_strength <= 0.06);
+        assert!(shaders::FRAG_SDF_SURFACE.contains("clamp(frost, 0.0, 0.62)"));
+        assert!(shaders::FRAG_SDF_SURFACE.contains("vec3(0.2126, 0.7152, 0.0722)"));
+        assert!(shaders::FRAG_SDF_SURFACE.contains("(u_is_light > 0.5) ? 1.16 : 1.42"));
+        assert!(shaders::FRAG_SDF_SURFACE.contains("pad_window = 1.0 - smoothstep"));
+        assert!(shaders::FRAG_SDF_SURFACE.contains("u_glass_gloss"));
+        assert!(shaders::FRAG_SDF_SURFACE.contains("diag135"));
     }
 }

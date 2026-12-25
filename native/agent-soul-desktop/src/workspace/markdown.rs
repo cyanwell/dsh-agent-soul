@@ -259,11 +259,12 @@ pub fn parse_markdown_blocks_cached(input: &str) -> Arc<[MarkdownBlock]> {
             .iter()
             .position(|entry| entry.hash == hash && entry.source.len() == input.len() && entry.source.as_ref() == input)
         {
-            let entry = cache.entries.remove(index).expect("AST cache entry index was checked");
-            let blocks = Arc::clone(&entry.blocks);
-            cache.entries.push_back(entry);
-            cache.hits = cache.hits.saturating_add(1);
-            return blocks;
+            if let Some(entry) = cache.entries.remove(index) {
+                let blocks = Arc::clone(&entry.blocks);
+                cache.entries.push_back(entry);
+                cache.hits = cache.hits.saturating_add(1);
+                return blocks;
+            }
         }
 
         cache.misses = cache.misses.saturating_add(1);

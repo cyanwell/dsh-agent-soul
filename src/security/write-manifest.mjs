@@ -496,6 +496,7 @@ export const HTTP_WRITE_ROUTES = {
   'PUT /api/coding/hooks': '更新编码生命周期钩子配置',
   'POST /api/coding/hooks/test': '受控测试运行编码生命周期钩子',
   'POST /api/coding/review/trigger': '触发独立代码审查任务',
+  'POST /api/coding/review/triggers/evaluate': '评估代码审查触发器条件并按策略派发审查任务',
   'POST /api/coding/worktrees': '创建隔离工程 Worktree',
   'POST /api/coding/runs': '创建持久工程运行任务',
   'POST /api/dev-account/device/start': '发起 RFC 8628 设备码授权流程',
@@ -970,8 +971,10 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/echo/isotropy/status',
   // ★ v4.0 Wave 6.5：Coding 控制面与统一开发者账号只读视图（0 写盘）
   '/api/coding/config',
+  '/api/coding/project-config',
   '/api/coding/hooks',
   '/api/coding/review/runs',
+  '/api/coding/review/triggers',
   '/api/coding/git/status',
   '/api/coding/worktrees',
   '/api/coding/worktrees/:id/hunks',

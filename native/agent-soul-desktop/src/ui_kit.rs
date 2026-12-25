@@ -723,8 +723,7 @@ pub fn block_card(
 ) {
     // TideArc 蓝图纸面扁平模式（仅在未显式指定七大表面材质工艺时启用；
     // 一旦用户在五维深度工坊选定具体材质工艺，立即穿透走完整 SDF + 工艺微饰管线）。
-    let active_ov = crate::theme::active_theme_overrides();
-    if crate::theme::is_tide_arc_shell() && active_ov.surface_style.is_none() {
+    if crate::theme::is_tide_arc_shell() && crate::theme::active_surface_style_override().is_none() {
         let tokens = crate::tide_r2::ArcBlueprintTokens::from_palette(
             tp,
             tp.id == ThemeId::TideLetterR2,
@@ -770,17 +769,14 @@ pub fn block_card(
         .input(|i| i.pointer.hover_pos())
         .filter(|&m| rect.expand(56.0).contains(m));
     let left_bar = accent.map(|c| palette::with_alpha(c, if tp.is_light { 196 } else { 216 }));
-    let eff_surface = crate::theme::effective_surface_style(tp, &active_ov);
-    let mut style = SdfSurfaceStyle::from_theme_with_overrides(
-        tp,
-        &active_ov,
-        None,
-        None,
-        accent,
-        left_bar,
-        true,
-        hover_pos,
-    );
+    let (eff_surface, mut style) = crate::theme::with_active_theme_overrides(|ov| {
+        (
+            crate::theme::effective_surface_style(tp, ov),
+            SdfSurfaceStyle::from_theme_with_overrides(
+                tp, ov, None, None, accent, left_bar, true, hover_pos,
+            ),
+        )
+    });
     if crate::ion::active(tp) {
         // ION 克制保留一条细左强调轨（而非全透明短路），让激活卡片仍有方位锚点。
         style.left_bar_color = left_bar.unwrap_or_else(|| {
@@ -870,7 +866,7 @@ pub fn block_card(
     } else if accent.is_some()
         && rect.width() >= 180.0
         && rect.height() >= 46.0
-        && active_ov.surface_style.is_none()
+        && crate::theme::active_surface_style_override().is_none()
         && tp.id != ThemeId::IonTide
         // 终末地工业遥测仅挂在顶层大容器（>= 420x140），小卡片减负不再刷满刻度。
         && (tp.id != ThemeId::EndfieldIndustrial
@@ -1036,8 +1032,7 @@ pub(crate) fn apply_l1_glass_if_enabled(
         style.shadow_blur = 0.0;
         return style;
     }
-    let ov = crate::theme::active_theme_overrides();
-    let eff = crate::theme::effective_surface_style(tp, &ov);
+    let eff = crate::theme::active_effective_surface_style(tp);
     let glass_surface = matches!(
         eff,
         crate::theme::SurfaceStyleOverride::Glass
@@ -1275,18 +1270,19 @@ pub(crate) fn paint_fresnel_top_edge(painter: &Painter, rect: Rect, radius: f32,
 
 /// 左侧目录/记忆轨真 L1 玻璃底板样式（玻璃主题走 L1 奶油模糊+菲涅耳边；Focus/低功耗/纸面自动回退净底）。
 pub(crate) fn l1_glass_rail_style(tp: &ThemePalette, hover_pos: Option<Pos2>) -> SdfSurfaceStyle {
-    let ov = crate::theme::active_theme_overrides();
     let fill = palette::with_alpha(tp.surface_0, if tp.is_light { 224 } else { 196 });
-    let mut style = SdfSurfaceStyle::from_theme_with_overrides(
-        tp,
-        &ov,
-        Some(6.0),
-        Some(fill),
-        None,
-        None,
-        false,
-        hover_pos,
-    );
+    let mut style = crate::theme::with_active_theme_overrides(|ov| {
+        SdfSurfaceStyle::from_theme_with_overrides(
+            tp,
+            ov,
+            Some(6.0),
+            Some(fill),
+            None,
+            None,
+            false,
+            hover_pos,
+        )
+    });
     style.border_color = palette::with_alpha(tp.hairline, if tp.is_light { 105 } else { 72 });
     style.border_width = 0.8;
     let mut s = apply_l1_glass_if_enabled(style, tp, 0.36);
@@ -1541,11 +1537,14 @@ pub fn clipped_block_card<R>(
         .input(|i| i.pointer.hover_pos())
         .filter(|&m| rect.expand(56.0).contains(m));
     let left_bar = accent.map(|c| palette::with_alpha(c, if tp.is_light { 196 } else { 216 }));
-    let ov = crate::theme::active_theme_overrides();
-    let eff_surface = crate::theme::effective_surface_style(tp, &ov);
-    let style = SdfSurfaceStyle::from_theme_with_overrides(
-        tp, &ov, None, None, accent, left_bar, true, hover_pos,
-    );
+    let (eff_surface, style) = crate::theme::with_active_theme_overrides(|ov| {
+        (
+            crate::theme::effective_surface_style(tp, ov),
+            SdfSurfaceStyle::from_theme_with_overrides(
+                tp, ov, None, None, accent, left_bar, true, hover_pos,
+            ),
+        )
+    });
     let ret = soul_gfx::with_sdf_clipped_surface(ui, rect, &style, Margin::same(14), add_contents);
     let elapsed = ui.ctx().input(|i| i.time as f32);
     soul_gfx::stage_widgets::paint_surface_style_craft_overlay(
@@ -1869,19 +1868,52 @@ pub fn compact_toolbar_header(
         });
         let goal_left = target.left() + 5.0;
         let goal_width = (target.width() - 10.0).max(8.0);
+        let clock_id = id.with("clock");
+        let now = std::time::Instant::now();
+        let was_settled = left.settled && width.settled;
         left.set_target(goal_left);
         width.set_target(goal_width);
         let moving = if motion == MotionMode::Full {
-            let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.05);
+            let dt = if was_settled {
+                0.0
+            } else {
+                let wall_dt = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<Option<std::time::Instant>>(clock_id).flatten())
+                    .map(|last| now.saturating_duration_since(last).as_secs_f32())
+                    .unwrap_or(0.0);
+                if wall_dt >= 1.0e-4 {
+                    wall_dt
+                } else {
+                    ui.input(|i| {
+                        if i.unstable_dt.is_finite() && i.unstable_dt > 0.0 {
+                            i.unstable_dt
+                        } else {
+                            i.stable_dt
+                        }
+                    })
+                    .max(0.0)
+                }
+            };
             left.step_with_mode(dt, motion) | width.step_with_mode(dt, motion)
         } else {
             left.snap(goal_left);
             width.snap(goal_width);
             false
         };
-        ui.ctx().data_mut(|d| d.insert_temp(id, (left, width)));
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(id, (left, width));
+            if moving {
+                d.insert_temp(clock_id, Some(now));
+            } else {
+                d.insert_temp(clock_id, Option::<std::time::Instant>::None);
+            }
+        });
         if moving {
-            ui.ctx().request_repaint();
+            crate::frame_scheduler::request_repaint_after_if_visible(
+                ui.ctx(),
+                crate::frame_scheduler::TARGET_FRAME_PERIOD,
+            );
         }
         let blade = Rect::from_min_size(
             pos2(left.value, target.bottom() - 2.0),
@@ -1970,10 +2002,32 @@ pub fn render_floating_toast_layer_timed(
             spring
         }
     };
+    let clock_id = id.with("clock");
+    let now = std::time::Instant::now();
+    let was_settled = slide.settled;
     slide.set_target(0.0);
     let error_preempt = !ok && remaining_sec > ui_motion::ION_ERROR_PREEMPT_SEC;
     let moving = if eff_motion == MotionMode::Full && !error_preempt {
-        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
+        let dt = if was_settled {
+            0.0
+        } else {
+            let wall_dt = ctx
+                .data(|d| d.get_temp::<Option<std::time::Instant>>(clock_id).flatten())
+                .map(|last| now.saturating_duration_since(last).as_secs_f32())
+                .unwrap_or(0.0);
+            if wall_dt >= 1.0e-4 {
+                wall_dt
+            } else {
+                ctx.input(|i| {
+                    if i.unstable_dt.is_finite() && i.unstable_dt > 0.0 {
+                        i.unstable_dt
+                    } else {
+                        i.stable_dt
+                    }
+                })
+                .max(0.0)
+            }
+        };
         slide.step_with_mode(dt, eff_motion)
     } else {
         slide.snap(0.0);
@@ -1982,10 +2036,20 @@ pub fn render_floating_toast_layer_timed(
         }
         false
     };
-    ctx.data_mut(|d| d.insert_temp(id, (message.to_string(), slide)));
+    ctx.data_mut(|d| {
+        d.insert_temp(id, (message.to_string(), slide));
+        if moving {
+            d.insert_temp(clock_id, Some(now));
+        } else {
+            d.insert_temp(clock_id, Option::<std::time::Instant>::None);
+        }
+    });
     let (exit_dx, exit_alpha) = toast_exit_anim(remaining_sec, motion, focus_solid);
     if moving || (exit_alpha < 0.999 && exit_alpha > 0.001) {
-        ctx.request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
+        crate::frame_scheduler::request_repaint_after_if_visible(
+            ctx,
+            crate::frame_scheduler::TARGET_FRAME_PERIOD,
+        );
     }
     let dx = (if eff_motion == MotionMode::Full {
         slide.value
@@ -2028,17 +2092,18 @@ pub fn render_floating_toast_layer_timed(
                 0.12,
                 if tp.is_light { 232 } else { 208 },
             );
-            let ov = crate::theme::active_theme_overrides();
-            let mut style = SdfSurfaceStyle::from_theme_with_overrides(
-                &tp,
-                &ov,
-                Some(10.0),
-                Some(fill),
-                Some(accent),
-                Some(palette::with_alpha(accent, 220)),
-                true,
-                None,
-            );
+            let mut style = crate::theme::with_active_theme_overrides(|ov| {
+                SdfSurfaceStyle::from_theme_with_overrides(
+                    &tp,
+                    ov,
+                    Some(10.0),
+                    Some(fill),
+                    Some(accent),
+                    Some(palette::with_alpha(accent, 220)),
+                    true,
+                    None,
+                )
+            });
             style.border_color = palette::with_alpha(accent, if tp.is_light { 165 } else { 150 });
             style = apply_l1_glass_if_enabled(style, &tp, 0.40);
             soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &style);
@@ -4388,8 +4453,7 @@ fn build_glass_panel_shapes(
 #[allow(dead_code)]
 pub fn glass_card(ui: &mut Ui, accent: Option<Color32>, add_contents: impl FnOnce(&mut Ui)) {
     let tp = active_palette();
-    let ov = crate::theme::active_theme_overrides();
-    let eff_surface = crate::theme::effective_surface_style(&tp, &ov);
+    let eff_surface = crate::theme::active_effective_surface_style(&tp);
     let bg_slot = ui.painter().add(Shape::Noop);
     let inner = Frame::NONE
         .inner_margin(Margin::same(14))
@@ -4404,16 +4468,18 @@ pub fn glass_card(ui: &mut Ui, accent: Option<Color32>, add_contents: impl FnOnc
         .ctx()
         .input(|i| i.pointer.hover_pos())
         .filter(|&m| rect.expand(56.0).contains(m));
-    let mut style = SdfSurfaceStyle::from_theme_with_overrides(
-        &tp,
-        &ov,
-        None,
-        Some(fill),
-        accent,
-        None,
-        false,
-        hover_pos,
-    );
+    let mut style = crate::theme::with_active_theme_overrides(|ov| {
+        SdfSurfaceStyle::from_theme_with_overrides(
+            &tp,
+            ov,
+            None,
+            Some(fill),
+            accent,
+            None,
+            false,
+            hover_pos,
+        )
+    });
     if !tp.is_light && !tp.use_chamfer && hover_pos.is_none_or(|m| !rect.contains(m)) {
         style.border_color = palette::with_alpha(tp.hairline, 68);
         style.border_width = style.border_width.min(0.85);
@@ -6603,8 +6669,10 @@ pub fn paint_ion_signature(ui: &Ui, rect: Rect, salt: &'static str) {
         let start = ui.data_mut(|d| *d.get_temp_mut_or_insert_with::<f64>(id, || now));
         let delta_ms = ((now - start).max(0.0) * 1000.0) as f32;
         if delta_ms < ION_PHRASE_MS {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(16));
+            crate::frame_scheduler::request_repaint_after_if_visible(
+                ui.ctx(),
+                crate::frame_scheduler::MEDIUM_FRAME_PERIOD,
+            );
         }
         delta_ms
     } else {

@@ -142,6 +142,7 @@ export function createAmphibiousHuanqiIntervener({
         keepTailFrames,
         ratio,
         force: Boolean(force),
+        rejectNonPositiveSavings: true,
         dryRun: Boolean(dryRun),
       });
 
@@ -286,6 +287,7 @@ export async function handleHarnessCompactApi(req, res, pathname, {
     ...(Number.isFinite(keepTailFrames) ? { keepTailFrames } : {}),
     ...(Number.isFinite(ratio) ? { ratio } : {}),
     force,
+    rejectNonPositiveSavings: body.allowNegativeSavings !== true,
     dryRun,
     llm: wantModelFill ? llm : null,
     checkpointOpts: {

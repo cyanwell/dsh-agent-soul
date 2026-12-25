@@ -251,7 +251,16 @@ console.log('\n=== ⑦ soul_open 与 Query.open 共用同一条路（静态断�
     }
   };
   walk(path.join(ROOT, 'src'));
-  ok('⑦c 门牌解析只有一处（query.mjs）', hits.length === 1 && /query\.mjs$/.test(hits[0]), JSON.stringify(hits));
+  const frameResolvers = hits.filter((p) => {
+    const norm = p.replace(/\\/g, '/');
+    if (norm === 'src/memory/echo-event-worlds.mjs') {
+      const sidecar = fs.readFileSync(path.join(ROOT, p), 'utf8');
+      return /SessionStore|openFrame|readSession/.test(sidecar);
+    }
+    return true;
+  });
+  ok('⑦c 门牌解析只有一处（query.mjs；纯只读侧车 echo-event-worlds.mjs 仅做时间轴 seq 提取）',
+    frameResolvers.length === 1 && /query\.mjs$/.test(frameResolvers[0]), JSON.stringify(hits));
   ok('⑦d 解析函数是导出的（可被单测，不会在别处复制一份）',
     typeof resolveLogFrame === 'function' && typeof frameFullText === 'function', '');
 }

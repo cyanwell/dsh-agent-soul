@@ -319,28 +319,32 @@ pub(super) fn render_jouska_round_recall_view(
             );
             paint_jouska_vertical_weave(ui.painter(), weave_x, &node_ys, thread_col, sheet_bg);
             if recall_t > 0.01 && recall_t < 0.995 && node_ys.len() >= 2 {
-                let top_y = node_ys[0];
-                let bot_y = *node_ys.last().unwrap_or(&top_y);
-                let sweep_y = top_y + (bot_y - top_y) * crate::ui_motion::cubic_ion_ease(recall_t);
-                let glow_a = ((1.0 - recall_t) * 180.0).round().clamp(0.0, 255.0) as u8;
-                ui.painter().line_segment(
-                    [pos2(weave_x, top_y), pos2(weave_x, sweep_y)],
-                    Stroke::new(2.0_f32, palette::with_alpha(tp.accent_secondary, glow_a)),
-                );
-            }
-            if receipt.search_verified && !node_ys.is_empty() {
-                let ring_t = crate::ui_motion::oneshot_ring_progress(
-                    ui.ctx(),
-                    egui::Id::new("echo_jouska_ring_640ms"),
-                    sig.max(1),
-                );
-                if ring_t > 0.001 && ring_t < 0.999 {
-                    crate::ui_kit::paint_star_gold_ripple(
-                        ui.painter(),
-                        pos2(weave_x, node_ys[0]),
-                        6.0,
-                        ring_t,
+                if let Some(&top_y) = node_ys.first() {
+                    let bot_y = *node_ys.last().unwrap_or(&top_y);
+                    let sweep_y =
+                        top_y + (bot_y - top_y) * crate::ui_motion::cubic_ion_ease(recall_t);
+                    let glow_a = ((1.0 - recall_t) * 180.0).round().clamp(0.0, 255.0) as u8;
+                    ui.painter().line_segment(
+                        [pos2(weave_x, top_y), pos2(weave_x, sweep_y)],
+                        Stroke::new(2.0_f32, palette::with_alpha(tp.accent_secondary, glow_a)),
                     );
+                }
+            }
+            if receipt.search_verified {
+                if let Some(&first_y) = node_ys.first() {
+                    let ring_t = crate::ui_motion::oneshot_ring_progress(
+                        ui.ctx(),
+                        egui::Id::new("echo_jouska_ring_640ms"),
+                        sig.max(1),
+                    );
+                    if ring_t > 0.001 && ring_t < 0.999 {
+                        crate::ui_kit::paint_star_gold_ripple(
+                            ui.painter(),
+                            pos2(weave_x, first_y),
+                            6.0,
+                            ring_t,
+                        );
+                    }
                 }
             }
 

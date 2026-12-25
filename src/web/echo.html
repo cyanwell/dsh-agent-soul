@@ -43,6 +43,17 @@
       radial-gradient(500px 200px at 92% 0%, rgba(124, 58, 237, 0.06), transparent 68%),
       linear-gradient(145deg, rgba(255, 253, 248, 0.96), rgba(246, 241, 232, 0.94));
     border-color: rgba(37, 99, 235, 0.24);
+    color: var(--text-primary);
+  }
+  [data-color-scheme="light"] .as-empty,
+  [data-theme="paper"] .as-empty,
+  [data-theme="light"] .as-empty {
+    color: var(--text-secondary);
+  }
+  [data-color-scheme="light"] .as-empty strong,
+  [data-theme="paper"] .as-empty strong,
+  [data-theme="light"] .as-empty strong {
+    color: var(--text-primary);
   }
   .echo-hero-top {
     display: flex;
@@ -87,7 +98,7 @@
   .scope-btn {
     border: 0;
     background: transparent;
-    color: var(--text-secondary, #A6B4D0);
+    color: var(--text-secondary, #C3D3E1);
     padding: 6px 12px;
     border-radius: 11px;
     font-size: 12px;
@@ -97,7 +108,56 @@
     align-items: center;
     gap: 6px;
     white-space: nowrap;
-    transition: all 180ms var(--ease-out);
+    transition: border-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out), transform 150ms var(--ease-out);
+  }
+  [data-color-scheme="light"] .scope-btn,
+  [data-theme="paper"] .scope-btn,
+  [data-theme="light"] .scope-btn {
+    color: var(--text-secondary, #2F3947);
+  }
+  [data-color-scheme="light"] .scope-btn:hover,
+  [data-theme="paper"] .scope-btn:hover,
+  [data-theme="light"] .scope-btn:hover {
+    color: var(--text-primary, #0F1622);
+    background: rgba(20, 73, 177, 0.08);
+  }
+  [data-color-scheme="light"] .surface-pill,
+  [data-theme="paper"] .surface-pill,
+  [data-theme="light"] .surface-pill {
+    color: var(--text-secondary, #2F3947);
+    border-color: var(--border-default);
+    background: rgba(255, 255, 255, 0.78);
+  }
+  [data-color-scheme="light"] .surface-pill.active,
+  [data-theme="paper"] .surface-pill.active,
+  [data-theme="light"] .surface-pill.active {
+    color: var(--accent-ice, #1449B1);
+    border-color: var(--accent-ice, #1449B1);
+    background: rgba(20, 73, 177, 0.10);
+  }
+  [data-color-scheme="light"] #echoTabs .as-tab,
+  [data-theme="paper"] #echoTabs .as-tab,
+  [data-theme="light"] #echoTabs .as-tab {
+    color: var(--text-secondary, #2F3947);
+  }
+  [data-color-scheme="light"] #echoTabs .as-tab.active,
+  [data-theme="paper"] #echoTabs .as-tab.active,
+  [data-theme="light"] #echoTabs .as-tab.active {
+    color: var(--accent-ice, #1449B1);
+    background: #FFFFFF;
+    box-shadow: 0 2px 8px rgba(15, 22, 34, 0.08), inset 0 0 0 1px rgba(20, 73, 177, 0.22);
+  }
+  [data-color-scheme="light"] #echoSearchInput,
+  [data-theme="paper"] #echoSearchInput,
+  [data-theme="light"] #echoSearchInput {
+    background: #FFFFFF;
+    color: var(--text-primary, #0F1622);
+    border-color: var(--border-default);
+  }
+  [data-color-scheme="light"] #echoSearchInput::placeholder,
+  [data-theme="paper"] #echoSearchInput::placeholder,
+  [data-theme="light"] #echoSearchInput::placeholder {
+    color: var(--text-muted, #4E5968);
   }
   .scope-btn:hover {
     color: var(--text-primary);
@@ -165,7 +225,7 @@
     padding: 2px 8px;
     border-radius: 999px;
     cursor: pointer;
-    transition: all 150ms var(--ease-out);
+    transition: border-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out);
   }
   .surface-pill:hover { color: var(--text-primary); border-color: var(--border-glow); }
   .surface-pill.active {
@@ -1541,8 +1601,53 @@
 }
 
 .ion-source{background:transparent;color:var(--ice);border:1px solid var(--ion-accent-border);border-radius:9px;cursor:pointer;padding:7px 10px;margin-top:10px;font:inherit;font-size:12px}
-.ion-source:hover,.ion-source:focus-visible{background:var(--ion-hover);outline:1px solid var(--ice)}
+.ion-source:hover,.ion-source:focus-visible{background:var(--ion-hover);outline:2px solid var(--ice);outline-offset:2px}
 .ion-route{color:var(--text-secondary);font:500 12px/1.5 var(--font-mono,monospace);overflow-wrap:anywhere;white-space:normal}
+
+/* ── UI Constitution v1.0 精工对齐：tabular-nums · 焦点环 · 1px 发丝线 ──── */
+#searchStatsBadge,
+.scope-tag,
+.as-stat-value,
+.v4-obs-badge,
+.v452-mono-pill,
+.v452-epoch-v,
+.pr-metrics dd,
+.hmm-console .as-pill,
+.as-pill,
+.as-num {
+  font-variant-numeric: tabular-nums;
+}
+.echo-hero :focus-visible,
+.as-tab:focus-visible,
+.scope-btn:focus-visible,
+.surface-pill:focus-visible,
+.filter-pill:focus-visible,
+.v4-obs-tab:focus-visible,
+.v4-obs-summary:focus-visible {
+  outline: 2px solid var(--accent-ice);
+  outline-offset: 2px;
+}
+.as-card,
+.hit-card,
+.v4-obs-card,
+.v452-subcard {
+  border-width: 1px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ion-observation *,
+  .hit-card,
+  .echo-hero *,
+  .as-tab,
+  .tab-panel,
+  .evidence-drawer,
+  .drawer-mask,
+  .v4-obs-card,
+  .v452-hop-card {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+}
 
 </style>
 </head>
@@ -1554,7 +1659,7 @@
       <div>
         <h1>
           <span>ECHO 记忆中枢</span>
-          <span class="as-pill info" style="font-size:11.5px;font-family:var(--font-mono)">ECHO　/　4.4</span>
+          <span class="as-pill info" style="font-size:11.5px;font-family:var(--font-mono);font-variant-numeric:tabular-nums">ECHO　/　4.6.2</span>
         </h1>
         <div class="echo-hero-sub">
           查原话、追溯更正，或到「记忆观测台」看看本轮对话为什么想起了它。
@@ -1832,7 +1937,7 @@
     <fieldset data-pulse="controls">
       <header class="pr-banner">
         <div class="pr-title">
-          <div class="pr-overline">ECHO &nbsp; / &nbsp; 4.4 &nbsp; · &nbsp; GRAPH PULSE</div>
+          <div class="pr-overline" style="font-variant-numeric:tabular-nums">ECHO &nbsp; / &nbsp; 4.6.2 &nbsp; · &nbsp; GRAPH PULSE</div>
           <h2>约定复核</h2>
           <p>把原来的要求和这次草稿放在一起核对。已处理的事不再催促。</p>
         </div>

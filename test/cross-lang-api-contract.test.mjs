@@ -16,10 +16,32 @@ import {
   extractApiRsContracts,
   extractModelsMetadata,
   detectAliasConflictsInPayload,
+  detectStructAliasConflictsInPayload,
   detectScalarContractViolations,
   buildNullStressVariant,
   collectLiveContractSamples,
 } from '../tools/verify-api-contract.mjs';
+
+// 明确核实为有意动态 JSON 透传（serde_json::Value）的 GET 路由白名单；
+// 任何新增未强类型化的路由或拼写错误都会触发测试失败，杜绝掩盖真实字段漂移。
+const ALLOWED_DYNAMIC_VALUE_GET_ROUTES = new Set([
+  '/api/aurabot/rust/status',
+  '/api/aurabot/rust/api/config',
+  '/api/aurabot/rust/api/personas',
+  '/api/aurabot/rust/api/logs?limit=160',
+  '/api/aurabot/rust/api/usage',
+  '/api/aurabot/rust/api/stickers',
+  '/api/aurabot/rust/api/modules',
+  '/api/p/always-on-intent/status',
+  '/api/p/always-on-intent/emotion',
+  '/api/vms/env',
+  '/api/vms',
+  '/api/vms/engine/progress',
+  '/api/harness/computer-use/approvals',
+  '/api/echo/vault/proposals?limit=20',
+  '/api/federation/jobs',
+  '<dynamic>', // dynamic query-string routes (github/status, themes/store, harness/projects, aurabot logs)
+]);
 
 test('cross-lang contract: alias dual-key detector catches duplicate field hazard', () => {
   const fakeModels = `
@@ -96,11 +118,42 @@ test('cross-lang contract: api.rs GET response structs all exist in models.rs', 
   assert.ok(contracts.length >= 20, `expected >= 20 GET contracts in api.rs, got ${contracts.length}`);
   assert.ok(meta.aliasRules.length >= 10, `expected >= 10 serde alias rules in models.rs, got ${meta.aliasRules.length}`);
 
-  const missing = contracts.filter((c) => !meta.structs.has(c.rustType));
+  const missing = contracts.filter(
+    (c) => c.rustType !== 'Value' && !meta.structs.has(c.rustType),
+  );
   assert.deepEqual(
     missing,
     [],
     `api.rs references missing models.rs structs: ${JSON.stringify(missing)}`,
+  );
+
+  const unexpectedValueRoutes = contracts.filter(
+    (c) => c.rustType === 'Value' && !ALLOWED_DYNAMIC_VALUE_GET_ROUTES.has(c.route),
+  );
+  assert.deepEqual(
+    unexpectedValueRoutes,
+    [],
+    `api.rs has unreviewed serde_json::Value GET routes: ${JSON.stringify(unexpectedValueRoutes)}`,
+  );
+
+  // 反证 + 正证：struct-scoped alias 检测精准拦截嵌套 TeamWorkerInfo(name/id)，不误报无关对象
+  const teamBad = {
+    ok: true,
+    instances: [{ id: 'sw-1', title: 'Swarm', workers: [{ name: 'w1', id: 'w1', status: 'waiting' }] }],
+  };
+  const teamConflicts = detectStructAliasConflictsInPayload(
+    teamBad,
+    'TeamInstancesResponse',
+    meta,
+  );
+  assert.equal(teamConflicts.length, 1);
+  assert.equal(teamConflicts[0].structName, 'TeamWorkerInfo');
+  assert.equal(teamConflicts[0].jsonPath, '$.instances[0].workers[0]');
+
+  const unrelatedOk = { ok: true, harnesses: [{ id: 'h1', name: 'Default Harness' }] };
+  assert.deepEqual(
+    detectStructAliasConflictsInPayload(unrelatedOk, 'HarnessesResponse', meta),
+    [],
   );
 });
 

@@ -134,20 +134,16 @@ await check('HTTP 服务 + 接口 + 五槽位', async () => {
     if (fr.frames.length !== 4) throw new Error('帧数不对 ' + fr.frames.length);
     const se = await (await fetch(base + '/api/search?q=' + encodeURIComponent('索引') + '&session=' + encodeURIComponent(sid), { headers: { 'X-Soul-Token': token } })).json();
     if (!se.hits.length) throw new Error('检索没命中');
-    // ★ 2026-11-07 改：/ 现在是仪表盘（数据 + 器官 + 环境），五槽位搬到 /chat 去了。
-    //   这不是放宽，是判据跟着设计走：**每一条检查它该检查的那个页**。
-    // ★ 2026-11-11：dashboard 已挪到 /dashboard（server.mjs:780 写着「/ 给对话，dashboard 挪到 /dashboard」）。
-    //   旧断言还在查 /，而 / 现在是 shell.html —— 于是它永远找不到 cards。
+    // ★ 2026-11-07 改：/ 现在是对话工作台（shell.html），/dashboard 保留完整诊断页（v2.5 起直接 200 返回 dashboard.html，不再 302 跳回废弃星系）。
     const dashResponse = await fetch(base + '/dashboard', { redirect: 'manual' });
-    if (dashResponse.status !== 302 || dashResponse.headers.get('location') !== '/') throw new Error('/dashboard 应重定向到星系首页');
-    const dash = await (await fetch(base + '/', { headers: { 'X-Soul-Token': token } })).text();
-    if (!dash.includes('<canvas id="galaxy-canvas"></canvas>') && !dash.includes('<canvas id="c"></canvas>')) {
-      throw new Error('星系首页缺画布 (<canvas id="galaxy-canvas"> 或 <canvas id="c">)');
+    if (dashResponse.status !== 200) throw new Error('/dashboard 应直接返回 200 诊断页，实际 ' + dashResponse.status);
+    const dash = await dashResponse.text();
+    for (const need of ['/api/overview', '/api/runtime-status']) {
+      if (!dash.includes(need)) throw new Error('/dashboard 诊断页缺: ' + need);
     }
-    for (const need of ['/api/status', '/api/overview']) {
-      if (!dash.includes(need)) throw new Error('星系首页缺: ' + need);
-    }
-    if (dash.length < 3000) throw new Error('星系首页太小: ' + dash.length + ' 字节');
+    if (dash.length < 3000) throw new Error('/dashboard 诊断页太小: ' + dash.length + ' 字节');
+    const homeHtml = await (await fetch(base + '/', { headers: { 'X-Soul-Token': token } })).text();
+    if (homeHtml.length < 3000) throw new Error('/ 首页太小: ' + homeHtml.length + ' 字节');
     const chat = await (await fetch(base + '/chat')).text();
     const slotsV4 = ['id="paneLeft"', 'id="paneMain"', 'id="msgsView"', 'id="inp"'];
     const slotsLegacy = ['id="main"', 'id="sidebar"', 'id="msgs"', 'id="overlay"', 'settings.section'];

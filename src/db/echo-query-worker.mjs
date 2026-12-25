@@ -11,15 +11,41 @@ import { resolveTernaryKernelEndpoint } from './echo-ternary-client.mjs';
 
 const ECHO_BUSY_TIMEOUT_MS = 20;
 const HYBRID_DEADLINE_MS = 15_000;
+const MIN_CONCURRENT_WRITE_RETRY_BUDGET_MS = 500;
 export const FTS_DEFAULT_TIMEOUT_MS = 10_000;
 export const FTS_MAX_TIMEOUT_MS = 30_000;
 const FTS_BUDGET_HEADROOM_MS = 500;
 const MAX_FTS_CONCURRENCY = 4;
 const DEFAULT_SNIPPET_CHARS = 280;
+const DEFAULT_ECHO_WORKER_IDLE_MS = 60_000;
 let hybridWorker;
 let idleFtsWorker = null;
+let idleFtsTimer = null;
 let activeFtsWorkers = 0;
 let ftsWorkerGeneration = 0;
+
+function echoWorkerIdleTimeoutMs() {
+  const raw = process.env.AGENT_SOUL_ECHO_WORKER_IDLE_MS;
+  if (raw !== undefined && raw !== '') {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 0) return Math.trunc(n);
+  }
+  return DEFAULT_ECHO_WORKER_IDLE_MS;
+}
+
+function clearHybridIdleTimer(state) {
+  if (state && state.idleTimer) {
+    clearTimeout(state.idleTimer);
+    state.idleTimer = null;
+  }
+}
+
+function clearFtsIdleTimer() {
+  if (idleFtsTimer) {
+    clearTimeout(idleFtsTimer);
+    idleFtsTimer = null;
+  }
+}
 let nextRequestId = 0;
 let nextObserverId = 0;
 const windowObservers = new WeakMap();
@@ -66,9 +92,11 @@ export function isEchoReadLocked(err) {
     || (Number(err?.errcode) & 255) === 6 || /database (?:table )?is (?:locked|busy)/i.test(err?.message || '');
 }
 
-export function emptyEchoRecall(code) {
+export function emptyEchoRecall(code, stageTimings = null) {
   if (code !== 'ECHO_QUERY_ABORTED') console.warn('[echo-query] recall degraded: ' + code);
-  return { ok: true, abstained: true, abstainReason: code, verdict: 'abstain', confidence: 0, results: [], items: [] };
+  const out = { ok: true, abstained: true, abstainReason: code, verdict: 'abstain', confidence: 0, results: [], items: [] };
+  if (stageTimings && typeof stageTimings === 'object') out.stageTimings = stageTimings;
+  return out;
 }
 
 export function awaitEchoAbortable(value, signal) {
@@ -110,14 +138,33 @@ export function withShortEchoReadTimeout(db, read) {
 }
 
 function updateWorkerLifetime(state) {
-  if (state.stopped) return;
+  if (state.stopped) {
+    clearHybridIdleTimer(state);
+    return;
+  }
   if (state.retiring && ![...state.pending.values()].some((pending) => !pending.cancelCode)) {
+    clearHybridIdleTimer(state);
     if (!state.terminating) {
       state.terminating = true;
       state.worker.terminate().catch(() => {});
     }
   } else if (state.pending.size === 0) {
     state.worker.unref();
+    clearHybridIdleTimer(state);
+    const idleMs = echoWorkerIdleTimeoutMs();
+    if (idleMs > 0) {
+      state.idleTimer = setTimeout(() => {
+        state.idleTimer = null;
+        if (state.stopped || state.pending.size > 0 || state.terminating) return;
+        state.retiring = true;
+        state.terminating = true;
+        if (hybridWorker === state) hybridWorker = undefined;
+        state.worker.terminate().catch(() => {});
+      }, idleMs);
+      if (typeof state.idleTimer.unref === 'function') state.idleTimer.unref();
+    }
+  } else {
+    clearHybridIdleTimer(state);
   }
 }
 
@@ -136,11 +183,12 @@ function getHybridWorker() {
   const worker = new Worker(new URL(import.meta.url), {
     workerData: { hybrid: true }, execArgv: [], env: SHARE_ENV,
   });
-  const state = { worker, pending: new Map(), cancelled: new Map(), stopped: false, retiring: false, terminating: false };
+  const state = { worker, pending: new Map(), cancelled: new Map(), stopped: false, retiring: false, terminating: false, idleTimer: null };
   hybridWorker = state;
   const stop = () => {
     if (state.stopped) return;
     state.stopped = true;
+    clearHybridIdleTimer(state);
     if (hybridWorker === state) hybridWorker = undefined;
     for (const [id, pending] of state.pending) {
       settleHybrid(state, id, null, pending.cancelCode || 'ECHO_QUERY_WORKER_UNAVAILABLE');
@@ -153,6 +201,16 @@ function getHybridWorker() {
   worker.on('message', async (msg) => {
     if (state.stopped) return;
     const pending = state.pending.get(msg.id);
+    if (msg.type === 'stageTimings') {
+      if (pending && !pending.cancelCode && msg.stageTimings && typeof msg.stageTimings === 'object') {
+        pending.stageTimings = { ...(pending.stageTimings || {}), ...msg.stageTimings };
+        if (pending.timingHooks?.stageTimingsRef && typeof pending.timingHooks.stageTimingsRef === 'object') {
+          Object.assign(pending.timingHooks.stageTimingsRef, pending.stageTimings);
+        }
+        try { pending.timingHooks?.onStageTimings?.({ ...pending.stageTimings }); } catch {}
+      }
+      return;
+    }
     if (msg.callback) {
       if (!pending || pending.cancelCode) return;
       try {
@@ -217,6 +275,9 @@ export function queryHybridInWorker(db, query, options, defaultGenome) {
     signal,
     isotropyFrame,
     recallSnapshot,
+    retryOnConcurrentWrite,
+    onStageTimings,
+    stageTimingsRef,
     ...rest
   } = options;
   const vectorHandle = vectorDb?.db ?? vectorDb;
@@ -290,16 +351,54 @@ export function queryHybridInWorker(db, query, options, defaultGenome) {
     const split = readWindowObserver(vectorHandle, vectorDbPath);
     return split ? meta + '|' + split : null;
   };
-  const dispatch = (windowVersion, deadlineMs = explicitDeadlineMs) => dispatchQuery(
-    { dbPath, vectorDbPath, query, options: workerOptions, windowVersion }, callbacks, signal, deadlineMs,
+  const dispatch = (windowVersion, deadlineMs = explicitDeadlineMs, timingHooks = null) => dispatchQuery(
+    { dbPath, vectorDbPath, query, options: workerOptions, windowVersion }, callbacks, signal, deadlineMs, timingHooks,
   );
   const version = observe ? readVersion() : null;
-  if (!version) return dispatch(null);
-  return dispatch(version).then((result) => {
+  if (!version) return dispatch(null, explicitDeadlineMs, { onStageTimings, stageTimingsRef });
+  return dispatch(version, explicitDeadlineMs, { onStageTimings, stageTimingsRef }).then(async (result) => {
     if (!result || result.abstainReason?.startsWith('ECHO_QUERY_') || readVersion() === version) return result;
-    // A writer committed while this request was in flight. Re-run once using
-    // the worker's own SQLite validation, without borrowing the caller stamp.
-    return dispatch(null, Math.max(1, explicitDeadlineMs - (Date.now() - startedAt)));
+    // Only consider retrying when the completed result actually used the vector
+    // channel (the only path that borrows the caller's windowVersion stamp).
+    const usedVectorChannel = Boolean(
+      result.channels?.vector?.available === true
+      && (Number(result.counts?.vector || 0) > 0 || Number(result.channels?.vector?.count || 0) > 0),
+    );
+    const hasValidCompletedResult = Boolean(result.ok === true && !result.timedOut);
+    const elapsedMs = Date.now() - startedAt;
+    const remainingMs = explicitDeadlineMs - elapsedMs;
+    const allowRetry = retryOnConcurrentWrite !== false;
+    const minRetryBudget = Math.max(MIN_CONCURRENT_WRITE_RETRY_BUDGET_MS, Math.floor(explicitDeadlineMs * 0.4));
+
+    if (!allowRetry || !usedVectorChannel || remainingMs < minRetryBudget) {
+      if (hasValidCompletedResult) {
+        return {
+          ...result,
+          snapshotRace: {
+            concurrentWrite: true,
+            retried: false,
+            reason: !allowRetry ? 'disabled' : (!usedVectorChannel ? 'vector_unused' : 'insufficient_budget'),
+          },
+        };
+      }
+      return result;
+    }
+
+    // Bounded single retry using the worker's own SQLite validation.
+    // Never discard a valid completed first result if the retry fails or times out.
+    const retryResult = await dispatch(null, remainingMs, { onStageTimings, stageTimingsRef });
+    if (hasValidCompletedResult && (!retryResult || retryResult.ok !== true || retryResult.abstainReason?.startsWith('ECHO_QUERY_'))) {
+      return {
+        ...result,
+        snapshotRace: {
+          concurrentWrite: true,
+          retried: true,
+          fallbackToFirst: true,
+          retryReason: retryResult?.abstainReason || 'retry_failed',
+        },
+      };
+    }
+    return retryResult;
   });
 }
 
@@ -307,7 +406,7 @@ export function buildEchoL0InWorker(dbPath, signal) {
   return dispatchQuery({ dbPath, buildL0: true }, {}, signal);
 }
 
-function dispatchQuery(request, callbacks, signal, deadlineMs = HYBRID_DEADLINE_MS) {
+function dispatchQuery(request, callbacks, signal, deadlineMs = HYBRID_DEADLINE_MS, timingHooks = null) {
   if (signal?.aborted) return Promise.resolve(emptyEchoRecall('ECHO_QUERY_ABORTED'));
   return new Promise((resolve) => {
     let state;
@@ -315,6 +414,7 @@ function dispatchQuery(request, callbacks, signal, deadlineMs = HYBRID_DEADLINE_
     catch { resolve(emptyEchoRecall('ECHO_QUERY_WORKER_UNAVAILABLE')); return; }
     const { worker } = state;
     const id = ++nextRequestId;
+    const startedAt = Date.now();
     const cancelled = new Int32Array(new SharedArrayBuffer(4));
     const cancel = (code) => {
       const pending = state.pending.get(id);
@@ -332,12 +432,32 @@ function dispatchQuery(request, callbacks, signal, deadlineMs = HYBRID_DEADLINE_
       }, 1000).unref());
       try { worker.postMessage({ cancel: id }); }
       catch { settleHybrid(state, id, null, code); return; }
-      if (code === 'ECHO_QUERY_TIMEOUT') settleHybrid(state, id, null, code);
-      else pending.timer = setTimeout(() => settleHybrid(state, id, null, code), 75);
+      if (code === 'ECHO_QUERY_TIMEOUT') {
+        const t = pending.stageTimings || {};
+        const timeoutTimings = {
+          ftsMs: Number(t.ftsMs || 0),
+          vectorMs: Number(t.vectorMs || 0),
+          ledgerMs: Number(t.ledgerMs || 0),
+          cragMs: Number(t.cragMs || 0),
+          totalMs: Math.max(0, Date.now() - pending.startedAt),
+          workerFallback: true,
+          timedOut: true,
+        };
+        if (timingHooks?.stageTimingsRef && typeof timingHooks.stageTimingsRef === 'object') {
+          Object.assign(timingHooks.stageTimingsRef, timeoutTimings);
+        }
+        try { timingHooks?.onStageTimings?.(timeoutTimings); } catch {}
+        pending.timer = undefined;
+        state.pending.delete(id);
+        pending.signal?.removeEventListener('abort', pending.abort);
+        updateWorkerLifetime(state);
+        pending.resolve(emptyEchoRecall(code, timeoutTimings));
+      } else pending.timer = setTimeout(() => settleHybrid(state, id, null, code), 75);
     };
     const abort = () => cancel('ECHO_QUERY_ABORTED');
     const timer = setTimeout(() => cancel('ECHO_QUERY_TIMEOUT'), deadlineMs);
-    state.pending.set(id, { resolve, timer, callbacks, signal, abort });
+    state.pending.set(id, { resolve, timer, callbacks, signal, abort, startedAt, stageTimings: null, timingHooks });
+    clearHybridIdleTimer(state);
     signal?.addEventListener('abort', abort, { once: true });
     worker.ref();
     try { worker.postMessage({ id, cancelled, ...request }); }
@@ -440,6 +560,10 @@ function serveHybridQueries() {
         ...options,
         signal,
         checkCancelled,
+        onStageTimings: (timings) => {
+          if (signal.aborted || !timings || typeof timings !== 'object') return;
+          try { parentPort.postMessage({ id, type: 'stageTimings', stageTimings: timings }); } catch {}
+        },
         ...(options.embedder ? { embedder: { ...options.embedder, embedQueries: modelCallback('embed') } } : {}),
         ...(options.hasFallbackEmbedder === true ? {
           resolveEmbedderForModel: async (modelMeta) => ({
@@ -455,6 +579,9 @@ function serveHybridQueries() {
         const existingTimings = result.stageTimings && typeof result.stageTimings === 'object' ? result.stageTimings : {};
         result.stageTimings = {
           ...existingTimings,
+          ftsMs: existingTimings.ftsMs ?? Number(result.channels?.fts?.ms ?? 0),
+          ledgerMs: existingTimings.ledgerMs ?? Number(result.channels?.ledger?.ms ?? 0),
+          cragMs: existingTimings.cragMs ?? 0,
           vectorMs: existingTimings.vectorMs ?? Number(result.channels?.vector?.ms ?? embedCallbackMs),
           workerFallback: false,
           timedOut: false,
@@ -514,6 +641,7 @@ function createFtsWorkerSlot() {
 
 function acquireFtsWorkerSlot() {
   if (idleFtsWorker && !idleFtsWorker.stopped && !idleFtsWorker.busy) {
+    clearFtsIdleTimer();
     const slot = idleFtsWorker;
     idleFtsWorker = null;
     slot.busy = true;
@@ -531,6 +659,19 @@ function releaseFtsWorkerSlot(slot) {
   if (!idleFtsWorker) {
     idleFtsWorker = slot;
     slot.worker.unref();
+    clearFtsIdleTimer();
+    const idleMs = echoWorkerIdleTimeoutMs();
+    if (idleMs > 0) {
+      idleFtsTimer = setTimeout(() => {
+        idleFtsTimer = null;
+        if (idleFtsWorker === slot && !slot.busy && !slot.stopped) {
+          idleFtsWorker = null;
+          slot.stopped = true;
+          slot.worker.terminate().catch(() => {});
+        }
+      }, idleMs);
+      if (typeof idleFtsTimer.unref === 'function') idleFtsTimer.unref();
+    }
     return;
   }
   slot.stopped = true;
@@ -546,7 +687,29 @@ function respawnCleanIdleFtsWorker() {
   }
 }
 
+export function disposeHybridWorker() {
+  if (!hybridWorker) return;
+  const state = hybridWorker;
+  hybridWorker = undefined;
+  state.retiring = true;
+  clearHybridIdleTimer(state);
+  if (state.pending.size === 0 && !state.terminating && !state.stopped) {
+    state.terminating = true;
+    state.worker.terminate().catch(() => {});
+  }
+}
+
+export function getHybridWorkerStats() {
+  return {
+    alive: Boolean(hybridWorker && !hybridWorker.stopped),
+    pendingCount: hybridWorker ? hybridWorker.pending.size : 0,
+    retiring: Boolean(hybridWorker?.retiring),
+    idleTimeoutMs: echoWorkerIdleTimeoutMs(),
+  };
+}
+
 export function disposeFtsWorkerPool() {
+  clearFtsIdleTimer();
   if (idleFtsWorker) {
     const slot = idleFtsWorker;
     idleFtsWorker = null;
@@ -561,6 +724,7 @@ export function getFtsWorkerPoolStats() {
     idleGeneration: idleFtsWorker && !idleFtsWorker.stopped ? idleFtsWorker.generation : null,
     activeCount: activeFtsWorkers,
     totalSpawned: ftsWorkerGeneration,
+    idleTimeoutMs: echoWorkerIdleTimeoutMs(),
   };
 }
 
@@ -958,9 +1122,17 @@ function serveFtsQueries() {
 
       const wordsFace = mappedSurface === 'both' ? res.words : (mappedSurface === 'words' ? res.words : null);
       const summariesFace = mappedSurface === 'both' ? res.summaries : (mappedSurface === 'summaries' ? res.summaries : null);
-      const wordItems = (wordsFace?.results || []).map(formatWorkerFtsHit);
-      const summaryItems = (summariesFace?.results || []).map(formatWorkerFtsHit);
-      const items = wordItems.concat(summaryItems);
+      const rawWordHits = wordsFace?.results || [];
+      const rawSummaryHits = summariesFace?.results || [];
+      const items = new Array(rawWordHits.length + rawSummaryHits.length);
+      for (let i = 0; i < rawWordHits.length; i += 1) {
+        items[i] = formatWorkerFtsHit(rawWordHits[i]);
+      }
+      for (let i = 0; i < rawSummaryHits.length; i += 1) {
+        items[rawWordHits.length + i] = formatWorkerFtsHit(rawSummaryHits[i]);
+      }
+      const wordCount = rawWordHits.length;
+      const summaryCount = rawSummaryHits.length;
 
       const candidates = faces.reduce((acc, f) => acc + Number(f.candidates || 0), 0);
       const scanned = faces.reduce((acc, f) => acc + Number(f.scanned || 0), 0);
@@ -986,7 +1158,7 @@ function serveFtsQueries() {
         timedOut,
         matchCountComplete,
         aligned: true,
-        perSurface:{words:receipt(wordsFace,wordItems.length), summaries:receipt(summariesFace,summaryItems.length)},
+        perSurface:{words:receipt(wordsFace,wordCount), summaries:receipt(summariesFace,summaryCount)},
         filters:{limitPerSurface:limit, since:since||null, until:until||null, timeComparedAs:'julianday-instant'},
         fallback: res.fallback || {
           used: false,
@@ -998,8 +1170,8 @@ function serveFtsQueries() {
         },
         counts: {
           total: items.length,
-          words: wordItems.length,
-          summaries: summaryItems.length,
+          words: wordCount,
+          summaries: summaryCount,
           candidates,
           scanned,
           batches,

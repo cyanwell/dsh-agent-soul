@@ -62,8 +62,8 @@ fn hmm_state_color(state: &str) -> Color32 {
 
 fn short_iso(s: &str) -> String {
     let t = s.trim();
-    if t.len() >= 19 {
-        t[5..19].replace('T', " ")
+    if t.chars().count() >= 19 {
+        crate::panels::safe_char_slice(t, 5, 19).replace('T', " ")
     } else if t.is_empty() {
         "-".to_string()
     } else {

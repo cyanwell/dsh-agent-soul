@@ -144,7 +144,7 @@ export function extractTemporalQuerySpec(query, nowMs = Date.now()) {
   }
   const direction = /\b(?:chronological(?:ly)?|order|first and last)\b|排序|先后/u.test(low) ? 'chronological'
     : /\b(latest|most recent|newest|current|now)\b|最新|最近|目前|当前|现值/u.test(low) ? 'latest'
-    : /\b(earliest|oldest|first|chronological|before)\b|最早|先后|之前|最初|原先/u.test(low) ? 'earliest'
+    : /\b(earliest|oldest|first|initial|original|chronological|before)\b|最早|最先|起初|一开始|当初|第一[笔次版任个条]|初版|先后|之前|最初|原先/u.test(low) ? 'earliest'
       : null;
   const isEvolutionChain = /(?:变更|演变|演进|历次|历程|改过几次|每次变更|先后变化|变化过程|变更链|\b(?:change history|evolution|timeline|all changes|revision history)\b)/iu.test(text);
   const temporalMode = ordinalAnchor

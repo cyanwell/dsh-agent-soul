@@ -345,15 +345,16 @@ impl VmPanelState {
                     self.viewer_fetching = false;
                     if vm_id == self.viewer_vm_id {
                         match result {
-                            Ok(bytes) => {
-                                if let Ok(img) = image::load_from_memory(&bytes) {
-                                    let rgba_img = img.to_rgba8();
-                                    let (w, h) = rgba_img.dimensions();
+                            Ok(frame) => {
+                                let w = frame.width;
+                                let h = frame.height;
+                                let expected = w.saturating_mul(h).saturating_mul(4);
+                                if w > 0 && h > 0 && frame.rgba.len() == expected {
                                     let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                                        [w as usize, h as usize],
-                                        rgba_img.as_raw(),
+                                        [w, h],
+                                        &frame.rgba,
                                     );
-                                    self.viewer_size = [w as usize, h as usize];
+                                    self.viewer_size = [w, h];
                                     if let Some(tex) = &mut self.viewer_tex {
                                         tex.set(color_img, egui::TextureOptions::LINEAR);
                                     } else {

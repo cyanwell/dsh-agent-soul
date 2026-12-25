@@ -5,7 +5,7 @@
 //!   保证概览侧栏与 Powertools 仪表盘两套新组件同源取色。
 //! ★ 只服务新组件，不改动既有的双世界主题（`theme.rs`）。
 
-use crate::theme::{active_theme, active_theme_overrides, ThemeId};
+use crate::theme::{active_theme, ThemeId};
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{pos2, vec2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, Style};
 use std::f32::consts::{PI, TAU};
@@ -128,8 +128,7 @@ static THEMED_ONYX_CACHE: OnceLock<[OnyxTokens; ThemeId::COUNT]> = OnceLock::new
 /// 获取与当前全局活跃 `ThemeId`（及 5 轴 `palette_theme_id` 混搭覆写）实时同步的 `OnyxTokens`（完整覆盖全系列旗舰主题）。
 pub fn onyx() -> &'static OnyxTokens {
     let table = THEMED_ONYX_CACHE.get_or_init(|| ThemeId::ALL.map(onyx_for));
-    let resolved = active_theme_overrides()
-        .palette_theme_id
+    let resolved = crate::theme::with_active_theme_overrides(|ov| ov.palette_theme_id)
         .unwrap_or_else(active_theme);
     &table[resolved.slot_index()]
 }

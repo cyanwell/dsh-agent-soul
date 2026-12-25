@@ -177,7 +177,7 @@ test('1. POST /api/internal/aurabot/turn: auth gate, SocialToolGuard isolation, 
     assert.equal(typeof rLoop.json.ms, 'number');
     assert.deepEqual(seenLoopTools, ['qq_web_search', 'soul_echo_graph', 'soul_echo_search'], 'AgentLoop 必须强制只看到社交安全只读与受控搜索工具');
 
-    // 4) Graceful fallback to direct LlmClient.chat when AgentLoop fails
+    // 4) Wave 3 unified contract: AgentLoop failure MUST NOT silently bypass SessionStore to call LlmClient.chat()
     failLoop = true;
     const rFallback = await httpReq(port, 'POST', '/api/internal/aurabot/turn', {
       chatKey: 'private:20002',
@@ -194,17 +194,13 @@ test('1. POST /api/internal/aurabot/turn: auth gate, SocialToolGuard isolation, 
       ],
       modelOverride: { model: 'custom-chat-model', reasoningEffort: 'low' },
     }, { 'X-Soul-Token': token });
-    assert.equal(rFallback.status, 200);
-    assert.equal(rFallback.json.ok, true);
-    assert.equal(rFallback.json.reply, '来自直连 LlmClient 的兜底回复');
-    assert.equal(rFallback.json.model, 'custom-chat-model');
-    assert.deepEqual(rFallback.json.usage, { promptTokens: 25, completionTokens: 12, totalTokens: 37 });
-    assert.equal(directCalls.length, 1);
-    assert.equal(directCalls[0].messages[0].role, 'system');
-    assert.equal(directCalls[0].messages[0].content, '系统人格');
-    const lastDirectContent = directCalls[0].messages[directCalls[0].messages.length - 1].content;
-    assert.ok(lastDirectContent.startsWith('你好呀'), `expected greeting prefix, got: ${lastDirectContent}`);
-    assert.ok(lastDirectContent.includes('【本轮工具通道'), `expected tool-channel notice, got: ${lastDirectContent}`);
+    assert.equal(rFallback.status, 502);
+    assert.equal(rFallback.json.ok, false);
+    assert.equal(rFallback.json.via, 'agentLoop');
+    assert.equal(directCalls.length, 0, 'must never bypass SessionStore to call llm.chat() when loop is available');
+    assert.match(String(rFallback.json.error || ''), /simulated loop failure/);
+    const errFrames = store.load('ab-rust-private-20002')?.frames || [];
+    assert.ok(errFrames.some((f) => f && f.type === 'error'), 'must persist FRAME.ERROR in SessionStore');
 
     // 5) /aurabot-legacy redirects 302 -> /aurabot
     const redir = await httpReq(port, 'GET', '/aurabot-legacy');

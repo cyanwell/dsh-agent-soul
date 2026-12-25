@@ -54,6 +54,7 @@ export const KNOWN_AGENT_SOUL_EFFECT_MAP = Object.freeze({
   tool_log_read: READ_CLASS,
   todo_read: READ_CLASS,
   ask_user: READ_CLASS,
+  tool_activate_group: READ_CLASS,
   write_file: WRITE_CLASS,
   edit_file: WRITE_CLASS,
   patch_file: WRITE_CLASS,
@@ -203,6 +204,299 @@ export function resolveEffectiveToolDef(toolName, args = {}, toolDef = null) {
   };
 }
 
+export const TOOL_ACTIVATE_GROUP_NAME = 'tool_activate_group';
+
+export const CORE_TOOL_NAMES = Object.freeze(new Set([
+  // File read / write / edit / search
+  'read_file',
+  'read_file_range',
+  'write_file',
+  'edit_file',
+  'patch_file',
+  'apply_patch',
+  'multi_edit',
+  'list_dir',
+  'glob',
+  'glob_files',
+  'grep',
+  'grep_files',
+  'workspace_status',
+  // Shell & background jobs
+  'run_shell',
+  'job_start',
+  'job_output',
+  'job_kill',
+  'job_list',
+  // Todo / ask / delegate / tool log
+  'todo_read',
+  'todo_write',
+  'ask_user',
+  'delegate',
+  'tool_log_read',
+  // Core ECHO read-only
+  'soul_echo_search',
+  'soul_echo_graph',
+  'soul_echo_open',
+  'soul_echo_stats',
+  // On-demand PTC
+  'soul_ptc_catalog',
+  'soul_ptc_exec',
+  // Tiered activator itself
+  TOOL_ACTIVATE_GROUP_NAME,
+]));
+
+export const EXTENSION_TOOL_GROUPS = Object.freeze([
+  'swarm',
+  'committee',
+  'cua',
+  'dejavu',
+  'qq',
+  'federation',
+  'vm',
+  'always_on',
+  'team',
+  'heavy_dev',
+  'harness',
+  'acp',
+  'voice',
+  'dsh',
+  'dualcore',
+  'soul_extra',
+  'mcp',
+  'extra',
+]);
+
+export function normalizeToolLoadMode(raw) {
+  return String(raw || '').trim().toLowerCase() === 'tiered' ? 'tiered' : 'full';
+}
+
+export function resolveToolGroup(toolName, toolDef = null) {
+  if (toolDef && typeof toolDef.group === 'string' && toolDef.group.trim()) {
+    return toolDef.group.trim().toLowerCase();
+  }
+  const name = String(toolName || '').trim();
+  if (!name) return 'extra';
+  if (CORE_TOOL_NAMES.has(name) || name.startsWith('job_') || name.startsWith('todo_')) {
+    return 'core';
+  }
+  if (name.startsWith('swarm_')) return 'swarm';
+  if (name.startsWith('committee_') || name.startsWith('dag_')) return 'committee';
+  if (name.startsWith('soul_cua_') || name.startsWith('cua_')) return 'cua';
+  if (name.startsWith('dejavu_')) return 'dejavu';
+  if (name.startsWith('qq_')) return 'qq';
+  if (name.startsWith('soul_federation_') || name.startsWith('federation_')) return 'federation';
+  if (name.startsWith('soul_vm_') || name.startsWith('vm_')) return 'vm';
+  if (name.startsWith('always_on_')) return 'always_on';
+  if (name.startsWith('team_')) return 'team';
+  if (
+    name === 'harness_run_test_gate'
+    || name === 'harness_git_checkpoint'
+    || name === 'harness_core_readiness'
+    || name.startsWith('heavy_dev_')
+  ) {
+    return 'heavy_dev';
+  }
+  if (name.startsWith('harness_')) return 'harness';
+  if (name.startsWith('acp_')) return 'acp';
+  if (name.startsWith('live_voice_') || name.startsWith('voice_')) return 'voice';
+  if (name.startsWith('dsh_')) return 'dsh';
+  if (name.startsWith('dualcore_')) return 'dualcore';
+  if (name.startsWith('soul_')) return 'soul_extra';
+  if (MCP_NAMESPACED_RE.test(name)) return 'mcp';
+  return 'extra';
+}
+
+function getSpecName(spec) {
+  if (!spec || typeof spec !== 'object') return '';
+  return String(spec.name || (spec.function && spec.function.name) || '').trim();
+}
+
+function normalizeActiveGroupSet(activeGroups) {
+  const out = new Set(['core']);
+  if (!activeGroups) return out;
+  const iter = activeGroups instanceof Set || Array.isArray(activeGroups)
+    ? activeGroups
+    : [activeGroups];
+  for (const g of iter) {
+    const clean = String(g || '').trim().toLowerCase();
+    if (clean) out.add(clean);
+  }
+  return out;
+}
+
+export function isGroupActive(group, activeGroups) {
+  const g = String(group || '').trim().toLowerCase() || 'extra';
+  if (g === 'core') return true;
+  const set = normalizeActiveGroupSet(activeGroups);
+  return set.has('all') || set.has('*') || set.has(g);
+}
+
+export function filterSpecsForTieredMode(specs, activeGroups = null, { toolsMap = null, ensureActivator = true } = {}) {
+  const list = Array.isArray(specs) ? specs : [];
+  const activeSet = normalizeActiveGroupSet(activeGroups);
+  const activateAll = activeSet.has('all') || activeSet.has('*');
+  const out = [];
+  let hasActivator = false;
+  for (const spec of list) {
+    const name = getSpecName(spec);
+    if (!name) continue;
+    if (name === TOOL_ACTIVATE_GROUP_NAME) hasActivator = true;
+    const def = toolsMap && typeof toolsMap.get === 'function' ? toolsMap.get(name) : null;
+    const group = resolveToolGroup(name, def || spec);
+    if (activateAll || group === 'core' || activeSet.has(group)) {
+      out.push(spec);
+    }
+  }
+  if (ensureActivator && !hasActivator) {
+    const def = createToolActivateGroupDef();
+    out.push({
+      type: 'function',
+      function: {
+        name: def.name,
+        description: def.description,
+        parameters: def.parameters,
+      },
+    });
+  }
+  return out;
+}
+
+export function listToolGroupsFromSpecsOrMap(source, { activeGroups = null } = {}) {
+  const activeSet = normalizeActiveGroupSet(activeGroups);
+  const buckets = new Map();
+  const addEntry = (name, def = null) => {
+    if (!name) return;
+    const group = resolveToolGroup(name, def);
+    let bucket = buckets.get(group);
+    if (!bucket) {
+      bucket = { group, count: 0, active: isGroupActive(group, activeSet), tools: [] };
+      buckets.set(group, bucket);
+    }
+    bucket.count += 1;
+    bucket.tools.push(name);
+  };
+  if (source instanceof Map) {
+    for (const [name, def] of source.entries()) addEntry(name, def);
+  } else if (Array.isArray(source)) {
+    for (const spec of source) addEntry(getSpecName(spec), spec);
+  }
+  const order = new Map(['core', ...EXTENSION_TOOL_GROUPS].map((g, i) => [g, i]));
+  return [...buckets.values()].sort((a, b) => {
+    const oa = order.has(a.group) ? order.get(a.group) : 999;
+    const ob = order.has(b.group) ? order.get(b.group) : 999;
+    if (oa !== ob) return oa - ob;
+    return a.group.localeCompare(b.group);
+  });
+}
+
+export function createToolActivateGroupDef(registryRef = null) {
+  return {
+    name: TOOL_ACTIVATE_GROUP_NAME,
+    group: 'core',
+    effect: 'read',
+    concurrentSafe: false,
+    replaySafe: true,
+    description: '按需激活扩展工具组，下一轮自动暴露该组 schema。传 list=true 查看可用组。',
+    parameters: {
+      type: 'object',
+      properties: {
+        group: { type: 'string', description: '工具组名（如 swarm/committee/cua/dejavu/qq/federation/vm/always_on/team/heavy_dev/soul_extra/all）' },
+        groups: { type: 'array', items: { type: 'string' }, description: '一次激活多个组' },
+        list: { type: 'boolean', description: '列出可用扩展工具组及数量' },
+      },
+    },
+    digest: {
+      kind: 'json',
+      targetArgs: ['group', 'list'],
+      foldPolicy: 'turn-end',
+    },
+    handler: async (args = {}, ctx = {}) => {
+      const safeArgs = (args && typeof args === 'object' && !Array.isArray(args)) ? args : {};
+      const hostRegistry = (ctx && ctx.turnTools && ctx.turnTools.tools instanceof Map ? ctx.turnTools : null)
+        || (registryRef && registryRef.tools instanceof Map ? registryRef : null)
+        || null;
+      const listGroupsFn = (ctx && typeof ctx.listToolGroups === 'function')
+        ? ctx.listToolGroups
+        : () => (hostRegistry && typeof hostRegistry.listToolGroups === 'function'
+          ? hostRegistry.listToolGroups()
+          : listToolGroupsFromSpecsOrMap(hostRegistry ? hostRegistry.tools : []));
+      const allGroups = listGroupsFn();
+      const requested = [];
+      if (typeof safeArgs.group === 'string' && safeArgs.group.trim()) {
+        for (const part of safeArgs.group.split(/[,\s]+/)) {
+          const g = part.trim().toLowerCase();
+          if (g) requested.push(g);
+        }
+      }
+      if (Array.isArray(safeArgs.groups)) {
+        for (const item of safeArgs.groups) {
+          const g = String(item || '').trim().toLowerCase();
+          if (g) requested.push(g);
+        }
+      }
+      const uniqueReq = [...new Set(requested)];
+      if (safeArgs.list === true || uniqueReq.length === 0) {
+        return {
+          ok: true,
+          mode: 'tiered',
+          groups: allGroups.map((g) => ({ group: g.group, count: g.count, active: Boolean(g.active) })),
+        };
+      }
+      const knownGroupNames = new Set(allGroups.map((g) => g.group));
+      const activated = [];
+      const unknownGroups = [];
+      const newlyVisibleTools = [];
+      const activateFn = (ctx && typeof ctx.activateToolGroup === 'function')
+        ? ctx.activateToolGroup
+        : (g) => {
+          if (hostRegistry && typeof hostRegistry.activateGroup === 'function') {
+            return hostRegistry.activateGroup(g);
+          }
+          return false;
+        };
+      for (const g of uniqueReq) {
+        if (g === 'all' || g === '*' || g === 'core' || knownGroupNames.has(g)) {
+          activateFn(g);
+          activated.push(g);
+          for (const info of allGroups) {
+            if (g === 'all' || g === '*' || info.group === g) {
+              for (const tn of (info.tools || [])) newlyVisibleTools.push(tn);
+            }
+          }
+        } else {
+          unknownGroups.push(g);
+        }
+      }
+      if (activated.length === 0) {
+        return {
+          ok: false,
+          error: '未知工具组: ' + unknownGroups.join(', '),
+          unknownGroups,
+          availableGroups: [...knownGroupNames],
+        };
+      }
+      const updatedGroups = listGroupsFn();
+      const activeGroups = updatedGroups.filter((g) => g.active).map((g) => g.group);
+      return {
+        ok: true,
+        activated,
+        activeGroups,
+        newlyVisibleTools: [...new Set(newlyVisibleTools)].sort(),
+        nextStepVisible: true,
+        ...(unknownGroups.length ? { unknownGroups } : {}),
+      };
+    },
+  };
+}
+
+export function registerToolActivateGroup(registry) {
+  if (!registry || typeof registry.register !== 'function' || !(registry.tools instanceof Map)) {
+    return null;
+  }
+  if (registry.tools.has(TOOL_ACTIVATE_GROUP_NAME)) return null;
+  return registry.register(createToolActivateGroupDef(registry));
+}
+
 export class ToolRegistry {
   constructor(options = {}) {
     this.tools = new Map();      // name -> def
@@ -210,6 +504,9 @@ export class ToolRegistry {
     this.log = [];
     this.maxLogEntries = DEFAULT_REGISTRY_LOG_CAP;
     this.lateSettlements = [];
+    // ★ 分层按需工具路由（默认 'full' 确保 100% 向后兼容；'tiered' 默认只暴露精简核心工具 + tool_activate_group）
+    this.toolLoadMode = normalizeToolLoadMode(options && options.toolLoadMode);
+    this.activatedGroups = normalizeActiveGroupSet(options && options.activatedGroups);
     // ★ Wave 6 P1-2：默认启用 fail-closed ToolPolicy（未知副作用工具默认 require_approval / deny，handler 绝不静默执行）
     this.defaultPolicy = options && options.policy ? normalizePolicy(options.policy) : DEFAULT_POLICY;
     this.customEffectMap = (options && options.customEffectMap) || null;
@@ -317,8 +614,30 @@ export class ToolRegistry {
     };
   }
 
-  /** 给模型看的工具清单（OpenAI 兼容格式） */
-  specs(scope = 'global') {
+  /** 查看当前注册表中的工具分组摘要 */
+  listToolGroups({ scope = 'global', activeGroups = null } = {}) {
+    const filtered = new Map();
+    for (const [name, t] of this.tools.entries()) {
+      if (t.scope !== 'global' && t.scope !== scope) continue;
+      filtered.set(name, t);
+    }
+    return listToolGroupsFromSpecsOrMap(filtered, { activeGroups: activeGroups || this.activatedGroups });
+  }
+
+  /** 在当前注册表激活一个扩展工具组（独立使用 ToolRegistry 时生效；AgentLoop 使用会话隔离 Set） */
+  activateGroup(group) {
+    const g = String(group || '').trim().toLowerCase();
+    if (!g) return false;
+    this.activatedGroups.add(g);
+    return true;
+  }
+
+  getActivatedGroups() {
+    return [...this.activatedGroups];
+  }
+
+  /** 给模型看的工具清单（OpenAI 兼容格式；tiered 模式下仅暴露核心工具 + 已激活组 + tool_activate_group） */
+  specs(scope = 'global', opts = null) {
     const out = [];
     for (const t of this.tools.values()) {
       if (t.scope !== 'global' && t.scope !== scope) continue;
@@ -326,6 +645,13 @@ export class ToolRegistry {
         type: 'function',
         function: { name: t.name, description: t.description || '', parameters: t.parameters },
       });
+    }
+    const mode = opts && opts.mode !== undefined
+      ? normalizeToolLoadMode(opts.mode)
+      : this.toolLoadMode;
+    if (mode === 'tiered') {
+      const groups = (opts && opts.activeGroups) ? opts.activeGroups : this.activatedGroups;
+      return filterSpecsForTieredMode(out, groups, { toolsMap: this.tools, ensureActivator: true });
     }
     return out;
   }

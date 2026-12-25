@@ -189,7 +189,9 @@ impl crate::AgentSoulApp {
             self.settings.wizard_open = false;
             self.setup_wizard_auto_prompted = true;
             self.setup_wizard.open = false;
-            if filename == "ion-onboarding.png" {
+            if filename == "ion-onboarding.png"
+                && std::env::var_os("AGENT_SOUL_VERIFY_INCLUDE_ONBOARDING").is_some()
+            {
                 self.setup_wizard
                     .open_at(SetupWizardStep::Theme, target_theme);
             }

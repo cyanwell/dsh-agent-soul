@@ -222,6 +222,27 @@ export function isInjectedText(text) {
   return matchInjectionPattern(text) !== null;
 }
 
+const META_INSTRUCTION_BRACKET_RE = /(?:RP|测试|扮演|简洁|生动|字以内|不要调用|文件|shell|工具|系统提示|指令|规则|模式|新会话|第\s*\d+\s*轮|日常闲聊|第二天|又过了|过了一天|过了\d+天)/i;
+
+/**
+ * 剥离行首连续出现的元指令/测试/人设 `【...】` 包装头（仅用于 forQuery 查询提纯）。
+ * 严禁误剥真实实体（如 `【旧盐仓】在哪里`、`【AgentSoul】怎么部署`）或剥离后剩余过短的文本。
+ */
+function stripLeadingMetaBracketsForQuery(text) {
+  let s = String(text || '').trim();
+  while (s.startsWith('【')) {
+    const closeIdx = s.indexOf('】');
+    if (closeIdx < 3 || closeIdx > 161) break;
+    const inner = s.slice(1, closeIdx);
+    if (inner.includes('\n') || inner.includes('\r')) break;
+    if (!META_INSTRUCTION_BRACKET_RE.test(inner)) break;
+    const rest = s.slice(closeIdx + 1).replace(/^[\s:：,，;；·\-—]+/, '').trim();
+    if (rest.length < 2) break;
+    s = rest;
+  }
+  return s;
+}
+
 /**
  * 剥离 AuraBot 群聊合帧包装头、尾部系统说明书与内嵌系统附注，还原纯粹人类语义。
  * 原话落盘永不删，本函数仅用于查询提纯、重合度判定与洁净展示。
@@ -248,7 +269,7 @@ export function stripPromptWrappers(text, { forQuery = false } = {}) {
   // 3. 剥离群聊/私聊合帧标头行（支持带 "[昵称] " 前缀）
   s = s.replace(GROUP_WRAPPER_HEADER_LINE_RE, '').trim();
 
-  // 4. 查询语义提纯：去掉行首 "[1] 昵称(123456)@了你：" 之类转写前缀，避免模板共振
+  // 4. 查询语义提纯：去掉行首元指令包装头与 "[1] 昵称(123456)@了你：" 之类转写前缀，避免模板共振
   if (forQuery && s) {
     const cleanedLines = s
       .split(/\r?\n/)
@@ -260,6 +281,7 @@ export function stripPromptWrappers(text, { forQuery = false } = {}) {
     if (cleanedLines.length > 0) {
       s = cleanedLines.join('\n');
     }
+    s = stripLeadingMetaBracketsForQuery(s);
   }
   return s.trim();
 }

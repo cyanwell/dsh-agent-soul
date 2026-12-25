@@ -297,7 +297,10 @@ pub(super) fn parse_quiet_hours_to_json(raw: &str) -> Value {
         let h = head.parse::<u64>().ok()?;
         (h <= 23).then_some(h)
     };
-    match (parse_hour(parts[0]), parse_hour(parts[1])) {
+    let [p0, p1] = parts.as_slice() else {
+        return Value::Null;
+    };
+    match (parse_hour(p0), parse_hour(p1)) {
         (Some(start), Some(end)) => json!([start, end]),
         _ => Value::Null,
     }
@@ -450,10 +453,12 @@ impl SoulMechanismsDraft {
                         Value::Null => {
                             self.autonomy_quiet_hours.clear();
                         }
-                        Value::Array(arr) if arr.len() == 2 => {
-                            if let (Some(start), Some(end)) = (arr[0].as_u64(), arr[1].as_u64()) {
-                                if start <= 23 && end <= 23 {
-                                    self.autonomy_quiet_hours = format!("{start}, {end}");
+                        Value::Array(arr) => {
+                            if let [v0, v1] = arr.as_slice() {
+                                if let (Some(start), Some(end)) = (v0.as_u64(), v1.as_u64()) {
+                                    if start <= 23 && end <= 23 {
+                                        self.autonomy_quiet_hours = format!("{start}, {end}");
+                                    }
                                 }
                             }
                         }

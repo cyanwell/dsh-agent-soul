@@ -26,7 +26,7 @@ export default {
   capabilities: ['tool'],
   async activate(ctx) {
     const { createSoulVmTools } = await loadVmToolsModule();
-    const dataDir = process.env.AGENT_SOUL_DATA || path.resolve(__dirname, '../../data');
+    const dataDir = (ctx && ctx.dataDir) || process.env.AGENT_SOUL_DATA || path.resolve(__dirname, '../../data');
     const tools = createSoulVmTools(dataDir);
 
     if (ctx && typeof ctx.registerTool === 'function') {

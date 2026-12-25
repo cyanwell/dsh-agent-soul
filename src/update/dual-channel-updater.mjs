@@ -622,6 +622,8 @@ export function createDualChannelUpdater(opts = {}) {
     ? Number(opts.cacheTtlMs)
     : DEFAULT_CACHE_TTL_MS;
   const nowFn = typeof opts.now === 'function' ? opts.now : () => Date.now();
+  const onChannelChange = typeof opts.onChannelChange === 'function' ? opts.onChannelChange : null;
+  const sharedConfig = (opts.config && typeof opts.config === 'object') ? opts.config : null;
 
   let cachedFetch = null; // { at, source, latestStable, latestPreview }
   let lastEvaluation = null;
@@ -643,7 +645,15 @@ export function createDualChannelUpdater(opts = {}) {
   function updatePrefs(patch = {}) {
     const current = getPrefs();
     const merged = normalizeUpdatePrefs(patch, current);
-    return saveUpdatePrefsAtomic(prefsPath, merged);
+    const saved = saveUpdatePrefsAtomic(prefsPath, merged);
+    if (sharedConfig) {
+      if (!sharedConfig.update || typeof sharedConfig.update !== 'object') sharedConfig.update = {};
+      sharedConfig.update.channel = saved.channel;
+    }
+    if (onChannelChange) {
+      try { onChannelChange(saved.channel, saved); } catch { /* ignore sync callback error */ }
+    }
+    return saved;
   }
 
   function dismissVersion(version) {
@@ -848,8 +858,11 @@ export function isDualChannelUpdatePath(pathname) {
  */
 export function createUpdateRouter(deps = {}) {
   const updater = deps.updater || createDualChannelUpdater(deps);
+  const ownsUpdater = !deps.updater;
   const isLoopback = typeof deps.isLoopbackReq === 'function' ? deps.isLoopbackReq : defaultIsLoopback;
   const checkAuth = typeof deps.checkAuth === 'function' ? deps.checkAuth : null;
+  const onChannelChange = ownsUpdater ? null : (typeof deps.onChannelChange === 'function' ? deps.onChannelChange : null);
+  const sharedConfig = ownsUpdater ? null : ((deps.config && typeof deps.config === 'object') ? deps.config : null);
 
   async function handleUpdateRoute(req, res, urlOrPath) {
     const url = urlOrPath instanceof URL
@@ -922,6 +935,15 @@ export function createUpdateRouter(deps = {}) {
           }
 
           const prefs = updater.updatePrefs(patch);
+          if (Object.prototype.hasOwnProperty.call(patch, 'channel') || Object.prototype.hasOwnProperty.call(patch, 'enablePreviewUpdates')) {
+            if (sharedConfig) {
+              if (!sharedConfig.update || typeof sharedConfig.update !== 'object') sharedConfig.update = {};
+              sharedConfig.update.channel = prefs.channel;
+            }
+            if (onChannelChange) {
+              try { onChannelChange(prefs.channel, prefs); } catch { /* ignore sync callback error */ }
+            }
+          }
           sendJson(res, 200, {
             ok: true,
             currentVersion: updater.getCurrentVersion(),

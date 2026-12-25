@@ -2032,6 +2032,9 @@ export class LlmClient {
               }
             } else {
               body.thinking = { type: 'disabled' };
+              if (!this.#noReasoningEffortEndpoints.has(strictTemplateKey(prof))) {
+                body.reasoning_effort = 'none';
+              }
             }
           }
         } else if (isDeepSeekV4OrFlashModel(prof.model)) {
@@ -2213,6 +2216,7 @@ export class LlmClient {
       }
       if (stripped) {
         body = retryBody;
+        if (usageAcc) usageAcc.requestBody = body;
         resp = await fetch(url, fetchOpts(body));
         if (resp.ok) {
           if (strippedInputReasoning) {

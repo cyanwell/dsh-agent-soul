@@ -834,10 +834,10 @@ impl RoundGroup {
             } else {
                 format!("共享参考({})", project_shared_refs.len())
             }
-        } else if self.own_refs.is_empty() {
-            "独立自行找图".to_string()
+        } else if let Some(first_ref) = self.own_refs.first() {
+            format!("独立参考: {first_ref}")
         } else {
-            format!("独立参考: {}", self.own_refs[0])
+            "独立自行找图".to_string()
         }
     }
 }

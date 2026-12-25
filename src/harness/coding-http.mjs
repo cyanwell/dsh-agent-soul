@@ -37,6 +37,15 @@ import { ReviewEngine, computeSnapshotHash } from './review-engine.mjs';
 import { ProjectHooksEngine } from './project-hooks.mjs';
 import { OwnershipService } from './ownership.mjs';
 import { GitService } from './git-service.mjs';
+import {
+  createProjectConfigManager,
+  PROJECT_CONFIG_REL_PATH,
+  DEFAULT_PROJECT_CONFIG,
+} from './project-config.mjs';
+import {
+  createReviewTriggerManager,
+  normalizeTriggerType,
+} from './review-triggers.mjs';
 
 const MAX_BODY_BYTES = 256 * 1024;
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1', 'localhost']);
@@ -59,8 +68,10 @@ const VALID_RUN_STEP_STATUSES = new Set([
 
 export const CODING_READ_ROUTES = Object.freeze([
   '/api/coding/config',
+  '/api/coding/project-config',
   '/api/coding/hooks',
   '/api/coding/review/runs',
+  '/api/coding/review/triggers',
   '/api/coding/git/status',
   '/api/coding/worktrees',
   '/api/coding/worktrees/:id/hunks',
@@ -74,6 +85,7 @@ export const CODING_WRITE_ROUTES = Object.freeze({
   'POST /api/coding/hooks': '更新编码生命周期钩子配置',
   'POST /api/coding/hooks/test': '受控测试运行编码生命周期钩子',
   'POST /api/coding/review/trigger': '触发独立代码审查任务',
+  'POST /api/coding/review/triggers/evaluate': '受控评估并去重代码审查触发器（不创建 Git Worktree）',
   'POST /api/coding/worktrees': '创建隔离工程 Worktree',
   'POST /api/coding/worktrees/:id/cleanup': '安全回收工程 Worktree',
   'POST /api/coding/worktrees/:id/integrate': '整合工程 Worktree 变更',
@@ -682,6 +694,33 @@ export function createCodingController(opts = {}) {
   });
   const reviewEngine = opts.reviewEngine || new ReviewEngine({
     hooksEngine,
+  });
+  const projectConfigManager = opts.projectConfigManager || createProjectConfigManager({
+    trustStorePath: dataDir ? path.join(dataDir, 'harness', 'project-config-trust.json') : null,
+  });
+  const reviewTriggerManager = opts.reviewTriggerManager || createReviewTriggerManager({
+    reviewEngine,
+    hooksEngine,
+    cooldownMs: opts.reviewCooldownMs,
+    enabledTriggers: {
+      onPR: true,
+      preCommit: true,
+      onWaveComplete: true,
+    },
+    runReview: async (evt) => {
+      const mapped = evt.trigger === 'pre_commit'
+        ? 'beforeGitCommit'
+        : (evt.trigger === 'wave_completion' ? 'afterWaveComplete' : 'onPrUpdate');
+      const res = await triggerReview({
+        trigger: mapped,
+        targetRef: evt.headSha || 'HEAD',
+        idempotencyKey: evt.snapshotHash ? `trig:${evt.trigger}:${evt.snapshotHash.slice(0, 24)}` : undefined,
+      });
+      return {
+        passed: Boolean(res && res.ok && !res.run?.blocking),
+        result: res,
+      };
+    },
   });
   const worktreeManager = opts.worktreeManager || (
     (repoRoot && dataDir)
@@ -1659,12 +1698,100 @@ export function createCodingController(opts = {}) {
     }
   }
 
+  function getProjectConfig() {
+    if (!repoRoot || !fs.existsSync(repoRoot)) {
+      return {
+        ok: true,
+        source: 'default',
+        exists: false,
+        relPath: PROJECT_CONFIG_REL_PATH,
+        trusted: false,
+        config: cloneJson(DEFAULT_PROJECT_CONFIG),
+      };
+    }
+    const loaded = projectConfigManager.load(repoRoot);
+    const trustedSnapshot = projectConfigManager.getTrustedSnapshot(repoRoot);
+    if (!loaded.ok) {
+      return {
+        ok: false,
+        status: 400,
+        code: loaded.code || 'PROJECT_CONFIG_INVALID',
+        relPath: PROJECT_CONFIG_REL_PATH,
+        error: sanitizeDisplayText(loaded.message || '项目级配置校验失败', 200),
+      };
+    }
+    return {
+      ok: true,
+      source: loaded.source || (loaded.exists ? 'file' : 'default'),
+      exists: loaded.source === 'file' || Boolean(loaded.exists),
+      relPath: PROJECT_CONFIG_REL_PATH,
+      fingerprint: loaded.fingerprint || null,
+      trusted: Boolean(trustedSnapshot),
+      trustedRevision: trustedSnapshot ? trustedSnapshot.revision : null,
+      config: loaded.config,
+    };
+  }
+
+  function getReviewTriggerStats() {
+    const jobs = reviewTriggerManager.listJobs().map((j) => ({
+      jobId: j.jobId,
+      trigger: j.trigger,
+      repo: sanitizeDisplayText(j.repo, 80),
+      snapshotHash: j.snapshotHash,
+      status: j.status,
+      startedAt: j.startedAt || null,
+      completedAt: j.completedAt || null,
+    }));
+    return {
+      ok: true,
+      enabledTriggers: { ...reviewTriggerManager.enabledTriggers },
+      stats: typeof reviewTriggerManager.getStats === 'function' ? reviewTriggerManager.getStats() : null,
+      jobs,
+    };
+  }
+
+  async function evaluateReviewTrigger(body = {}) {
+    if (checkReadonly()) return makeReadonlyControllerError('POST /api/coding/review/triggers/evaluate');
+    const canonical = normalizeTriggerType(body.trigger || 'on_pr');
+    if (!canonical) {
+      return { ok: false, status: 400, code: 'INVALID_TRIGGER', error: `不支持的审查触发器: ${body.trigger}` };
+    }
+    const repo = (typeof body.repo === 'string' && body.repo.trim())
+      ? body.repo.trim().slice(0, 120)
+      : (repoRoot ? path.basename(repoRoot) : 'workspace');
+    const targetRef = (typeof body.targetRef === 'string' && body.targetRef.trim())
+      ? body.targetRef.trim().slice(0, 120)
+      : 'HEAD';
+    const snapshotHash = (typeof body.snapshotHash === 'string' && body.snapshotHash.trim())
+      ? body.snapshotHash.trim().slice(0, 128)
+      : computeSnapshotHash({ repo, targetRef, files: Array.isArray(body.files) ? body.files.slice(0, 32) : [] });
+
+    // Sync enabled trigger flags from live controller config without mutating repo/worktrees
+    reviewTriggerManager.enabledTriggers = {
+      on_pr: Boolean(config.review?.triggers?.onPrUpdate),
+      pre_commit: Boolean(config.review?.triggers?.beforeGitCommit),
+      wave_completion: Boolean(config.review?.triggers?.afterWaveComplete),
+    };
+
+    const out = await reviewTriggerManager.trigger({
+      trigger: canonical,
+      repo,
+      snapshotHash,
+      headSha: targetRef,
+      receipt: body.receipt || null,
+      awaitResult: Boolean(body.awaitResult),
+    });
+    return { ok: true, createsWorktree: false, ...out };
+  }
+
   function getBackendInfo() {
     return {
       persistence: runStore ? (runStore.isMemory ? 'memory-sqlite' : 'sqlite-wal') : 'memory',
       hasRunStore: Boolean(runStore),
       hasWorktreeManager: Boolean(worktreeManager),
       hasReviewEngine: Boolean(reviewEngine),
+      hasProjectConfigManager: Boolean(projectConfigManager),
+      hasReviewTriggerManager: Boolean(reviewTriggerManager),
       hasProjectHooks: Boolean(hooksEngine),
       hasOwnership: Boolean(ownership),
       activeLeases: ownership ? ownership.getStats().activeLeases : 0,
@@ -1674,12 +1801,15 @@ export function createCodingController(opts = {}) {
   return {
     getConfig,
     updateConfig,
+    getProjectConfig,
     listHooks,
     updateHook,
     testHook,
     listReviewRuns,
     getReviewRun,
     triggerReview,
+    getReviewTriggerStats,
+    evaluateReviewTrigger,
     getGitStatus,
     listWorktrees,
     createWorktree,
@@ -1766,6 +1896,17 @@ export async function handleCodingApi(req, res, urlOrPathname, deps = {}) {
       return true;
     }
 
+    // 1b) /api/coding/project-config (read-only validated .agentsoul/harness.json)
+    if (pathname === '/api/coding/project-config') {
+      if (!isRead) {
+        sendJson(res, 405, { ok: false, error: '仅支持 GET' });
+        return true;
+      }
+      const out = ctrl.getProjectConfig();
+      sendJson(res, out.ok ? 200 : (out.status || 400), out, isHead);
+      return true;
+    }
+
     // 2) /api/coding/hooks & /api/coding/hooks/test
     if (pathname === '/api/coding/hooks') {
       if (isRead) {
@@ -1820,6 +1961,25 @@ export async function handleCodingApi(req, res, urlOrPathname, deps = {}) {
         return true;
       }
       const out = await ctrl.triggerReview(body);
+      sendJson(res, out.ok ? 200 : (out.status || 400), out);
+      return true;
+    }
+
+    if (pathname === '/api/coding/review/triggers') {
+      if (!isRead) {
+        sendJson(res, 405, { ok: false, error: '仅支持 GET' });
+        return true;
+      }
+      sendJson(res, 200, ctrl.getReviewTriggerStats(), isHead);
+      return true;
+    }
+
+    if (pathname === '/api/coding/review/triggers/evaluate') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: '仅支持 POST' });
+        return true;
+      }
+      const out = await ctrl.evaluateReviewTrigger(body);
       sendJson(res, out.ok ? 200 : (out.status || 400), out);
       return true;
     }

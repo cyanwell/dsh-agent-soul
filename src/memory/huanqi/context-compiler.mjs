@@ -277,6 +277,8 @@ export function buildCcpReport({
   compacted = false,
   overflowRetried = false,
   thrashDiagnostics = null,
+  autoCompactTelemetry = null,
+  providerUsage = null,
 } = {}) {
   const slots = (prepared && prepared.sixSlotBreakdown) || {};
   const s0 = (Number(slots.persona) || 0) + (Number(slots.manual) || 0) + (Number(slots.index) || 0);
@@ -296,6 +298,44 @@ export function buildCcpReport({
     s4_currentInput: s4,
     total,
     budget,
+  };
+
+  const sixSlotRec = prepared && prepared.sixSlots && prepared.sixSlots.reconciliation
+    ? prepared.sixSlots.reconciliation
+    : null;
+  const toolsTokens = Number((prepared && prepared.sixSlots && prepared.sixSlots.tokens && prepared.sixSlots.tokens.tools) || 0);
+  const protocolOverheadTokens = sixSlotRec && Number.isFinite(Number(sixSlotRec.protocolOverheadTokens))
+    ? Number(sixSlotRec.protocolOverheadTokens)
+    : (toolsTokens > 0 ? 8 : 0);
+  const fiveSegmentSum = s0 + s1 + s2 + s3 + s4;
+  const slotSumTokens = sixSlotRec && Number.isFinite(Number(sixSlotRec.slotSumTokens))
+    ? Number(sixSlotRec.slotSumTokens)
+    : (fiveSegmentSum + toolsTokens);
+  const estimatorDeltaTokens = sixSlotRec && Number.isFinite(Number(sixSlotRec.estimatorDeltaTokens))
+    ? Number(sixSlotRec.estimatorDeltaTokens)
+    : (slotSumTokens - total);
+  const rawProvIn = providerUsage && (providerUsage.inputTokens ?? providerUsage.promptTokens);
+  const providerInputTokens = rawProvIn !== undefined && rawProvIn !== null && Number.isFinite(Number(rawProvIn))
+    ? Math.max(0, Math.round(Number(rawProvIn)))
+    : null;
+  const reconciliation = {
+    fiveSegmentSum,
+    slotSumTokens,
+    toolsTokens,
+    toolsProtocolOverheadTokens: protocolOverheadTokens,
+    estimatorDeltaTokens,
+    compiledTotalTokens: total,
+    compiledBudgetTokens: budget,
+    compiledUsageRatio: budget > 0 ? Number((total / budget).toFixed(4)) : 0,
+    providerInputTokens,
+    providerDeltaFromCompiled: providerInputTokens !== null ? (providerInputTokens - total) : null,
+    denominators: {
+      compiled: 'budgetTokens',
+      provider: 'providerReportedInputTokens',
+    },
+    ...(sixSlotRec && sixSlotRec.toolsEstimation ? { toolsEstimation: sixSlotRec.toolsEstimation } : {}),
+    ...(sixSlotRec && sixSlotRec.estimatorSources ? { estimatorSources: sixSlotRec.estimatorSources } : {}),
+    ...(sixSlotRec && sixSlotRec.exactComponents ? { exactComponents: sixSlotRec.exactComponents } : {}),
   };
 
   const invariants = inspectDialogInvariants(prepared && prepared.messages);
@@ -328,12 +368,16 @@ export function buildCcpReport({
       focusHash: (focusRender && focusRender.hash) || null,
     },
     segments,
+    reconciliation,
     cache: {
       prefixStable: stability ? Boolean(stability.prefixStable) : true,
       prefixMatchTokens: stability ? Number(stability.prefixMatchTokens) || 0 : 0,
       prefixMatchRatio: stability ? Number(stability.prefixMatchRatio) || 0 : 0,
       currPrefixRatio: stability ? Number(stability.currPrefixRatio) || 0 : 0,
       breakReason: stability ? (stability.breakReason || null) : null,
+      firstDiffSlot: stability ? (stability.firstDiffSlot || 'none') : 'none',
+      historyBoundaryChanged: stability ? Boolean(stability.historyBoundaryChanged) : false,
+      toolSchemaVersionChanged: stability ? Boolean(stability.toolSchemaVersionChanged) : false,
     },
     injectedMemories,
     foldedSteps,
@@ -362,6 +406,7 @@ export function buildCcpReport({
           : 0,
       },
     } : {}),
+    ...(autoCompactTelemetry ? { autoCompactTelemetry } : {}),
     ...(thrashDiagnostics ? { thrashDiagnostics } : {}),
   };
 
@@ -370,6 +415,7 @@ export function buildCcpReport({
     logicalOrder: CCP_LOGICAL_SEGMENTS,
     physicalOrder: CCP_PHYSICAL_ORDER,
     segments,
+    reconciliation,
     invariants,
     injectedMemories,
     foldedSteps,
@@ -377,6 +423,7 @@ export function buildCcpReport({
     focusRender: focusRender || { text: '', tokens: 0, truncated: false, pinnedCount: 0, hash: '' },
     ...(prepared?.budgetGeneration ? { budgetGeneration: prepared.budgetGeneration } : {}),
     ...(prepared?.budgetSettlement ? { budgetSettlement: prepared.budgetSettlement } : {}),
+    ...(autoCompactTelemetry ? { autoCompactTelemetry } : {}),
     ...(thrashDiagnostics ? { thrashDiagnostics } : {}),
     manifestDraft,
   };

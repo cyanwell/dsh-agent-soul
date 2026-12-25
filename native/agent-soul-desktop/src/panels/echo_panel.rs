@@ -36,8 +36,8 @@ use starmap_view::render_echo_starmap_subtab;
 #[cfg(test)]
 pub(crate) use starmap_layout::{
     classify_star_node, compute_starmap_layout, compute_starmap_layout_for_mode,
-    hit_test_projected_stars, infer_node_primary_relations, project_star_3d, ProjectedStar,
-    StarNodeClass,
+    contains_case_insensitive, hit_test_projected_stars, infer_node_primary_relations,
+    project_star_3d, ProjectedStar, StarNodeClass,
 };
 pub(crate) use starmap_layout::topology_fingerprint;
 #[cfg(test)]
@@ -47,8 +47,10 @@ use crate::models::{GraphTopologyEdge, GraphTopologyNode};
 #[cfg(test)]
 use crate::panels::StarMapViewMode;
 #[cfg(test)]
+pub(in crate::panels) use v452_lenses::extract_jouska_round_receipt;
+#[cfg(test)]
 use v452_lenses::{
-    extract_echo_pulse_atlas_lens, extract_huanqi_epoch_handoff, extract_jouska_round_receipt,
+    extract_echo_pulse_atlas_lens, extract_huanqi_epoch_handoff,
     reconcile_compaction_epoch_handoff, ECHO_PULSE_MAX_QUADRANT_SLOTS,
     ECHO_PULSE_MAX_VISIBLE_NODES,
 };

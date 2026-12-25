@@ -203,13 +203,13 @@ pub const FEATURED_THEMES: [FeaturedThemeCard; 6] = [
         id: ThemeId::AbyssalBiolume,
         title: "深海鲸歌",
         badge: "荧光青 · 暗色",
-        desc: "深海蓝阶梯配生物荧光青与暖金点缀，长时间使用柔和护眼。",
+        desc: "深海蓝阶梯配荧光青与暖金，久看柔和护眼。",
     },
     FeaturedThemeCard {
         id: ThemeId::NeoCeladonEditorial,
         title: "青瓷白昼",
         badge: "白昼宣纸 · 浅色",
-        desc: "温润宋韵宣纸底色配汝窑青瓷与细墨线，适合白天办公阅读。",
+        desc: "温润宣纸底色配青瓷细墨线，适合白昼专注阅读。",
     },
     FeaturedThemeCard {
         id: ThemeId::P3rReload,
@@ -221,7 +221,7 @@ pub const FEATURED_THEMES: [FeaturedThemeCard; 6] = [
         id: ThemeId::HorizonVoid,
         title: "黑洞视界",
         badge: "液态玻璃 · 暗色",
-        desc: "深空事件视界磨砂玻璃配极光星环青紫高光，沉静极客质感。",
+        desc: "深空事件视界磨砂玻璃配星环微光，沉静极客质感。",
     },
 ];
 

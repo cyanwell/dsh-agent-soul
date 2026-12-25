@@ -1,11 +1,12 @@
 // An opt-in register of user-authored follow-ups. No model-generated duties,
 // unsolicited notifications or implicit changes to fitness. No copy of drafts.
-import { DatabaseSync } from 'node:sqlite';
+import { openDatabase, configureConnection } from '../db/engine.mjs';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { minimumProof } from './echo-proof.mjs';
 import { treeCosts, chances } from './echo-pulse-math.mjs';
+import { projectEchoPulseAtlas, verifyEchoPulseProjection } from './echo-pulse-projection.mjs';
 
 const clean = (v,n) => typeof v==='string'?v.normalize('NFKC').replace(/[\p{Cc}\p{Cf}]/gu,' ').trim().slice(0,n):'';
 const norm = s => clean(s,16384).toLowerCase().replace(/\s+/g,' ');
@@ -97,9 +98,10 @@ export function createPulseReview({dataDir=null, now=Date.now, readonly=()=>fals
     if(db)return db;
     if(!write && (path===':memory:'||!existsSync(path)))return null;
     if(dataDir&&write)mkdirSync(dataDir,{recursive:true});
-    const d=new DatabaseSync(path,{readOnly:!write&&readonly()});
+    const ro=!write&&readonly();
+    const d=openDatabase(path,{readOnly:ro});
     try{
-      d.exec('PRAGMA busy_timeout=800');
+      configureConnection(d,{timeoutMs:800,readOnly:ro,memory:path===':memory:'});
       if(!readonly())d.exec(`
         CREATE TABLE IF NOT EXISTS pulse(
           id TEXT PRIMARY KEY, rev INTEGER NOT NULL, scope TEXT NOT NULL, title TEXT NOT NULL,
@@ -292,4 +294,57 @@ export function pulseReply(board,command,caller) {
       error:bad?error.message:'复核服务暂不可用，请稍后重试'}};
   }
 }
-export { projectEchoPulseAtlas, verifyEchoPulseProjection } from './echo-pulse-projection.mjs';
+export { projectEchoPulseAtlas, verifyEchoPulseProjection };
+
+/**
+ * Bounded 4.5.2 projection wrapper for ECHO-Pulse review snapshots.
+ * Enforces privacy redaction on unauthorized items (never leaking titles/IDs).
+ */
+export function buildPulseAtlasProjection(items, { maxVisible = 32, maxPerQuadrant = 8, ledgerFrozen = false } = {}) {
+  const safeItems = Array.isArray(items) ? items : [];
+  const mapped = [];
+  const seen = new Set();
+  for (let i = 0; i < safeItems.length; i += 1) {
+    const it = safeItems[i];
+    if (!it || typeof it !== 'object') continue;
+    const rawId = typeof it.id === 'string' && it.id.trim() ? it.id.trim() : `pulse-${i}`;
+    if (seen.has(rawId)) continue;
+    seen.add(rawId);
+    const isAllowed = it.allowed !== false;
+    const state = it.state || 'open';
+    const group = state === 'open' ? (it.reviewed ? 0 : 3) : (state === 'later' ? 2 : 1);
+    const epistemicState = state === 'done'
+      ? 'historical'
+      : (it.lastCheck === 'gap'
+        ? 'conflict'
+        : (it.lastCheck === 'covered' ? 'active' : 'gated_pending'));
+    const proofKey = it.lastCheck === 'covered' ? `pulse:${rawId}:rev${Number(it.rev) || 1}` : '';
+    const pulseTag = !it.reviewed && state === 'open'
+      ? 'review'
+      : (state === 'later' ? 'next_read' : null);
+    mapped.push({
+      id: rawId,
+      label: isAllowed ? String(it.title || rawId) : 'redacted',
+      group,
+      epistemicState,
+      proofKey,
+      allowed: isAllowed,
+      anchored: state === 'open' && Boolean(it.reviewed),
+      pulseTag,
+      ...(isAllowed ? {} : { reason: 'permission_denied' }),
+    });
+  }
+  const projection = projectEchoPulseAtlas(
+    { items: mapped, edges: [], ledgerFrozen: Boolean(ledgerFrozen) },
+    { maxVisible, maxPerQuadrant },
+  );
+  return {
+    schema: projection.schema,
+    limits: projection.limits,
+    nodes: projection.nodes,
+    supplementCount: projection.supplement.length,
+    pulseSummary: projection.pulseSummary,
+    coverage: projection.coverage,
+    auditMeta: projection.auditMeta,
+  };
+}

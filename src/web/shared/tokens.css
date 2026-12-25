@@ -28,17 +28,18 @@
   --border-glow: rgba(147, 197, 253, 0.30);
   --border-violet: rgba(167, 139, 250, 0.32);
 
-  /* ── 文字层次（WCAG AA+） ──────────────────────────────────────────────── */
-  --text-primary: #EEF3FF;
-  --text-secondary: #A6B4D0;
-  --text-muted: #6C7C9D;
+  /* ── 文字层次（APCA-W3 合规 · V2 OKLCH 双极性） ─────────────────────────── */
+  --text-primary: #EAF3FA;     /* Lc -98.35 vs surface-2 */
+  --text-secondary: #C3D3E1;   /* Lc -77.80 vs surface-2 */
+  --text-muted: #A8BACB;       /* Lc -63.11 vs surface-2 */
+  --focus-ring: #00F5F8;       /* Lc -85.89 vs surface-2 */
 
-  /* ── 统一语义色（2D / 3D 星系 / Live2D 严格一致） ──────────────────────── */
+  /* ── 统一语义色（APCA-W3 合规 · 2D / 3D 星系 / Live2D 严格一致） ────────── */
   --accent-ice: #76A9FA;
   --accent-violet: #A78BFA;
-  --status-ok: #3DD9B3;
-  --status-warn: #F5B841;
-  --status-bad: #F87171;
+  --status-ok: #5CE4B1;        /* Lc -75.76 vs surface-2 */
+  --status-warn: #F7C066;      /* Lc -73.30 vs surface-2 */
+  --status-bad: #FF999D;       /* Lc -62.13 vs surface-2 */
   --status-info: #60A5FA;
 
   /* ── Soul 六层专属光谱色（星系旋臂 · 底部轨道 · Live2D 星环同步） ──────── */
@@ -76,18 +77,18 @@
   --dur-slow: 420ms;
   --motion-preempt: 48ms;
   --motion-beat-1: 120ms;
-  --motion-beat-2: 280ms;
-  --motion-beat-3: 320ms;
+  --motion-beat-2: 320ms;
+  --motion-beat-3: 420ms;
   --motion-beat-4: 420ms;
   --motion-cap: 580ms;
   --motion-ring: 640ms;
   --motion-reduced: 90ms;
   --stroke-strong: #4E7290;
 
-  /* ── 圆角与阴影（精密 1px 顶部内高光棱线） ──────────────────────────────── */
-  --radius-sm: 10px;
-  --radius-md: 14px;
-  --radius-lg: 20px;
+  /* ── 圆角与阴影（严格阶梯 0/4/6/8/10/12，大舱 ≤ 16px） ──────────────────── */
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
   --radius-pill: 999px;
   --glass-top-edge: linear-gradient(90deg, transparent 0%, rgba(196, 220, 255, 0.36) 28%, rgba(196, 181, 253, 0.30) 72%, transparent 100%);
   --glass-inner-hi: inset 0 1px 0 rgba(232, 242, 255, 0.14), inset 0 0 0 0.5px rgba(186, 212, 255, 0.09);
@@ -98,8 +99,8 @@
   --surface-border-width: 1px;
   --double-rim-inset: 5px;
   --glass-blur-px: 16px;
-  --glass-saturate-pct: 148%;
-  --surface-noise-opacity: 0.03;
+  --glass-saturate-pct: 142%;
+  --surface-noise-opacity: 0.0078;
   --ambient-pulse-sec: 8s;
   --bg-art-nebula: url('/assets/bg-nebula-ink.jpg');
   --bg-art-workshop: url('/assets/bg-workshop-sanctum.jpg');
@@ -132,9 +133,9 @@
   --as-bg: var(--bg-void);
   --as-ink: var(--text-primary);
   --as-dim: var(--text-secondary);
-  --as-dim2: #8B9BB9;
+  --as-dim2: #A8BACB;
   --as-weak: var(--text-muted);
-  --as-weak-d: #8696B5;
+  --as-weak-d: #A8BACB;
 
   --as-ok: var(--status-ok);
   --as-green: var(--status-ok);
@@ -223,16 +224,18 @@
   --border-glow: rgba(37, 99, 235, 0.38);
   --border-violet: rgba(124, 58, 237, 0.34);
 
-  --text-primary: #131C2E;
-  --text-secondary: #3B4960;
-  --text-muted: #586880;
+  --text-primary: #0F1622;     /* Lc +102.50 vs surface-2 */
+  --text-secondary: #2F3947;   /* Lc +94.55 vs surface-2 */
+  --text-muted: #4E5968;       /* Lc +82.37 vs surface-2 */
+  --focus-ring: #144DBD;       /* Lc +82.74 vs surface-2 */
 
-  --accent-ice: #1D4ED8;
+  --accent-ice: #1449B1;       /* Lc +84.76 vs surface-2 */
   --accent-violet: #6D28D9;
-  --status-ok: #0B876F;
-  --status-warn: #B46906;
-  --status-bad: #C81E1E;
-  --status-info: #1D4ED8;
+  --status-ok: #006245;        /* Lc +82.91 vs surface-2 */
+  --status-warn: #854A00;      /* Lc +81.72 vs surface-2 */
+  --status-bad: #A20027;       /* Lc +83.47 vs surface-2 */
+  --status-info: #1449B1;
+  --glass-saturate-pct: 116%;
 
   --layer-echo: #1D4ED8;
   --layer-vital: #0B876F;
@@ -265,9 +268,9 @@
   --as-bg: var(--bg-void);
   --as-ink: var(--text-primary);
   --as-dim: var(--text-secondary);
-  --as-dim2: #55637A;
+  --as-dim2: #4E5968;
   --as-weak: var(--text-muted);
-  --as-weak-d: #5B6982;
+  --as-weak-d: #4E5968;
   --as-ok: var(--status-ok);
   --as-green: var(--status-ok);
   --as-warn: var(--status-warn);
@@ -324,7 +327,7 @@
   --ion-surface-glass-strong: rgba(16, 41, 73, 0.95);
   --ion-text-primary: #EFF8FF;
   --ion-text-secondary: #B5CCE5;
-  --ion-text-muted: #8FAFCC;
+  --ion-text-muted: #A8BACB;
   --ion-text-code: #DCF6FF;
   --ion-accent-primary: #55F4F1;
   --ion-accent-secondary: #8FAEFF;

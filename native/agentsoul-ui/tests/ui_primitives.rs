@@ -1,9 +1,13 @@
 use agentsoul_assets::{ColorMode, MotionTokens, SurfaceTier, ThemeArchetype};
 use agentsoul_ui::{
-    snap_to_grid_4px, AsyncPreviewMode, AsyncState, AtomicUiWaker, DevInspectorState,
-    DiffHunkDecision, DiffReviewCard, FoldingBadge, MotionBeat, MotionClock, MotionMode,
-    NoopUiWaker, ThinkingCapsule, ToolGroupCard, UiTheme, UiWaker, WatermarkLevel, WatermarkPill,
+    snap_to_grid_4px, wcag_contrast_ratio, AsyncPreviewMode, AsyncState, AtomicUiWaker,
+    DashedBaselineSpec, DevInspectorState, DiffHunkDecision, DiffReviewCard,
+    FloatingIslandTopBar, FoldingBadge, HarnessPrimitive, InteractionState, IonComposer,
+    MotionBeat, MotionClock, MotionMode, NoopUiWaker, OpticalSpec, PauseTakeoverBar,
+    PermissionDecision, PermissionGateCard, PermissionRisk, TakeoverState, ThinkingCapsule,
+    ToolGroupCard, UiTheme, UiWaker, WatermarkLevel, WatermarkPill,
 };
+use agentsoul_assets::Rgba8;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -160,4 +164,210 @@ fn optical_constants_match_jouska_461_bounds() {
     assert!(dark_frost > bright_frost, "dark backing must scatter more than bright highlight");
     assert!(compute_ion_frost(99.0, 1.0, 0.0) <= FROST_CLAMP_MAX);
     assert!(compute_glass_gloss(1.0, 0.0, 0.0, ColorMode::Dark) > compute_glass_gloss(1.0, 1.0, 1.0, ColorMode::Dark));
+
+    for arch in ThemeArchetype::ALL {
+        for mode in [ColorMode::Dark, ColorMode::Light] {
+            let theme = UiTheme::from_archetype(arch, mode);
+            let spec = OpticalSpec::from_surface(mode, &theme.source.surface);
+            assert!(
+                spec.is_within_bounds(),
+                "optical spec out of bounds for {arch:?} {mode:?}: {spec:?}"
+            );
+            assert_eq!(spec.hud_minor_pt, 24.0);
+            assert_eq!(spec.hud_major_pt, 48.0);
+            assert_eq!(spec.noise_cap, 0.0078);
+        }
+    }
+}
+
+#[test]
+fn sandbox_motion_beats_cover_four_beat_plus_cap_and_ring() {
+    let tokens = MotionTokens::default();
+    let expected = [120u32, 320, 420, 580, 640];
+    let actual: Vec<u32> = MotionBeat::SANDBOX_ALL
+        .iter()
+        .map(|b| b.duration_ms(tokens))
+        .collect();
+    assert_eq!(actual, expected);
+
+    let t0 = Instant::now();
+    let cap = MotionClock::start(t0, MotionBeat::ConcurrentCap, MotionMode::Full, tokens);
+    assert_eq!(cap.duration_ms(), 580);
+    assert_eq!(cap.elapsed_ms(t0 + Duration::from_millis(290)), 290);
+    assert!((cap.progress(t0 + Duration::from_millis(290)) - 0.5).abs() < 0.02);
+    assert!(cap.is_complete(t0 + Duration::from_millis(580)));
+
+    let reduced = MotionClock::start(t0, MotionBeat::Ring, MotionMode::Reduced, tokens);
+    assert_eq!(reduced.duration_ms(), 90);
+    assert!(reduced.is_complete(t0 + Duration::from_millis(90)));
+
+    let off = MotionClock::start(t0, MotionBeat::Ring, MotionMode::Off, tokens);
+    assert_eq!(off.duration_ms(), 0);
+    assert!(off.is_complete(t0));
+}
+
+#[test]
+fn permission_gate_card_low_and_high_risk_states() {
+    let mut low = PermissionGateCard::sample_low();
+    assert_eq!(low.risk, PermissionRisk::Low);
+    assert!(!low.is_modal());
+    assert_eq!(low.presentation_label(), "INLINE AMBER BANNER");
+    assert_eq!(low.decision, PermissionDecision::Pending);
+    low.approve();
+    assert_eq!(low.decision, PermissionDecision::Approved);
+    assert_eq!(low.decision_label(), "APPROVED");
+    low.reject();
+    assert_eq!(low.decision, PermissionDecision::Rejected);
+    low.reset();
+    assert_eq!(low.decision, PermissionDecision::Pending);
+
+    let mut high = PermissionGateCard::sample_high();
+    assert_eq!(high.risk, PermissionRisk::High);
+    assert!(high.is_modal());
+    assert_eq!(high.presentation_label(), "FOCAL MODAL");
+    high.begin_edit();
+    assert!(high.editing);
+    high.set_edited_command("cargo clean --dry-run");
+    high.approve_edited();
+    assert!(!high.editing);
+    assert_eq!(high.decision, PermissionDecision::EditedAndApproved);
+    assert_eq!(high.effective_command(), "cargo clean --dry-run");
+}
+
+#[test]
+fn pause_takeover_bar_lifecycle_and_correction() {
+    let mut bar = PauseTakeoverBar::sample();
+    assert_eq!(bar.state, TakeoverState::Running);
+    assert!(!bar.is_agent_halted());
+    assert_eq!(bar.progress_label(), "STEP 3/5");
+
+    bar.pause();
+    assert_eq!(bar.state, TakeoverState::Paused);
+    assert!(bar.is_agent_halted());
+
+    bar.begin_takeover();
+    assert_eq!(bar.state, TakeoverState::TakingOver);
+    assert!(bar.is_agent_halted());
+
+    bar.set_correction_note("Switch to APCA WoB >= 75 check first.");
+    bar.submit_correction();
+    assert_eq!(bar.state, TakeoverState::Resumed);
+    assert!(!bar.is_agent_halted());
+    assert_eq!(
+        bar.submitted_correction.as_deref(),
+        Some("Switch to APCA WoB >= 75 check first.")
+    );
+
+    bar.reset();
+    assert_eq!(bar.state, TakeoverState::Running);
+    assert!(bar.submitted_correction.is_none());
+}
+
+#[test]
+fn six_master_harness_primitives_support_seven_states_and_focus_ring() {
+    let top_bar = FloatingIslandTopBar::default();
+    let composer = IonComposer::default();
+    let tool_group = ToolGroupCard::sample();
+    let thinking = ThinkingCapsule::sample();
+    let diff = DiffReviewCard::sample();
+    let watermark = WatermarkPill::default();
+    let perm = PermissionGateCard::sample_high();
+    let takeover = PauseTakeoverBar::sample();
+
+    let all: [&dyn HarnessPrimitive; 8] = [
+        &top_bar,
+        &composer,
+        &tool_group,
+        &thinking,
+        &diff,
+        &watermark,
+        &perm,
+        &takeover,
+    ];
+    for p in all {
+        assert!(p.supports_seven_states());
+        assert!(!p.primitive_id().is_empty());
+        assert!(!p.shortcut_hint().is_empty());
+        // Deterministic precedence across all 7 states
+        assert_eq!(
+            p.resolve_interaction(true, true, true, true, true, true),
+            InteractionState::Disabled
+        );
+        assert_eq!(
+            p.resolve_interaction(true, true, true, true, false, false),
+            InteractionState::Press
+        );
+        assert_eq!(
+            p.resolve_interaction(true, false, true, true, false, false),
+            InteractionState::Focus
+        );
+        assert_eq!(
+            p.resolve_interaction(true, false, false, true, false, false),
+            InteractionState::Selected
+        );
+        assert_eq!(
+            p.resolve_interaction(true, false, false, false, false, false),
+            InteractionState::Hover
+        );
+        assert_eq!(
+            p.resolve_interaction(false, false, false, false, false, true),
+            InteractionState::ReducedMotion
+        );
+        assert_eq!(
+            p.resolve_interaction(false, false, false, false, false, false),
+            InteractionState::Idle
+        );
+    }
+
+    assert_eq!(InteractionState::ALL.len(), 7);
+    assert!(InteractionState::Focus.has_focus_ring());
+    assert!(!InteractionState::Hover.has_focus_ring());
+    assert!(!InteractionState::Disabled.is_interactive());
+    assert!(!InteractionState::ReducedMotion.allows_motion());
+}
+
+#[test]
+fn focus_ring_contrast_and_zero_root_shift_across_all_archetypes() {
+    let bw = wcag_contrast_ratio(Rgba8::rgb(0, 0, 0), Rgba8::rgb(255, 255, 255));
+    assert!((bw - 21.0).abs() < 0.1);
+
+    for arch in ThemeArchetype::ALL {
+        for mode in [ColorMode::Dark, ColorMode::Light] {
+            let theme = UiTheme::from_archetype(arch, mode);
+            let ring = theme.focus_ring_style();
+            assert!(
+                ring.meets_min_contrast && ring.contrast_ratio >= 3.0,
+                "focus ring contrast below 3:1 for {arch:?} {mode:?}: {:.2}",
+                ring.contrast_ratio
+            );
+            assert_eq!(ring.thickness_px, 2.0);
+
+            for st in InteractionState::ALL {
+                let s = theme.state_surface(st, false);
+                assert_eq!(
+                    s.root_shift_px, 0.0,
+                    "root container must never shift for {st:?}"
+                );
+                assert_eq!(s.focus_ring.is_some(), st.has_focus_ring());
+                assert_eq!(s.allows_motion, st.allows_motion());
+            }
+        }
+    }
+}
+
+#[test]
+fn async_preview_modes_roundtrip_and_baseline_spec() {
+    assert_eq!(AsyncPreviewMode::ALL.len(), 6);
+    for mode in AsyncPreviewMode::ALL {
+        let st = mode.to_sample_state();
+        assert_eq!(mode.requires_dashed_baseline(), st.requires_dashed_baseline());
+        if mode.requires_dashed_baseline() {
+            let spec = st.baseline_spec().expect("dashed baseline spec required");
+            assert_eq!(spec, DashedBaselineSpec::STANDARD);
+            assert_eq!(spec.stroke_px, 1.0);
+            assert!(spec.forbid_fake_curve);
+        } else {
+            assert!(st.baseline_spec().is_none());
+        }
+    }
 }

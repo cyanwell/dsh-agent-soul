@@ -324,12 +324,21 @@ impl AurabotRuntimeState {
         DEFAULT_SOUL_URL.to_string()
     }
 
+    #[cfg(test)]
     #[allow(dead_code)]
     pub fn init(data_dir: &Path) -> Self {
         Self::init_with_core_url(data_dir, None)
     }
 
+    #[cfg(test)]
     pub fn init_with_core_url(data_dir: &Path, core_url: Option<&str>) -> Self {
+        match Self::try_init_with_core_url(data_dir, core_url) {
+            Ok(rt) => rt,
+            Err(e) => panic!("AurabotRuntimeState init failed: {e}"),
+        }
+    }
+
+    pub fn try_init_with_core_url(data_dir: &Path, core_url: Option<&str>) -> Result<Self, String> {
         let base = Self::resolve_aurabot_base_dir(data_dir);
         let config_path = base.join("config.json");
         let db_path = base.join("aurabot.db");
@@ -374,7 +383,7 @@ impl AurabotRuntimeState {
                 ));
                 Arc::new(
                     AurabotStorage::open_in_memory()
-                        .expect("in-memory sqlite for aurabot fallback"),
+                        .map_err(|e| format!("in-memory sqlite fallback failed: {e}"))?,
                 )
             }
         };
@@ -478,7 +487,7 @@ impl AurabotRuntimeState {
             runtime.clone(),
             OutboundCause::Reply,
         )));
-        runtime
+        Ok(runtime)
     }
 
     #[allow(dead_code)]
@@ -2789,11 +2798,11 @@ fn parse_ws_tcp_target(ws_url: &str) -> Option<(String, u16)> {
     let host_port = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
     if host_port.starts_with('[') {
         let end_bracket = host_port.find(']')?;
-        let host = &host_port[1..end_bracket];
+        let host = host_port.get(1..end_bracket)?;
         if host.is_empty() {
             return None;
         }
-        let after = &host_port[end_bracket + 1..];
+        let after = host_port.get(end_bracket + 1..)?;
         let port = if let Some(port_str) = after.strip_prefix(':') {
             port_str.parse::<u16>().ok()?
         } else if after.is_empty() {

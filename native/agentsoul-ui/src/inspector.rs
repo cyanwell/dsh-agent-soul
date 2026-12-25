@@ -1,6 +1,6 @@
 //! Linear-style built-in Dev Visual Inspector state (`component-gallery`).
 
-use crate::tokens::{Density, MotionMode};
+use crate::tokens::{AsyncState, Density, InteractionState, MotionMode};
 use agentsoul_assets::{ColorMode, ThemeArchetype};
 
 /// Selectable async state for inspecting Rule 9 honesty in Component Gallery.
@@ -44,6 +44,22 @@ impl AsyncPreviewMode {
                 | AsyncPreviewMode::Disconnected
         )
     }
+
+    pub fn to_sample_state(self) -> AsyncState<u32> {
+        match self {
+            AsyncPreviewMode::Unloaded => AsyncState::Unloaded,
+            AsyncPreviewMode::Empty => AsyncState::Empty,
+            AsyncPreviewMode::TrueZero => AsyncState::TrueZero,
+            AsyncPreviewMode::Disconnected => AsyncState::Disconnected {
+                reason: "Core timeout (20s) · retained honest state".into(),
+            },
+            AsyncPreviewMode::Cached => AsyncState::Cached {
+                value: 3204,
+                age_label: "12s ago".into(),
+            },
+            AsyncPreviewMode::Ready => AsyncState::Ready(3204),
+        }
+    }
 }
 
 /// Live controls for the Component Gallery's built-in Dev Visual Inspector.
@@ -58,6 +74,7 @@ pub struct DevInspectorState {
     pub show_grid_overlay: bool,
     pub motion_mode: MotionMode,
     pub async_preview: AsyncPreviewMode,
+    pub preview_state: InteractionState,
 }
 
 impl Default for DevInspectorState {
@@ -70,6 +87,7 @@ impl Default for DevInspectorState {
             show_grid_overlay: false,
             motion_mode: MotionMode::Full,
             async_preview: AsyncPreviewMode::Ready,
+            preview_state: InteractionState::Idle,
         }
     }
 }

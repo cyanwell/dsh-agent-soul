@@ -868,3 +868,44 @@ fn settings_subtabs_include_all_seven_and_no_legacy_bayao_labels() {
         assert!(!tab.subtitle_zh().contains("八曜"));
     }
 }
+
+#[test]
+fn soul_mechanisms_draft_handles_malformed_quiet_hours() {
+    use super::drafts::SoulMechanismsDraft;
+    use crate::models::{ConfigField, ConfigGroup, ConfigViewResponse};
+
+    let mut draft = SoulMechanismsDraft::default();
+    let malformed = ConfigViewResponse {
+        ok: true,
+        groups: vec![ConfigGroup {
+            id: "autonomy".into(),
+            fields: vec![
+                ConfigField { key: "autonomy.quietHours".into(), value: json!([]), ..Default::default() },
+                ConfigField { key: "autonomy.quietHours".into(), value: json!([22]), ..Default::default() },
+                ConfigField { key: "autonomy.quietHours".into(), value: json!([22, 6, 99]), ..Default::default() },
+                ConfigField { key: "autonomy.quietHours".into(), value: json!(["bad", null]), ..Default::default() },
+                ConfigField { key: "autonomy.quietHours".into(), value: json!([25, 30]), ..Default::default() },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    draft.hydrate_from_config(&malformed);
+    assert!(draft.autonomy_quiet_hours.is_empty());
+
+    let valid = ConfigViewResponse {
+        ok: true,
+        groups: vec![ConfigGroup {
+            id: "autonomy".into(),
+            fields: vec![ConfigField {
+                key: "autonomy.quietHours".into(),
+                value: json!([23, 7]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    draft.hydrate_from_config(&valid);
+    assert_eq!(draft.autonomy_quiet_hours, "23, 7");
+}

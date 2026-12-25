@@ -9,8 +9,8 @@
   /* ── Motion System v3.0 Semantic Beats & Hard Boundaries ────────────────── */
   --motion-preempt: 48ms;
   --motion-beat-1: 120ms;
-  --motion-beat-2: 280ms;
-  --motion-beat-3: 320ms;
+  --motion-beat-2: 320ms;
+  --motion-beat-3: 420ms;
   --motion-beat-4: 420ms;
   --motion-cap: 580ms;
   --motion-ring: 640ms;
@@ -19,10 +19,10 @@
 
   --motion-feedback: var(--motion-beat-1);
   --motion-ion-wipe: var(--motion-beat-2);
-  --motion-prism-wipe: var(--motion-beat-3);
-  --motion-ion-recall: var(--motion-beat-3);
-  --motion-endfield-curtain: var(--motion-beat-4);
-  --motion-ion-commit: var(--motion-beat-4);
+  --motion-prism-wipe: var(--motion-beat-2);
+  --motion-ion-recall: var(--motion-beat-2);
+  --motion-endfield-curtain: var(--motion-beat-3);
+  --motion-ion-commit: var(--motion-beat-3);
   --motion-dur-scale: 1;
 
   --motion-capped-recall: min(var(--motion-ion-recall), var(--motion-cap));
@@ -325,7 +325,7 @@
   background: var(--status-info-bg);
   color: var(--status-info);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
 }
 
@@ -374,7 +374,7 @@
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .v452-mono-pill[data-tone="ok"] {
@@ -417,13 +417,13 @@
 .v452-atlas-qlabel {
   fill: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .v452-atlas-nlabel {
   fill: var(--text-primary);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .v452-edge {
@@ -475,7 +475,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-secondary);
 }
 
@@ -504,7 +504,7 @@
 
 .v452-epoch-k {
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-muted);
 }
 
@@ -577,7 +577,7 @@
 }
 
 .v452-hop-desc {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-secondary);
   line-height: 1.5;
 }

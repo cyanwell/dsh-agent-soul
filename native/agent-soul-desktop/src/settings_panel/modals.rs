@@ -366,7 +366,9 @@ pub(super) fn render_custom_provider_modal(
                             }
                         });
                         if let Some(i) = remove_idx {
-                            state.custom_form_models.remove(i);
+                            if i < state.custom_form_models.len() {
+                                state.custom_form_models.remove(i);
+                            }
                         }
                     }
 
@@ -720,7 +722,9 @@ pub(super) fn render_sync_models_modal(
                     }
                 });
                 if let Some(i) = remove_idx {
-                    state.managed_models.remove(i);
+                    if i < state.managed_models.len() {
+                        state.managed_models.remove(i);
+                    }
                 }
             }
 

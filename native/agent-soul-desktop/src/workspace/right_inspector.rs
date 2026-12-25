@@ -1500,19 +1500,20 @@ fn render_draft_review_tab(
         if go_left || go_right {
             let delta = if go_left { -1 } else { 1 };
             let next_i = cycle_group_index(sel_group_idx, delta, round.groups.len());
-            let g = &round.groups[next_i];
-            let ver = g.latest_version_num().unwrap_or(1);
-            inspector.review_selected_group_id = Some(g.id.clone());
-            inspector.review_selected_version = Some(ver);
-            inspector.review_stale_confirm_old = false;
-            inspector
-                .pending_review_actions
-                .push(DraftReviewAction::SelectDraft {
-                    project_id: proj.id.clone(),
-                    round_id: round.id.clone(),
-                    group_id: g.id.clone(),
-                    version: ver,
-                });
+            if let Some(g) = round.groups.get(next_i) {
+                let ver = g.latest_version_num().unwrap_or(1);
+                inspector.review_selected_group_id = Some(g.id.clone());
+                inspector.review_selected_version = Some(ver);
+                inspector.review_stale_confirm_old = false;
+                inspector
+                    .pending_review_actions
+                    .push(DraftReviewAction::SelectDraft {
+                        project_id: proj.id.clone(),
+                        round_id: round.id.clone(),
+                        group_id: g.id.clone(),
+                        version: ver,
+                    });
+            }
         } else if go_esc {
             if inspector.review_mode == DraftReviewMode::Compare {
                 inspector.review_mode = DraftReviewMode::Triage;
@@ -2908,9 +2909,9 @@ fn render_diff_tab(ui: &mut Ui, inspector: &mut RightInspectorState, _elapsed: f
                     ));
                     // 窄右翼逐行 Diff：固定行高 + 单行截断，保证左右两列逐行严格对齐。
                     let row_h = crate::theme::scaled_px(type_scale::MICRO) + 4.0;
-                    for idx in 0..left_rows.len() {
-                        let (ln, lt, lbg, lfg) = left_rows[idx];
-                        let (rn, rt, rbg, rfg) = right_rows[idx];
+                    for (&(ln, lt, lbg, lfg), &(rn, rt, rbg, rfg)) in
+                        left_rows.iter().zip(right_rows.iter())
+                    {
                         Frame::NONE
                             .fill(lbg)
                             .inner_margin(Margin::symmetric(4, 1))
@@ -3000,8 +3001,10 @@ fn render_media_tab(
         return None;
     }
 
-    inspector.media_selected_idx = inspector.media_selected_idx.min(gallery.len() - 1);
-    let active_item = &gallery[inspector.media_selected_idx];
+    inspector.media_selected_idx = inspector.media_selected_idx.min(gallery.len().saturating_sub(1));
+    let Some(active_item) = gallery.get(inspector.media_selected_idx) else {
+        return None;
+    };
 
     // 顶栏工具条：缩放倍率 + 复位 + 复制信息 + A/B 卷帘开关
     ui.horizontal_wrapped(|ui| {
@@ -3113,7 +3116,10 @@ fn render_media_tab(
     let clip_p = ui.painter().with_clip_rect(inner_canvas);
     let media_r = if tp.use_chamfer { 3.0 } else { 9.0 };
     if inspector.media_ab_compare && gallery.len() >= 2 {
-        let other = &gallery[inspector.media_ab_other_idx.min(gallery.len() - 1)];
+        let other_idx = inspector.media_ab_other_idx.min(gallery.len().saturating_sub(1));
+        let Some(other) = gallery.get(other_idx) else {
+            return toast;
+        };
         let split_x = inner_canvas.left() + inner_canvas.width() * inspector.media_ab_split;
         // 左侧 A 图（UV 精确裁切 + 真圆角防刺穿）
         let left_clip = Rect::from_min_max(inner_canvas.min, pos2(split_x, inner_canvas.bottom()));

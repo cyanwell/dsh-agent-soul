@@ -7,7 +7,7 @@
 //! - Anti-banding grain cap: `0.0078` (~ `2/255`)
 //! - Arithmetic `TacticalHud` grid: `24pt` dots + `48pt` crosshair ticks
 
-use agentsoul_assets::ColorMode;
+use agentsoul_assets::{ColorMode, SurfaceStyleOverride, SurfaceTokens};
 
 pub const REFRACTION_HARD_CAP: f32 = 0.06;
 pub const REFRACTION_BEND_FACTOR: f32 = 0.25;
@@ -61,4 +61,74 @@ pub fn compute_glass_gloss(u_glass_gloss: f32, nx: f32, ny: f32, mode: ColorMode
         ColorMode::Light => 0.55,
     };
     (0.085 * (1.0 - diag).powf(2.2) + 0.018 * smooth) * u_glass_gloss.max(0.0) * polarity_gain
+}
+
+/// Live JOUSKA 4.6.1 optical spec snapshot derived from a theme's `SurfaceTokens`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OpticalSpec {
+    pub mode: ColorMode,
+    pub style_override: Option<SurfaceStyleOverride>,
+    pub u_ion_frost_dark: f32,
+    pub u_ion_frost_bright: f32,
+    pub frost_clamp_max: f32,
+    pub vibrancy_target: f32,
+    pub theme_saturate: f32,
+    pub dispersion_factor: f32,
+    pub gloss_135_tl: f32,
+    pub gloss_135_br: f32,
+    pub hud_minor_pt: f32,
+    pub hud_major_pt: f32,
+    pub noise_amount: f32,
+    pub noise_cap: f32,
+    pub refraction: f32,
+    pub refraction_cap: f32,
+    pub outer_shell_blur_px: f32,
+    pub embedded_blur_mix: f32,
+}
+
+impl OpticalSpec {
+    pub fn from_surface(mode: ColorMode, surface: &SurfaceTokens) -> Self {
+        Self {
+            mode,
+            style_override: surface.style_override,
+            u_ion_frost_dark: compute_ion_frost(1.0, 1.0, 0.05),
+            u_ion_frost_bright: compute_ion_frost(1.0, 1.0, 0.90),
+            frost_clamp_max: FROST_CLAMP_MAX,
+            vibrancy_target: vibrancy_saturation_boost(mode),
+            theme_saturate: surface.saturate,
+            dispersion_factor: edge_dispersion_factor(mode),
+            gloss_135_tl: compute_glass_gloss(1.0, 0.0, 0.0, mode),
+            gloss_135_br: compute_glass_gloss(1.0, 1.0, 1.0, mode),
+            hud_minor_pt: HUD_MINOR_GRID_PT,
+            hud_major_pt: HUD_MAJOR_GRID_PT,
+            noise_amount: surface.noise_amount,
+            noise_cap: NOISE_GRAIN_HARD_CAP,
+            refraction: surface.refraction,
+            refraction_cap: REFRACTION_HARD_CAP,
+            outer_shell_blur_px: surface.outer_shell_blur_px,
+            embedded_blur_mix: surface.embedded_blur_mix,
+        }
+    }
+
+    pub fn style_label(&self) -> &'static str {
+        match self.style_override {
+            Some(SurfaceStyleOverride::Glass) => "Glass",
+            Some(SurfaceStyleOverride::LiquidGlass) => "LiquidGlass",
+            Some(SurfaceStyleOverride::Paper) => "Paper",
+            Some(SurfaceStyleOverride::Chamfer) => "Chamfer",
+            Some(SurfaceStyleOverride::Bookmark) => "Bookmark",
+            Some(SurfaceStyleOverride::DoubleRim) => "DoubleRim",
+            Some(SurfaceStyleOverride::Solid) => "Solid",
+            Some(SurfaceStyleOverride::TacticalHud) => "TacticalHud",
+            None => "Default",
+        }
+    }
+
+    pub fn is_within_bounds(&self) -> bool {
+        self.u_ion_frost_dark <= self.frost_clamp_max
+            && self.u_ion_frost_bright <= self.frost_clamp_max
+            && self.noise_amount <= self.noise_cap
+            && self.refraction <= self.refraction_cap
+            && self.embedded_blur_mix == 0.0
+    }
 }

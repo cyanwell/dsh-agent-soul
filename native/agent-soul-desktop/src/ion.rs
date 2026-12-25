@@ -201,7 +201,7 @@ pub fn active(tp: &ThemePalette) -> bool {
     tp.id == ThemeId::IonTide
         && !tp.use_chamfer
         && !theme::is_low_power_lite_mode()
-        && theme::active_theme_overrides().surface_style.is_none()
+        && theme::active_surface_style_override().is_none()
 }
 
 #[cfg(test)]
@@ -745,18 +745,41 @@ pub fn stage_deck(
 }
 
 fn rise(ui: &Ui) -> f32 {
-    if active_motion_mode() != MotionMode::Full {
-        return 1.;
+    let mode = active_motion_mode();
+    if mode == MotionMode::Off {
+        return 1.0;
     }
-    let now = ui.input(|i| i.time);
+    let dur = if mode == MotionMode::Reduced {
+        crate::ui_motion::REDUCED_FADE_SEC
+    } else {
+        crate::ui_motion::ION_CONCURRENT_CAP_SEC
+    };
+    let now_wall = std::time::Instant::now();
+    let now_input = ui.input(|i| i.time);
     let id = ui.make_persistent_id("ion_first_arrival");
-    let start = ui.data_mut(|d| *d.get_temp_mut_or_insert_with::<f64>(id, || now));
-    let linear = ((now - start) / 0.72).clamp(0., 1.) as f32;
-    if linear < 1. {
-        ui.ctx()
-            .request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
+    let (start_wall, start_input) = ui.data_mut(|d| {
+        *d.get_temp_mut_or_insert_with::<(std::time::Instant, f64)>(id, || (now_wall, now_input))
+    });
+    let wall_elapsed = now_wall.saturating_duration_since(start_wall).as_secs_f32();
+    let input_elapsed = if now_input.is_finite() && start_input.is_finite() {
+        (now_input - start_input).max(0.0) as f32
+    } else {
+        0.0
+    };
+    let elapsed = wall_elapsed.max(input_elapsed);
+    if elapsed >= dur {
+        return 1.0;
     }
-    1. - (1. - linear).powi(3)
+    crate::frame_scheduler::request_repaint_after_if_visible(
+        ui.ctx(),
+        crate::frame_scheduler::TARGET_FRAME_PERIOD,
+    );
+    let linear = (elapsed / dur).clamp(0.0, 1.0);
+    if mode == MotionMode::Reduced {
+        linear
+    } else {
+        crate::ui_motion::cubic_ion_ease(linear)
+    }
 }
 
 /// 4.5.1 ION v2.0 首页轻圆角建议胶囊（高 36px，r=20，无重阴影、无投影裁切，彻底取代 118px 重卡片）。
@@ -890,7 +913,7 @@ pub fn welcome(
     );
     let note = match sessions {
         Some(0) => "开启一段新对话，或从一条记忆出发。".to_owned(),
-        Some(n) => format!("有 {n} 段会话可以继续 · 右侧随时为你留着海与光。"),
+        Some(n) => format!("有 {n} 段会话可继续 · 右侧留着海与光。"),
         None => "正在连接本机服务…".to_owned(),
     };
     let galley = p.layout(

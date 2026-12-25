@@ -1081,6 +1081,7 @@ export function createReflexArcEngine(options = {}) {
       else opts.signal.addEventListener('abort', forwardAbort, { once: true });
     }
 
+    const stageTimingsRef = { ftsMs: 0, vectorMs: 0, ledgerMs: 0, cragMs: 0 };
     const hybridOpts = {
       ...defaultSearchOptions,
       ...opts,
@@ -1092,6 +1093,10 @@ export function createReflexArcEngine(options = {}) {
       returnAbstainedCandidates: false,
       includeCragEvidence: true,
       offload: true,
+      stageTimingsRef,
+      onStageTimings: (timings) => {
+        if (timings && typeof timings === 'object') Object.assign(stageTimingsRef, timings);
+      },
     };
 
     let l1TimedOut = false;
@@ -1121,7 +1126,18 @@ export function createReflexArcEngine(options = {}) {
 
     if (l1TimedOut || hybrid?.__l1TimedOut === true || hybrid?.abstainReason === 'ECHO_QUERY_TIMEOUT') {
       const latencyMs = roundMs(performance.now() - t0);
-      const stageTimings = buildStageTimings(opts, hybrid?.__l1TimedOut ? null : hybrid, {
+      const partialHybrid = hybrid?.__l1TimedOut ? null : hybrid;
+      const mergedPartial = {
+        ...(partialHybrid || {}),
+        stageTimings: {
+          ...(partialHybrid?.stageTimings || {}),
+          ftsMs: Math.max(Number(partialHybrid?.stageTimings?.ftsMs || 0), Number(stageTimingsRef.ftsMs || 0)),
+          vectorMs: Math.max(Number(partialHybrid?.stageTimings?.vectorMs || 0), Number(stageTimingsRef.vectorMs || 0)),
+          ledgerMs: Math.max(Number(partialHybrid?.stageTimings?.ledgerMs || 0), Number(stageTimingsRef.ledgerMs || 0)),
+          cragMs: Math.max(Number(partialHybrid?.stageTimings?.cragMs || 0), Number(stageTimingsRef.cragMs || 0)),
+        },
+      };
+      const stageTimings = buildStageTimings(opts, mergedPartial, {
         totalMs: latencyMs,
         timedOut: true,
         workerFallback: true,
@@ -1492,11 +1508,13 @@ export function createReflexArcEngine(options = {}) {
 
     const effectiveVerdict = recoveredFromAbstained ? 'ambiguous' : hybrid.verdict;
     const effectiveAbstained = !recoveredFromAbstained && Boolean(hybrid.abstained);
+    const l2LatencyMs = roundMs(performance.now() - t0);
+    const l2StageTimings = buildStageTimings(opts, hybrid, { totalMs: l2LatencyMs });
 
     return {
       ok: true,
       level: REFLEX_LEVELS.L2,
-      latencyMs: roundMs(performance.now() - t0),
+      latencyMs: l2LatencyMs,
       verdict: effectiveVerdict,
       action: effectiveAbstained ? 'silent' : 'deep_recall',
       abstained: effectiveAbstained,
@@ -1512,6 +1530,7 @@ export function createReflexArcEngine(options = {}) {
       cragContext: hybrid.cragContext,
       cragEvidence: hybrid.cragEvidence,
       items: enriched,
+      stageTimings: l2StageTimings,
       hybridMeta: {
         intent: hybrid.intent,
         channels: hybrid.channels,
@@ -1590,7 +1609,7 @@ export function createReflexArcEngine(options = {}) {
       const mergedWarning = l2.supersededWarning ?? null;
       const l0Advisories = l2.l0Hits ?? [];
       const liveL0 = { ...l0, hits: l0Advisories, advisories: l0Advisories, supersededWarning: mergedWarning };
-      const stageTimings = buildStageTimings(opts, { channels: l2.hybridMeta?.channels, abstainReason: l2.abstainReason }, { totalMs });
+      const stageTimings = buildStageTimings(opts, { stageTimings: l2.stageTimings, channels: l2.hybridMeta?.channels, abstainReason: l2.abstainReason }, { totalMs });
       return {
         ok: true,
         query: String(query == null ? '' : query).trim(),

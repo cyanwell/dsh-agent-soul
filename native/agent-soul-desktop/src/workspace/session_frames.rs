@@ -10,8 +10,8 @@ pub fn build_entries_from_frames(frames: &[SessionFrame]) -> (Vec<ChatEntry>, Ve
         let kind = f.frame_type.trim().to_ascii_lowercase();
         let time =
             f.t.as_str()
-                .filter(|s| s.len() >= 16)
-                .map(|s| s[11..16].to_string());
+                .filter(|s| s.chars().count() >= 16)
+                .map(|s| crate::panels::safe_char_slice(s, 11, 16).to_string());
 
         match kind.as_str() {
             "user" => {

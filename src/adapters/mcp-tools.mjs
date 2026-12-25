@@ -1052,8 +1052,8 @@ export const TOOLS = [
     name: 'soul_ledger',
     description: '账本（墨）：只追加的记录。读它知道「谁在什么时候承诺了什么」；' +
       '★ 2026-11-15（task-7 rev 3）：action=write 在**任何入口**上一律拒绝' +
-      '（code=LEDGER_AUTH_REQUIRED）—— 原始 JSONL 账本已永久只读，' +
-      '替代它的 SQLite LedgerService 尚未实现，所以现在没有写通道；list / stats 照常读。',
+      '（code=LEDGER_AUTH_REQUIRED）—— 原始 JSONL 账本已永久只读；' +
+      '受控写入请改用 SQLite 权威工具 soul_ledger_append；本工具的 list / stats 照常只读。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1642,8 +1642,8 @@ export function getAllTools() {
 //    src/tools/query.mjs 只把账本当读源；tools/ 下两个自检直接 import runLedger），
 //   所以只把闸门装在 callTool 上还漏着这个口。现在 runLedger 的 action=write
 //   一样回 LEDGER_AUTH_REQUIRED。
-//   目标态：**原始 JSONL 账本永久只读** —— 替代它的 SQLite LedgerService 还没实现，
-//   在它落地之前「没有写通道」是结论，不是漏配，也不是「换个入口试试」。
+//   目标态：**原始 JSONL 账本永久只读** —— 写入已统一收敛至 SQLite mo_ledger
+//   （请改用受控工具 soul_ledger_append）；本工具的 action=write 永久关闭。
 //
 // ★ 这次的全部要点是**顺序**：write 的拒绝发生在
 //   await import('../organs/ledger.mjs') / resolveLedgerPath / LedgerBase 构造 /
@@ -1657,7 +1657,7 @@ export function getAllTools() {
 //   所以拒绝分支**一个身份参数都不看**，只认 action。
 export const LEDGER_WRITE_LOCK_CODE = 'LEDGER_AUTH_REQUIRED';
 export const LEDGER_INVALID_ACTION_CODE = 'INVALID_ACTION';
-/** 读动作 —— 只有这两个。write 不在其中，永远不在（直到 SQLite LedgerService 真的落地）。 */
+/** 读动作 —— 只有这两个。write 不在其中（写入请改用 soul_ledger_append）。 */
 export const LEDGER_MCP_READ_ACTIONS = Object.freeze(['list', 'stats']);
 
 /**
@@ -1677,7 +1677,7 @@ function ledgerLockedReply(action) {
     action,
     why: 'soul_ledger.action=write 被关死在账本层与 MCP 边界上（fail-closed）',
     note: '这不是参数错误，也不是「换个身份就能过」的提示：type / by / sessionId / ctx.sessionId 都不能授权。' +
-      '原始 JSONL 账本（02-墨.jsonl / ledger.jsonl）已永久只读；替代它的 SQLite LedgerService 尚未实现 —— 现在没有任何写通道。',
+      '原始 JSONL 账本（02-墨.jsonl / ledger.jsonl）已永久只读；受控写入请改用 SQLite 工具 soul_ledger_append（mo_ledger 唯一权威真源）。',
     allowed: [...LEDGER_MCP_READ_ACTIONS],
   }, null, 2);
 }
@@ -1700,7 +1700,7 @@ export async function resolveLedgerPath(config) {
  * ★ cfg 由调用方显式传入：生产传 store 的 cfg，自检传临时目录的配置 —— 同一份代码，不认环境。
  * ★★ 2026-11-15（task-7 rev 3）：**这个函数不再写账本**。action=write 在第一行就拒，
  *   而且拒在 import / 选源 / 任何 fs 之前（顺序的判据见上面那段闸门注释）。
- *   原始 JSONL 账本永久只读；未来的写通道是 SQLite LedgerService，它还没实现。
+ *   原始 JSONL 账本永久只读；受控写入请改用 SQLite 工具 soul_ledger_append。
  * ★ 签名里的 sessionId 留着只为不打断调用方（callSoulLedger 仍在传 ctx.sessionId）——
  *   拒绝分支不看它，读分支也不用它：身份参数从来不是授权证明。
  */

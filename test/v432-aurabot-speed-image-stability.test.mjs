@@ -186,9 +186,10 @@ test('2. Social context budget, prefix-cache preservation & history deduplicatio
     assert.equal(captured[0].hasSignal, true);
     assert.equal(captured[0].systemContext, '固定静态人格前缀');
     assert.equal(captured[0].systemContext.includes('当前时间'), false, '动态内容不得污染静态 systemContext');
-    // 已入帧且超近 6 条窗口的历史不得全量重复塞入 runtimeContext
+    // Wave 3 统一契约：本地 SessionStore 已有连续对话帧（existingDialogFrames > 0）时，不再重复把 Rust history 塞入 runtimeContext
     assert.equal(captured[0].runtimeContext.includes('旧消息-1'), false);
-    assert.equal(captured[0].runtimeContext.includes('群友旁白-16'), true);
+    assert.equal(captured[0].runtimeContext.includes('群友旁白-16'), false);
+    assert.equal(captured[0].runtimeContext.includes('当前时间：下午三点'), true);
 
     // 私聊使用更高预算 56k
     await executeInternalAurabotTurn({
@@ -255,7 +256,8 @@ test('3. Group image generation anti-drop: post-draw deadline fast finish, safe 
     assert.equal(fs.existsSync(resFast.generatedImages[0]), true);
     assert.ok(resFast.reply.length > 0, '快速收尾必须给出自然兜底回复');
 
-    // B) 生图成功后 AgentLoop 抛异常降级到 direct LlmClient（成功场景）-> 必须保留 generatedImages
+    // B) 生图成功后 AgentLoop 抛异常：Wave 3 统一契约严禁绕开 SessionStore 裸调 direct LlmClient，
+    //    改为保留 generatedImages 并向 SessionStore 落盘一致的 assistant/image 收尾帧
     const asciiSrc = path.join(dir, 'clean-draw.png');
     fs.writeFileSync(asciiSrc, makePngBuffer(1024, 1024));
     const loopThrowAfterDraw = {
@@ -281,9 +283,13 @@ test('3. Group image generation anti-drop: post-draw deadline fast finish, safe 
       drawImage: async () => ({ ok: true, path: asciiSrc, model: 'mock-img' }),
     });
     assert.equal(resFallbackOk.ok, true);
-    assert.equal(resFallbackOk.reply, 'direct-fallback');
+    assert.equal(resFallbackOk.degradedAfterDraw, true);
+    assert.equal(resFallbackOk.reply, AURABOT_TURN_DEFAULTS.postDrawFallbackReply);
     assert.equal(resFallbackOk.generatedImages.length, 1);
     assert.ok(resFallbackOk.generatedImages[0].endsWith('clean-draw.png'));
+    const closingFramesB = (store.load('ab-rust-group-3002')?.frames || [])
+      .filter((f) => f && f.type === FRAME.ASSISTANT && Array.isArray(f.generatedImages) && f.generatedImages.length === 1);
+    assert.equal(closingFramesB.length, 1, '生图后异常必须向 SessionStore 落盘一致的 assistant/image 收尾帧');
 
     // C) 即使降级直调 LlmClient 也报错，只要图已生成仍必须带图成功返回，绝不静默丢图
     const llmFail = makeStubLlm({

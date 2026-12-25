@@ -4275,8 +4275,7 @@ pub fn render_ui_preset_showcase_cards(
         return None;
     }
     let tp = active_palette();
-    let ov = crate::theme::active_theme_overrides();
-    let eff_surface = crate::theme::effective_surface_style(&tp, &ov);
+    let eff_surface = crate::theme::active_effective_surface_style(&tp);
     let tokens = ArcBlueprintTokens::from_palette(&tp, tp.id == ThemeId::TideLetterR2);
     let elapsed = ui.ctx().input(|i| i.time as f32);
     let count = cards.len();
@@ -4310,9 +4309,8 @@ pub fn render_ui_preset_showcase_cards(
             } else {
                 None
             };
-            let mut st = crate::soul_gfx::SdfSurfaceStyle::from_theme_with_overrides(
+            let mut st = crate::soul_gfx::SdfSurfaceStyle::from_theme(
                 &tp,
-                &ov,
                 None,
                 Some(bg),
                 card_accent,

@@ -189,14 +189,14 @@ impl Oklch {
         }
     }
 
-    /// Reduce chroma on very dark surfaces to prevent neon halation.
+    /// Reduce chroma on dark surfaces to prevent neon halation across all lightness bands.
     pub fn clamp_halation(self, on_dark_surface: bool) -> Self {
         if on_dark_surface && self.l < 0.38 {
             Self {
                 c: self.c.min(0.11),
                 ..self
             }
-        } else if on_dark_surface && self.l > 0.78 {
+        } else if on_dark_surface {
             Self {
                 c: self.c.min(0.19),
                 ..self

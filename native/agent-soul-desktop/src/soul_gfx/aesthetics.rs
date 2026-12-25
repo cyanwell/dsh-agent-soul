@@ -1286,8 +1286,9 @@ impl EndfieldTransitionState {
             self.reset();
             return false;
         }
+        // Closed-form settle spring + elapsed timer accept unclamped real dt so frame stalls never slow-motion.
         let dt = if raw_dt.is_finite() {
-            raw_dt.clamp(0.0, 0.05)
+            raw_dt.max(0.0)
         } else {
             0.0
         };
@@ -2461,6 +2462,14 @@ mod tests {
         );
         assert!(!st.is_active(), "settled transition must be inactive");
         assert!(!st.advance(1.0 / 144.0, MotionMode::Full, false));
+
+        // 模拟单帧卡顿 250ms：不得因 50ms 钳制进入慢动作，2 帧内必须完成 420ms 转场
+        let mut stalled = EndfieldTransitionState::default();
+        stalled.trigger("SEC-02 // STALL", 1.0, MotionMode::Full, false);
+        assert!(stalled.advance(0.25, MotionMode::Full, false));
+        assert!((stalled.elapsed_sec() - 0.25).abs() < 1e-5);
+        assert!(!stalled.advance(0.20, MotionMode::Full, false));
+        assert!(!stalled.is_active());
 
         // 验证收敛后绘制不再请求任何重绘（100% 回归 0Hz 静止守恒；egui 新建 Context 首帧自动布局预热，校验第 2 帧）
         let idle_ctx = egui::Context::default();

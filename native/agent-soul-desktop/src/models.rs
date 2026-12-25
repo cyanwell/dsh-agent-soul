@@ -13173,6 +13173,130 @@ pub struct EchoEmbedderActionResponse {
     pub error: Option<String>,
 }
 
+// ── 18. 硬件感知精排推荐与双轨更新偏好契约（从 api.rs 收敛至 models.rs） ──
+
+/// 本机 Cross-Encoder 精排硬件画像（脱敏，对齐 `GET /api/echo/reranker/status` 的 `hardware` 字段）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RerankerHardwareProfile {
+    pub platform: String,
+    pub arch: String,
+    pub cpu_cores: u32,
+    pub total_ram_gb: f64,
+    pub has_discrete_gpu: bool,
+    pub gpu_name: Option<String>,
+    pub gpu_vram_mb: u64,
+    pub gpu_vendor: Option<String>,
+    pub probe_source: Option<String>,
+    pub summary: String,
+    pub detected_at: Option<String>,
+}
+
+/// 硬件感知精排推荐结论（对齐 `recommendation` 字段）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RerankerRecommendation {
+    pub recommended_tier: String,
+    pub tier: String,
+    pub model_id: Option<String>,
+    pub execution_mode: String,
+    pub headline: String,
+    pub reason: String,
+    pub summary: String,
+}
+
+/// 三档精排模型规格与本机安装态（对齐 `tiers[]` 字段）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RerankerTierInfo {
+    pub tier: String,
+    pub model_id: Option<String>,
+    pub display_name: String,
+    pub short_name: String,
+    pub approx_size_mb: u64,
+    pub latency_hint: String,
+    pub recommended_for: String,
+    pub strengths: String,
+    pub recommended: bool,
+    pub installed: bool,
+    pub installed_bytes: u64,
+    pub missing_files: Vec<String>,
+    pub installed_at: Option<String>,
+}
+
+/// 受控按需下载实时进度快照（对齐 `download` 字段）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RerankerDownloadProgress {
+    pub state: String,
+    pub active_tier: Option<String>,
+    pub use_mirror: bool,
+    pub current_file: Option<String>,
+    pub files_completed: u32,
+    pub files_total: u32,
+    pub bytes_downloaded: u64,
+    pub bytes_total: u64,
+    pub pct: u32,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub error: Option<String>,
+}
+
+/// `GET /api/echo/reranker/status` 响应体。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RerankerStatusResponse {
+    pub ok: bool,
+    pub hardware: Option<RerankerHardwareProfile>,
+    pub recommendation: Option<RerankerRecommendation>,
+    pub tiers: Vec<RerankerTierInfo>,
+    pub installed_tiers: Vec<String>,
+    pub active_installed_tier: Option<String>,
+    pub download: Option<RerankerDownloadProgress>,
+    pub mirror_default: Option<bool>,
+    pub code: Option<String>,
+    pub error: Option<String>,
+    pub ms: Option<u64>,
+}
+
+/// `POST /api/echo/reranker/{install,cancel,uninstall}` 通用业务回执。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RerankerActionResponse {
+    pub ok: bool,
+    pub accepted: bool,
+    pub busy: bool,
+    pub cancelled: bool,
+    pub removed: bool,
+    pub tier: Option<String>,
+    pub use_mirror: Option<bool>,
+    pub reason: Option<String>,
+    pub code: Option<String>,
+    pub error: Option<String>,
+    pub installed_tiers: Option<Vec<String>>,
+    pub download: Option<RerankerDownloadProgress>,
+    pub ms: Option<u64>,
+}
+
+/// `GET/POST /api/update/prefs` 双轨更新偏好响应包络。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrefsEnvelope {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub prefs: Option<crate::updater_ui::DualChannelUpdatePrefs>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 #[cfg(test)]
 mod v160_model_tests {
     use super::*;

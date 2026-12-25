@@ -1,43 +1,148 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="dark">
-<title>agent-soul · 上下文成分</title>
+<meta name="agentsoul-build" content="4.6.2">
+<meta name="color-scheme" content="dark light">
+<title>AgentSoul · 上下文成分</title>
+<link rel="stylesheet" href="/shared/tokens.css">
+<link rel="stylesheet" href="/shared/base.css">
+<link rel="stylesheet" href="/shared/components.css">
 <style>
-*{box-sizing:border-box}
-html,body{margin:0;background:#0C0B0A;color:#F2EADD;
-  font:13px/1.6 var(--font-sans),system-ui,-apple-system,"Segoe UI",sans-serif}
-:root{--ink:#F2EADD;--ink2:#CBBFAE;--ink3:#A79A88;--ink4:#8C8172;--amber:#F4C87A;
-  --sage:#96CFA8;--clay:#E6A05F;--rose:#E88C7A;--slate:#9FB2C6;--violet:#C7A9D8;
-  --line:rgba(203,191,174,.18);--line2:rgba(203,191,174,.09)}
-nav{position:fixed;left:0;right:0;top:0;height:36px;display:flex;align-items:center;gap:2px;
-  padding:0 16px;z-index:9;background:rgba(12,11,10,.92);border-bottom:1px solid var(--line2);
-  font-size:12px;white-space:nowrap;overflow-x:auto}
-nav .brand{color:var(--ink);margin-right:18px;flex:none;letter-spacing:.04em}
-nav .brand i{font-style:normal;color:var(--amber)}
-nav a{display:flex;align-items:center;gap:6px;color:var(--ink3);text-decoration:none;
-  padding:5px 10px;border-radius:6px;flex:none}
-nav a:hover{color:var(--ink);background:rgba(244,200,122,.08)}
-nav a.on{color:var(--ink);background:rgba(244,200,122,.14)}
-main{max-width:620px;margin:72px 24px 32px;padding:24px;border-left:2px solid var(--amber);background:rgba(244,200,122,.06)}
-h1{font-size:19px;font-weight:400;margin:0 0 12px;letter-spacing:.06em;font-family:var(--font-display),var(--font-sans),sans-serif}
-h2{font-size:15px;font-weight:400;margin:0 0 8px;color:var(--amber)}
-p{margin:0;color:var(--ink2)}
+  .ctx-shell {
+    max-width: 780px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .ctx-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .ctx-eyebrow {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    letter-spacing: 0.16em;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    font-variant-numeric: tabular-nums;
+    margin-bottom: 4px;
+  }
+  .ctx-head h1 {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--text-primary);
+  }
+  .ctx-panel {
+    position: relative;
+    padding: 20px 24px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-left: 2px solid var(--status-warn);
+    box-shadow: var(--shadow-glass);
+  }
+  .ctx-panel h2 {
+    margin: 0 0 8px;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--status-warn);
+  }
+  .ctx-panel p {
+    margin: 0;
+    font-size: 13.5px;
+    line-height: 1.75;
+    color: var(--text-secondary);
+    max-width: 100%;
+  }
+  .ctx-meta-row {
+    margin-top: 16px;
+    padding-top: 12px;
+    border-top: 1px dashed var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .ctx-links {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .ctx-links a:focus-visible,
+  .ctx-panel :focus-visible {
+    outline: 2px solid var(--accent-ice);
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+  @media (max-width: 960px) {
+    .ctx-shell {
+      max-width: 100%;
+    }
+  }
+  @media (max-width: 680px) {
+    .ctx-panel {
+      padding: 16px;
+    }
+    .ctx-head {
+      align-items: flex-start;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ctx-shell,
+    .ctx-panel {
+      animation: none !important;
+      transition: none !important;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="as-page">
+  <main class="ctx-shell" aria-labelledby="context-title">
+    <header class="ctx-head">
+      <div>
+        <div class="ctx-eyebrow">AGENTSOUL · CONTEXT / 4.6.2</div>
+        <h1 id="context-title">上下文成分</h1>
+      </div>
+      <div class="ctx-links">
+        <a class="as-btn as-btn-ghost as-btn-sm" href="/">返回星系</a>
+        <a class="as-btn as-btn-ghost as-btn-sm" href="/echo">打开 ECHO 记忆</a>
+        <a class="as-btn as-btn-ghost as-btn-sm" href="/settings">前往设置</a>
+      </div>
+    </header>
 
-@media (max-width: 960px) {
-  nav { max-width: 100%; }
-  main { max-width: calc(100vw - 32px); }
-}
-@media (max-width: 680px) {
-  main { margin-left: 12px; margin-right: 12px; padding: 16px; }
-  nav { overflow-x: auto; }
-}
-</style></head><body>
-<nav><div class="brand">agent<i>·</i>soul<em style="font-style:normal;font-size:11.5px;letter-spacing:.2em;color:var(--ink4);margin-left:8px">CONTEXT</em></div>
-<a href="/"><b></b>星系</a><a href="/organs"><b></b>器官</a><a href="/yantai"><b></b>砚台</a>
-<a href="/context" class="on"><b></b>上下文</a></nav>
-<main aria-labelledby="context-title">
-  <h1 id="context-title">上下文成分</h1>
-  <h2>上下文预览未开放</h2>
-  <p>此页不会读取或展示会话内容。相似分组只是待核对的线索，不能据此确认哪些内容可清理。</p>
-</main>
-</body></html>
+    <section class="ctx-panel" aria-label="上下文预览状态">
+      <h2>上下文预览未开放</h2>
+      <p>此页不会读取或展示会话内容。相似分组只是待核对的线索，不能据此确认哪些内容可清理。</p>
+      <div class="ctx-meta-row">
+        <span class="as-pill warn"><span class="as-dot warn"></span>只读隐私边界 · 无正文读取</span>
+        <span style="font-family:var(--font-mono)">STATE: UNLOADED · READ-ONLY</span>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script type="module">
+  import { initShell } from '/shared/shell.js';
+  initShell({
+    active: 'echo',
+    title: 'AgentSoul · 上下文成分',
+    subtitle: '上下文成分与待核对线索',
+  });
+</script>
+</body>
+</html>

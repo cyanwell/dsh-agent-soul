@@ -878,13 +878,7 @@ impl ComputePool {
 
 fn compute_pool() -> &'static ComputePool {
     static POOL: OnceLock<ComputePool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(1, 8);
-        ComputePool::new(threads)
-    })
+    POOL.get_or_init(|| ComputePool::new(crate::kernel_max_threads()))
 }
 
 // ============================================================================
@@ -1915,7 +1909,9 @@ unsafe fn stage1_score_batch_avx2_fma(
         "stage1 out_scores len mismatch"
     );
     let pb = query.as_ptr();
-    let row_bytes = dim.checked_mul(4).expect("stage1 row_bytes overflow");
+    let Some(row_bytes) = dim.checked_mul(4) else {
+        return;
+    };
     let data_len = mmap_data.len();
     let base_ptr = mmap_data.as_ptr();
     let cnt = indices.len();
@@ -2017,7 +2013,7 @@ impl ShardKey {
             "{}|{}|{}|{}",
             self.db_path_sha256, self.echo_source_id, self.model_key, self.dim
         );
-        sha256_hex(raw.as_bytes())[..16].to_string()
+        sha256_hex(raw.as_bytes()).chars().take(16).collect()
     }
 }
 
@@ -2245,6 +2241,57 @@ fn write_f32m_header<W: Write>(
         .map_err(|e| format!("write f32mmap header failed: {}", e))
 }
 
+fn read_u32_le(bytes: &[u8], off: usize, ctx: &str) -> Result<u32, String> {
+    let slice = bytes
+        .get(off..off.saturating_add(4))
+        .ok_or_else(|| format!("{} truncated at offset {}", ctx, off))?;
+    let arr: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| format!("{} invalid u32 length at offset {}", ctx, off))?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+fn read_u64_le(bytes: &[u8], off: usize, ctx: &str) -> Result<u64, String> {
+    let slice = bytes
+        .get(off..off.saturating_add(8))
+        .ok_or_else(|| format!("{} truncated at offset {}", ctx, off))?;
+    let arr: [u8; 8] = slice
+        .try_into()
+        .map_err(|_| format!("{} invalid u64 length at offset {}", ctx, off))?;
+    Ok(u64::from_le_bytes(arr))
+}
+
+fn read_i64_le(bytes: &[u8], off: usize, ctx: &str) -> Result<i64, String> {
+    let slice = bytes
+        .get(off..off.saturating_add(8))
+        .ok_or_else(|| format!("{} truncated at offset {}", ctx, off))?;
+    let arr: [u8; 8] = slice
+        .try_into()
+        .map_err(|_| format!("{} invalid i64 length at offset {}", ctx, off))?;
+    Ok(i64::from_le_bytes(arr))
+}
+
+fn read_f32_le(bytes: &[u8], off: usize, ctx: &str) -> Result<f32, String> {
+    let slice = bytes
+        .get(off..off.saturating_add(4))
+        .ok_or_else(|| format!("{} truncated at offset {}", ctx, off))?;
+    let arr: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| format!("{} invalid f32 length at offset {}", ctx, off))?;
+    Ok(f32::from_le_bytes(arr))
+}
+
+#[cfg(not(target_endian = "little"))]
+fn read_i32_le(bytes: &[u8], off: usize, ctx: &str) -> Result<i32, String> {
+    let slice = bytes
+        .get(off..off.saturating_add(4))
+        .ok_or_else(|| format!("{} truncated at offset {}", ctx, off))?;
+    let arr: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| format!("{} invalid i32 length at offset {}", ctx, off))?;
+    Ok(i32::from_le_bytes(arr))
+}
+
 fn validate_f32m_mmap(
     mmap: &Mmap,
     expected_dim: usize,
@@ -2270,21 +2317,24 @@ fn validate_f32m_mmap(
             mmap.len()
         ));
     }
-    if &mmap[0..4] != &F32M_MAGIC {
+    if mmap.get(0..4) != Some(&F32M_MAGIC[..]) {
         return Err("f32mmap magic mismatch".to_string());
     }
-    let ver = u32::from_le_bytes([mmap[4], mmap[5], mmap[6], mmap[7]]);
+    let ver = read_u32_le(mmap, 4, "f32mmap version")?;
     if ver != F32M_VERSION {
         return Err(format!("f32mmap version mismatch: {}", ver));
     }
-    let dim = u32::from_le_bytes([mmap[8], mmap[9], mmap[10], mmap[11]]) as usize;
-    let row_count_u64 = u64::from_le_bytes(mmap[16..24].try_into().unwrap());
-    let source_gen = i64::from_le_bytes(mmap[24..32].try_into().unwrap());
-    let win_rev = i64::from_le_bytes(mmap[32..40].try_into().unwrap());
-    let rebuild_rev = i64::from_le_bytes(mmap[40..48].try_into().unwrap());
-    let max_word_ord = i64::from_le_bytes(mmap[48..56].try_into().unwrap());
-    let stored_crc = u32::from_le_bytes(mmap[56..60].try_into().unwrap());
-    let actual_crc = gf3_crc16(&mmap[0..56]);
+    let dim = read_u32_le(mmap, 8, "f32mmap dim")? as usize;
+    let row_count_u64 = read_u64_le(mmap, 16, "f32mmap row_count")?;
+    let source_gen = read_i64_le(mmap, 24, "f32mmap source_gen")?;
+    let win_rev = read_i64_le(mmap, 32, "f32mmap win_rev")?;
+    let rebuild_rev = read_i64_le(mmap, 40, "f32mmap rebuild_rev")?;
+    let max_word_ord = read_i64_le(mmap, 48, "f32mmap max_word_ord")?;
+    let stored_crc = read_u32_le(mmap, 56, "f32mmap stored_crc")?;
+    let actual_crc = gf3_crc16(
+        mmap.get(0..56)
+            .ok_or_else(|| "f32mmap header truncated".to_string())?,
+    );
     if stored_crc != actual_crc {
         return Err("f32mmap header F3 CRC mismatch".to_string());
     }
@@ -2380,8 +2430,11 @@ pub fn load_generation_from_files(
         return Err("tvec file too short".to_string());
     }
     let payload_len = raw.len() - 4;
-    let stored_crc = u32::from_le_bytes(raw[payload_len..].try_into().unwrap());
-    let actual_crc = gf3_crc16(&raw[..payload_len]);
+    let stored_crc = read_u32_le(&raw, payload_len, "tvec stored_crc")?;
+    let actual_crc = gf3_crc16(
+        raw.get(..payload_len)
+            .ok_or_else(|| "tvec truncated".to_string())?,
+    );
     if stored_crc != actual_crc {
         return Err(format!(
             "tvec F3 CRC mismatch: stored={:#010x}, actual={:#010x}",
@@ -2389,21 +2442,21 @@ pub fn load_generation_from_files(
         ));
     }
 
-    if &raw[0..4] != &TVEC_MAGIC {
+    if raw.get(0..4) != Some(&TVEC_MAGIC[..]) {
         return Err("tvec magic mismatch".to_string());
     }
-    let version = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+    let version = read_u32_le(&raw, 4, "tvec version")?;
     if version != TVEC_VERSION {
         return Err(format!("tvec unsupported version {}", version));
     }
-    let dim = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+    let dim = read_u32_le(&raw, 8, "tvec dim")? as usize;
     validate_vector_dim(dim).map_err(|e| format!("tvec {}", e))?;
     if let Some(exp) = expected_dim {
         if dim != exp {
             return Err(format!("tvec dim mismatch: expected {}, got {}", exp, dim));
         }
     }
-    let row_count_u64 = u64::from_le_bytes(raw[12..20].try_into().unwrap());
+    let row_count_u64 = read_u64_le(&raw, 12, "tvec row_count")?;
     if row_count_u64 > MAX_ROW_COUNT as u64 {
         return Err(format!(
             "tvec row_count {} exceeds MAX_ROW_COUNT {}",
@@ -2412,12 +2465,12 @@ pub fn load_generation_from_files(
     }
     let row_count = usize::try_from(row_count_u64)
         .map_err(|_| format!("tvec row_count {} overflows usize", row_count_u64))?;
-    let gamma = f32::from_le_bytes(raw[20..24].try_into().unwrap());
-    let fwht_seed = u32::from_le_bytes(raw[24..28].try_into().unwrap());
-    let source_gen = i64::from_le_bytes(raw[28..36].try_into().unwrap());
-    let win_rev = i64::from_le_bytes(raw[36..44].try_into().unwrap());
-    let rebuild_rev = i64::from_le_bytes(raw[44..52].try_into().unwrap());
-    let max_word_ord = i64::from_le_bytes(raw[52..60].try_into().unwrap());
+    let gamma = read_f32_le(&raw, 20, "tvec gamma")?;
+    let fwht_seed = read_u32_le(&raw, 24, "tvec fwht_seed")?;
+    let source_gen = read_i64_le(&raw, 28, "tvec source_gen")?;
+    let win_rev = read_i64_le(&raw, 36, "tvec win_rev")?;
+    let rebuild_rev = read_i64_le(&raw, 44, "tvec rebuild_rev")?;
+    let max_word_ord = read_i64_le(&raw, 52, "tvec max_word_ord")?;
     let watermark = Watermark {
         source_gen,
         win_rev,
@@ -2452,88 +2505,115 @@ pub fn load_generation_from_files(
         .ok_or_else(|| "tvec row_count*words overflow".to_string())?;
 
     let mut cur = 60usize;
-    let read_f32_vec = |data: &[u8], off: &mut usize, count: usize| -> Vec<f32> {
+    let read_f32_vec = |data: &[u8], off: &mut usize, count: usize| -> Result<Vec<f32>, String> {
+        let byte_len = count
+            .checked_mul(4)
+            .ok_or_else(|| "tvec f32 vec byte_len overflow".to_string())?;
+        let end = off
+            .checked_add(byte_len)
+            .ok_or_else(|| "tvec f32 vec offset overflow".to_string())?;
+        let bytes = data
+            .get(*off..end)
+            .ok_or_else(|| "tvec f32 vec truncated".to_string())?;
         let mut out = vec![0.0f32; count];
-        let bytes = &data[*off..*off + count * 4];
         #[cfg(target_endian = "little")]
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, count * 4);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, byte_len);
         }
         #[cfg(not(target_endian = "little"))]
         for i in 0..count {
-            out[i] = f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+            out[i] = read_f32_le(bytes, i * 4, "tvec f32 vec")?;
         }
-        *off += count * 4;
-        out
+        *off = end;
+        Ok(out)
     };
-    let read_i32_vec = |data: &[u8], off: &mut usize, count: usize| -> Vec<i32> {
+    let read_i32_vec = |data: &[u8], off: &mut usize, count: usize| -> Result<Vec<i32>, String> {
+        let byte_len = count
+            .checked_mul(4)
+            .ok_or_else(|| "tvec i32 vec byte_len overflow".to_string())?;
+        let end = off
+            .checked_add(byte_len)
+            .ok_or_else(|| "tvec i32 vec offset overflow".to_string())?;
+        let bytes = data
+            .get(*off..end)
+            .ok_or_else(|| "tvec i32 vec truncated".to_string())?;
         let mut out = vec![0i32; count];
-        let bytes = &data[*off..*off + count * 4];
         #[cfg(target_endian = "little")]
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, count * 4);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, byte_len);
         }
         #[cfg(not(target_endian = "little"))]
         for i in 0..count {
-            out[i] = i32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+            out[i] = read_i32_le(bytes, i * 4, "tvec i32 vec")?;
         }
-        *off += count * 4;
-        out
+        *off = end;
+        Ok(out)
     };
 
-    let mean_vec = read_f32_vec(&raw, &mut cur, dim);
-    let scales = read_f32_vec(&raw, &mut cur, row_count);
-    let norms = read_f32_vec(&raw, &mut cur, row_count);
-    let word_ords = read_i32_vec(&raw, &mut cur, row_count);
-    let window_ords = read_i32_vec(&raw, &mut cur, row_count);
-    let char_starts = read_i32_vec(&raw, &mut cur, row_count);
-    let char_ends = read_i32_vec(&raw, &mut cur, row_count);
-    let packed_slice = &raw[cur..cur + packed_bytes];
+    let mean_vec = read_f32_vec(&raw, &mut cur, dim)?;
+    let scales = read_f32_vec(&raw, &mut cur, row_count)?;
+    let norms = read_f32_vec(&raw, &mut cur, row_count)?;
+    let word_ords = read_i32_vec(&raw, &mut cur, row_count)?;
+    let window_ords = read_i32_vec(&raw, &mut cur, row_count)?;
+    let char_starts = read_i32_vec(&raw, &mut cur, row_count)?;
+    let char_ends = read_i32_vec(&raw, &mut cur, row_count)?;
+    let packed_end = cur
+        .checked_add(packed_bytes)
+        .ok_or_else(|| "tvec packed_slice offset overflow".to_string())?;
+    let packed_slice = raw
+        .get(cur..packed_end)
+        .ok_or_else(|| "tvec packed_slice truncated".to_string())?;
 
     let mut pos_planes = vec![0u64; total_plane_words];
     let mut neg_planes = vec![0u64; total_plane_words];
 
-    // 多线程并行解包 5-trits/byte（47.8 万行约 ~8ms）
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 8);
+    // 复用常驻 ComputePool 并行解包 5-trits/byte（零重复 OS 线程创建开销）
+    let pool = compute_pool();
+    let threads = pool.num_threads();
     if row_count >= 16_384 && threads > 1 {
         let chunk_rows = (row_count + threads - 1) / threads;
-        let decode_err: SyncMutex<Option<String>> = SyncMutex::new(None);
-        std::thread::scope(|s| {
-            let mut pos_rem = pos_planes.as_mut_slice();
-            let mut neg_rem = neg_planes.as_mut_slice();
-            let mut row_start = 0usize;
-            while row_start < row_count {
-                let take = chunk_rows.min(row_count - row_start);
-                let (pos_chunk, pos_rest) = pos_rem.split_at_mut(take * words);
-                let (neg_chunk, neg_rest) = neg_rem.split_at_mut(take * words);
-                pos_rem = pos_rest;
-                neg_rem = neg_rest;
-                let pk_chunk = &packed_slice[row_start * prb..(row_start + take) * prb];
-                let err_ref = &decode_err;
-                s.spawn(move || {
-                    for i in 0..take {
-                        if let Err(e) = decode_row_5trit(
-                            &pk_chunk[i * prb..(i + 1) * prb],
-                            dim,
-                            &mut pos_chunk[i * words..(i + 1) * words],
-                            &mut neg_chunk[i * words..(i + 1) * words],
-                        ) {
-                            let mut guard = err_ref.lock();
-                            if guard.is_none() {
-                                *guard = Some(e);
-                            }
-                            return;
-                        }
+        let chunk_count = (row_count + chunk_rows - 1) / chunk_rows;
+        let mut chunk_errs: Vec<Option<String>> = (0..chunk_count).map(|_| None).collect();
+        let pos_ptr = pos_planes.as_mut_ptr() as usize;
+        let neg_ptr = neg_planes.as_mut_ptr() as usize;
+        let errs_ptr = chunk_errs.as_mut_ptr() as usize;
+        pool.execute(chunk_count, |t| {
+            let row_start = t * chunk_rows;
+            let take = chunk_rows.min(row_count.saturating_sub(row_start));
+            if take == 0 {
+                return;
+            }
+            let pos_chunk = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (pos_ptr as *mut u64).add(row_start * words),
+                    take * words,
+                )
+            };
+            let neg_chunk = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (neg_ptr as *mut u64).add(row_start * words),
+                    take * words,
+                )
+            };
+            let pk_chunk = &packed_slice[row_start * prb..(row_start + take) * prb];
+            for i in 0..take {
+                if let Err(e) = decode_row_5trit(
+                    &pk_chunk[i * prb..(i + 1) * prb],
+                    dim,
+                    &mut pos_chunk[i * words..(i + 1) * words],
+                    &mut neg_chunk[i * words..(i + 1) * words],
+                ) {
+                    unsafe {
+                        *(errs_ptr as *mut Option<String>).add(t) = Some(e);
                     }
-                });
-                row_start += take;
+                    return;
+                }
             }
         });
-        if let Some(e) = decode_err.into_inner() {
-            return Err(e);
+        for err_opt in chunk_errs {
+            if let Some(e) = err_opt {
+                return Err(e);
+            }
         }
     } else {
         for i in 0..row_count {
@@ -2617,10 +2697,8 @@ fn quantize_from_f32mmap_and_finalize(
     let mut scales = vec![0.0f32; row_count];
     let mut packed_trits = vec![0u8; row_count * prb];
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 8);
+    let pool = compute_pool();
+    let threads = pool.num_threads();
     let data_bytes = &f32_mmap[F32M_HEADER_BYTES..];
 
     let quantize_slice = |row_start: usize,
@@ -2659,28 +2737,39 @@ fn quantize_from_f32mmap_and_finalize(
 
     if row_count >= 2048 && threads > 1 {
         let chunk_rows = (row_count + threads - 1) / threads;
-        std::thread::scope(|s| {
-            let mut pos_rem = pos_planes.as_mut_slice();
-            let mut neg_rem = neg_planes.as_mut_slice();
-            let mut sc_rem = scales.as_mut_slice();
-            let mut pk_rem = packed_trits.as_mut_slice();
-            let mut row_start = 0usize;
-            while row_start < row_count {
-                let take = chunk_rows.min(row_count - row_start);
-                let (pos_chunk, pos_rest) = pos_rem.split_at_mut(take * words);
-                let (neg_chunk, neg_rest) = neg_rem.split_at_mut(take * words);
-                let (sc_chunk, sc_rest) = sc_rem.split_at_mut(take);
-                let (pk_chunk, pk_rest) = pk_rem.split_at_mut(take * prb);
-                pos_rem = pos_rest;
-                neg_rem = neg_rest;
-                sc_rem = sc_rest;
-                pk_rem = pk_rest;
-                let rs = row_start;
-                s.spawn(move || {
-                    quantize_slice(rs, take, pos_chunk, neg_chunk, sc_chunk, pk_chunk);
-                });
-                row_start += take;
+        let chunk_count = (row_count + chunk_rows - 1) / chunk_rows;
+        let pos_ptr = pos_planes.as_mut_ptr() as usize;
+        let neg_ptr = neg_planes.as_mut_ptr() as usize;
+        let sc_ptr = scales.as_mut_ptr() as usize;
+        let pk_ptr = packed_trits.as_mut_ptr() as usize;
+        pool.execute(chunk_count, |t| {
+            let row_start = t * chunk_rows;
+            let take = chunk_rows.min(row_count.saturating_sub(row_start));
+            if take == 0 {
+                return;
             }
+            let pos_chunk = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (pos_ptr as *mut u64).add(row_start * words),
+                    take * words,
+                )
+            };
+            let neg_chunk = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (neg_ptr as *mut u64).add(row_start * words),
+                    take * words,
+                )
+            };
+            let sc_chunk = unsafe {
+                std::slice::from_raw_parts_mut((sc_ptr as *mut f32).add(row_start), take)
+            };
+            let pk_chunk = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (pk_ptr as *mut u8).add(row_start * prb),
+                    take * prb,
+                )
+            };
+            quantize_slice(row_start, take, pos_chunk, neg_chunk, sc_chunk, pk_chunk);
         });
     } else {
         quantize_slice(
@@ -2847,9 +2936,9 @@ fn open_sqlite_readonly(path: &Path) -> Result<Connection, String> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)
         .map_err(|e| format!("open sqlite readonly {} failed: {}", path.display(), e))?;
-    let _ = conn.busy_timeout(Duration::from_millis(2000));
+    let _ = conn.busy_timeout(Duration::from_millis(5000));
     let _ = conn.execute_batch(
-        "PRAGMA cache_size = -16384;\nPRAGMA temp_store = MEMORY;\nPRAGMA mmap_size = 134217728;",
+        "PRAGMA query_only = ON;\nPRAGMA read_uncommitted = OFF;\nPRAGMA cache_size = -16384;\nPRAGMA temp_store = MEMORY;\nPRAGMA mmap_size = 134217728;",
     );
     Ok(conn)
 }
@@ -3336,6 +3425,17 @@ pub fn execute_search_on_snapshot(
     limit: usize,
     tier_override: Option<SimdTier>,
 ) -> Result<TernaryQueryOutput, String> {
+    execute_search_on_snapshot_inner(base, delta, query, limit, tier_override, false)
+}
+
+fn execute_search_on_snapshot_inner(
+    base: &IndexGeneration,
+    delta: &DeltaTail,
+    query: &[f32],
+    limit: usize,
+    tier_override: Option<SimdTier>,
+    force_serial: bool,
+) -> Result<TernaryQueryOutput, String> {
     let t_total = Instant::now();
     let dim = base.dim;
     if query.len() != dim {
@@ -3370,24 +3470,26 @@ pub fn execute_search_on_snapshot(
         let q2 = quantize_2level_query(&q_rot, base.gamma);
 
         let pool = compute_pool();
-        let threads = if n >= PARALLEL_STAGE0_THRESHOLD {
-            pool.num_threads()
+        let threads = if !force_serial && n >= PARALLEL_STAGE0_THRESHOLD {
+            pool.num_threads().min((n + 8_191) / 8_192)
         } else {
             1
         };
 
         let merged_heap = if threads > 1 {
             let chunk = (n + threads - 1) / threads;
-            let partial_slots: Vec<SyncMutex<Option<TopMHeap>>> =
-                (0..threads).map(|_| SyncMutex::new(None)).collect();
-            let slots_ref = &partial_slots;
+            let chunk_count = (n + chunk - 1) / chunk;
+            // 无锁分片结果槽：每个 worker 独占写入 slots[t]，零互斥量分配/加锁开销
+            let mut partial_slots: Vec<Option<TopMHeap>> =
+                (0..chunk_count).map(|_| None).collect();
+            let slots_ptr = partial_slots.as_mut_ptr() as usize;
             let pos_ref = &base.pos_planes;
             let neg_ref = &base.neg_planes;
             let sc_ref = &base.scales;
             let q2_ref = &q2;
             let words = base.words;
 
-            pool.execute(threads, |t| {
+            pool.execute(chunk_count, |t| {
                 let st = t * chunk;
                 if st >= n {
                     return;
@@ -3404,12 +3506,14 @@ pub fn execute_search_on_snapshot(
                     en,
                     oversampled_m,
                 );
-                *slots_ref[t].lock() = Some(h);
+                unsafe {
+                    *(slots_ptr as *mut Option<TopMHeap>).add(t) = Some(h);
+                }
             });
 
             let mut merged = TopMHeap::new(oversampled_m);
             for slot in partial_slots {
-                if let Some(h) = slot.into_inner() {
+                if let Some(h) = slot {
                     for k in 0..h.scores.len() {
                         merged.push(h.scores[k], h.indices[k]);
                     }
@@ -3464,8 +3568,8 @@ pub fn execute_search_on_snapshot(
             && ((mmap_data.as_ptr() as usize) % std::mem::align_of::<f32>() == 0);
 
         let pool = compute_pool();
-        let s1_threads = if cand_len >= 512 {
-            pool.num_threads()
+        let s1_threads = if !force_serial && cand_len >= 512 {
+            pool.num_threads().min((cand_len + 255) / 256)
         } else {
             1
         };
@@ -3475,10 +3579,11 @@ pub fn execute_search_on_snapshot(
             {
                 if s1_threads > 1 {
                     let chunk = (cand_len + s1_threads - 1) / s1_threads;
+                    let chunk_count = (cand_len + chunk - 1) / chunk;
                     let scores_ptr = cand_scores.as_mut_ptr() as usize;
                     let idxs_ref = &candidate_indices;
                     let norms_ref = &base.norms;
-                    pool.execute(s1_threads, |t| {
+                    pool.execute(chunk_count, |t| {
                         let st = t * chunk;
                         if st >= cand_len {
                             return;
@@ -3525,6 +3630,45 @@ pub fn execute_search_on_snapshot(
                     base.exact_dot_from_mmap(tier, row_idx, query)? * inv_q_norm / v_norm
                 };
             }
+        } else if s1_threads > 1 {
+            let chunk = (cand_len + s1_threads - 1) / s1_threads;
+            let chunk_count = (cand_len + chunk - 1) / chunk;
+            let scores_ptr = cand_scores.as_mut_ptr() as usize;
+            let idxs_ref = &candidate_indices;
+            let norms_ref = &base.norms;
+            let mut chunk_errs: Vec<Option<String>> = (0..chunk_count).map(|_| None).collect();
+            let errs_ptr = chunk_errs.as_mut_ptr() as usize;
+            pool.execute(chunk_count, |t| {
+                let st = t * chunk;
+                if st >= cand_len {
+                    return;
+                }
+                let en = (st + chunk).min(cand_len);
+                let out_sl = unsafe {
+                    std::slice::from_raw_parts_mut((scores_ptr as *mut f64).add(st), en - st)
+                };
+                for (offset, &row_idx) in idxs_ref[st..en].iter().enumerate() {
+                    let v_norm = norms_ref[row_idx] as f64;
+                    if v_norm == 0.0 || inv_q_norm == 0.0 {
+                        out_sl[offset] = 0.0;
+                    } else {
+                        match base.exact_dot_from_mmap(tier, row_idx, query) {
+                            Ok(dot) => out_sl[offset] = dot * inv_q_norm / v_norm,
+                            Err(e) => {
+                                unsafe {
+                                    *(errs_ptr as *mut Option<String>).add(t) = Some(e);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+            for err_opt in chunk_errs {
+                if let Some(e) = err_opt {
+                    return Err(e);
+                }
+            }
         } else {
             for (i, &row_idx) in candidate_indices.iter().enumerate() {
                 let v_norm = base.norms[row_idx] as f64;
@@ -3567,13 +3711,18 @@ pub fn execute_search_on_snapshot(
         });
     }
 
-    ranked.sort_by(|a, b| {
+    let cmp = |a: &TernaryHit, b: &TernaryHit| {
         b.score
             .total_cmp(&a.score)
             .then_with(|| a.word_ord.cmp(&b.word_ord))
             .then_with(|| a.window_ord.cmp(&b.window_ord))
-    });
-    ranked.truncate(limit);
+    };
+    if ranked.len() > limit {
+        // O(N) 部分选择 Top-limit 后仅对前 limit 项做全序排序（替代 O(N log N) 全排）
+        ranked.select_nth_unstable_by(limit, cmp);
+        ranked.truncate(limit);
+    }
+    ranked.sort_by(cmp);
     let stage1_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
@@ -3688,41 +3837,43 @@ pub fn decode_search_frame(bytes: &[u8]) -> Result<(TernarySearchMeta, Vec<f32>)
     if bytes.len() < 8 {
         return Err("binary search frame too short".to_string());
     }
-    let meta_len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    let meta_len = read_u32_le(bytes, 0, "search frame meta_len")? as usize;
     if meta_len == 0 || meta_len > 1 << 20 {
         return Err(format!("invalid meta_len {}", meta_len));
     }
-    let padded_meta = (meta_len + 3) & !3;
-    let vec_offset = 4 + padded_meta;
-    if bytes.len() < vec_offset {
-        return Err("binary search frame truncated in meta".to_string());
-    }
-    let meta: TernarySearchMeta = serde_json::from_slice(&bytes[4..4 + meta_len])
-        .map_err(|e| format!("parse meta json failed: {}", e))?;
+    let padded_meta = (meta_len
+        .checked_add(3)
+        .ok_or_else(|| "meta_len overflow".to_string())?)
+        & !3;
+    let vec_offset = 4usize
+        .checked_add(padded_meta)
+        .ok_or_else(|| "vec_offset overflow".to_string())?;
+    let meta_end = 4usize
+        .checked_add(meta_len)
+        .ok_or_else(|| "meta_end overflow".to_string())?;
+    let meta_slice = bytes
+        .get(4..meta_end)
+        .ok_or_else(|| "binary search frame truncated in meta".to_string())?;
+    let meta: TernarySearchMeta =
+        serde_json::from_slice(meta_slice).map_err(|e| format!("parse meta json failed: {}", e))?;
     validate_vector_dim(meta.dim)?;
     let expected_vec_bytes = meta
         .dim
         .checked_mul(4)
         .ok_or_else(|| "meta.dim * 4 overflow".to_string())?;
-    let remain = bytes
-        .len()
-        .checked_sub(vec_offset)
+    let q_bytes = bytes
+        .get(vec_offset..)
         .ok_or_else(|| "binary search frame truncated".to_string())?;
-    if remain != expected_vec_bytes {
+    if q_bytes.len() != expected_vec_bytes {
         return Err(format!(
             "query vector bytes mismatch: expected {}, got {}",
-            expected_vec_bytes, remain
+            expected_vec_bytes,
+            q_bytes.len()
         ));
     }
     let mut query = Vec::with_capacity(meta.dim);
-    let q_bytes = &bytes[vec_offset..];
     for j in 0..meta.dim {
-        let v = f32::from_le_bytes([
-            q_bytes[j * 4],
-            q_bytes[j * 4 + 1],
-            q_bytes[j * 4 + 2],
-            q_bytes[j * 4 + 3],
-        ]);
+        let v = read_f32_le(q_bytes, j * 4, "query vector element")?;
         if !v.is_finite() {
             return Err("query vector contains non-finite value".to_string());
         }
@@ -4099,7 +4250,11 @@ impl TernaryIndexManager {
             )))
         })();
 
-        let _ = conn.execute_batch("COMMIT");
+        if tx_res.is_ok() {
+            let _ = conn.execute_batch("COMMIT");
+        } else {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
         let Some((
             fetched_vecs,
             fetched_norms,
@@ -4112,11 +4267,15 @@ impl TernaryIndexManager {
             return Ok(false);
         };
 
+        if fetched_word_ords.len() != fetched_window_ords.len() {
+            return Err("delta fetch column length mismatch".to_string());
+        }
+
         let mut new_delta = (*snap.delta).clone();
         new_delta.win_rev = target_win_rev;
-        if let Some(&lw) = fetched_word_ords.last() {
+        if let (Some(&lw), Some(&lwin)) = (fetched_word_ords.last(), fetched_window_ords.last()) {
             new_delta.last_word_ord = lw;
-            new_delta.last_window_ord = *fetched_window_ords.last().unwrap();
+            new_delta.last_window_ord = lwin;
             new_delta.vectors.extend_from_slice(&fetched_vecs);
             new_delta.norms.extend_from_slice(&fetched_norms);
             new_delta.word_ords.extend_from_slice(&fetched_word_ords);
@@ -5643,5 +5802,206 @@ mod tests {
             dot_before,
             dot_after
         );
+    }
+
+    #[test]
+    fn test_sqlite_readonly_missing_tables_and_wal_busy_timeout_safe() {
+        let dir = make_temp_dir("sqlite_missing_tables");
+        let db_path = dir.join("empty_wal.sqlite");
+        let rw = Connection::open(&db_path).expect("create empty sqlite");
+        rw.execute_batch("PRAGMA journal_mode=WAL;").expect("wal");
+        // Intentionally create zero tables -> read_sqlite_watermark must gracefully default without panic
+        let (wm, dim) = read_sqlite_watermark(&db_path, None, "src_none", "model_none")
+            .expect("graceful missing table read");
+        assert_eq!(wm.source_gen, 0);
+        assert_eq!(wm.win_rev, 0);
+        assert_eq!(wm.rebuild_rev, 0);
+        assert_eq!(wm.max_word_ord, -1);
+        assert_eq!(dim, 0);
+
+        // Verify query_only=ON is active on read-only connection
+        let ro = open_sqlite_readonly(&db_path).expect("open readonly");
+        let qo: i64 = ro
+            .query_row("PRAGMA query_only;", [], |r| r.get(0))
+            .expect("query_only");
+        assert_eq!(qo, 1);
+        let bt: i64 = ro
+            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+            .expect("busy_timeout");
+        assert!(bt >= 5000);
+
+        // Malformed / truncated / overflow binary frames must return Err cleanly
+        for bad in [
+            vec![],
+            vec![0u8; 4],
+            vec![0u8; 8],
+            vec![0xffu8; 16],
+            {
+                let mut v = vec![0u8; 12];
+                v[..4].copy_from_slice(&4u32.to_le_bytes());
+                v[4..8].copy_from_slice(b"{bad");
+                v
+            },
+        ] {
+            assert!(decode_search_frame(&bad).is_err());
+        }
+
+        // Non-existent shard / truncated tvec must fail gracefully
+        let missing_tvec = dir.join("bad.tvec");
+        fs::write(&missing_tvec, b"short").unwrap();
+        let missing_f32 = dir.join("bad.f32mmap");
+        fs::write(&missing_f32, b"short").unwrap();
+        assert!(load_generation_from_files(
+            1,
+            missing_tvec,
+            missing_f32,
+            None,
+            Arc::new(SyncMutex::new(Vec::new()))
+        )
+        .is_err());
+
+        drop(ro);
+        drop(rw);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bench_ternary_serial_vs_parallel_and_parity() {
+        let dir = make_temp_dir("bench-mt");
+        let db_path = dir.join("bench.sqlite");
+        let dim = 512usize;
+        let rows_n = 49_152usize; // > PARALLEL_STAGE0_THRESHOLD (32,768)
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let bias = vec![0.05f32; dim];
+
+        // Build synthetic .f32mmap directly (fast, zero SQLite overhead)
+        let f32_path = dir.join("gen_1.f32mmap");
+        let tvec_path = dir.join("gen_1.tvec");
+        let wm = Watermark {
+            source_gen: 1,
+            win_rev: 1,
+            rebuild_rev: 1,
+            max_word_ord: (rows_n as i64) - 1,
+        };
+        let mut mean_sum = vec![0.0f64; dim];
+        let mut norms = Vec::with_capacity(rows_n);
+        let mut word_ords = Vec::with_capacity(rows_n);
+        let mut window_ords = Vec::with_capacity(rows_n);
+        let mut char_starts = Vec::with_capacity(rows_n);
+        let mut char_ends = Vec::with_capacity(rows_n);
+        {
+            let f = File::create(&f32_path).expect("create f32");
+            let mut w = BufWriter::with_capacity(2 << 20, f);
+            write_f32m_header(&mut w, dim, rows_n, wm).expect("write hdr");
+            let mut row_buf = vec![0u8; dim * 4];
+            for i in 0..rows_n {
+                let v = normalized_vec(dim, &mut seed, &bias);
+                let mut n2 = 0.0f64;
+                for j in 0..dim {
+                    mean_sum[j] += v[j] as f64;
+                    n2 += (v[j] as f64) * (v[j] as f64);
+                    row_buf[j * 4..(j + 1) * 4].copy_from_slice(&v[j].to_le_bytes());
+                }
+                w.write_all(&row_buf).expect("write row");
+                norms.push(n2.sqrt() as f32);
+                word_ords.push(i as i32);
+                window_ords.push(0);
+                char_starts.push(0);
+                char_ends.push(64);
+            }
+            w.flush().expect("flush");
+        }
+        let mean_vec: Vec<f32> = mean_sum
+            .into_iter()
+            .map(|s| (s / rows_n as f64) as f32)
+            .collect();
+
+        let t_quant = Instant::now();
+        let gen = quantize_from_f32mmap_and_finalize(
+            1,
+            dim,
+            rows_n,
+            DEFAULT_GAMMA,
+            FWHT_SIGN_SEED,
+            wm,
+            mean_vec,
+            norms,
+            word_ords,
+            window_ords,
+            char_starts,
+            char_ends,
+            f32_path.clone(),
+            tvec_path.clone(),
+            Arc::new(SyncMutex::new(Vec::new())),
+        )
+        .expect("quantize");
+        let quant_ms = t_quant.elapsed().as_secs_f64() * 1000.0;
+
+        let t_load = Instant::now();
+        let loaded = load_generation_from_files(
+            2,
+            tvec_path,
+            f32_path,
+            Some(dim),
+            Arc::new(SyncMutex::new(Vec::new())),
+        )
+        .expect("cold load via ComputePool");
+        let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(loaded.row_count, gen.row_count);
+
+        let delta = DeltaTail::empty(dim, 1, loaded.last_word_ord, loaded.last_window_ord);
+        let q = normalized_vec(dim, &mut seed, &bias);
+
+        // Warmup
+        let serial_ref =
+            execute_search_on_snapshot_inner(&loaded, &delta, &q, 10, None, true).expect("serial");
+        let parallel_ref =
+            execute_search_on_snapshot_inner(&loaded, &delta, &q, 10, None, false)
+                .expect("parallel");
+        assert_eq!(serial_ref.results.len(), parallel_ref.results.len());
+        for (a, b) in serial_ref.results.iter().zip(parallel_ref.results.iter()) {
+            assert_eq!(a.word_ord, b.word_ord);
+            assert_eq!(a.window_ord, b.window_ord);
+            assert!((a.score - b.score).abs() < 1e-12);
+        }
+
+        let iters = 10;
+        let t_ser = Instant::now();
+        for _ in 0..iters {
+            let r = execute_search_on_snapshot_inner(&loaded, &delta, &q, 10, None, true)
+                .expect("serial iter");
+            assert_eq!(r.results.len(), 10);
+        }
+        let ser_ms = t_ser.elapsed().as_secs_f64() * 1000.0;
+
+        let t_par = Instant::now();
+        for _ in 0..iters {
+            let r = execute_search_on_snapshot_inner(&loaded, &delta, &q, 10, None, false)
+                .expect("parallel iter");
+            assert_eq!(r.results.len(), 10);
+        }
+        let par_ms = t_par.elapsed().as_secs_f64() * 1000.0;
+
+        let speedup = ser_ms / par_ms.max(1e-6);
+        eprintln!(
+            "[BENCH ternary_index] rows={} dim={} threads={} quant_ms={:.2} cold_load_ms={:.2} iters={} serial_ms={:.2} ({:.1} qps) parallel_ms={:.2} ({:.1} qps) speedup={:.2}x tier={}",
+            rows_n,
+            dim,
+            compute_pool().num_threads(),
+            quant_ms,
+            load_ms,
+            iters,
+            ser_ms,
+            (iters as f64) * 1000.0 / ser_ms.max(1e-6),
+            par_ms,
+            (iters as f64) * 1000.0 / par_ms.max(1e-6),
+            speedup,
+            parallel_ref.simd_tier,
+        );
+
+        let _ = db_path;
+        drop(loaded);
+        drop(gen);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -641,7 +641,8 @@ function readWordNeighbors(metaDb, echoSourceId, namespace, session, seq, radius
   }
 }
 
-import { pulseReply } from '../memory/echo-pulse-review.mjs';
+import { pulseReply, buildPulseAtlasProjection } from '../memory/echo-pulse-review.mjs';
+import { resolveDurabilityOverlay } from '../memory/echo-durability-handles.mjs';
 import { reviewColdOrigins } from '../memory/echo-cold-review.mjs';
 
 function readColdSnapshot(store,options){
@@ -1198,12 +1199,14 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
 
     try {
       const lookupPtr = (v4Parsed && v4Parsed.ok && v4Parsed.shorthand) ? v4Parsed.canonicalPtr : ptr;
-      const r = opened.store.echoOpen(lookupPtr, { echoSourceId });
+      const r = opened.store.echoOpen(lookupPtr, fallbackOpts);
+      if (r && r.fallback && respondV4Fallback(r)) return true;
       const payload = {
         ok: true,
         engine: 'echo-open',
         kind: r.kind,
         ptr: r.ptr,
+        ...(r.fallback !== undefined ? { fallback: r.fallback } : {}),
         source: safeSourceSummary(r.source),
         ms: 0,
       };
@@ -1263,6 +1266,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   // ── 4. GET /api/echo/hmm/state ───────────────────────────────────────────
   if (p === '/api/echo/hmm/state') {
     if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
     const dispatcher = getDispatcher(deps, tracker);
     const session = String(url.searchParams.get('session') || '').trim();
     if (session) {
@@ -1704,6 +1708,13 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     }
     const reply=pulseReply(echoKernel?.pulseReview,command);
     if(isReadonlyMode(deps))reply.body.readOnly=true;
+    if(reply.status===200 && reply.body && reply.body.ok){
+      try{
+        reply.body.atlasProjection=buildPulseAtlasProjection(reply.body.items||[]);
+      }catch{
+        reply.body.atlasProjection=null;
+      }
+    }
     res.setHeader?.('Cache-Control','no-store');
     sendJson(res,reply.status,reply.body,isHead);
     return true;
@@ -1711,6 +1722,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
 
   if (p === '/api/echo/kernel/status') {
     if (!isGetOrHead) return rejectMethod(res, 'GET');
+    if (!checkAuth(req, res, url, deps)) return true;
     if (!echoKernel) {
       sendJson(res, 200, { ok: true, version: 'echo-kernel/3.0', available: false, reason: 'kernel_not_mounted', ms: Date.now() - t0 }, isHead);
       return true;
@@ -1783,6 +1795,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
 
   if (p === '/api/echo/darwin/status') {
     if (!isGetOrHead) return rejectMethod(res, 'GET');
+    if (!checkAuth(req, res, url, deps)) return true;
     if (!echoKernel) { sendJson(res, 200, { ok: true, available: false, generation: 0, history: [], ms: Date.now() - t0 }, isHead); return true; }
     sendJson(res, 200, Object.assign({ available: true }, echoKernel.getDarwinSnapshot(), { ms: Date.now() - t0 }), isHead);
     return true;
@@ -2413,7 +2426,48 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         topic,
         supersededMap,
       });
-      sendJson(res, 200, Object.assign({}, card, { available: true, ms: Date.now() - t0 }), isHead);
+      // P1-1: Attach read-only Durability Lattice overlay (strictly grantsPermission: false, never leaks denied IDs)
+      let durabilityOverlay = null;
+      try {
+        const atParam = Number(url.searchParams.get('at'));
+        const overlayAt = Number.isSafeInteger(atParam) ? atParam : Date.now();
+        const resolvedTopic = topic || 'general';
+        const overlayRecords = [];
+        for (const r of authorizedRows) {
+          const rid = `mo-${r.rowId}`;
+          const isRetired = supersededMap.has(Number(r.rowId));
+          if (isRetired) continue;
+          const isStable = r.type === 'fact' || r.type === 'rule' || r.type === 'constraint';
+          if (isStable) {
+            overlayRecords.push({
+              id: rid,
+              topic: resolvedTopic,
+              slice: 'default',
+              durability: 'stable',
+              action: 'assert',
+              start: Number.isSafeInteger(Number(r.t)) ? Number(r.t) : 0,
+              end: null,
+              value: { rowId: r.rowId, type: r.type || 'fact' },
+            });
+          }
+        }
+        if (overlayRecords.length > 0) {
+          durabilityOverlay = resolveDurabilityOverlay(overlayRecords, {
+            topic: resolvedTopic,
+            at: overlayAt,
+            slice: 'default',
+          });
+        } else {
+          durabilityOverlay = resolveDurabilityOverlay([], {
+            topic: resolvedTopic,
+            at: overlayAt,
+            slice: 'default',
+          });
+        }
+      } catch {
+        durabilityOverlay = null;
+      }
+      sendJson(res, 200, Object.assign({}, card, { available: true, ...(durabilityOverlay ? { durabilityOverlay } : {}), ms: Date.now() - t0 }), isHead);
       return true;
     } catch (e) {
       sendJson(res, 500, { ok: false, code: 'TOPIC_CARD_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 }, isHead);

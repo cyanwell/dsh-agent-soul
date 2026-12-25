@@ -113,8 +113,8 @@ pub struct PulseReview {
 }
 
 fn list(row: &Value, key: &str) -> String {
-    row[key]
-        .as_array()
+    row.get(key)
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)

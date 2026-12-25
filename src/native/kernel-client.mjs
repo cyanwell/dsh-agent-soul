@@ -40,6 +40,10 @@ export function resolveAurabotDataDir(dataDir) {
   return portableDir;
 }
 
+export const BATCH_OPEN_MAX_ITEMS = 128;
+export const BATCH_OPEN_DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
+export const BATCH_OPEN_HARD_MAX_BYTES = 8 * 1024 * 1024;
+
 let activeKernelClient = null;
 
 export function getActiveKernel() {
@@ -126,6 +130,7 @@ export function createKernelClient(opts = {}) {
   let startPromise = null;
   let lastError = null;
   let lastErrorKind = null; // 'timeout' | 'socket_hang_up' | 'network' | null
+  let lastSuccessAt = 0;
   let lastTimeoutAt = 0;
   let timeoutCount = 0;
   let agent = null;
@@ -194,9 +199,12 @@ export function createKernelClient(opts = {}) {
     pollTimer.unref?.();
   }
 
-  function clearErrorState() {
+  function clearErrorState({ markSuccess = false } = {}) {
     lastError = null;
     lastErrorKind = null;
+    if (markSuccess) {
+      lastSuccessAt = Date.now();
+    }
   }
 
   function recordSocketError(err) {
@@ -217,7 +225,7 @@ export function createKernelClient(opts = {}) {
 
   function syncMetrics(payload) {
     if (!payload || typeof payload !== 'object' || !payload.ok) return;
-    clearErrorState();
+    clearErrorState({ markSuccess: true });
     if (typeof payload.rssMB === 'number' && Number.isFinite(payload.rssMB)) {
       metrics.rssMb = payload.rssMB;
     } else if (typeof payload.rssMb === 'number' && Number.isFinite(payload.rssMb)) {
@@ -306,7 +314,8 @@ export function createKernelClient(opts = {}) {
             parsed = { ok: false, error: raw ? raw.slice(0, 240) : `HTTP ${statusCode}` };
           }
           const ok = statusCode >= 200 && statusCode < 300;
-          if (ok) clearErrorState();
+          const bodyOk = !(parsed && typeof parsed === 'object' && parsed.ok === false);
+          if (ok && bodyOk) clearErrorState({ markSuccess: true });
           finish({
             ok,
             statusCode,
@@ -372,7 +381,9 @@ export function createKernelClient(opts = {}) {
           try {
             const raw = Buffer.concat(chunks).toString('utf8');
             const parsed = raw ? JSON.parse(raw) : null;
-            if (statusCode >= 200 && statusCode < 300) clearErrorState();
+            const httpOk = statusCode >= 200 && statusCode < 300;
+            const bodyOk = !(parsed && typeof parsed === 'object' && parsed.ok === false);
+            if (httpOk && bodyOk) clearErrorState({ markSuccess: true });
             finish(parsed);
           } catch {
             finish(null);
@@ -402,7 +413,7 @@ export function createKernelClient(opts = {}) {
     const res = await requestJson('GET', '/kernel/health', null, ms);
     lastHealthAt = Date.now();
     if (res && res.ok) {
-      clearErrorState();
+      clearErrorState({ markSuccess: true });
     }
     syncMetrics(res);
     if (ready && port && !stopping) {
@@ -621,6 +632,7 @@ export function createKernelClient(opts = {}) {
       binPath,
       lastError,
       lastErrorKind,
+      lastSuccessAt,
       lastTimeoutAt,
       timeoutCount,
     };
@@ -795,6 +807,59 @@ export function createKernelClient(opts = {}) {
     return requestJson('POST', '/kernel/push', { sessionId, row }, timeoutMs).catch(() => null);
   }
 
+  /**
+   * 3FS-style batched frame open via POST /kernel/batch_open.
+   * Strictly enforces <= 128 items and maxBytes cap; returns null when offline/unavailable.
+   */
+  async function batchOpenFrames(items, { maxBytes = BATCH_OPEN_DEFAULT_MAX_BYTES, timeoutMs = 4000 } = {}) {
+    if (!ready || !port || !Array.isArray(items) || items.length === 0) {
+      return null;
+    }
+    const clientTruncated = items.length > BATCH_OPEN_MAX_ITEMS;
+    const cappedItems = items.slice(0, BATCH_OPEN_MAX_ITEMS);
+    const normalized = [];
+    for (const raw of cappedItems) {
+      if (typeof raw === 'string') {
+        const s = raw.trim();
+        const mV4 = /^v4log:([A-Za-z0-9._~-]{1,256})#seq=(\d{1,12})(?::args\.[A-Za-z0-9_.-]{1,128})?$/.exec(s);
+        if (mV4) {
+          normalized.push({ session_id: mV4[1], seq: Number(mV4[2]) });
+        } else {
+          normalized.push({ ptr: s });
+        }
+      } else if (raw && typeof raw === 'object') {
+        const sid = raw.sessionId ?? raw.session_id;
+        const seq = Number(raw.seq);
+        if (sid && Number.isInteger(seq) && seq >= 0) {
+          normalized.push({ session_id: String(sid), seq });
+        } else if (typeof raw.ptr === 'string' && raw.ptr.trim()) {
+          normalized.push({ ptr: raw.ptr.trim() });
+        }
+      }
+    }
+    if (normalized.length === 0) return null;
+    const rawMaxBytes = Number(maxBytes);
+    const effMaxBytes = Number.isFinite(rawMaxBytes) && rawMaxBytes > 0
+      ? Math.max(1, Math.min(BATCH_OPEN_HARD_MAX_BYTES, Math.floor(rawMaxBytes)))
+      : BATCH_OPEN_DEFAULT_MAX_BYTES;
+    const ms = Number(timeoutMs) > 0 ? Math.floor(Number(timeoutMs)) : 4000;
+    const res = await requestJson('POST', '/kernel/batch_open', {
+      items: normalized,
+      max_bytes: effMaxBytes,
+    }, ms);
+    if (!res || typeof res !== 'object') return null;
+    if (clientTruncated) {
+      return {
+        ...res,
+        truncated: true,
+        clientTruncated: true,
+        requestedTotal: items.length,
+        maxItems: BATCH_OPEN_MAX_ITEMS,
+      };
+    }
+    return res;
+  }
+
   function soulScan({ root, ttl = 5000 } = {}, ms = 3000) {
     const qs = new URLSearchParams({ ttl: String(ttl) });
     if (root) qs.set('root', String(root));
@@ -936,6 +1001,7 @@ export function createKernelClient(opts = {}) {
     searchAll,
     searchSession,
     readRecentFrames,
+    batchOpenFrames,
     diagnoseSession,
     pushIndexRow,
     soulScan,

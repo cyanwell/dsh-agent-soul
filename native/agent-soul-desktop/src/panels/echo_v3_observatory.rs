@@ -707,7 +707,10 @@ fn format_lag_interval(lag: Option<&Value>) -> String {
             "未定".to_string()
         }
     };
-    format!("[{}, {}]", fmt_bound(&arr[0]), fmt_bound(&arr[1]))
+    let [a0, a1] = arr.as_slice() else {
+        return "未定".to_string();
+    };
+    format!("[{}, {}]", fmt_bound(a0), fmt_bound(a1))
 }
 
 fn format_causal_bounds_summary(bounds: &Value) -> String {
@@ -1574,7 +1577,9 @@ fn render_echo_embedder_upgrade_card(
             if tier_count == 2 {
                 ui.columns(2, |cols| {
                     for idx in 0..2 {
-                        render_embedder_tier_tile(&mut cols[idx], st, &st.tiers[idx]);
+                        if let Some(tier) = st.tiers.get(idx) {
+                            render_embedder_tier_tile(&mut cols[idx], st, tier);
+                        }
                     }
                 });
             } else {

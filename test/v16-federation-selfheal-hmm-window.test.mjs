@@ -829,7 +829,9 @@ test('5. HMM 活跃会话独立观察/投递窗口：loaded → held(0 重复注
         if (!handled) res.writeHead(404).end();
       });
 
-      const rState = await fetch(`${srv.baseUrl}/api/echo/hmm/state?session=dsh-active-alpha`);
+      const rState = await fetch(`${srv.baseUrl}/api/echo/hmm/state?session=dsh-active-alpha`, {
+        headers: { 'X-Soul-Token': token },
+      });
       assert.equal(rState.status, 200);
       const jState = await rState.json();
       assert.equal(jState.ok, true);
@@ -869,7 +871,9 @@ test('5. HMM 活跃会话独立观察/投递窗口：loaded → held(0 重复注
       assert.equal(jObs2.delivery.healed, true);
       assert.equal(jObs2.delivery.resolvedSessionId, 'dsh-hmm-healed-1');
 
-      const rAllState = await fetch(`${srv.baseUrl}/api/echo/hmm/state`);
+      const rAllState = await fetch(`${srv.baseUrl}/api/echo/hmm/state`, {
+        headers: { 'X-Soul-Token': token },
+      });
       assert.equal(rAllState.status, 200);
       const jAllState = await rAllState.json();
       const goneWin = jAllState.sessions.find((s) => s.sessionId === 'dsh-gone-session');

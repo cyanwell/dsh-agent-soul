@@ -43,6 +43,24 @@ function tlOf(row) {
   return row.tl;
 }
 
+export function deriveAutoTitle(text, maxLen = 22) {
+  if (typeof text !== 'string') return '';
+  let s = text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/[#>*_~\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  // 连续去掉常见礼貌/口头前缀，让标题更聚焦主题
+  const prefixRe = /^(你好[，,！!\s]*|请问[，,：\s]*|帮我(?:看看|查一下|写一下|做一下)?[，,：\s]*|麻烦(?:你|帮我)?[，,：\s]*)/;
+  while (prefixRe.test(s)) s = s.replace(prefixRe, '').trim();
+  if (!s) return '';
+  const chars = [...s];
+  return chars.length > maxLen ? chars.slice(0, maxLen).join('') + '…' : s;
+}
+
 export function tokenize(text) {
   const src = String(text || '').toLowerCase();
   const out = new Set();
@@ -92,7 +110,7 @@ function readFirstLineWithStat(fp) {
   let fd;
   try {
     fd = fs.openSync(fp, 'r');
-    const buf = Buffer.alloc(4096);
+    const buf = Buffer.allocUnsafe(4096);
     const n = fs.readSync(fd, buf, 0, 4096, 0);
     const st = fs.fstatSync(fd);
     if (n <= 0) return { line: '', size: st.size, mtimeMs: st.mtimeMs };
@@ -197,6 +215,12 @@ export class SessionStore {
     this.overlayStatTtlMs = 500;
     /** listAsync 单飞行句柄，避免并发列表请求同时全量扫盘 */
     this._listInflight = null;
+    /** listAsync({ fresh: true }) 单飞行句柄，避免并发刷新请求踩踏 */
+    this._listFreshInflight = null;
+    /** 会话列表变更代次：create / append / updateSessionMeta / remove 时自增，防飞行中旧快照覆盖 listCache */
+    this._listGen = 0;
+    /** 按目录名索引的元数据缓存：value = { meta, size, mtimeMs }，仅在 size/mtimeMs 变化或目录增减时重读首行 */
+    this._metaByName = new Map();
     /** 关闭标记：closeAll() 时置 true 并递增 ixBuildToken，确保后台分片任务立即停止不泄漏 libuv I/O */
     this._closed = false;
     /** 首条用户消息启发式标题的内存缓存（key=sid, value={ mtime, title }） */
@@ -243,9 +267,30 @@ export class SessionStore {
     fs.writeFileSync(path.join(d, 'index.jsonl'), '', 'utf8');
 
     const headerBytes = Buffer.byteLength(headerLine, 'utf8');
-    this.cache.set(id, { header, frames: [header], nextSeq: 1, stamp: this.#stamp(id), bytes: headerBytes, used: Date.now() });
+    const createdAt = header.t;
+    let fileMtimeMs = createdAt;
+    try {
+      fileMtimeMs = fs.statSync(path.join(d, 'frames.jsonl')).mtimeMs;
+    } catch { /* ignore */ }
+    this.cache.set(id, { header, frames: [header], nextSeq: 1, stamp: headerBytes + ':' + fileMtimeMs, bytes: headerBytes, used: Date.now() });
     this.#evict();
-    this.listCache = null;
+    const newMeta = {
+      id: header.id,
+      title: typeof header.title === 'string' && header.title.trim() ? header.title.trim() : null,
+      source: typeof header.source === 'string' && header.source.trim() ? header.source.trim() : undefined,
+      cwd: header.cwd,
+      persona: header.persona,
+      createdAt,
+      mtime: fileMtimeMs,
+      bytes: headerBytes,
+    };
+    this._metaByName.set(id, { meta: { ...newMeta }, size: headerBytes, mtimeMs: fileMtimeMs });
+    this.metaStamp = null;
+    this._listGen += 1;
+    if (Array.isArray(this.listCache)) {
+      this.listCache = [newMeta, ...this.listCache.filter((m) => m && m.id !== id)];
+      this.listCache.sort((a, b) => b.mtime - a.mtime);
+    }
 
     // 仅当存在显式标题或非默认 source 时同步落盘 overlay（默认 native 已写入 frames.jsonl 首行，
     // 避免高频派生子会话时反复全量重写 _sessions.overlay.json 造成磁盘写放大）。
@@ -341,51 +386,55 @@ export class SessionStore {
    *   缓存 TTL 5 秒：刚建的会话 5 秒内可能看不到，但检索都是往回看，够用。
    */
   list(opts) {
+    const fresh = Boolean(opts && opts.fresh);
     const now = Date.now();
     // ★ 5 秒 → 30 秒（2026-11-07）。理由：1006 个会话重读首行是 1.26 秒，
     //   而会话列表 30 秒才可能变一次。5 秒的 TTL 意味着「几乎每次访问都要重算」，
     //   那不是缓存，那是摆设。
-    if (!(opts && opts.fresh) && this.listCache && now - this.listAt < 30000) return this.listCache;
+    if (!fresh && this.listCache && now - this.listAt < 30000) return this.listCache;
 
     // ★★ 2026-11-17（阶段 1）：先试**磁盘清单**。
-    //   #metaOf 每个会话要 1 次 open + 1 次 read + 1 次 fstat，1,408 个 ≈ 2.0 秒。
-    //   而这一千多个会话的元信息 99.9% 的时候一个字都没变。
-    //   清单缓存（_sessions.meta.jsonl，约 300KB）实测读+解析 ~25ms。
-    //
-    //   ★ 判据：**只认 data/sessions 这一层目录自己的 mtime 与条目数**。
-    //     新建会话会改动父目录的 mtime；这比「每 30 秒重算一次」便宜，也比
-    //     「一次都不算」可靠。★ 它不保证单个会话的 mtime 是新的 ——
-    //     但 mtime 只用来**排序**（最近的在前面），不参与任何正确性判定：
-    //     索引指纹走的是 stat 段，独立算。
-    const stamp = this.#rootStamp();
-    if (!(opts && opts.fresh) && stamp && this.metaStamp === stamp && this.listCache) {
+    //   仅读一次 readdirSync + statSync，避免未命中时重复枚举目录。
+    const { stamp, names } = this.#rootStampAndNames();
+    if (!fresh && stamp && this.metaStamp === stamp && this.listCache) {
       this.listAt = now;
       return this.listCache;
     }
-    const cached = this.#loadMetaCache(stamp);
-    if (cached && !(opts && opts.fresh)) {
-      this.listCache = cached;
-      this.listAt = now;
-      this.metaStamp = stamp;
-      return cached;
+    if (!fresh) {
+      const cached = this.#loadMetaCache(stamp);
+      if (cached) {
+        this.#hydrateMetaByName(cached, true);
+        this.listCache = cached;
+        this.listAt = now;
+        this.metaStamp = stamp;
+        return cached;
+      }
     }
 
+    if (this._metaByName.size === 0) {
+      this.#hydrateMetaByName(this.#loadMetaCandidates(), false);
+    }
+    const alive = new Set(names);
+    for (const k of this._metaByName.keys()) {
+      if (!alive.has(k)) this._metaByName.delete(k);
+    }
     const out = [];
-    for (const name of fs.readdirSync(this.root)) {
-      const m = this.#metaOf(name);
+    for (const name of names) {
+      const m = this.#metaOfIncremental(name);
       if (m) out.push(m);
     }
     out.sort((a, b) => b.mtime - a.mtime);
-    this.listCache = out;
+    const mergedOut = this.#applyOverlayToList(out);
+    this.listCache = mergedOut;
     this.listAt = now;
     this.metaStamp = stamp;
-    this.#saveMetaCache(out, stamp);
-    return out;
+    this.#saveMetaCache(mergedOut, stamp);
+    return mergedOut;
   }
 
   /**
-   * 异步分片版 list()：全程异步 I/O（fs.promises.open/read/stat + 8 并发分批 + 事件循环让出），
-   * 防止千级会话冷扫阻塞 /api/health 与 SSE 实时推送，并内置单飞行去重。
+   * 异步分片版 list()：全程异步 I/O（有界并行度 32 + 时间片让出 + size/mtime 增量元数据缓存），
+   * 防止千级会话冷扫阻塞 /api/health 与 SSE 实时推送，并内置单飞行去重（含 fresh）。
    */
   async listAsync(opts) {
     const o = opts || {};
@@ -394,8 +443,10 @@ export class SessionStore {
     if (!fresh && this.listCache && now - this.listAt < 30000) return this.listCache;
 
     if (!fresh && this._listInflight) return this._listInflight;
+    if (fresh && this._listFreshInflight) return this._listFreshInflight;
 
     const run = (async () => {
+      const startGen = this._listGen;
       const { stamp, names } = await this.#rootStampAndNamesAsync();
       if (!fresh && stamp && this.metaStamp === stamp && this.listCache) {
         this.listAt = Date.now();
@@ -404,44 +455,76 @@ export class SessionStore {
       if (!fresh) {
         const cached = await this.#loadMetaCacheAsync(stamp);
         if (cached) {
-          this.listCache = cached;
-          this.listAt = Date.now();
-          this.metaStamp = stamp;
-          return cached;
+          this.#hydrateMetaByName(cached, true);
+          if (!this._closed && this._listGen === startGen) {
+            this.listCache = cached;
+            this.listAt = Date.now();
+            this.metaStamp = stamp;
+          }
+          return (!this._closed && this._listGen !== startGen && Array.isArray(this.listCache))
+            ? this.listCache
+            : cached;
         }
       }
       if (!Array.isArray(names) || names.length === 0) {
-        this.listCache = [];
-        this.listAt = Date.now();
-        this.metaStamp = stamp;
-        return [];
+        if (!this._closed && this._listGen === startGen) {
+          this._metaByName.clear();
+          this.listCache = [];
+          this.listAt = Date.now();
+          this.metaStamp = stamp;
+        }
+        return (!this._closed && this._listGen !== startGen && Array.isArray(this.listCache))
+          ? this.listCache
+          : [];
+      }
+      if (this._metaByName.size === 0) {
+        this.#hydrateMetaByName(await this.#loadMetaCandidatesAsync(), false);
+      }
+      if (this._listGen === startGen) {
+        const alive = new Set(names);
+        for (const k of this._metaByName.keys()) {
+          if (!alive.has(k)) this._metaByName.delete(k);
+        }
       }
       const out = [];
-      const BATCH = 8;
+      const BATCH = 32;
+      const YIELD_MS = 8;
+      let lastYield = Date.now();
       for (let base = 0; base < names.length; base += BATCH) {
         if (this._closed) break;
         const slice = names.slice(base, base + BATCH);
-        const batchMetas = await Promise.all(slice.map((name) => this.#metaOfAsync(name)));
+        const batchMetas = await Promise.all(slice.map((name) => this.#metaOfIncrementalAsync(name)));
         for (const m of batchMetas) {
           if (m) out.push(m);
         }
-        await yieldToLoop();
+        if (base + BATCH < names.length && Date.now() - lastYield >= YIELD_MS) {
+          await yieldToLoop();
+          lastYield = Date.now();
+        }
       }
       out.sort((a, b) => b.mtime - a.mtime);
-      this.listCache = out;
-      this.listAt = Date.now();
-      this.metaStamp = stamp;
-      await this.#saveMetaCacheAsync(out, stamp);
-      return out;
+      const mergedOut = this.#applyOverlayToList(out);
+      if (!this._closed && this._listGen === startGen) {
+        this.listCache = mergedOut;
+        this.listAt = Date.now();
+        this.metaStamp = stamp;
+        await this.#saveMetaCacheAsync(mergedOut, stamp);
+        return mergedOut;
+      }
+      // 扫描期间并发发生了 create/append/updateSessionMeta/remove，严禁用旧快照覆盖 listCache / metaStamp / 盘上缓存
+      return Array.isArray(this.listCache) ? this.listCache : mergedOut;
     })();
 
-    if (!fresh) {
-      this._listInflight = run;
+    if (fresh) {
+      this._listFreshInflight = run;
       try { return await run; } finally {
-        if (this._listInflight === run) this._listInflight = null;
+        if (this._listFreshInflight === run) this._listFreshInflight = null;
       }
     }
-    return run;
+    this._listInflight = run;
+    try { return await run; } finally {
+      if (this._listInflight === run) this._listInflight = null;
+    }
   }
 
   /**
@@ -475,13 +558,60 @@ export class SessionStore {
     return { header, bytes: got.size, mtime: got.mtimeMs };
   }
 
-  /** data/sessions 这一层目录的「形状戳」：条目数 + 自己的 mtime。变了就说明有人新建/删了会话。 */
-  #rootStamp() {
+  /** data/sessions 这一层目录的「形状戳」与条目清单（单次 readdirSync，避免冷扫重复枚举）。 */
+  #rootStampAndNames() {
     try {
       const st = fs.statSync(this.root);
       const names = fs.readdirSync(this.root);
-      return names.length + '@' + Math.round(st.mtimeMs);
-    } catch { return null; }
+      return { stamp: names.length + '@' + Math.round(st.mtimeMs), names };
+    } catch {
+      return { stamp: null, names: [] };
+    }
+  }
+
+  #rootStamp() {
+    return this.#rootStampAndNames().stamp;
+  }
+
+  #hydrateMetaByName(entries, overwrite = false) {
+    if (!Array.isArray(entries)) return;
+    for (const m of entries) {
+      if (!m || typeof m.id !== 'string' || !m.id) continue;
+      const size = Number(m.bytes);
+      const mtimeMs = Number(m.mtime);
+      if (!Number.isFinite(size) || !Number.isFinite(mtimeMs)) continue;
+      if (!overwrite && this._metaByName.has(m.id)) continue;
+      this._metaByName.set(m.id, { meta: { ...m }, size, mtimeMs });
+    }
+  }
+
+  #parseMetaCacheLines(text) {
+    const nl = text.indexOf('\n');
+    if (nl < 0) return [];
+    const out = [];
+    let pos = nl + 1;
+    const n = text.length;
+    while (pos < n) {
+      const e = text.indexOf('\n', pos);
+      const end = e < 0 ? n : e;
+      if (end > pos) { try { out.push(JSON.parse(text.slice(pos, end))); } catch { /* 坏行跳过 */ } }
+      pos = e < 0 ? n : e + 1;
+    }
+    return out;
+  }
+
+  #loadMetaCandidates() {
+    try {
+      const text = fs.readFileSync(this.#metaCacheFile(), 'utf8');
+      return this.#parseMetaCacheLines(text);
+    } catch { return []; }
+  }
+
+  async #loadMetaCandidatesAsync() {
+    try {
+      const text = await fs.promises.readFile(this.#metaCacheFile(), 'utf8');
+      return this.#parseMetaCacheLines(text);
+    } catch { return []; }
   }
 
   async #rootStampAndNamesAsync() {
@@ -497,6 +627,39 @@ export class SessionStore {
   }
 
   #metaCacheFile() { return path.join(this.dataDir || path.dirname(this.root), '_sessions.meta.jsonl'); }
+
+  #invalidateMetaCache() {
+    this.metaStamp = null;
+    if (process.env.AGENT_SOUL_READONLY === '1') return;
+    try {
+      fs.unlinkSync(this.#metaCacheFile());
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') {
+        console.warn('[session/store] 失效 _sessions.meta.jsonl 失败:', String((err && err.message) || err).slice(0, 160));
+      }
+    }
+  }
+
+  #applyOverlayToList(list) {
+    if (!Array.isArray(list) || list.length === 0) return list;
+    const overlayMap = this.#loadOverlayMap();
+    if (!overlayMap || overlayMap.size === 0) return list;
+    return list.map((item) => {
+      if (!item || !item.id) return item;
+      const ov = overlayMap.get(item.id);
+      if (!ov) return item;
+      const nextTitle = (typeof ov.title === 'string' && ov.title.trim()) ? ov.title.trim() : null;
+      const nextSource = (typeof ov.source === 'string' && ov.source.trim()) ? ov.source.trim() : null;
+      if ((nextTitle === null || nextTitle === item.title) && (nextSource === null || nextSource === item.source)) {
+        return item;
+      }
+      return {
+        ...item,
+        ...(nextTitle !== null ? { title: nextTitle } : {}),
+        ...(nextSource !== null ? { source: nextSource } : {}),
+      };
+    });
+  }
 
   #parseMetaCacheText(text, stamp) {
     const nl = text.indexOf('\n');
@@ -593,12 +756,60 @@ export class SessionStore {
 
   #metaOf(name) {
     const f = path.join(this.root, name, 'frames.jsonl');
-    return this.#metaFromFirstLine(readFirstLineWithStat(f));
+    const got = readFirstLineWithStat(f);
+    const meta = this.#metaFromFirstLine(got);
+    if (meta && got) {
+      this._metaByName.set(name, { meta: { ...meta }, size: got.size, mtimeMs: got.mtimeMs });
+    } else {
+      this._metaByName.delete(name);
+    }
+    return meta;
   }
 
   async #metaOfAsync(name) {
     const f = path.join(this.root, name, 'frames.jsonl');
-    return this.#metaFromFirstLine(await readFirstLineWithStatAsync(f));
+    const got = await readFirstLineWithStatAsync(f);
+    const meta = this.#metaFromFirstLine(got);
+    if (meta && got) {
+      this._metaByName.set(name, { meta: { ...meta }, size: got.size, mtimeMs: got.mtimeMs });
+    } else {
+      this._metaByName.delete(name);
+    }
+    return meta;
+  }
+
+  #metaOfIncremental(name) {
+    const prev = this._metaByName.get(name);
+    if (prev) {
+      const f = path.join(this.root, name, 'frames.jsonl');
+      let st = null;
+      try { st = fs.statSync(f); } catch { st = null; }
+      if (st && st.size === prev.size && st.mtimeMs === prev.mtimeMs) {
+        return { ...prev.meta };
+      }
+      if (!st) {
+        this._metaByName.delete(name);
+        return null;
+      }
+    }
+    return this.#metaOf(name);
+  }
+
+  async #metaOfIncrementalAsync(name) {
+    const prev = this._metaByName.get(name);
+    if (prev) {
+      const f = path.join(this.root, name, 'frames.jsonl');
+      let st = null;
+      try { st = await fs.promises.stat(f); } catch { st = null; }
+      if (st && st.size === prev.size && st.mtimeMs === prev.mtimeMs) {
+        return { ...prev.meta };
+      }
+      if (!st) {
+        this._metaByName.delete(name);
+        return null;
+      }
+    }
+    return this.#metaOfAsync(name);
   }
 
   /** 每个会话 index.jsonl 的指纹 size:mtime。缺失记 '0:0'。 */
@@ -1311,6 +1522,12 @@ export class SessionStore {
       try { frames.push(JSON.parse(line)); } catch { /* 坏行跳过，不中断 */ }
     }
     const header = frames[0] && frames[0].type === FRAME.SESSION ? frames[0] : null;
+    if (header && !header.title) {
+      const ov = this.#loadOverlayMap().get(id);
+      if (ov && typeof ov.title === 'string' && ov.title.trim()) {
+        header.title = ov.title.trim();
+      }
+    }
     const nextSeq = frames.length ? frames[frames.length - 1].seq + 1 : 1;
     const entry = { header, frames, nextSeq, stamp: this.#stamp(id), bytes: __size, used: Date.now() };
     // 单容器超过 maxCacheItemBytes（默认 16MB）时返回完整结果但不长期滞留 V8 堆缓存
@@ -1511,6 +1728,18 @@ export class SessionStore {
         e.stamp = this.#stamp(id);
         e.bytes = (Number(e.bytes) || sz) + writtenBytes;
         e.used = Date.now();
+        const hdr = e.header || (e.frames && e.frames[0] && e.frames[0].type === FRAME.SESSION ? e.frames[0] : null);
+        // server.mjs /api/turn 会传 inputOrigin: 'chat' 并在 append 之后自行负责启发式标题 + SSE 推送 + LLM 精炼
+        if (type === FRAME.USER && actor !== 'internal' && clean.inputOrigin !== 'chat' && typeof clean.text === 'string' && hdr && !hdr.title) {
+          const curMeta = this.getSessionMeta(id);
+          if (!curMeta.title && !curMeta.titleLocked) {
+            const autoTitle = deriveAutoTitle(clean.text);
+            if (autoTitle) {
+              this.updateSessionMeta(id, { title: autoTitle, autoTitled: true, llmTitled: false, titleLocked: false });
+              hdr.title = autoTitle;
+            }
+          }
+        }
       }
     }
 
@@ -1520,15 +1749,19 @@ export class SessionStore {
       const idx = this.listCache.findIndex((item) => item && item.id === id);
       if (idx >= 0) {
         const cur = this.listCache[idx];
-        cur.mtime = frame.t;
-        cur.bytes = sz + writtenBytes;
+        const prevEntry = this._metaByName.get(id);
+        const target = (prevEntry && prevEntry.meta === cur) ? { ...cur } : cur;
+        target.mtime = frame.t;
+        target.bytes = sz + writtenBytes;
+        this.listCache[idx] = target;
         if (idx > 0) {
           this.listCache.splice(idx, 1);
-          this.listCache.unshift(cur);
+          this.listCache.unshift(target);
         }
       } else {
         this.listCache = null;
       }
+      this._listGen += 1;
     }
 
     // ★★★ 2026-11-18 04:10 修「写入即索引」在检索层不成立。
@@ -1631,11 +1864,13 @@ export class SessionStore {
   #invalidateSessionCaches(sid) {
     this.cache.delete(sid);
     this.tailSeqCache.delete(sid);
+    this._metaByName.delete(sid);
     this.ix.delete(sid);
     this.dirtySessions.delete(sid);
     this.listCache = null;
     this.listAt = 0;
     this.metaStamp = null;
+    this._listGen += 1;
     this.ixDirty = true;
     this.ixRev = (this.ixRev || 0) + 1;
   }
@@ -1695,13 +1930,13 @@ export class SessionStore {
    * 删除前必定先 closeSession 释放 Windows 句柄，并拒绝操作任何符号链接。
    * @returns {boolean} 不存在返回 false；删除成功返回 true。
    */
-  deleteIdentity(id, archived = false) {
+  deleteIdentity(id, archived = false, _rootVerified = false) {
     try {
       const { rootAbs, targetAbs } = this.#resolveSafeSessionDir(archived ? this.archiveRoot : this.root, id);
       const file = path.join(targetAbs, 'frames.jsonl');
       const d = fs.lstatSync(targetAbs, { bigint: true });
       const st = fs.lstatSync(file, { bigint: true });
-      if (!d.isDirectory() || !st.isFile() || fs.lstatSync(rootAbs).isSymbolicLink()) return null;
+      if (!d.isDirectory() || !st.isFile() || (!_rootVerified && fs.lstatSync(rootAbs).isSymbolicLink())) return null;
       return [archived ? 'archive' : 'live', d.dev, d.ino, d.birthtimeNs, st.ino, st.birthtimeNs, st.mtimeNs, st.size].join('-');
     } catch { return null; }
   }
@@ -1814,6 +2049,7 @@ export class SessionStore {
     this._closed = true;
     this.ixBuildToken += 1;
     this._listInflight = null;
+    this._listFreshInflight = null;
     try { this.saveIndexCache(); } catch {}
     for (const [, h] of this.fds) { try { fs.closeSync(h.fd); } catch {} }
     this.fds.clear();
@@ -2107,7 +2343,31 @@ export class SessionStore {
     this.#writeSidecarMeta(sid, next, archived);
     this.#saveOverlayMap();
     this.heuristicTitleCache.delete(sid);
-    this.listCache = null;
+    if (!archived) {
+      const hasTitleChange = Object.prototype.hasOwnProperty.call(patch, 'title');
+      const hasSourceChange = typeof patch.source === 'string' && patch.source.trim();
+      if (hasTitleChange || hasSourceChange) {
+        this._listGen += 1;
+        this.#invalidateMetaCache();
+        if (hasTitleChange && (patch.title === null || patch.title === '')) {
+          this.#metaOf(sid);
+          this.listCache = null;
+        } else {
+          const cachedMeta = this._metaByName.get(sid);
+          if (cachedMeta && cachedMeta.meta) {
+            if (hasTitleChange && next.title) cachedMeta.meta.title = next.title;
+            if (hasSourceChange) cachedMeta.meta.source = next.source;
+          }
+          if (Array.isArray(this.listCache)) {
+            const hit = this.listCache.find((item) => item && item.id === sid);
+            if (hit) {
+              if (hasTitleChange && next.title) hit.title = next.title;
+              if (hasSourceChange) hit.source = next.source;
+            }
+          }
+        }
+      }
+    }
     const { localRoutingToken, ...publicMeta } = next;
     return publicMeta;
   }
@@ -2195,7 +2455,7 @@ export class SessionStore {
     return {
       ...raw,
       id: sid,
-      deleteIdentity: this.deleteIdentity(sid, archived),
+      deleteIdentity: this.deleteIdentity(sid, archived, opts._rootVerified === true),
       activityEvidence: info ? {
         version: 1,
         sessionId: sid,
@@ -2224,16 +2484,25 @@ export class SessionStore {
     const arr = Array.isArray(rawList) ? rawList : [];
     const maxFallbackScan = Number.isFinite(Number(opts.maxFallbackScan)) ? Number(opts.maxFallbackScan) : 40;
     const scanBudget = { remaining: Math.max(0, maxFallbackScan) };
-    // 整批只读一次 overlayMap，避免 1000+ 会话循环内触发 1000 次连续 fs.statSync 风暴
+    // 整批只读一次 overlayMap 与校验一次根目录符号链接，避免 1000+ 会话循环内触发数千次冗余 lstatSync/statSync
     const overlayMap = this.#loadOverlayMap();
+    const archived = Boolean(opts.archived);
+    let rootVerified = false;
+    try {
+      const baseRoot = path.resolve(archived ? this.archiveRoot : this.root);
+      rootVerified = !fs.lstatSync(baseRoot).isSymbolicLink();
+    } catch {
+      rootVerified = false;
+    }
     const out = [];
     for (const item of arr) {
       const enriched = this.enrichSession(item, {
-        archived: Boolean(opts.archived),
+        archived,
         allowFallbackScan: opts.allowFallbackScan !== false,
         scanExternal: Boolean(opts.scanExternal),
         _scanBudget: scanBudget,
         _overlayMap: overlayMap,
+        _rootVerified: rootVerified,
       });
       if (enriched) out.push(enriched);
     }

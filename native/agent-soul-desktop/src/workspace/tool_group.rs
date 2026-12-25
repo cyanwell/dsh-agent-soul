@@ -291,7 +291,7 @@ fn extract_lossless_pointer_badge(text: Option<&str>) -> Option<String> {
         return None;
     }
     if let Some(pos) = raw.find("#seq=") {
-        let rest = &raw[pos + 5..];
+        let rest = raw.get(pos + 5..).unwrap_or("");
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         if !digits.is_empty() {
             return Some(format!("上下文已折叠 #seq={digits}"));
@@ -1098,7 +1098,7 @@ pub fn render_active_ptc_progress_strip(
             ui.add_space(4.0);
             let total = group_state.active_ptc_checkpoints.len();
             let start = total.saturating_sub(5);
-            for cp in &group_state.active_ptc_checkpoints[start..] {
+            for cp in group_state.active_ptc_checkpoints.get(start..).unwrap_or(&[]) {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
                     ui.label(mono_meta(

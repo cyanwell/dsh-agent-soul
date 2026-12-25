@@ -1026,12 +1026,22 @@ enum AsyncDecodeResult {
     },
 }
 
+/// 依据本机逻辑核心数计算有界后台缩略图解码线程数（`[2, 4]`），避免单核串行阻塞画廊或线程风暴。
+pub(crate) fn bounded_thumb_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4)
+}
+
 struct AsyncImageDecoder {
     thumb_tx: mpsc::Sender<AsyncImageJob>,
     full_tx: mpsc::Sender<AsyncImageJob>,
     rx: mpsc::Receiver<AsyncDecodeResult>,
     repaint_ctx: Arc<Mutex<Option<Context>>>,
     latest_full_gen: Arc<AtomicU64>,
+    #[cfg(test)]
+    thumb_workers: usize,
 }
 
 /// JOUSKA SOP #1 0.75px 透明边缘去白管线（`defringeAlpha`）：
@@ -1145,13 +1155,25 @@ impl AsyncImageDecoder {
         let repaint_ctx: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
         let latest_full_gen = Arc::new(AtomicU64::new(0));
 
-        // 线程 1：画廊缩略图后台解码（低延迟逐张完成，绝不阻塞全图切换）
-        let thumb_done = done_tx.clone();
-        let thumb_repaint = Arc::clone(&repaint_ctx);
-        let _ = thread::Builder::new()
-            .name("agentsoul-tex-thumb".to_string())
-            .spawn(move || {
-                while let Ok(job) = thumb_rx.recv() {
+        // 有界多线程缩略图解码池（2..=4 工作线程共享阻塞接收通道，空闲 0% 自旋，画廊多核并行解码）
+        let thumb_worker_target = bounded_thumb_worker_count();
+        let thumb_rx_shared = Arc::new(Mutex::new(thumb_rx));
+        #[cfg(test)]
+        let mut spawned_thumb_workers = 0usize;
+        for worker_idx in 0..thumb_worker_target {
+            let worker_rx = Arc::clone(&thumb_rx_shared);
+            let thumb_done = done_tx.clone();
+            let thumb_repaint = Arc::clone(&repaint_ctx);
+            if thread::Builder::new()
+                .name(format!("agentsoul-tex-thumb-{worker_idx}"))
+                .spawn(move || loop {
+                    let job = match worker_rx.lock() {
+                        Ok(guard) => match guard.recv() {
+                            Ok(job) => job,
+                            Err(_) => break,
+                        },
+                        Err(_) => break,
+                    };
                     let res = match decode_image_to_color_image(&job.path, job.max_edge) {
                         Some(color_image) => AsyncDecodeResult::Ready {
                             key: job.key,
@@ -1171,8 +1193,15 @@ impl AsyncImageDecoder {
                         break;
                     }
                     notify_repaint(&thumb_repaint);
+                })
+                .is_ok()
+            {
+                #[cfg(test)]
+                {
+                    spawned_thumb_workers += 1;
                 }
-            });
+            }
+        }
 
         // 线程 2：全图壁纸专用后台解码（支持 latest_full_gen 秒跳过连点旧任务，防积压）
         let full_done = done_tx;
@@ -1287,6 +1316,8 @@ impl AsyncImageDecoder {
             rx: done_rx,
             repaint_ctx,
             latest_full_gen,
+            #[cfg(test)]
+            thumb_workers: spawned_thumb_workers,
         }
     }
 }
@@ -4264,5 +4295,86 @@ mod tests {
         let orig = opaque.clone();
         defringe_rgba_in_place(&mut opaque, 2, 2, 0.75);
         assert_eq!(opaque, orig);
+    }
+
+    #[test]
+    fn v462_bounded_thumb_worker_pool_parallel_decode_and_stale_skip() {
+        let count = bounded_thumb_worker_count();
+        assert!((2..=4).contains(&count), "thumb pool must be bounded in 2..=4, got {count}");
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "agentsoul_mt_thumb_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let png_path = tmp_dir.join("sample.png");
+        let img = image::RgbaImage::from_fn(64, 64, |x, y| {
+            image::Rgba([(x * 4) as u8, (y * 4) as u8, 128, 255])
+        });
+        img.save(&png_path).unwrap();
+
+        let decoder = AsyncImageDecoder::spawn();
+        assert_eq!(decoder.thumb_workers, count);
+
+        let jobs = 8usize;
+        for i in 0..jobs {
+            decoder
+                .thumb_tx
+                .send(AsyncImageJob {
+                    key: format!("thumb_{i}"),
+                    path: png_path.clone(),
+                    max_edge: 32,
+                    options: TextureOptions::LINEAR,
+                    full_gen: 0,
+                    feather_negative_space: false,
+                })
+                .unwrap();
+        }
+        // Submit stale full-wallpaper job (full_gen=1 when latest_full_gen=2) and verify Skipped
+        decoder.latest_full_gen.store(2, Ordering::Release);
+        decoder
+            .full_tx
+            .send(AsyncImageJob {
+                key: "full_stale".to_string(),
+                path: png_path.clone(),
+                max_edge: 32,
+                options: TextureOptions::LINEAR,
+                full_gen: 1,
+                feather_negative_space: false,
+            })
+            .unwrap();
+
+        let mut ready = 0usize;
+        let mut skipped = 0usize;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while (ready < jobs || skipped < 1) && std::time::Instant::now() < deadline {
+            match decoder.rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(AsyncDecodeResult::Ready {
+                    is_full_wallpaper: false,
+                    color_image,
+                    ..
+                }) => {
+                    assert_eq!(color_image.size, [32, 32]);
+                    ready += 1;
+                }
+                Ok(AsyncDecodeResult::Skipped {
+                    key,
+                    is_full_wallpaper: true,
+                    full_gen: 1,
+                }) => {
+                    assert_eq!(key, "full_stale");
+                    skipped += 1;
+                }
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
+        assert_eq!(ready, jobs, "all thumbnail jobs should decode across bounded pool");
+        assert_eq!(skipped, 1, "stale full_gen job must be skipped before decode");
     }
 }

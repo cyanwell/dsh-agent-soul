@@ -59,7 +59,7 @@ impl Density {
 }
 
 /// Four-beat semantic motion timings (Constitution Rule 8).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MotionBeat {
     /// 120ms press/hover micro-feedback.
     Feedback,
@@ -67,6 +67,8 @@ pub enum MotionBeat {
     Recall,
     /// 420ms commit / curtain settle.
     Commit,
+    /// 580ms concurrent orchestration hard cap.
+    ConcurrentCap,
     /// 640ms single-shot starlight completion ring.
     Ring,
     /// 48ms error preemption.
@@ -74,11 +76,32 @@ pub enum MotionBeat {
 }
 
 impl MotionBeat {
+    /// The 5 sandbox beats (`120 / 320 / 420 / 580 cap / 640 ring`).
+    pub const SANDBOX_ALL: [MotionBeat; 5] = [
+        MotionBeat::Feedback,
+        MotionBeat::Recall,
+        MotionBeat::Commit,
+        MotionBeat::ConcurrentCap,
+        MotionBeat::Ring,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            MotionBeat::Feedback => "Beat 1 · Feedback",
+            MotionBeat::Recall => "Beat 2 · Recall",
+            MotionBeat::Commit => "Beat 3 · Commit",
+            MotionBeat::ConcurrentCap => "Cap · Concurrent",
+            MotionBeat::Ring => "Beat 4 · Ring",
+            MotionBeat::ErrorPreempt => "Error Preempt",
+        }
+    }
+
     pub const fn duration_ms(self, tokens: MotionTokens) -> u32 {
         match self {
             MotionBeat::Feedback => tokens.feedback_ms,
             MotionBeat::Recall => tokens.recall_ms,
             MotionBeat::Commit => tokens.commit_ms,
+            MotionBeat::ConcurrentCap => tokens.concurrent_cap_ms,
             MotionBeat::Ring => tokens.ring_ms,
             MotionBeat::ErrorPreempt => tokens.error_preempt_ms,
         }
@@ -148,10 +171,140 @@ impl MotionClock {
         1.0 - inv * inv * inv
     }
 
+    /// Configured duration in milliseconds (`0` when `MotionMode::Off`).
+    pub const fn duration_ms(&self) -> u64 {
+        self.duration.as_millis() as u64
+    }
+
+    /// Monotonic elapsed milliseconds clamped to `duration_ms`.
+    pub fn elapsed_ms(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.started_at)
+            .min(self.duration)
+            .as_millis() as u64
+    }
+
     /// Returns `true` once animation is done — callers must return to `0Hz` idle.
     pub fn is_complete(&self, now: Instant) -> bool {
         self.progress(now) >= 1.0
     }
+}
+
+/// Constitution Rule 6: seven distinct, zero-layout-shift interaction states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InteractionState {
+    Idle,
+    Hover,
+    Press,
+    Focus,
+    Selected,
+    Disabled,
+    ReducedMotion,
+}
+
+impl InteractionState {
+    pub const ALL: [InteractionState; 7] = [
+        InteractionState::Idle,
+        InteractionState::Hover,
+        InteractionState::Press,
+        InteractionState::Focus,
+        InteractionState::Selected,
+        InteractionState::Disabled,
+        InteractionState::ReducedMotion,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            InteractionState::Idle => "Idle",
+            InteractionState::Hover => "Hover",
+            InteractionState::Press => "Press",
+            InteractionState::Focus => "Focus",
+            InteractionState::Selected => "Selected",
+            InteractionState::Disabled => "Disabled",
+            InteractionState::ReducedMotion => "Reduced",
+        }
+    }
+
+    pub const fn allows_motion(self) -> bool {
+        !matches!(self, InteractionState::Disabled | InteractionState::ReducedMotion)
+    }
+
+    pub const fn has_focus_ring(self) -> bool {
+        matches!(self, InteractionState::Focus)
+    }
+
+    pub const fn is_interactive(self) -> bool {
+        !matches!(self, InteractionState::Disabled)
+    }
+
+    /// Deterministic precedence resolver for Harness primitives.
+    pub const fn resolve(
+        hovered: bool,
+        pressed: bool,
+        focused: bool,
+        selected: bool,
+        disabled: bool,
+        reduced_motion: bool,
+    ) -> Self {
+        if disabled {
+            InteractionState::Disabled
+        } else if pressed {
+            InteractionState::Press
+        } else if focused {
+            InteractionState::Focus
+        } else if selected {
+            InteractionState::Selected
+        } else if hovered {
+            InteractionState::Hover
+        } else if reduced_motion {
+            InteractionState::ReducedMotion
+        } else {
+            InteractionState::Idle
+        }
+    }
+}
+
+/// High-contrast keyboard focus ring guarantee (Constitution Rule 6: non-text contrast >= 3:1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FocusRingStyle {
+    pub color: Hsla,
+    pub thickness_px: f32,
+    pub offset_px: f32,
+    pub contrast_ratio: f64,
+    pub meets_min_contrast: bool,
+}
+
+/// Resolved visual tokens for a single interaction state with zero root container displacement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StateStyle {
+    pub state: InteractionState,
+    pub bg: Hsla,
+    pub border: Hsla,
+    pub fg: Hsla,
+    pub opacity: f32,
+    /// Hard invariant: root containers never shift on hover/press so text baselines never jump.
+    pub root_shift_px: f32,
+    /// Optional subtle inner icon nudge only (`0.0` in ReducedMotion / Disabled).
+    pub icon_shift_px: f32,
+    pub focus_ring: Option<FocusRingStyle>,
+    pub allows_motion: bool,
+}
+
+/// Constitution Rule 9: honest `1px` dashed zero-state baseline specification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DashedBaselineSpec {
+    pub stroke_px: f32,
+    pub dash_px: f32,
+    pub gap_px: f32,
+    pub forbid_fake_curve: bool,
+}
+
+impl DashedBaselineSpec {
+    pub const STANDARD: Self = Self {
+        stroke_px: 1.0,
+        dash_px: 4.0,
+        gap_px: 4.0,
+        forbid_fake_curve: true,
+    };
 }
 
 /// Honest 6-state async data model (Constitution Rule 9).
@@ -187,6 +340,25 @@ impl<T> AsyncState<T> {
                 | AsyncState::TrueZero
                 | AsyncState::Disconnected { .. }
         )
+    }
+
+    pub const fn baseline_spec(&self) -> Option<DashedBaselineSpec> {
+        if self.requires_dashed_baseline() {
+            Some(DashedBaselineSpec::STANDARD)
+        } else {
+            None
+        }
+    }
+
+    pub const fn detail_hint(&self) -> &'static str {
+        match self {
+            AsyncState::Unloaded => "等待首次请求，禁止渲染占位曲线",
+            AsyncState::Empty => "已确认无记录，绘制 1px 虚线零态基线",
+            AsyncState::TrueZero => "已测量且真实值为 0，绘制 1px 虚线基线",
+            AsyncState::Disconnected { .. } => "服务断连或超时，严禁伪装成空列表",
+            AsyncState::Cached { .. } => "展示缓存快照，标注采样时间等待重连",
+            AsyncState::Ready(_) => "实时遥测有效，可渲染正常数据图形",
+        }
     }
 }
 
@@ -285,6 +457,153 @@ impl UiTheme {
     pub fn use_chamfer(&self) -> bool {
         self.source.geometry.use_chamfer
     }
+
+    /// High-contrast keyboard focus ring guaranteed >= 3:1 non-text contrast against `paper`.
+    pub fn focus_ring_style(&self) -> FocusRingStyle {
+        let paper =
+            Rgba8::from_hex(&self.source.palette.paper).unwrap_or_else(|| Rgba8::rgb(18, 24, 38));
+        let accent =
+            Rgba8::from_hex(&self.source.palette.accent).unwrap_or_else(|| Rgba8::rgb(85, 244, 241));
+        let text =
+            Rgba8::from_hex(&self.source.palette.text).unwrap_or_else(|| Rgba8::rgb(239, 248, 255));
+
+        let accent_ratio = wcag_contrast_ratio(accent, paper);
+        let (ring_color, ratio) = if accent_ratio >= 3.0 {
+            (self.accent, accent_ratio)
+        } else {
+            let text_ratio = wcag_contrast_ratio(text, paper);
+            if text_ratio >= accent_ratio {
+                (self.text, text_ratio)
+            } else {
+                (self.accent, accent_ratio)
+            }
+        };
+
+        FocusRingStyle {
+            color: ring_color,
+            thickness_px: 2.0,
+            offset_px: 2.0,
+            contrast_ratio: ratio,
+            meets_min_contrast: ratio >= 3.0,
+        }
+    }
+
+    /// Resolve all 7 interaction states cleanly with zero root container displacement.
+    pub fn state_surface(&self, state: InteractionState, accent_base: bool) -> StateStyle {
+        let base_bg = if accent_base {
+            self.accent
+        } else {
+            self.surface_2
+        };
+        let base_fg = if accent_base {
+            self.on_accent
+        } else {
+            self.text
+        };
+        match state {
+            InteractionState::Idle => StateStyle {
+                state,
+                bg: base_bg,
+                border: if accent_base { self.accent } else { self.line },
+                fg: base_fg,
+                opacity: 1.0,
+                root_shift_px: 0.0,
+                icon_shift_px: 0.0,
+                focus_ring: None,
+                allows_motion: true,
+            },
+            InteractionState::Hover => StateStyle {
+                state,
+                bg: if accent_base {
+                    self.accent.opacity(0.90)
+                } else {
+                    self.surface_3
+                },
+                border: self.accent.opacity(0.65),
+                fg: base_fg,
+                opacity: 1.0,
+                root_shift_px: 0.0,
+                icon_shift_px: 1.0,
+                focus_ring: None,
+                allows_motion: true,
+            },
+            InteractionState::Press => StateStyle {
+                state,
+                bg: if accent_base {
+                    self.accent.opacity(0.80)
+                } else {
+                    self.surface_1
+                },
+                border: self.accent,
+                fg: base_fg,
+                opacity: 1.0,
+                root_shift_px: 0.0,
+                icon_shift_px: 2.0,
+                focus_ring: None,
+                allows_motion: true,
+            },
+            InteractionState::Focus => StateStyle {
+                state,
+                bg: if accent_base {
+                    self.accent
+                } else {
+                    self.surface_3
+                },
+                border: self.accent,
+                fg: base_fg,
+                opacity: 1.0,
+                root_shift_px: 0.0,
+                icon_shift_px: 0.0,
+                focus_ring: Some(self.focus_ring_style()),
+                allows_motion: true,
+            },
+            InteractionState::Selected => StateStyle {
+                state,
+                bg: self.mark,
+                border: self.accent,
+                fg: self.text,
+                opacity: 1.0,
+                root_shift_px: 0.0,
+                icon_shift_px: 0.0,
+                focus_ring: None,
+                allows_motion: true,
+            },
+            InteractionState::Disabled => StateStyle {
+                state,
+                bg: self.surface_0,
+                border: self.line.opacity(0.55),
+                fg: self.muted,
+                opacity: 0.48,
+                root_shift_px: 0.0,
+                icon_shift_px: 0.0,
+                focus_ring: None,
+                allows_motion: false,
+            },
+            InteractionState::ReducedMotion => StateStyle {
+                state,
+                bg: base_bg,
+                border: if accent_base { self.accent } else { self.line },
+                fg: base_fg,
+                opacity: 1.0,
+                root_shift_px: 0.0,
+                icon_shift_px: 0.0,
+                focus_ring: None,
+                allows_motion: false,
+            },
+        }
+    }
+}
+
+/// WCAG 2.x relative luminance contrast ratio used for non-text focus-ring `>= 3:1` checks.
+pub fn wcag_contrast_ratio(fg: Rgba8, bg: Rgba8) -> f64 {
+    let lum = |c: Rgba8| -> f64 {
+        let [r, g, b] = c.to_linear_rgb();
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let l1 = lum(fg);
+    let l2 = lum(bg);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
 }
 
 fn rgba_to_hsla(c: Rgba8) -> Hsla {

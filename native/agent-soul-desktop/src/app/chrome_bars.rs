@@ -92,25 +92,28 @@ impl crate::AgentSoulApp {
             CoreLinkState::Offline => tp.semantic_err,
         };
 
-        let top_overrides = active_theme_overrides();
-        let top_bg_opacity = (top_overrides.effective_backdrop_opacity(false) * ion_backdrop_scale)
-            .clamp(0.0, 1.0);
+        let (top_backdrop_opacity_raw, top_backdrop_mode) =
+            theme::with_active_theme_overrides(|ov| {
+                (ov.effective_backdrop_opacity(false), ov.backdrop_mode)
+            });
+        let top_bg_opacity = (top_backdrop_opacity_raw * ion_backdrop_scale).clamp(0.0, 1.0);
         let is_ion = cur_theme == ThemeId::IonTide;
         let (astral_bg_src, top_p3r_visual) = if is_astral_island
             && !ion_focus_solid
             && !is_horizon
             && !is_ion
-            && top_overrides.backdrop_mode == BackdropMode::Image
+            && top_backdrop_mode == BackdropMode::Image
             && top_bg_opacity > 0.01
         {
             if is_p3r {
-                let p3r_entry = top_overrides
-                    .p3r_wallpaper_slug
+                let (slug_opt, cast_opt) = theme::with_active_theme_overrides(|ov| {
+                    (ov.p3r_wallpaper_slug.clone(), ov.p3r_cast_id.clone())
+                });
+                let p3r_entry = slug_opt
                     .as_deref()
                     .and_then(|slug| self.p3r_wallpapers.find_by_slug(slug))
                     .or_else(|| {
-                        top_overrides
-                            .p3r_cast_id
+                        cast_opt
                             .as_deref()
                             .and_then(|cid| self.find_p3r_wallpaper_for_cast(cid))
                     })
@@ -126,7 +129,7 @@ impl crate::AgentSoulApp {
                             ctx,
                             &self.v22_assets,
                             cur_theme,
-                            top_overrides.p3r_cast_id.as_deref(),
+                            cast_opt.as_deref(),
                         )
                     })
                     .or_else(|| {

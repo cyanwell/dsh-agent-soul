@@ -32,14 +32,16 @@ pub fn is_valid_shard_id(s: &str) -> bool {
     if bytes.len() < 8 || bytes.len() > 24 {
         return false;
     }
-    if !bytes[..6].iter().all(|b| b.is_ascii_digit()) {
+    let (Some(ym), Some(sep), Some(part)) = (bytes.get(..6), bytes.get(6), bytes.get(7..)) else {
+        return false;
+    };
+    if !ym.iter().all(|b| b.is_ascii_digit()) {
         return false;
     }
-    if bytes[6] != b'p' {
+    if *sep != b'p' {
         return false;
     }
-    let part = &bytes[7..];
-    if part.is_empty() || part[0] == b'0' {
+    if part.is_empty() || part.first() == Some(&b'0') {
         return false;
     }
     part.iter().all(|b| b.is_ascii_digit())

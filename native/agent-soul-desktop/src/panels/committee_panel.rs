@@ -66,8 +66,8 @@ pub(crate) fn phase_accent(phase: &str) -> Color32 {
 
 fn short_time(iso: &str) -> String {
     let s = iso.trim();
-    if s.len() >= 16 {
-        s[5..16].replace('T', " ")
+    if s.chars().count() >= 16 {
+        crate::panels::safe_char_slice(s, 5, 16).replace('T', " ")
     } else if s.is_empty() {
         "-".to_string()
     } else {
@@ -610,9 +610,10 @@ fn paint_state_machine_canvas(ui: &mut Ui, graph: &CommitteeGraphResponse, elaps
     let rects = compute_state_machine_rects(canvas);
 
     // 先画相邻流转连线（按 S 型双行顺序连接 0->1->...->13）
-    for i in 0..rects.len().saturating_sub(1) {
-        let (s_a, r_a) = rects[i];
-        let (s_b, r_b) = rects[i + 1];
+    for pair in rects.windows(2) {
+        let [(s_a, r_a), (s_b, r_b)] = pair else {
+            continue;
+        };
         let on_path = visited.contains(s_a) && visited.contains(s_b);
         let line_col = if on_path {
             palette::with_alpha(crate::theme::active_palette().semantic_ok, 175)

@@ -314,9 +314,13 @@ pub(super) fn render_single_message(
     let mut reasoning_open_update = None;
     let mut post_pin_render: Option<(String, String, bool)> = None;
 
+    let Some(current_entry) = state.messages.get(idx) else {
+        return (None, None, None);
+    };
+
     // 1. 最新一条非流式消息 160ms 平滑淡入 + 8px 上浮入场（Full 物理 / Reduced 90ms 纯淡入 / Focus 0ms，落稳即 0Hz）
     let is_latest_msg = idx + 1 == state.messages.len();
-    let is_streaming_entry = matches!(&state.messages[idx], ChatEntry::Assistant { streaming: true, .. });
+    let is_streaming_entry = matches!(current_entry, ChatEntry::Assistant { streaming: true, .. });
     let motion_mode = crate::theme::active_motion_mode();
     let mut latest_entry_t = 1.0_f32;
     if is_latest_msg && !is_streaming_entry && motion_mode != crate::theme::MotionMode::Off {
@@ -524,6 +528,7 @@ pub(super) fn render_single_message(
                                                         &state.inflight_decode_threads,
                                                         &state.img_decode_tx,
                                                         state.image_cache_generation,
+                                                        &state.image_cache_generation_atomic,
                                                     );
                                                     ui.painter().rect_filled(
                                                         r,

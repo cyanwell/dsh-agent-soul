@@ -38,6 +38,7 @@ export function formatAurabotStatus(info = {}) {
     state,
     ready: state === 'mounted',
     mode: info && info.mode ? String(info.mode) : 'rust',
+    managedBy: 'agentsoul',
     reason: AURABOT_STATUS_MESSAGES[state],
     error,
   };
@@ -67,6 +68,7 @@ export function disposeHalfMounted({ ab, sessionController, globalTools } = {}) 
 export function createRustAurabotCoordinator({
   config = {},
   kernel = null,
+  harnessRuntime = null,
   outbox = null,
   getOutbox = null,
   egressMode = 'off',
@@ -78,6 +80,7 @@ export function createRustAurabotCoordinator({
   const enabled = !(cfg.aurabot && cfg.aurabot.enabled === false);
   const isReadonly = () => (typeof readonly === 'function' ? Boolean(readonly()) : (readonly !== null ? Boolean(readonly) : readonlyEnabled()));
   const isKernelReady = () => Boolean(kernel && typeof kernel.isReady === 'function' && kernel.isReady());
+  const isHarnessManaged = () => Boolean(harnessRuntime && typeof harnessRuntime.runTurn === 'function');
   const resolveEgressMode = () => (typeof getEgressMode === 'function' ? getEgressMode() : egressMode);
   const resolveOutbox = () => selectAurabotOutbox(resolveEgressMode(), typeof getOutbox === 'function' ? getOutbox() : outbox);
 
@@ -98,6 +101,7 @@ export function createRustAurabotCoordinator({
     if (!st.ready && !resolveOutbox()) return null;
     return {
       mode: 'rust',
+      managedBy: 'agentsoul',
       async send({ target = '', text = '' } = {}) {
         const cleanText = String(text || '').trim();
         if (!cleanText) return { ok: false, error: '发送内容不能为空' };
@@ -126,6 +130,9 @@ export function createRustAurabotCoordinator({
 
   return {
     mode: 'rust',
+    managedBy: 'agentsoul',
+    get harnessManaged() { return isHarnessManaged(); },
+    getHarnessRuntime: () => harnessRuntime,
     getStatus,
     isReady: () => getStatus().ready,
     getOutbox: resolveOutbox,

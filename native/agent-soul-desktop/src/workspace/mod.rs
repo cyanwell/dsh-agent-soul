@@ -97,7 +97,7 @@ use right_inspector::{
 use project_index::{GroupStatus, MemoryScope, WorkspaceProjectIndex};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use tool_group::{
@@ -514,6 +514,100 @@ impl Drop for InflightDecodeGuard {
     }
 }
 
+struct ChatImageDecodeJob {
+    hash: u64,
+    generation: u64,
+    current_generation: Arc<AtomicU64>,
+    inflight: Arc<AtomicUsize>,
+    raw_b64: String,
+    result_tx: mpsc::Sender<DecodedImageJobResult>,
+    repaint_ctx: egui::Context,
+}
+
+struct ChatImageDecodePool {
+    tx: mpsc::Sender<ChatImageDecodeJob>,
+    #[cfg(test)]
+    workers: usize,
+}
+
+fn chat_image_decode_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, MAX_INFLIGHT_IMG_DECODES)
+}
+
+impl ChatImageDecodePool {
+    fn spawn() -> Self {
+        let (tx, rx) = mpsc::channel::<ChatImageDecodeJob>();
+        let shared_rx = Arc::new(std::sync::Mutex::new(rx));
+        let target = chat_image_decode_worker_count();
+        #[cfg(test)]
+        let mut spawned = 0usize;
+        for idx in 0..target {
+            let rx = Arc::clone(&shared_rx);
+            if std::thread::Builder::new()
+                .name(format!("agentsoul-img-pool-{idx}"))
+                .spawn(move || loop {
+                    let job = match rx.lock() {
+                        Ok(guard) => match guard.recv() {
+                            Ok(job) => job,
+                            Err(_) => break,
+                        },
+                        Err(_) => break,
+                    };
+                    let _guard = InflightDecodeGuard(Arc::clone(&job.inflight));
+                    // 会话已切换时在 base64 与 PNG 解压前立即丢弃过期任务
+                    if job.generation != job.current_generation.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let decoded = decode_chat_image_base64_safe(&job.raw_b64);
+                    if job.generation != job.current_generation.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let result = match decoded {
+                        Some((color_image, size)) => DecodedImageJobResult {
+                            hash: job.hash,
+                            generation: job.generation,
+                            color_image: Some(color_image),
+                            size,
+                        },
+                        None => DecodedImageJobResult {
+                            hash: job.hash,
+                            generation: job.generation,
+                            color_image: None,
+                            size: [0, 0],
+                        },
+                    };
+                    if job.result_tx.send(result).is_ok() {
+                        crate::frame_scheduler::request_repaint_if_visible(&job.repaint_ctx);
+                    }
+                })
+                .is_ok()
+            {
+                #[cfg(test)]
+                {
+                    spawned += 1;
+                }
+            }
+        }
+        Self {
+            tx,
+            #[cfg(test)]
+            workers: spawned,
+        }
+    }
+
+    fn submit(&self, job: ChatImageDecodeJob) -> Result<(), mpsc::SendError<ChatImageDecodeJob>> {
+        self.tx.send(job)
+    }
+}
+
+fn shared_chat_image_decode_pool() -> &'static ChatImageDecodePool {
+    static POOL: std::sync::OnceLock<ChatImageDecodePool> = std::sync::OnceLock::new();
+    POOL.get_or_init(ChatImageDecodePool::spawn)
+}
+
 fn request_chat_image_decode_if_room_fields(
     ctx: &egui::Context,
     hash: u64,
@@ -523,50 +617,31 @@ fn request_chat_image_decode_if_room_fields(
     inflight_count: &Arc<AtomicUsize>,
     result_tx: &mpsc::Sender<DecodedImageJobResult>,
     generation: u64,
+    current_generation: &Arc<AtomicU64>,
 ) {
     if failed.contains(&hash) || decoding.contains(&hash) {
         return;
     }
     let cur_inflight = inflight_count.load(Ordering::SeqCst);
     if cur_inflight >= MAX_INFLIGHT_IMG_DECODES || decoding.len() >= MAX_INFLIGHT_IMG_DECODES {
-        ctx.request_repaint_after(Duration::from_millis(60));
+        crate::frame_scheduler::request_repaint_after_if_visible(ctx, Duration::from_millis(60));
         return;
     }
     decoding.insert(hash);
     inflight_count.fetch_add(1, Ordering::SeqCst);
-    let inflight = Arc::clone(inflight_count);
-    let tx = result_tx.clone();
-    let raw_b64 = b64.trim().to_string();
-    let repaint_ctx = ctx.clone();
-    let spawn_result = std::thread::Builder::new()
-        .name("agentsoul-img-decode".to_string())
-        .spawn(move || {
-            let _guard = InflightDecodeGuard(inflight);
-            let decoded = decode_chat_image_base64_safe(&raw_b64);
-            let result = match decoded {
-                Some((color_image, size)) => DecodedImageJobResult {
-                    hash,
-                    generation,
-                    color_image: Some(color_image),
-                    size,
-                },
-                None => DecodedImageJobResult {
-                    hash,
-                    generation,
-                    color_image: None,
-                    size: [0, 0],
-                },
-            };
-            if let Err(error) = tx.send(result) {
-                eprintln!("聊天图片解码结果未能交付给 UI: {error}");
-            }
-            crate::frame_scheduler::request_repaint_if_visible(&repaint_ctx);
-        });
-    if let Err(error) = spawn_result {
+    let job = ChatImageDecodeJob {
+        hash,
+        generation,
+        current_generation: Arc::clone(current_generation),
+        inflight: Arc::clone(inflight_count),
+        raw_b64: b64.trim().to_string(),
+        result_tx: result_tx.clone(),
+        repaint_ctx: ctx.clone(),
+    };
+    if shared_chat_image_decode_pool().submit(job).is_err() {
         inflight_count.fetch_sub(1, Ordering::SeqCst);
         decoding.remove(&hash);
-        eprintln!("启动聊天图片解码线程失败: {error}");
-        ctx.request_repaint_after(Duration::from_millis(240));
+        crate::frame_scheduler::request_repaint_after_if_visible(ctx, Duration::from_millis(240));
     }
 }
 
@@ -1107,6 +1182,9 @@ pub struct ChatPanelState {
     pub sessions: Vec<SessionMeta>,
     pub sessions_loading: bool,
     pub sessions_error: Option<String>,
+    pub sessions_loaded_once: bool,
+    pub sessions_using_cache: bool,
+    pub sessions_last_synced_at: Option<std::time::Instant>,
     pub session_filter: String,
     pub session_sort: SessionSortMode,
     pub selected_session_id: Option<String>,
@@ -1270,6 +1348,7 @@ pub struct ChatPanelState {
     decoding_image_hashes: HashSet<u64>,
     inflight_decode_threads: Arc<AtomicUsize>,
     pub(crate) image_cache_generation: u64,
+    pub(crate) image_cache_generation_atomic: Arc<AtomicU64>,
     pub(crate) img_decode_tx: mpsc::Sender<DecodedImageJobResult>,
     img_decode_rx: mpsc::Receiver<DecodedImageJobResult>,
 
@@ -1310,6 +1389,9 @@ impl Default for ChatPanelState {
             sessions: Vec::new(),
             sessions_loading: false,
             sessions_error: None,
+            sessions_loaded_once: false,
+            sessions_using_cache: false,
+            sessions_last_synced_at: None,
             session_filter: String::new(),
             session_sort: SessionSortMode::ByTime,
             selected_session_id: None,
@@ -1443,6 +1525,7 @@ impl Default for ChatPanelState {
             decoding_image_hashes: HashSet::new(),
             inflight_decode_threads: Arc::new(AtomicUsize::new(0)),
             image_cache_generation: 0,
+            image_cache_generation_atomic: Arc::new(AtomicU64::new(0)),
             img_decode_tx,
             img_decode_rx,
             show_archived: false,
@@ -2321,6 +2404,8 @@ impl ChatPanelState {
         self.failed_image_hashes.clear();
         self.decoding_image_hashes.clear();
         self.image_cache_generation = self.image_cache_generation.wrapping_add(1);
+        self.image_cache_generation_atomic
+            .store(self.image_cache_generation, Ordering::Release);
         if matches!(self.preview_lightbox, Some(ImageLightbox::Message { .. })) {
             self.preview_lightbox = None;
         }
@@ -2633,8 +2718,18 @@ impl ChatPanelState {
                 self.sessions_loading = false;
                 match res {
                     Ok(list) => {
-                        self.sessions = list.sessions.clone();
+                        let has_err = list.error.is_some();
+                        if !(has_err && list.sessions.is_empty() && !self.sessions.is_empty()) {
+                            self.sessions = list.sessions.clone();
+                        }
                         self.sessions_error = list.error.clone();
+                        self.sessions_loaded_once = true;
+                        if has_err {
+                            self.sessions_using_cache = !self.sessions.is_empty();
+                        } else {
+                            self.sessions_using_cache = false;
+                            self.sessions_last_synced_at = Some(std::time::Instant::now());
+                        }
                         self.left_rail_ui.pinned_ids = self
                             .sessions
                             .iter()
@@ -2650,6 +2745,8 @@ impl ChatPanelState {
                     }
                     Err(e) => {
                         self.sessions_error = Some(e.clone());
+                        // 大列表超时或断连时保留已有快照，禁止清空假装空列表。
+                        self.sessions_using_cache = !self.sessions.is_empty();
                     }
                 }
                 None
@@ -6422,7 +6519,9 @@ fn render_center_column(
                         if state.messages.is_empty() && !state.frames_loading {
                             render_welcome_hero(
                                 ui, api, state, health, text_col_w, scroll_h, elapsed,
-                                crate::active_theme_overrides().backdrop_mode == crate::theme::BackdropMode::Image,
+                                crate::theme::with_active_theme_overrides(|ov| {
+                                    ov.backdrop_mode == crate::theme::BackdropMode::Image
+                                }),
                             );
                         } else {
                             let mut open_img_req: Option<(u64, [usize; 2])> = None;

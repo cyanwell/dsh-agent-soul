@@ -36,6 +36,7 @@ import {
   rollbackGenome,
   runEvolutionCycle,
   inspectDarwinEmbedder,
+  loadDarwinOnnxEmbedder,
   createOpenAiCompatibleLlmJudge,
   getGenomeFilePath,
   diffGenomes,
@@ -627,6 +628,15 @@ export function formatReflexTailSection(recallResult, opts = {}) {
 
   if (opts.allowRecheck && recallResult.traceId && opts.evidenceOut?.some(x=>x.sourceId)) {
     lines.push('若所引角色、版本或摘录有疑问，可使用 soul_echo_pulse 的 recheck 核对一次原件。traceId='+recallResult.traceId);
+  }
+  if (recallResult.deonticGuard?.triggered === true) {
+    const dg = recallResult.deonticGuard;
+    const tgt = Array.isArray(dg.targets) && dg.targets.length ? dg.targets.join(',') : '相关对象';
+    lines.push(clampAsideLine(`  [约束守卫:${dg.mode || 'prohibit'}|对象:${tgt}${dg.evidencePtr ? '|依据:' + dg.evidencePtr : ''}] ${dg.instruction || '遵守既有约束，勿违背或臆造。'}`));
+  }
+  if (recallResult.epistemicHint && typeof recallResult.epistemicHint === 'object' && recallResult.epistemicHint.guidance) {
+    const eh = recallResult.epistemicHint;
+    lines.push(clampAsideLine(`  [证人核验:${eh.status || 'unknown'}|槽位:${eh.slotType || 'general'}${eh.evidencePtr ? '|依据:' + eh.evidencePtr : ''}] ${eh.guidance}`));
   }
   if (Array.isArray(recallResult.supersededWarnings) && recallResult.supersededWarnings.length > 0) {
     lines.push('  ⚠ 废止告警：' + recallResult.supersededWarnings.slice(0, 2).join('；'));
@@ -2579,6 +2589,8 @@ export function createEchoMemoryKernel(options = {}) {
       const supersededWarnings = Array.isArray(res?.supersededWarnings)
         ? res.supersededWarnings
         : (res?.supersededWarning && res.supersededWarning.message ? [res.supersededWarning.message] : []);
+      const deonticGuard = res?.deonticGuard ?? res?.l1?.deonticGuard ?? null;
+      const epistemicHint = res?.epistemicHint ?? res?.crag?.epistemicHint ?? crag?.epistemicHint ?? null;
       const trace = {
         traceId,
         at: nowIso(),
@@ -2610,6 +2622,8 @@ export function createEchoMemoryKernel(options = {}) {
         } : null,
         returnedPtrs: abstained ? [] : filtered.map((x) => x.ptr || x.key),
         supersededWarnings,
+        deonticGuard: deonticGuard ? { triggered: Boolean(deonticGuard.triggered), mode: deonticGuard.mode || null, targets: Array.isArray(deonticGuard.targets) ? deonticGuard.targets.slice(0, 6) : [] } : null,
+        epistemicHint: epistemicHint ? { status: epistemicHint.status || null, slotType: epistemicHint.slotType || null } : null,
         recallSnapshot: {
           versionId: recallSnapshotMeta.versionId,
           activationEpoch: recallSnapshotMeta.activationEpoch,
@@ -2666,6 +2680,8 @@ export function createEchoMemoryKernel(options = {}) {
         pairCouplings: res?.meta?.relational?.pairCouplings ?? res?.l1?.hybridMeta?.relational?.pairCouplings ?? null,
         thrashDiagnostics: turnThrashDiag,
         supersededWarnings,
+        deonticGuard,
+        epistemicHint,
         crag,
         deliveryReview,
         supersededWarning: res?.supersededWarning ?? null,
@@ -2914,9 +2930,15 @@ export function createEchoMemoryKernel(options = {}) {
     }
   }
 
+  function hasDarwinApprovalKey() {
+    const raw = String(process.env.ECHO_DARWIN_APPROVAL_KEY || '').trim();
+    return /^[0-9a-f]{64}$/i.test(raw);
+  }
+
   /**
    * Darwin-ECHO 权重竞争进化（支持离线客观分或双闸门 LLM 判官盲评）。
-   * 严格执行：默认不自动烧额度；强脱敏；单轮 maxJudgeCases 硬封顶 <= 20 题；20 代原子回滚。
+   * 严格执行：默认不自动烧额度；强脱敏；单轮 maxJudgeCases 硬封顶 <= 20 题；20 代原子回滚；
+   * 若未配置 ECHO_DARWIN_APPROVAL_KEY 且无外部校验器/自定义评判函数，显式返回 PROPOSAL_ONLY 止空转。
    */
   async function evolveNow({
     generations = 6,
@@ -2942,7 +2964,64 @@ export function createEchoMemoryKernel(options = {}) {
     }
     darwinPolicy.running = true;
     let defaultEvaluator = null;
+    let ownedOnnxEmbedder = null;
     try {
+      const approvalConfigured = hasDarwinApprovalKey() || typeof verifyApprovalTicket === 'function';
+      const hasCustomEval = typeof evaluateGenomeFn === 'function';
+
+      // Attempt real ONNX embedder when caller did not supply custom evaluator/embedder
+      let resolvedEmbedder = embedder || options.embedder || null;
+      let onnxLoadError = null;
+      if (!hasCustomEval && !resolvedEmbedder) {
+        try {
+          ownedOnnxEmbedder = await loadDarwinOnnxEmbedder({
+            tier: options.darwinOnnxTier,
+            modelDir: options.darwinModelDir,
+          });
+          resolvedEmbedder = ownedOnnxEmbedder;
+        } catch (err) {
+          onnxLoadError = String((err && err.message) || err).slice(0, 180);
+        }
+      }
+
+      // Stop idle synthetic spinning when no approval key/verifier is configured
+      if (!approvalConfigured && !hasCustomEval) {
+        const nowIsoStr = new Date(nowMsFn()).toISOString();
+        darwinPolicy.lastEvolutionAt = nowIsoStr;
+        darwinPolicy.lastEvolutionSummary = {
+          promoted: false,
+          proposalOnly: true,
+          status: 'PROPOSAL_ONLY',
+          reason: 'DARWIN_APPROVAL_KEY_MISSING',
+          baselineScore: null,
+          championScore: null,
+          delta: 0,
+          usedLlmJudge: false,
+          dryRun: true,
+          blockedBySyntheticGuard: false,
+          onnxAvailable: Boolean(resolvedEmbedder),
+        };
+        darwinPolicy.lastAutoError = null;
+        if (!effectiveReadonly() && !dryRun) {
+          try { persistDarwinPolicy(); } catch {}
+        }
+        return {
+          ok: true,
+          status: 'PROPOSAL_ONLY',
+          proposalOnly: true,
+          promoted: false,
+          reason: 'DARWIN_APPROVAL_KEY_MISSING',
+          promotionBlockedReason: 'DARWIN_APPROVAL_KEY_MISSING',
+          blockedBySyntheticGuard: false,
+          onnxAvailable: Boolean(resolvedEmbedder),
+          onnxError: onnxLoadError,
+          generation: activeGenomeState.generation || 0,
+          baseline: null,
+          champion: null,
+          objectiveDelta: 0,
+        };
+      }
+
       const cappedCases = Math.min(HARD_LLM_JUDGE_MAX_CASES, Math.max(1, Number(maxJudgeCases) || HARD_LLM_JUDGE_MAX_CASES));
       let judgeFn = llmJudgeFn;
       if (withLlmJudge && !judgeFn && llmEndpoint && llmEndpoint.baseUrl && llmEndpoint.apiKey && llmEndpoint.model) {
@@ -2953,9 +3032,26 @@ export function createEchoMemoryKernel(options = {}) {
       let holdoutFn = evaluateHoldoutFn;
       let pickJudgeCases = selectJudgeCasesFn;
       if (typeof evalFn !== 'function') {
+        if (!resolvedEmbedder) {
+          return {
+            ok: true,
+            status: 'PROPOSAL_ONLY',
+            proposalOnly: true,
+            promoted: false,
+            reason: 'DARWIN_ONNX_UNAVAILABLE',
+            promotionBlockedReason: 'DARWIN_ONNX_UNAVAILABLE',
+            blockedBySyntheticGuard: false,
+            onnxAvailable: false,
+            onnxError: onnxLoadError,
+            generation: activeGenomeState.generation || 0,
+            baseline: null,
+            champion: null,
+            objectiveDelta: 0,
+          };
+        }
         defaultEvaluator = await createDefaultDarwinEvaluator({
           fixturePath,
-          embedder: embedder || options.embedder || null,
+          embedder: resolvedEmbedder,
         });
         // v3.2.0 双榜门禁：Dev 榜搜索 + Holdout 榜验真
         evalFn = defaultEvaluator.devCount > 0 && defaultEvaluator.holdoutCount > 0
@@ -2969,7 +3065,7 @@ export function createEchoMemoryKernel(options = {}) {
         }
       }
 
-      const attachedEmbedder = embedder || options.embedder;
+      const attachedEmbedder = resolvedEmbedder;
       const attachedSynthetic = attachedEmbedder && !inspectDarwinEmbedder(attachedEmbedder);
       const customProvenance = attachedSynthetic
         ? { ...evaluationProvenance, isSyntheticEmbedder: true }
@@ -3031,6 +3127,9 @@ export function createEchoMemoryKernel(options = {}) {
       if (defaultEvaluator) {
         try { defaultEvaluator.cleanup(); } catch {}
       }
+      if (ownedOnnxEmbedder && typeof ownedOnnxEmbedder.dispose === 'function') {
+        try { await ownedOnnxEmbedder.dispose(); } catch {}
+      }
       darwinPolicy.running = false;
     }
   }
@@ -3054,6 +3153,10 @@ export function createEchoMemoryKernel(options = {}) {
   async function checkAndRunDueAutoEvolution() {
     if (!darwinPolicy.autoWeeklyEnabled || darwinPolicy.running || effectiveReadonly()) {
       return { triggered: false, reason: 'inactive_or_busy' };
+    }
+    if (!hasDarwinApprovalKey() && typeof options.verifyDarwinApprovalTicket !== 'function'
+      && !(autoEvolveOptions && typeof autoEvolveOptions.evaluateGenomeFn === 'function')) {
+      return { triggered: false, status: 'PROPOSAL_ONLY', proposalOnly: true, reason: 'DARWIN_APPROVAL_KEY_MISSING' };
     }
     if (!isAutoEvolutionDue()) {
       return { triggered: false, reason: 'not_due' };

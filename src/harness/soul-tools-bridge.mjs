@@ -12,6 +12,7 @@
 import { TOOLS, callTool } from '../adapters/mcp-tools.mjs';
 import { readonlyEnabled, classifyMcpCall, rejection } from '../security/write-manifest.mjs';
 import { resolveBuiltinToolDigest } from '../tools/digest-protocol.mjs';
+import { registerToolActivateGroup } from '../tools/registry.mjs';
 import { registerPtcTools } from './ptc-tool.mjs';
 import { registerHeavyDevTools, HEAVY_DEV_TOOL_NAMES } from './heavy-dev-tools.mjs';
 
@@ -439,9 +440,9 @@ export function registerSoulToolsBridge(toolRegistry, {
     const prevSpecs = toolRegistry.specs;
     const prevExecute = toolRegistry.execute;
 
-    toolRegistry.specs = function bridgedSpecs(scope = 'global') {
+    toolRegistry.specs = function bridgedSpecs(scope = 'global', opts = null) {
       syncPluginTools();
-      return prevSpecs.call(this, scope);
+      return prevSpecs.call(this, scope, opts);
     };
     toolRegistry.execute = function bridgedExecute(name, args, ctx = {}) {
       syncPluginTools();
@@ -464,6 +465,12 @@ export function registerSoulToolsBridge(toolRegistry, {
   const registeredPtcTools = Array.isArray(ptcReg?.registered) ? ptcReg.registered : [];
   if (Array.isArray(ptcReg?.skipped)) {
     for (const s of ptcReg.skipped) skipped.push(s);
+  }
+
+  // ── 4.5. 注册 tiered 分层工具组按需激活工具（幂等跳过已存在） ──
+  const activatorUnreg = registerToolActivateGroup(toolRegistry);
+  if (typeof activatorUnreg === 'function') {
+    staticUnregisters.push(activatorUnreg);
   }
 
   // ── 5. 注册重型开发工程工具（harness_run_test_gate / harness_git_checkpoint / harness_core_readiness） ──

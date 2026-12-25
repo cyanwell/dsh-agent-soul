@@ -844,3 +844,324 @@ mod tool_group_layout_epoch_tests {
     }
 }
 
+#[cfg(test)]
+mod desktop_crash_killer_workspace_tests {
+    use super::super::*;
+    use crate::api::ApiHub;
+    use crate::models::{SessionFrame, SessionMeta};
+
+    #[test]
+    fn build_entries_from_frames_handles_cjk_timestamps_without_panic() {
+        let frames = vec![
+            SessionFrame {
+                frame_type: "user".into(),
+                t: serde_json::json!("2026年12月25日T10:30:45Z"),
+                text: Some("你好世界".into()),
+                ..Default::default()
+            },
+            SessionFrame {
+                frame_type: "assistant".into(),
+                t: serde_json::json!("中文时间戳测试测试测试"),
+                text: Some("回复".into()),
+                ..Default::default()
+            },
+            SessionFrame {
+                frame_type: "user".into(),
+                t: serde_json::json!("2026-12-25T10:30:45Z"),
+                text: Some("ascii".into()),
+                ..Default::default()
+            },
+        ];
+        let (entries, _traces) = build_entries_from_frames(&frames);
+        assert_eq!(entries.len(), 3);
+        match &entries[2] {
+            ChatEntry::User { time, .. } => assert_eq!(time.as_deref(), Some("10:30")),
+            other => panic!("expected User, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn render_single_message_out_of_range_and_empty_session_no_panic() {
+        let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+        let mut state = ChatPanelState::default();
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme_for(&ctx, ThemeId::ObsidianPrism);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1024.0, 720.0),
+            )),
+            ..Default::default()
+        };
+
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let res = render_single_message(ui, &api, &mut state, 99, 600.0, 640.0, false, 0.5);
+                assert_eq!(res, (None, None, None));
+            });
+        });
+
+        // Empty-session left rail with short ASCII+CJK session IDs (regression for wb-/claude- byte slice panic)
+        let mut rail_state = LeftRailUiState::default();
+        let sessions = vec![
+            SessionMeta { id: "ab你".into(), title: Some("测试会话1".into()), ..Default::default() },
+            SessionMeta { id: "wb你".into(), title: Some("测试会话2".into()), ..Default::default() },
+            SessionMeta { id: "claude你".into(), title: Some("测试会话3".into()), ..Default::default() },
+        ];
+        let streaming = HashSet::new();
+        let mut filter = String::new();
+        let mut sort = SessionSortMode::ByTime;
+        let project_index = WorkspaceProjectIndex::default();
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_left_rail(
+                    ui,
+                    &api,
+                    &sessions,
+                    &[],
+                    false,
+                    Some("missing-id"),
+                    None,
+                    &streaming,
+                    &mut filter,
+                    &mut sort,
+                    false,
+                    None,
+                    false,
+                    &project_index,
+                    None,
+                    &mut rail_state,
+                    0.5,
+                );
+            });
+        });
+        assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn markdown_cached_parse_hit_and_cjk_no_expect_panic() {
+        let md = "# 标题\n\n**加粗** `代码` *斜体* [链接](https://example.com)\n\n```rust\nlet x = \"中文\";\n```";
+        let first = markdown::parse_markdown_blocks_cached(md);
+        let second = markdown::parse_markdown_blocks_cached(md);
+        assert_eq!(first.len(), second.len());
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn left_rail_honest_async_states_and_large_list_cap() {
+        use crate::workspace::left_rail::{
+            capped_session_render_limit, compute_left_rail_async_state, LeftRailAsyncState,
+            MAX_EXPANDED_VISIBLE_ROWS,
+        };
+        assert_eq!(
+            compute_left_rail_async_state(true, None, 0),
+            LeftRailAsyncState::Loading
+        );
+        assert_eq!(
+            compute_left_rail_async_state(false, Some("timeout"), 0),
+            LeftRailAsyncState::Disconnected
+        );
+        assert_eq!(
+            compute_left_rail_async_state(false, Some("timeout"), 3200),
+            LeftRailAsyncState::CachedSnapshot
+        );
+        assert_eq!(
+            compute_left_rail_async_state(false, None, 0),
+            LeftRailAsyncState::Empty
+        );
+        assert_eq!(
+            compute_left_rail_async_state(false, None, 3200),
+            LeftRailAsyncState::Ready
+        );
+        // 3,500 sessions protection: never render all 3,500 widgets in a single frame
+        assert_eq!(capped_session_render_limit(3500, false, false, 5), 5);
+        assert_eq!(
+            capped_session_render_limit(3500, true, false, 5),
+            MAX_EXPANDED_VISIBLE_ROWS
+        );
+        assert_eq!(
+            capped_session_render_limit(3500, false, true, 5),
+            MAX_EXPANDED_VISIBLE_ROWS
+        );
+        assert_eq!(capped_session_render_limit(42, true, false, 5), 42);
+    }
+
+    #[test]
+    fn automated_capture_mode_detection_and_sessions_timeout_guard() {
+        assert!(!crate::is_automated_capture_mode_value(None));
+        assert!(!crate::is_automated_capture_mode_value(Some("")));
+        assert!(!crate::is_automated_capture_mode_value(Some("   ")));
+        assert!(crate::is_automated_capture_mode_value(Some("D:\\shots")));
+        assert!(
+            crate::api::ApiHub::SESSIONS_LIST_TIMEOUT >= std::time::Duration::from_secs(15),
+            "sessions timeout must tolerate 3,000+ session payloads"
+        );
+        assert!(
+            crate::api::ApiHub::ARCHIVED_SESSIONS_TIMEOUT >= std::time::Duration::from_secs(15),
+            "archived sessions timeout must tolerate large libraries"
+        );
+    }
+
+    #[test]
+    fn right_inspector_empty_and_out_of_range_media_selection_no_panic() {
+        let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+        let chat = ChatPanelState::default();
+        let mut inspector = RightInspectorState::default();
+        inspector.media_selected_idx = 999;
+        inspector.media_ab_other_idx = 999;
+        inspector.media_ab_compare = true;
+        inspector.active_tab = InspectorTab::Media;
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme_for(&ctx, ThemeId::ObsidianPrism);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(420.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_right_inspector(
+                    ui,
+                    &api,
+                    &mut inspector,
+                    &chat,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    0.5,
+                );
+            });
+        });
+        assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn v462_chat_image_pool_concurrent_decode_and_stale_generation_skip() {
+        use base64::Engine as _;
+        let pool = shared_chat_image_decode_pool();
+        assert!(
+            (2..=MAX_INFLIGHT_IMG_DECODES).contains(&pool.workers),
+            "chat image pool must be bounded in 2..={MAX_INFLIGHT_IMG_DECODES}, got {}",
+            pool.workers
+        );
+
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_fn(4, 4, |x, y| {
+            image::Rgba([(x * 50) as u8, (y * 50) as u8, 220, 255])
+        });
+        image::ImageEncoder::write_image(
+            image::codecs::png::PngEncoder::new(&mut png_bytes),
+            img.as_raw(),
+            4,
+            4,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+
+        let (tx, rx) = mpsc::channel();
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let cur_gen = Arc::new(AtomicU64::new(5));
+        let ctx = egui::Context::default();
+        let mut decoding = HashSet::new();
+        let failed = HashSet::new();
+
+        // 1. Stale job (generation=4 < current=5) must be skipped before decoding and drop inflight guard
+        request_chat_image_decode_if_room_fields(
+            &ctx,
+            101,
+            &b64,
+            &failed,
+            &mut decoding,
+            &inflight,
+            &tx,
+            4,
+            &cur_gen,
+        );
+        // 2. Fresh job (generation=5 == current=5) must decode and deliver ColorImage
+        request_chat_image_decode_if_room_fields(
+            &ctx,
+            202,
+            &b64,
+            &failed,
+            &mut decoding,
+            &inflight,
+            &tx,
+            5,
+            &cur_gen,
+        );
+
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("fresh job should decode via bounded pool");
+        assert_eq!(res.hash, 202);
+        assert_eq!(res.generation, 5);
+        assert_eq!(res.size, [4, 4]);
+        assert!(res.color_image.is_some());
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(120)).is_err(),
+            "stale job must not emit a decoded result"
+        );
+        assert_eq!(inflight.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn welcome_status_subtitle_avoids_single_char_orphan() {
+        use super::super::welcome::welcome_status_subtitle;
+        use crate::models::HealthResponse;
+        use crate::theme::type_scale;
+
+        let cases = [
+            None,
+            Some(HealthResponse {
+                ok: true,
+                sessions: Some(0),
+                ..Default::default()
+            }),
+            Some(HealthResponse {
+                ok: true,
+                sessions: Some(12),
+                ..Default::default()
+            }),
+            Some(HealthResponse {
+                ok: true,
+                sessions: Some(2300),
+                ..Default::default()
+            }),
+            Some(HealthResponse {
+                ok: true,
+                sessions: Some(9999),
+                ..Default::default()
+            }),
+        ];
+
+        // 最小 wallpaper hero_w=340.0，扣除 Margin::symmetric(8, 6) 后可用 324.0px；
+        // 按严格保守字宽（CJK/全角 1.0em，ASCII 0.60em，12.5px）校验单行容纳，避免掉单字孤行。
+        let avail_px = 340.0_f32 - 16.0_f32;
+        for health in &cases {
+            let text = welcome_status_subtitle(health.as_ref());
+            assert!(
+                !text.contains("随时唤起全局指令板"),
+                "legacy orphan-prone phrase should be tightened: {text}"
+            );
+            let est_px: f32 = text
+                .chars()
+                .map(|c| if c.is_ascii() { 0.60 } else { 1.0 })
+                .sum::<f32>()
+                * type_scale::CAPTION;
+            assert!(
+                est_px <= avail_px,
+                "welcome subtitle too wide for {avail_px}px ({est_px:.1}px): {text}"
+            );
+        }
+    }
+}
+

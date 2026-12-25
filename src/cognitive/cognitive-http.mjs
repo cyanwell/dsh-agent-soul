@@ -79,16 +79,43 @@ function readJsonBody(req) {
   });
 }
 
-function checkWriteAuth(req, res, url, deps) {
-  if (!deps || !deps.auth || typeof deps.auth.ok !== 'function') return true;
-  if (deps.auth.ok(req, url)) return true;
+function checkAuth(req, res, url, deps, { requireAuth = false } = {}) {
+  const authObj = deps && deps.auth;
+  const verifier = authObj
+    ? (typeof authObj.ok === 'function'
+        ? (r, u) => authObj.ok(r, u)
+        : (typeof authObj.check === 'function' ? (r, u) => authObj.check(r, u) : null))
+    : null;
+  if (!verifier) {
+    if (!requireAuth && deps && deps.allowLocalUnauthenticatedReadOnly === true) {
+      return true;
+    }
+    sendJson(res, 401, {
+      ok: false,
+      code: 'AUTH_VERIFIER_REQUIRED',
+      error: 'missing-auth-verifier',
+      message: '认知哨兵接口未配置有效鉴权校验器，已按 fail-closed 原则拒绝访问',
+    });
+    return false;
+  }
+  let ok = false;
+  try {
+    ok = Boolean(verifier(req, url));
+  } catch {
+    ok = false;
+  }
+  if (ok) return true;
   sendJson(res, 401, {
     ok: false,
     code: 'AUTH_REQUIRED',
     error: 'missing-or-bad-token',
-    message: '认知哨兵 POST 接口需要鉴权 token（请通过 X-Soul-Token 或 Authorization: Bearer 提供）',
+    message: '认知哨兵接口需要鉴权 token（请通过 X-Soul-Token 或 Authorization: Bearer 提供）',
   });
   return false;
+}
+
+function checkWriteAuth(req, res, url, deps) {
+  return checkAuth(req, res, url, deps, { requireAuth: true });
 }
 
 function isReadonlyMode(deps) {
@@ -132,6 +159,7 @@ export async function handleCognitiveHttp(req, res, url, deps = {}) {
         sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' });
         return true;
       }
+      if (!checkAuth(req, res, url, deps)) return true;
       const sessionId = url.searchParams.get('sessionId') || url.searchParams.get('session') || null;
       const limit = Number(url.searchParams.get('limit')) || 12;
       const data = await hub.overview({ sessionId, limit });

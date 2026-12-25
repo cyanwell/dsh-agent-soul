@@ -1,5 +1,17 @@
 #[allow(unused_imports)]
 use super::*;
+
+#[inline]
+pub(super) fn welcome_status_subtitle(health: Option<&HealthResponse>) -> String {
+    match health {
+        Some(h) if h.ok => format!(
+            "Core 在线 · {} 活跃会话 · Ctrl+K 唤起指令板",
+            h.sessions.unwrap_or(0)
+        ),
+        _ => "正在确认连接 · Ctrl+K 唤起指令板".to_string(),
+    }
+}
+
 /// 通透大排印空会话欢迎区（去除旧矩形 Hero 贴图，让右侧 30% 落地立绘与通透底图成为视觉绝对主角）+ 3 张 `soul_gfx` SDF 快捷启程卡。
 pub(super) fn render_welcome_hero(
     ui: &mut Ui,
@@ -71,7 +83,11 @@ pub(super) fn render_welcome_hero(
         return;
     }
     let is_editorial = tp.archetype().is_editorial_paper();
-    let hero_w = if has_wallpaper { (max_w * 0.42).clamp(320.0, 440.0) } else { max_w.min(640.0) };
+    let hero_w = if has_wallpaper {
+        (max_w * 0.42).clamp(340.0, 440.0).min(max_w.max(1.0))
+    } else {
+        max_w.min(640.0)
+    };
     let top_gap = if has_wallpaper { (max_h * 0.16).clamp(36.0, 96.0) } else { (max_h * 0.12).clamp(24.0, 84.0) };
     ui.add_space(top_gap);
 
@@ -108,13 +124,7 @@ pub(super) fn render_welcome_hero(
                 ));
             }
             ui.add_space(6.0);
-            let sub = match health {
-                Some(h) if h.ok => format!(
-                    "Core 在线 · {} 活跃会话 · 按 Ctrl+K 随时唤起全局指令板",
-                    h.sessions.unwrap_or(0)
-                ),
-                _ => "正在确认连接状态 · 按 Ctrl+K 打开指令板".to_string(),
-            };
+            let sub = welcome_status_subtitle(health);
             ui.label(
                 RichText::new(sub)
                     .size(type_scale::CAPTION)
@@ -341,8 +351,7 @@ pub(super) fn render_tide_arc_welcome_hero(
 ) {
     let tp = active_palette();
     let theme = active_theme();
-    let ov = crate::theme::active_theme_overrides();
-    let eff_surface = crate::theme::effective_surface_style(&tp, &ov);
+    let eff_surface = crate::theme::active_effective_surface_style(&tp);
     let elapsed = ui.ctx().input(|i| i.time as f32);
     let avail = ui.available_rect_before_wrap();
     let target_w = max_w.min(avail.width()).max(560.0);
@@ -567,9 +576,8 @@ pub(super) fn render_tide_arc_welcome_hero(
             pos2(bounds.left() + 1.0, bounds.top() + 1.0),
             vec2((bounds.width() - 2.0).max(200.0), banner_h),
         );
-        let banner_style = SdfSurfaceStyle::from_theme_with_overrides(
+        let banner_style = SdfSurfaceStyle::from_theme(
             &tp,
-            &ov,
             None,
             Some(tp.surface_1),
             Some(tp.accent_primary),
@@ -766,9 +774,8 @@ pub(super) fn render_tide_arc_welcome_hero(
             } else {
                 tp.bg_glass_strong
             };
-            let mut card_st = SdfSurfaceStyle::from_theme_with_overrides(
+            let mut card_st = SdfSurfaceStyle::from_theme(
                 &tp,
-                &ov,
                 None,
                 Some(base_fill),
                 Some(tp.accent_primary),

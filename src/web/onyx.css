@@ -92,10 +92,20 @@
   --pt-orb-rgb: 24, 24, 27;
 }
 
-/* 全链路等宽数字（规格工艺 8） */
+/* 全链路等宽数字（规格工艺 8 · UI Constitution v1.0） */
 .onyx .tabular,
-.onyx [data-tabular] {
+.onyx [data-tabular],
+.onyx .num,
+.onyx .pt-value,
+.onyx time,
+.onyx data {
   font-variant-numeric: tabular-nums;
+}
+
+.onyx :focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+  border-radius: 6px;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -103,6 +113,14 @@
     --motion-fast: 0ms;
     --motion-base: 0ms;
     --motion-enter: 0ms;
+  }
+  .onyx *,
+  .onyx *::before,
+  .onyx *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 

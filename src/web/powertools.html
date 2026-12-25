@@ -121,7 +121,7 @@
       transition: color var(--motion-fast) ease;
     }
     .pt-qp-tab:hover, .pt-qp-tab[aria-current="page"] { color: var(--foreground); }
-    .pt-qp-tab:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
+    .pt-qp-tab:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
     .pt-qp-tabs:not([data-tab-indicator]) .pt-qp-tab[aria-current="page"] { background: var(--pt-tab-active-bg); box-shadow: var(--pt-tab-active-shadow); }
     .pt-qp-actions { display: inline-flex; align-items: center; gap: 3px; flex: none; }
     .pt-icon-btn {
@@ -139,7 +139,7 @@
       transition: background var(--motion-fast) ease, color var(--motion-fast) ease;
     }
     .pt-icon-btn:hover { background: color-mix(in srgb, var(--secondary) 75%, transparent); color: var(--foreground); }
-    .pt-icon-btn:focus-visible { outline: 1px solid var(--ring); }
+    .pt-icon-btn:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
     @keyframes pt-spin { to { transform: rotate(360deg); } }
     .is-spinning svg { animation: pt-spin 650ms linear infinite; }
     .pt-only-embed { display: none !important; }
@@ -192,7 +192,7 @@
       max-width: 220px;
     }
     select.pt-field:hover { background-color: var(--secondary); border-color: color-mix(in srgb, var(--foreground) 20%, var(--border)); }
-    select.pt-field:focus-visible { border-color: var(--primary); }
+    select.pt-field:focus-visible { border-color: var(--primary); outline: 2px solid var(--ring); outline-offset: 2px; }
     select.pt-field option { background: var(--card); color: var(--foreground); }
     .pt-search { display: flex; align-items: center; gap: 8px; min-width: min(176px, 100%); flex: 1; color: var(--muted-foreground); transition: border-color var(--motion-fast) ease, box-shadow var(--motion-fast) ease; }
     .pt-search:focus-within { border-color: var(--primary); box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 16%, transparent); }
@@ -336,7 +336,7 @@
     .pt-btn-pri { background: var(--primary); border-color: var(--primary); color: #fff; }
     .pt-btn-pri:hover { background: color-mix(in srgb, var(--primary) 88%, #fff); }
     .pt-btn-sec:disabled, .pt-btn-pri:disabled { opacity: 0.55; cursor: default; }
-    .pt-btn-sec:focus-visible, .pt-btn-pri:focus-visible, .pt-price-mode-btn:focus-visible, .pt-tab:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
+    .pt-btn-sec:focus-visible, .pt-btn-pri:focus-visible, .pt-price-mode-btn:focus-visible, .pt-tab:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
     .pt-price-model { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .pt-efforts { display: flex; gap: 4px; margin-top: 6px; flex-wrap: wrap; align-items: center; }
     .pt-effort { font-size: 11.5px; line-height: 16px; padding: 0 5px; border: 1px solid var(--border); border-radius: 4px; color: var(--muted-foreground); }
@@ -388,7 +388,11 @@
       .pt-card.pt-metric { min-height: 0; }
     }
     @media (prefers-reduced-motion: reduce) {
-      .is-spinning svg { animation: none; }
+      .is-spinning svg { animation: none !important; }
+      .pt-heat-cell,
+      .pt-donut-segment,
+      .pt-qp-tabs[data-tab-moving]::before,
+      .pt-tip { transition: none !important; }
       .pt-heat-cell:hover { transform: none; }
     }
   </style>
@@ -408,6 +412,11 @@
             </svg>
             <span class="pt-qp-title">Powertools</span>
           </a>
+          <div class="pt-only-page" style="display:inline-flex;align-items:center;gap:4px">
+            <a class="pt-qp-tab" href="/" style="text-decoration:none">星系</a>
+            <a class="pt-qp-tab" href="/echo" style="text-decoration:none">记忆</a>
+            <a class="pt-qp-tab" href="/settings" style="text-decoration:none">设置</a>
+          </div>
           <nav class="pt-qp-tabs" id="mainTabs" aria-label="仪表盘导航">
             <button type="button" class="pt-qp-tab" data-tab="overview" aria-current="page">概览</button>
             <button type="button" class="pt-qp-tab" data-tab="requests">请求事件</button>

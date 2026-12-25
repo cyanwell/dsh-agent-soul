@@ -585,8 +585,11 @@ test('6. 全能力桥接：42 个 soul_*/qq_* + 4 个 harness_* + 热重载插�
 
     bridge = registerSoulToolsBridge(tools, { pluginHost, harnessRuntime });
 
-    // 1) 全部 MCP 灵魂工具 100% 注册进 ToolRegistry（含 soul_companion_bus 共 43 个）
-    assert.equal(MCP_TOOLS.length, 43);
+    // 1) 全部 MCP 灵魂工具 100% 注册进 ToolRegistry（原 43 + soul_echo_topic_card + soul_echo_pulse 共 45 个）
+    assert.equal(MCP_TOOLS.length, 45);
+    for (const added of ['soul_echo_topic_card', 'soul_echo_pulse', 'soul_companion_bus']) {
+      assert.ok(MCP_TOOLS.some((t) => t.name === added), `missing expected MCP tool: ${added}`);
+    }
     assert.equal(bridge.registeredSoulTools.length, MCP_TOOLS.length);
     for (const t of MCP_TOOLS) {
       assert.equal(tools.tools.has(t.name), true, `内置 ToolRegistry 缺少灵魂工具: ${t.name}`);

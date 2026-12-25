@@ -4401,6 +4401,35 @@ pub(super) fn non_empty_opt(s: &str) -> Option<String> {
     }
 }
 
+/// 按 Unicode 字符下标安全切片（绝不因 CJK 多字节字符或越界下标 panic）。
+pub(crate) fn safe_char_slice(s: &str, start: usize, end: usize) -> &str {
+    if start >= end {
+        return "";
+    }
+    let mut iter = s.char_indices();
+    let Some((byte_start, _)) = iter.nth(start) else {
+        return "";
+    };
+    let byte_end = iter
+        .nth(end - start - 1)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len());
+    s.get(byte_start..byte_end).unwrap_or("")
+}
+
+/// 按最大字节数安全截断 UTF-8 字符串，自动回退到合法字符边界。
+#[allow(dead_code)]
+pub(crate) fn safe_truncate_bytes(s: &str, max_bytes: usize) -> &str {
+    if max_bytes >= s.len() {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.get(..end).unwrap_or("")
+}
+
 pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut it = s.chars();
     let taken: String = it.by_ref().take(max_chars).collect();
@@ -4469,24 +4498,35 @@ pub(super) fn build_highlighted_job(text: &str, needle: &str) -> LayoutJob {
 
     let lower_text = text.to_lowercase();
     let lower_n = n.to_lowercase();
+    if lower_text.len() != text.len() || lower_n.is_empty() {
+        job.append(text, 0.0, normal);
+        return job;
+    }
     let mut cursor = 0usize;
     while cursor < text.len() {
-        if let Some(pos) = lower_text[cursor..].find(&lower_n) {
+        let Some(lower_tail) = lower_text.get(cursor..) else {
+            break;
+        };
+        if let Some(pos) = lower_tail.find(&lower_n) {
             let abs = cursor + pos;
-            if abs > cursor && text.is_char_boundary(cursor) && text.is_char_boundary(abs) {
-                job.append(&text[cursor..abs], 0.0, normal.clone());
+            if abs > cursor {
+                if let Some(seg) = text.get(cursor..abs) {
+                    job.append(seg, 0.0, normal.clone());
+                }
             }
             let end = abs + lower_n.len();
-            if text.is_char_boundary(abs) && text.is_char_boundary(end) {
-                job.append(&text[abs..end], 0.0, hi.clone());
+            if let Some(hit) = text.get(abs..end) {
+                job.append(hit, 0.0, hi.clone());
                 cursor = end;
             } else {
-                job.append(&text[cursor..], 0.0, normal);
+                if let Some(rest) = text.get(cursor..) {
+                    job.append(rest, 0.0, normal);
+                }
                 return job;
             }
         } else {
-            if text.is_char_boundary(cursor) {
-                job.append(&text[cursor..], 0.0, normal);
+            if let Some(rest) = text.get(cursor..) {
+                job.append(rest, 0.0, normal);
             }
             break;
         }

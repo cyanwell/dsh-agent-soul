@@ -15,10 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { createRequire } from 'node:module';
-
-const require = createRequire(import.meta.url);
-const { DatabaseSync } = require('node:sqlite');
+import { openDatabase, configureConnection } from '../db/engine.mjs';
 
 export const PROJECT_STATES = Object.freeze([
   'ONBOARDING',
@@ -283,16 +280,10 @@ export class ProjectLedger {
     if (!this.readOnly && dbPath && dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
-    this.db = this.readOnly
-      ? new DatabaseSync(dbPath, { readOnly: true })
-      : new DatabaseSync(dbPath);
+    const isMemory = dbPath === ':memory:';
+    this.db = openDatabase(dbPath, { readOnly: this.readOnly });
     if (!this.readOnly) {
-      if (dbPath !== ':memory:') {
-        this.db.exec('PRAGMA journal_mode = WAL;');
-        this.db.exec('PRAGMA synchronous = NORMAL;');
-      }
-      this.db.exec('PRAGMA foreign_keys = ON;');
-      this.db.exec('PRAGMA busy_timeout = 5000;');
+      configureConnection(this.db, { timeoutMs: 5000, readOnly: false, memory: isMemory });
       this._initSchema();
     }
   }

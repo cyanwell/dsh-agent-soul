@@ -30,6 +30,11 @@ import { makePtr } from './ptr.mjs';
 import { prepareIsotropyProjection } from './echo-isotropy.mjs';
 import { injectedSqlWhere, readWindowVectorState } from './echo-windows.mjs';
 import { readSnapshot, writeSnapshot, dropSnapshots } from './echo-vector-snapshot.mjs';
+import {
+  computeRowNorm,
+  getSharedCpuWorkerPool,
+  scoreDotProductBatchSync,
+} from '../runtime/cpu-worker-pool.mjs';
 
 const sha256Hex = (buf) => createHash('sha256').update(buf).digest('hex');
 
@@ -640,218 +645,321 @@ export function lookupProjectedWindowVector(raw, frame, wordOrd, windowOrd) {
   return view.flat.subarray(off, off + raw.dim);
 }
 
+const MAX_WINDOW_LOAD_RETRIES = 3;
+
+function makeWindowStampRaceError(candidate = null) {
+  return { __windowStampRace: true, candidate };
+}
+
+function isWindowStampRaceError(err) {
+  return Boolean(err && err.__windowStampRace === true);
+}
+
 // Split stores have no echo_words join. Keep their exact rows in the same
 // bounded LRU, and validate selected pointers against hot/archive storage later.
 export function loadSplitWindowMatrix(db, source, modelKey, dim, n) {
   const key = 'split|' + source + '|' + modelKey;
   const store = storeFor(db);
   const cacheable = !strictMode() && !cacheDisabled() && !db.isTransaction;
-  const stamp = readWindowChangeStamp(db);
-  const hit = cacheable && store.entries.get(key);
   const observer = windowObserverVersions.get(db);
-  if (hit && hit.n === n && hit.dim === dim && (sameWindowChangeStamp(hit.changeStamp, stamp)
-      || (observer !== undefined && observer === hit.observer))) {
-    touchStoreEntry(store, key, hit);
-    return hit;
-  }
-  const fingerprint = vectorFingerprint(db, 'window', source, modelKey, null, true);
-  const stable = () => {
-    if (!sameWindowChangeStamp(stamp, readWindowChangeStamp(db))) {
+  const initialHit = cacheable ? store.entries.get(key) : null;
+  const lastGoodHit = (initialHit && initialHit.n === n && initialHit.dim === dim) ? initialHit : null;
+
+  for (let attempt = 0; attempt <= MAX_WINDOW_LOAD_RETRIES; attempt += 1) {
+    const stamp = readWindowChangeStamp(db);
+    const hit = cacheable && store.entries.get(key);
+    if (hit && hit.n === n && hit.dim === dim && (sameWindowChangeStamp(hit.changeStamp, stamp)
+        || (observer !== undefined && observer === hit.observer))) {
+      touchStoreEntry(store, key, hit);
+      return hit;
+    }
+    try {
+      const fingerprint = vectorFingerprint(db, 'window', source, modelKey, null, true);
+      const stable = (candidate = null) => {
+        if (!sameWindowChangeStamp(stamp, readWindowChangeStamp(db))) {
+          throw makeWindowStampRaceError(candidate);
+        }
+      };
+      if (hit && hit.fingerprint === fingerprint && hit.n === n && hit.dim === dim) {
+        stable(hit);
+        hit.changeStamp = stamp;
+        hit.observer = observer;
+        touchStoreEntry(store, key, hit);
+        return hit;
+      }
+      const start = Date.now();
+      const makeShared = (bytes) => typeof SharedArrayBuffer === 'function' ? new SharedArrayBuffer(bytes) : new ArrayBuffer(bytes);
+      const flat = new Float32Array(makeShared(n * dim * 4)), norms = new Float64Array(makeShared(n * 8));
+      const locations = [];
+      const rows = db.prepare(`SELECT word_ord,window_ord,char_start,char_end,source_content_hash,vector_dimension,vector_blob
+        FROM echo_word_windows WHERE echo_source_id=? AND model_key=? ORDER BY word_ord,window_ord`);
+      for (const row of rows.iterate(source, modelKey)) {
+        const i = locations.length;
+        if (i >= n || row.vector_dimension !== dim || row.vector_blob?.byteLength !== dim * 4) {
+          throw Object.assign(new Error('Invalid split window'), { code: 'ECHO_WINDOW_CORRUPT' });
+        }
+        const bytes = row.vector_blob;
+        new Uint8Array(flat.buffer, i * dim * 4, dim * 4).set(bytes);
+        norms[i] = computeRowNorm(flat, i * dim, dim);
+        locations.push({ wordOrd: row.word_ord, windowOrd: row.window_ord, charStart: row.char_start,
+          charEnd: row.char_end, sourceContentHash: row.source_content_hash });
+      }
+      stable(null);
+      if (locations.length !== n) {
+        if (attempt < MAX_WINDOW_LOAD_RETRIES) continue;
+        if (lastGoodHit) return lastGoodHit;
+        throw Object.assign(new Error('Split windows changed'), { code: 'ECHO_WINDOW_STALE' });
+      }
+      const raw = { flat, norms, locations, dim, n, sourceId: source, modelKey, fingerprint, changeStamp: stamp, observer,
+        checkedAt: Date.now(), buildMs: Date.now() - start };
+      if (cacheable) setStoreEntry(store, key, raw);
+      return raw;
+    } catch (err) {
+      if (!isWindowStampRaceError(err)) throw err;
+      if (attempt < MAX_WINDOW_LOAD_RETRIES) continue;
+      if (lastGoodHit) return lastGoodHit;
+      if (err.candidate) return err.candidate;
       throw Object.assign(new Error('Split windows changed during validation'), { code: 'ECHO_WINDOW_STALE' });
     }
-  };
-  if (hit && hit.fingerprint === fingerprint && hit.n === n && hit.dim === dim) {
-    stable();
-    hit.changeStamp = stamp;
-    hit.observer = observer;
-    touchStoreEntry(store, key, hit);
-    return hit;
   }
-  const start = Date.now();
-  const flat = new Float32Array(n * dim), norms = new Float64Array(n);
-  const locations = [];
-  const rows = db.prepare(`SELECT word_ord,window_ord,char_start,char_end,source_content_hash,vector_dimension,vector_blob
-    FROM echo_word_windows WHERE echo_source_id=? AND model_key=? ORDER BY word_ord,window_ord`);
-  for (const row of rows.iterate(source, modelKey)) {
-    const i = locations.length;
-    if (i >= n || row.vector_dimension !== dim || row.vector_blob?.byteLength !== dim * 4) {
-      throw Object.assign(new Error('Invalid split window'), { code: 'ECHO_WINDOW_CORRUPT' });
-    }
-    const bytes = row.vector_blob;
-    new Uint8Array(flat.buffer, i * dim * 4, dim * 4).set(bytes);
-    let ss = 0;
-    for (let j = 0; j < dim; j++) ss += flat[i * dim + j] ** 2;
-    norms[i] = Math.sqrt(ss);
-    locations.push({ wordOrd: row.word_ord, windowOrd: row.window_ord, charStart: row.char_start,
-      charEnd: row.char_end, sourceContentHash: row.source_content_hash });
-  }
-  stable();
-  if (locations.length !== n) throw Object.assign(new Error('Split windows changed'), { code: 'ECHO_WINDOW_STALE' });
-  const raw = { flat, norms, locations, dim, n, sourceId: source, modelKey, fingerprint, changeStamp: stamp, observer,
-    checkedAt: Date.now(), buildMs: Date.now() - start };
-  if (cacheable) setStoreEntry(store, key, raw);
-  return raw;
+  if (lastGoodHit) return lastGoodHit;
+  throw Object.assign(new Error('Split windows changed during validation'), { code: 'ECHO_WINDOW_STALE' });
 }
 
 export function loadWindowMatrix(db, echoSourceId, modelKey) {
-  const stamp = readWindowChangeStamp(db);
   const observerVersion = windowObserverVersions.get(db);
-  const windowState = readWindowVectorState(db, echoSourceId, modelKey);
-  if (windowState.rebuilding) throw Object.assign(new Error('ECHO window vectors are being rebuilt'), { code: 'ECHO_WINDOW_STALE', details: { sourceId: echoSourceId, modelKey, rebuilding: true } });
-  // 严格模式 / 缓存被关掉：每次重建（= 每次全量校验，改之前的行为）。
-  if (strictMode() || cacheDisabled() || db.isTransaction) {
-    const built = buildWindowMatrix(db, echoSourceId, modelKey);
-    const afterBuild = assertWindowStateStable(db, echoSourceId, modelKey, windowState, 'strict matrix build');
-    built.windowRevision = afterBuild.revision; built.rebuildRevision = afterBuild.rebuildRevision;
-    return built;
-  }
   const key = 'w|' + echoSourceId + '|' + modelKey;
   const s = storeFor(db);
-  let hit = s.entries.get(key);
-  const rememberVersion = (matrix) => {
-    matrix.changeStamp = stamp;
-    matrix.observerVersion = observerVersion;
-  };
-  const verifyUnchanged = () => {
-    if (!sameWindowChangeStamp(stamp, readWindowChangeStamp(db))) {
-      s.entries.delete(key);
+  let lastGoodHit = null;
+
+  for (let attempt = 0; attempt <= MAX_WINDOW_LOAD_RETRIES; attempt += 1) {
+    const stamp = readWindowChangeStamp(db);
+    const windowState = readWindowVectorState(db, echoSourceId, modelKey);
+    if (windowState.rebuilding) {
+      throw Object.assign(new Error('ECHO window vectors are being rebuilt'), { code: 'ECHO_WINDOW_STALE', details: { sourceId: echoSourceId, modelKey, rebuilding: true } });
+    }
+    // 严格模式 / 缓存被关掉：每次重建（= 每次全量校验，改之前的行为）。
+    if (strictMode() || cacheDisabled() || db.isTransaction) {
+      const built = buildWindowMatrix(db, echoSourceId, modelKey);
+      const afterBuild = assertWindowStateStable(db, echoSourceId, modelKey, windowState, 'strict matrix build');
+      built.windowRevision = afterBuild.revision; built.rebuildRevision = afterBuild.rebuildRevision;
+      return built;
+    }
+
+    let hit = s.entries.get(key);
+    const rememberVersion = (matrix) => {
+      matrix.changeStamp = stamp;
+      matrix.observerVersion = observerVersion;
+    };
+    const checkStateStillSafe = (expectedAuthority = null) => {
+      const curState = readWindowVectorState(db, echoSourceId, modelKey);
+      if (curState.rebuilding) {
+        throw Object.assign(new Error('ECHO window vectors are being rebuilt'), { code: 'ECHO_WINDOW_STALE', details: { sourceId: echoSourceId, modelKey, rebuilding: true } });
+      }
+      if (expectedAuthority) {
+        const curAuth = readEchoAuthority(db, echoSourceId, 'ECHO_WINDOW_STALE');
+        if (curAuth.generation !== expectedAuthority.generation) {
+          s.entries.delete(key);
+          throw Object.assign(new Error('ECHO source generation changed; cached matrix is stale'), { code: 'ECHO_WINDOW_STALE', details: { sourceId: echoSourceId, expectedGeneration: expectedAuthority.generation, actualGeneration: curAuth.generation, modelKey } });
+        }
+      }
+      return curState;
+    };
+    const verifyUnchanged = (candidate = null, expectedAuthority = null) => {
+      if (!sameWindowChangeStamp(stamp, readWindowChangeStamp(db))) {
+        checkStateStillSafe(expectedAuthority);
+        throw makeWindowStampRaceError(candidate);
+      }
+    };
+    const checkWindowStateForAttempt = (expected, phase, candidate = null, expectedAuthority = null) => {
+      const actual = readWindowVectorState(db, echoSourceId, modelKey);
+      if (actual.rebuilding || actual.rebuildRevision !== expected.rebuildRevision) {
+        throw Object.assign(new Error('ECHO window state changed during ' + phase), { code: 'ECHO_WINDOW_STALE', details: { sourceId: echoSourceId, modelKey, phase, expected, actual } });
+      }
+      if (actual.revision !== expected.revision) {
+        checkStateStillSafe(expectedAuthority);
+        throw makeWindowStampRaceError(candidate);
+      }
+      return actual;
+    };
+
+    try {
+      const now = Date.now();
+      let fpNow;
+      const authorityNow = readEchoAuthority(db, echoSourceId, 'ECHO_WINDOW_STALE');
+      if (hit && Number(hit.sourceGeneration) !== authorityNow.generation) {
+        s.entries.delete(key);
+        hit = null;
+        lastGoodHit = null;
+      }
+      if (hit && !lastGoodHit && Number(hit.rebuildRevision || 0) === windowState.rebuildRevision) {
+        lastGoodHit = hit;
+      }
+      if (hit) {
+        cacheAuthority(db, hit, 'ECHO_WINDOW_STALE');
+        const unchanged = sameWindowChangeStamp(hit.changeStamp, stamp)
+          || (observerVersion !== undefined && hit.observerVersion === observerVersion);
+        if (unchanged && Number(hit.windowRevision || 0) === windowState.revision && Number(hit.rebuildRevision || 0) === windowState.rebuildRevision && now - hit.checkedAt < ttlMs()) {
+          checkWindowStateForAttempt(windowState, 'cached TTL hit', hit, authorityNow);
+          verifyUnchanged(hit, authorityNow);
+          touchStoreEntry(s, key, hit);
+          return hit;
+        }
+        fpNow = vectorFingerprint(db, 'window', echoSourceId, modelKey);
+        if (fpNow === hit.fingerprint && Number(hit.windowRevision || 0) === windowState.revision && Number(hit.rebuildRevision || 0) === windowState.rebuildRevision) {
+          checkWindowStateForAttempt(windowState, 'fingerprint hit', hit, authorityNow);
+          verifyUnchanged(hit, authorityNow);
+          rememberVersion(hit);
+          hit.checkedAt = now;
+          touchStoreEntry(s, key, hit);
+          return hit;
+        }
+        // 2026-11-27: the window set grew -> append the new rows instead of rebuilding.
+        // A rebuild costs 29,933 ms; the delta is normally a few dozen rows.
+        const appended = { ...hit };
+        const grew = hit.rebuildRevision === windowState.rebuildRevision
+          ? appendWindowRows(db, appended, echoSourceId, modelKey, fpNow) : -1;
+        if (grew > 0) {
+          checkWindowStateForAttempt(windowState, 'cached append', appended, authorityNow);
+          verifyUnchanged(appended, authorityNow);
+          appended.windowRevision = windowState.revision;
+          appended.checkedAt = now;
+          rememberVersion(appended);
+          windowAppendStats.appended += grew;
+          windowAppendStats.calls += 1;
+          touchStoreEntry(s, key, appended);
+          return appended;
+        }
+        windowAppendStats.fallbacks += 1;
+      }
+      // ★ 先试二进制快照（实测：裸读 413MB ≈ 394ms，走 SQLite ≈ 7,400ms）。
+      //   指纹对不上就回来建 —— 快照永远只是加速层，不是真相来源。
+      const authority = authorityNow;
+      fpNow ??= vectorFingerprint(db, 'window', echoSourceId, modelKey);
+      const snapshotId = windowSnapshotFingerprint(fpNow, windowState, authority.generation);
+      const fromSnap = readSnapshot(db, {
+        kind: 'window', echoSourceId, modelKey,
+        fingerprint: snapshotId,
+      }, decodeWindowSnapshot);
+      const snapVerified = fromSnap && Number(fromSnap.sourceGeneration) === authority.generation && fromSnap.rowFingerprint === fpNow;
+      if (snapVerified) {
+        fromSnap.sourceId = authority.sourceId;
+        fromSnap.authority = authority;
+        fromSnap.modelKey = modelKey;
+        fromSnap.fingerprint = fpNow;
+        fromSnap.windowRevision = windowState.revision;
+        fromSnap.rebuildRevision = windowState.rebuildRevision;
+        if (fromSnap.capacity === undefined) fromSnap.capacity = fromSnap.n;
+        if (fromSnap.sessionIdx === undefined) { const mi = new Map(); for (let i = 0; i < fromSnap.sessions.length; i += 1) mi.set(fromSnap.sessions[i], i); fromSnap.sessionIdx = mi; }
+        checkWindowStateForAttempt(windowState, 'snapshot read', fromSnap, authority);
+        verifyUnchanged(fromSnap, authority);
+        rememberVersion(fromSnap);
+        fromSnap.checkedAt = Date.now();
+        setStoreEntry(s, key, fromSnap);
+        return fromSnap;
+      }
+
+      // 2026-11-27: before paying a full rebuild, try the snapshot even though its
+      // fingerprint moved. The window vectorizer only ever APPENDS rows, so a stale
+      // snapshot is usually "everything except the newest few dozen windows" - reading it
+      // (about 0.6 s) and appending the delta beats rebuilding (about 30 s) outright.
+      // If the append cannot prove the prefix is intact, we fall through and rebuild.
+      const stale = readSnapshot(db, {
+        kind: 'window', echoSourceId, modelKey,
+        fingerprint: snapshotId,
+        ignoreFingerprint: true,
+      }, decodeWindowSnapshot);
+      if (stale) {
+        // A count/max-compatible snapshot cannot bridge a completed full rebuild.
+        const staleState = readWindowVectorState(db, echoSourceId, modelKey);
+        if (Number(stale.sourceGeneration) !== authority.generation || staleState.rebuilding || staleState.rebuildRevision !== stale.rebuildRevision) {
+          windowAppendStats.fallbacks += 1;
+        } else {
+        stale.sourceId = authority.sourceId;
+        stale.sourceGeneration = authority.generation;
+        stale.authority = authority;
+        stale.modelKey = modelKey;
+        stale.fingerprint = stale.rowFingerprint;
+        if (stale.capacity === undefined) stale.capacity = stale.n;
+        if (stale.sessionIdx === undefined) { const mi = new Map(); for (let i = 0; i < stale.sessions.length; i += 1) mi.set(stale.sessions[i], i); stale.sessionIdx = mi; }
+        stale.windowRevision = windowState.revision; stale.rebuildRevision = windowState.rebuildRevision;
+        const grew = appendWindowRows(db, stale, echoSourceId, modelKey, fpNow);
+        const afterAppendState = readWindowVectorState(db, echoSourceId, modelKey);
+        if (afterAppendState.rebuilding || afterAppendState.rebuildRevision !== windowState.rebuildRevision) {
+          throw Object.assign(new Error('ECHO window mutation raced with snapshot append'), { code: 'ECHO_WINDOW_STALE' });
+        }
+        if (afterAppendState.revision !== windowState.revision) {
+          checkStateStillSafe(authority);
+          throw makeWindowStampRaceError(grew > 0 ? stale : null);
+        }
+        stale.windowRevision = afterAppendState.revision; stale.rebuildRevision = afterAppendState.rebuildRevision;
+        if (grew > 0) {
+          verifyUnchanged(stale, authority);
+          rememberVersion(stale);
+          windowAppendStats.calls += 1;
+          windowAppendStats.appended += grew;
+          stale.checkedAt = Date.now();
+          setStoreEntry(s, key, stale);
+          // 2026-11-27: do NOT rewrite the 880 MB snapshot on every append - measured 3.8 s
+          // of the 5.6 s cold path was that rewrite. The snapshot stays as the old base and
+          // each new process simply appends its delta again (a few dozen rows, milliseconds).
+          // Rewrite only once the delta is worth it, so the file does not drift forever.
+          windowAppendStats.sinceWrite = (windowAppendStats.sinceWrite || 0) + Math.max(0, grew);
+          if (grew > 0 && windowAppendStats.sinceWrite > Math.max(5000, Math.ceil(stale.n * 0.02))) {
+            writeWindowSnapshot(db, echoSourceId, modelKey, stale);
+            windowAppendStats.sinceWrite = 0;
+          }
+          return stale;
+        }
+        windowAppendStats.fallbacks += 1;
+        }
+      }
+
+      const built = buildWindowMatrix(db, echoSourceId, modelKey, fpNow);
+      const builtWindowState = readWindowVectorState(db, echoSourceId, modelKey);
+      if (builtWindowState.rebuilding) throw Object.assign(new Error('ECHO window vectors are being rebuilt'), { code: 'ECHO_WINDOW_STALE' });
+      if (builtWindowState.rebuildRevision !== windowState.rebuildRevision) {
+        throw Object.assign(new Error('ECHO window mutation raced with matrix build'), { code: 'ECHO_WINDOW_STALE' });
+      }
+      built.sourceId = authority.sourceId;
+      built.sourceGeneration = authority.generation;
+      built.authority = authority;
+      built.modelKey = modelKey;
+      built.windowRevision = builtWindowState.revision; built.rebuildRevision = builtWindowState.rebuildRevision;
+      if (builtWindowState.revision !== windowState.revision) {
+        checkStateStillSafe(authority);
+        throw makeWindowStampRaceError(built);
+      }
+      verifyUnchanged(built, authority);
+      rememberVersion(built);
+      setStoreEntry(s, key, built);
+      writeWindowSnapshot(db, echoSourceId, modelKey, built);
+      built.checkedAt = Date.now();
+      return built;
+    } catch (err) {
+      if (!isWindowStampRaceError(err)) throw err;
+      if (attempt < MAX_WINDOW_LOAD_RETRIES) continue;
+      // All retries saw concurrent non-destructive writes (e.g. active echo-live shards).
+      // Preserve last-good validated matrix (or consistent built candidate) instead of
+      // throwing uncaught ECHO_WINDOW_STALE and killing vector recall.
+      const fallbackState = readWindowVectorState(db, echoSourceId, modelKey);
+      if (fallbackState.rebuilding) {
+        throw Object.assign(new Error('ECHO window vectors are being rebuilt'), { code: 'ECHO_WINDOW_STALE', details: { sourceId: echoSourceId, modelKey, rebuilding: true } });
+      }
+      const fallbackAuthority = readEchoAuthority(db, echoSourceId, 'ECHO_WINDOW_STALE');
+      if (lastGoodHit && Number(lastGoodHit.sourceGeneration) === fallbackAuthority.generation && Number(lastGoodHit.rebuildRevision || 0) === fallbackState.rebuildRevision) {
+        return lastGoodHit;
+      }
+      if (err.candidate && err.candidate.n > 0
+        && Number(err.candidate.sourceGeneration) === fallbackAuthority.generation
+        && Number(err.candidate.rebuildRevision || 0) === fallbackState.rebuildRevision) {
+        return err.candidate;
+      }
       throw Object.assign(new Error('ECHO window data changed during validation'), { code: 'ECHO_WINDOW_STALE' });
     }
-  };
-  const now = Date.now();
-  let fpNow;
-  if (hit && Number(hit.sourceGeneration) !== readEchoAuthority(db, echoSourceId, 'ECHO_WINDOW_STALE').generation) { s.entries.delete(key); hit = null; }
-  if (hit) {
-    cacheAuthority(db, hit, 'ECHO_WINDOW_STALE');
-    const unchanged = sameWindowChangeStamp(hit.changeStamp, stamp)
-      || (observerVersion !== undefined && hit.observerVersion === observerVersion);
-    if (unchanged && Number(hit.windowRevision || 0) === windowState.revision && Number(hit.rebuildRevision || 0) === windowState.rebuildRevision && now - hit.checkedAt < ttlMs()) {
-      assertWindowStateStable(db, echoSourceId, modelKey, windowState, 'cached TTL hit');
-      verifyUnchanged();
-      touchStoreEntry(s, key, hit);
-      return hit;
-    }
-    fpNow = vectorFingerprint(db, 'window', echoSourceId, modelKey);
-    if (fpNow === hit.fingerprint && Number(hit.windowRevision || 0) === windowState.revision && Number(hit.rebuildRevision || 0) === windowState.rebuildRevision) {
-      assertWindowStateStable(db, echoSourceId, modelKey, windowState, 'fingerprint hit');
-      verifyUnchanged();
-      rememberVersion(hit);
-      hit.checkedAt = now;
-      touchStoreEntry(s, key, hit);
-      return hit;
-    }
-    // 2026-11-27: the window set grew -> append the new rows instead of rebuilding.
-    // A rebuild costs 29,933 ms; the delta is normally a few dozen rows.
-    const appended = { ...hit };
-    const grew = hit.rebuildRevision === windowState.rebuildRevision
-      ? appendWindowRows(db, appended, echoSourceId, modelKey, fpNow) : -1;
-    if (grew > 0) {
-      assertWindowStateStable(db, echoSourceId, modelKey, windowState, 'cached append');
-      verifyUnchanged();
-      appended.windowRevision = windowState.revision;
-      appended.checkedAt = now;
-      rememberVersion(appended);
-      windowAppendStats.appended += grew;
-      windowAppendStats.calls += 1;
-      touchStoreEntry(s, key, appended);
-      return appended;
-    }
-    windowAppendStats.fallbacks += 1;
   }
-  // ★ 先试二进制快照（实测：裸读 413MB ≈ 394ms，走 SQLite ≈ 7,400ms）。
-  //   指纹对不上就回来建 —— 快照永远只是加速层，不是真相来源。
-  const authority = readEchoAuthority(db, echoSourceId, 'ECHO_WINDOW_STALE');
-  fpNow ??= vectorFingerprint(db, 'window', echoSourceId, modelKey);
-  const snapshotId = windowSnapshotFingerprint(fpNow, windowState, authority.generation);
-  const fromSnap = readSnapshot(db, {
-    kind: 'window', echoSourceId, modelKey,
-    fingerprint: snapshotId,
-  }, decodeWindowSnapshot);
-  const snapVerified = fromSnap && Number(fromSnap.sourceGeneration) === authority.generation && fromSnap.rowFingerprint === fpNow;
-  if (snapVerified) {
-    fromSnap.sourceId = authority.sourceId;
-    fromSnap.authority = authority;
-    fromSnap.modelKey = modelKey;
-    fromSnap.fingerprint = fpNow;
-    fromSnap.windowRevision = windowState.revision;
-    fromSnap.rebuildRevision = windowState.rebuildRevision;
-    assertWindowStateStable(db, echoSourceId, modelKey, windowState, 'snapshot read');
-    verifyUnchanged();
-    rememberVersion(fromSnap);
-    if (fromSnap.capacity === undefined) fromSnap.capacity = fromSnap.n;
-    if (fromSnap.sessionIdx === undefined) { const mi = new Map(); for (let i = 0; i < fromSnap.sessions.length; i += 1) mi.set(fromSnap.sessions[i], i); fromSnap.sessionIdx = mi; }
-    fromSnap.checkedAt = Date.now();
-    setStoreEntry(s, key, fromSnap);
-    return fromSnap;
-  }
-
-  // 2026-11-27: before paying a full rebuild, try the snapshot even though its
-  // fingerprint moved. The window vectorizer only ever APPENDS rows, so a stale
-  // snapshot is usually "everything except the newest few dozen windows" - reading it
-  // (about 0.6 s) and appending the delta beats rebuilding (about 30 s) outright.
-  // If the append cannot prove the prefix is intact, we fall through and rebuild.
-  const stale = readSnapshot(db, {
-    kind: 'window', echoSourceId, modelKey,
-    fingerprint: snapshotId,
-    ignoreFingerprint: true,
-  }, decodeWindowSnapshot);
-  if (stale) {
-    // A count/max-compatible snapshot cannot bridge a completed full rebuild.
-    const staleState = readWindowVectorState(db, echoSourceId, modelKey);
-    if (Number(stale.sourceGeneration) !== authority.generation || staleState.rebuilding || staleState.rebuildRevision !== stale.rebuildRevision) {
-      windowAppendStats.fallbacks += 1;
-    } else {
-    stale.sourceId = authority.sourceId;
-    stale.sourceGeneration = authority.generation;
-    stale.authority = authority;
-    stale.modelKey = modelKey;
-    stale.fingerprint = stale.rowFingerprint;
-    if (stale.capacity === undefined) stale.capacity = stale.n;
-    if (stale.sessionIdx === undefined) { const mi = new Map(); for (let i = 0; i < stale.sessions.length; i += 1) mi.set(stale.sessions[i], i); stale.sessionIdx = mi; }
-    stale.windowRevision = windowState.revision; stale.rebuildRevision = windowState.rebuildRevision;
-    const grew = appendWindowRows(db, stale, echoSourceId, modelKey, fpNow);
-    const afterAppendState = readWindowVectorState(db, echoSourceId, modelKey);
-    if (afterAppendState.rebuilding || afterAppendState.revision !== windowState.revision || afterAppendState.rebuildRevision !== windowState.rebuildRevision) {
-      throw Object.assign(new Error('ECHO window mutation raced with snapshot append'), { code: 'ECHO_WINDOW_STALE' });
-    }
-    stale.windowRevision = afterAppendState.revision; stale.rebuildRevision = afterAppendState.rebuildRevision;
-    if (grew > 0) {
-      verifyUnchanged();
-      rememberVersion(stale);
-      windowAppendStats.calls += 1;
-      windowAppendStats.appended += grew;
-      stale.checkedAt = Date.now();
-      setStoreEntry(s, key, stale);
-      // 2026-11-27: do NOT rewrite the 880 MB snapshot on every append - measured 3.8 s
-      // of the 5.6 s cold path was that rewrite. The snapshot stays as the old base and
-      // each new process simply appends its delta again (a few dozen rows, milliseconds).
-      // Rewrite only once the delta is worth it, so the file does not drift forever.
-      windowAppendStats.sinceWrite = (windowAppendStats.sinceWrite || 0) + Math.max(0, grew);
-      if (grew > 0 && windowAppendStats.sinceWrite > Math.max(5000, Math.ceil(stale.n * 0.02))) {
-        writeWindowSnapshot(db, echoSourceId, modelKey, stale);
-        windowAppendStats.sinceWrite = 0;
-      }
-      return stale;
-    }
-    windowAppendStats.fallbacks += 1;
-    }
-  }
-
-  const built = buildWindowMatrix(db, echoSourceId, modelKey, fpNow);
-  const builtWindowState = readWindowVectorState(db, echoSourceId, modelKey);
-  if (builtWindowState.rebuilding) throw Object.assign(new Error('ECHO window vectors are being rebuilt'), { code: 'ECHO_WINDOW_STALE' });
-  if (builtWindowState.revision !== windowState.revision || builtWindowState.rebuildRevision !== windowState.rebuildRevision) throw Object.assign(new Error('ECHO window mutation raced with matrix build'), { code: 'ECHO_WINDOW_STALE' });
-  verifyUnchanged();
-  rememberVersion(built);
-  built.windowRevision = builtWindowState.revision; built.rebuildRevision = builtWindowState.rebuildRevision;
-  built.sourceId = authority.sourceId;
-  built.sourceGeneration = authority.generation;
-  built.authority = authority;
-  built.modelKey = modelKey;
-  setStoreEntry(s, key, built);
-  writeWindowSnapshot(db, echoSourceId, modelKey, built);
-  built.checkedAt = Date.now();
-  return built;
+  if (lastGoodHit) return lastGoodHit;
+  throw Object.assign(new Error('ECHO window data changed during validation'), { code: 'ECHO_WINDOW_STALE' });
 }
 
 function buildWindowMatrix(db, echoSourceId, modelKey, fingerprint = null) {
@@ -898,6 +1006,8 @@ function buildWindowMatrix(db, echoSourceId, modelKey, fingerprint = null) {
   const sessionIdx = new Map();
   const sessions = [];
 
+  let unalignedScratch = null;
+  let unalignedScratchF32 = null;
   for (let k = 0; k < n; k += 1) {
     const r = rows[k];
     if (Number(r.vector_dimension) !== dim) {
@@ -909,18 +1019,17 @@ function buildWindowMatrix(db, echoSourceId, modelKey, fingerprint = null) {
       throw Object.assign(new Error('stored window vector blob is corrupt'), { code: 'ECHO_WINDOW_CORRUPT', wordOrd: r.word_ord });
     }
     const off = k * dim;
-    // ★ node:sqlite 回来的 Uint8Array 的 byteOffset 未必 4 对齐，那种情况要复制一份。
+    // ★ node:sqlite 回来的 Uint8Array 的 byteOffset 未必 4 对齐，复用单一临时缓冲避免逐行分配。
     if ((raw.byteOffset & 3) === 0) flat.set(new Float32Array(raw.buffer, raw.byteOffset, dim), off);
     else {
-      const copy = new Uint8Array(stride);
-      copy.set(raw.subarray(0, stride));
-      flat.set(new Float32Array(copy.buffer), off);
+      if (!unalignedScratch) {
+        unalignedScratch = new Uint8Array(stride);
+        unalignedScratchF32 = new Float32Array(unalignedScratch.buffer);
+      }
+      unalignedScratch.set(raw.subarray(0, stride));
+      flat.set(unalignedScratchF32, off);
     }
-    // 模长在这里算一次。原实现是每次检索逐行算 —— 结果按同样的累加顺序得到，
-    // 所以分数与旧口径**逐位相同**（不能改成「假定等于 1」，那会换掉最后几位）。
-    let vn = 0;
-    for (let i = 0; i < dim; i += 1) { const v = flat[off + i]; vn += v * v; }
-    norms[k] = Math.sqrt(vn);
+    norms[k] = computeRowNorm(flat, off, dim);
 
     wordOrd[k] = Number(r.word_ord);
     windowOrd[k] = Number(r.window_ord);
@@ -1025,6 +1134,8 @@ function appendWindowRows(db, m, echoSourceId, modelKey, fingerprint) {
   const sessions = m.sessions;
   const sessionIdx = m.sessionIdx || (m.sessionIdx = new Map(sessions.map((s, i) => [s, i])));
   const stride = dim * 4;
+  let unalignedScratch = null;
+  let unalignedScratchF32 = null;
   for (let j = 0; j < delta; j += 1) {
     const r = rows[j];
     if (Number(r.vector_dimension) !== dim) return -1;
@@ -1033,10 +1144,15 @@ function appendWindowRows(db, m, echoSourceId, modelKey, fingerprint) {
     const k = m.n + j;
     const off = k * dim;
     if ((raw.byteOffset & 3) === 0) flat.set(new Float32Array(raw.buffer, raw.byteOffset, dim), off);
-    else { const c = new Uint8Array(stride); c.set(raw.subarray(0, stride)); flat.set(new Float32Array(c.buffer), off); }
-    let vn = 0;
-    for (let i = 0; i < dim; i += 1) { const v = flat[off + i]; vn += v * v; }
-    norms[k] = Math.sqrt(vn);
+    else {
+      if (!unalignedScratch) {
+        unalignedScratch = new Uint8Array(stride);
+        unalignedScratchF32 = new Float32Array(unalignedScratch.buffer);
+      }
+      unalignedScratch.set(raw.subarray(0, stride));
+      flat.set(unalignedScratchF32, off);
+    }
+    norms[k] = computeRowNorm(flat, off, dim);
     wordOrd[k] = Number(r.word_ord);
     windowOrd[k] = Number(r.window_ord);
     charStart[k] = Number(r.char_start);
@@ -1130,10 +1246,13 @@ function buildWordMatrix(db, echoSourceId, modelKey) {
     throw Object.assign(new Error('selected ECHO source has no vectors for this model'), { code: 'ECHO_VECTOR_SOURCE_INCOMPLETE' });
   }
   const stride = dim * 4;
-  const flat = new Float32Array(n * dim);
-  const norms = new Float64Array(n);
+  const makeShared = (bytes) => typeof SharedArrayBuffer === 'function' ? new SharedArrayBuffer(bytes) : new ArrayBuffer(bytes);
+  const flat = new Float32Array(makeShared(n * dim * 4));
+  const norms = new Float64Array(makeShared(n * 8));
   const ptrs = new Array(n);
   const wordOrd = new Int32Array(n);
+  let unalignedScratch = null;
+  let unalignedScratchF32 = null;
   for (let k = 0; k < n; k += 1) {
     const r = rows[k];
     if (Number(r.vector_dimension) !== dim) {
@@ -1155,13 +1274,14 @@ function buildWordMatrix(db, echoSourceId, modelKey) {
     const off = k * dim;
     if ((raw.byteOffset & 3) === 0) flat.set(new Float32Array(raw.buffer, raw.byteOffset, dim), off);
     else {
-      const copy = new Uint8Array(stride);
-      copy.set(raw.subarray(0, stride));
-      flat.set(new Float32Array(copy.buffer), off);
+      if (!unalignedScratch) {
+        unalignedScratch = new Uint8Array(stride);
+        unalignedScratchF32 = new Float32Array(unalignedScratch.buffer);
+      }
+      unalignedScratch.set(raw.subarray(0, stride));
+      flat.set(unalignedScratchF32, off);
     }
-    let vn = 0;
-    for (let i = 0; i < dim; i += 1) { const v = flat[off + i]; vn += v * v; }
-    norms[k] = Math.sqrt(vn);
+    norms[k] = computeRowNorm(flat, off, dim);
     ptrs[k] = makePtr(r.namespace, r.session, Number(r.seq));
     wordOrd[k] = Number(r.word_ord);
   }
@@ -1550,3 +1670,62 @@ export function clearVectorCacheAll() {
 }
 
 export const clearVectorCache = clearVectorCacheAll;
+
+/**
+ * Score a cached window/word matrix asynchronously using the bounded CpuWorkerPool
+ * (zero-copy SharedArrayBuffer when available) for large matrices and a main-thread
+ * zero-extra-allocation TypedArray fast path for small batches.
+ */
+export async function scoreMatrixBatch(matrix, query, options = {}) {
+  if (!matrix || !matrix.flat || !Number.isInteger(matrix.dim) || matrix.dim <= 0) {
+    throw new TypeError('matrix must expose flat TypedArray and positive integer dim');
+  }
+  const n = Number.isInteger(options.rowCount) ? options.rowCount : Number(matrix.n || Math.floor(matrix.flat.length / matrix.dim));
+  const cosine = options.cosine !== undefined ? Boolean(options.cosine) : Boolean(matrix.norms);
+  const norms = cosine ? (options.norms || matrix.norms || null) : null;
+  if (n <= 0) return new Float64Array(0);
+  const pool = options.pool || getSharedCpuWorkerPool();
+  if (options.syncOnly === true) {
+    return scoreDotProductBatchSync({
+      query,
+      matrix: matrix.flat,
+      norms,
+      dim: matrix.dim,
+      startRow: 0,
+      rowCount: n,
+      cosine,
+    });
+  }
+  return pool.scoreDotProductBatch({
+    query,
+    matrix: matrix.flat,
+    norms,
+    dim: matrix.dim,
+    rowCount: n,
+    cosine,
+    shardCount: options.shardCount,
+    timeoutMs: options.timeoutMs,
+    signal: options.signal || null,
+    forceWorker: Boolean(options.forceWorker),
+  });
+}
+
+export const scoreWindowMatrixBatch = scoreMatrixBatch;
+export const scoreWordMatrixBatch = scoreMatrixBatch;
+
+/**
+ * Extract top-K `{ index, score }` entries from a typed score array without
+ * allocating a wrapper object for every scanned row.
+ */
+export function topKFromScores(scores, limit, filterFn = null) {
+  const k = Math.max(0, Math.trunc(Number(limit) || 0));
+  if (!scores || k === 0) return [];
+  const topk = createEchoVectorTopK(k, (a, b) => (b.score - a.score) || (a.index - b.index));
+  for (let i = 0; i < scores.length; i += 1) {
+    const score = scores[i];
+    if (!Number.isFinite(score)) continue;
+    if (filterFn && !filterFn(i, score)) continue;
+    topk.push({ index: i, score });
+  }
+  return topk.toArray();
+}

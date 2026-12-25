@@ -125,7 +125,7 @@ body.as-fullscreen {
 }
 
 :focus-visible {
-  outline: 2px solid var(--accent-ice);
+  outline: 2px solid var(--focus-ring, var(--accent-ice));
   outline-offset: 2px;
   border-radius: 6px;
 }
@@ -412,6 +412,26 @@ code {
   .as-grid-4 {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+.as-num,
+.as-kpi-val,
+.as-stat-value,
+time,
+data {
+  font-variant-numeric: tabular-nums;
+}
+
+.as-hairline {
+  height: 1px;
+  border: 0;
+  background: var(--border-subtle);
+}
+
+.as-seam-dashed {
+  height: 0;
+  border: 0;
+  border-top: 1px dashed var(--border-subtle);
 }
 
 /* ── 减少动效无障碍尊重 ────────────────────────────────────────────────────── */

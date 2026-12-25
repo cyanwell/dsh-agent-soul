@@ -215,6 +215,10 @@ function safeAppendFrame(store, sessionId, type, payload) {
 
 const isCuaToolName = (name) => String(name || '').trim().startsWith('soul_cua_');
 
+function isGroupLikeSessionId(sid) {
+  return /(?:^|[-_:])group[-_:]/iu.test(String(sid || '').trim());
+}
+
 function isIsolatedSecurityContext(sec) {
   if (!sec || typeof sec !== 'object') return false;
   return sec.identityDomain === 'social_isolated'
@@ -224,13 +228,27 @@ function isIsolatedSecurityContext(sec) {
     || sec.readonly === true;
 }
 
-function buildFilteredToolsMap(baseMap, effectivePreset, securityContext = null) {
+function isOwnerPrivateViewViolation(baseTools, name, securityContext) {
+  if (!isIsolatedSecurityContext(securityContext)) return false;
+  if (!baseTools || baseTools.identityDomain !== 'owner_private') return false;
+  const n = String(name || '').trim();
+  if (!n || isCuaToolName(n)) return true;
+  const SAFE_IN_ISOLATED = new Set([
+    'soul_echo_graph', 'soul_echo_search', 'soul_echo_open', 'soul_echo_stats',
+    'soul_echo_semantic_search', 'soul_echo_window_search', 'soul_recall',
+    'qq_draw_image', 'qq_web_search', 'qq_painting_ledger', 'qq_inspect_painting',
+  ]);
+  return !SAFE_IN_ISOLATED.has(n);
+}
+
+function buildFilteredToolsMap(baseMap, effectivePreset, securityContext = null, ownerViewInIsolated = false) {
   if (!baseMap || typeof baseMap.entries !== 'function') return baseMap;
-  const blockCua = isIsolatedSecurityContext(securityContext);
-  if (!effectivePreset && !blockCua) return baseMap;
+  const blockCua = isIsolatedSecurityContext(securityContext) || Boolean(securityContext && securityContext.blockCua === true);
+  if (!effectivePreset && !blockCua && !ownerViewInIsolated) return baseMap;
   const filtered = new Map();
   for (const [k, v] of baseMap.entries()) {
     if (blockCua && isCuaToolName(k)) continue;
+    if (ownerViewInIsolated && isOwnerPrivateViewViolation({ identityDomain: 'owner_private' }, k, securityContext)) continue;
     if (!effectivePreset || evaluateToolAgainstPreset(k, effectivePreset).allowed) {
       filtered.set(k, v);
     }
@@ -240,18 +258,20 @@ function buildFilteredToolsMap(baseMap, effectivePreset, securityContext = null)
 
 function wrapToolsForTurn(baseTools, turnState, effectivePreset = null, emitEvent = null, { questionStore = null, sessionGrants = null, securityContext = null } = {}) {
   if (!baseTools || typeof baseTools.execute !== 'function') return baseTools;
-  const blockCua = isIsolatedSecurityContext(securityContext);
+  const blockCua = isIsolatedSecurityContext(securityContext) || Boolean(securityContext && securityContext.blockCua === true);
+  const ownerViewInIsolated = isIsolatedSecurityContext(securityContext) && baseTools.identityDomain === 'owner_private';
   const wrapped = {
     get defaultTimeoutMs() { return baseTools.defaultTimeoutMs; },
     get tools() {
-      return buildFilteredToolsMap(baseTools.tools, effectivePreset, securityContext);
+      return buildFilteredToolsMap(baseTools.tools, effectivePreset, securityContext, ownerViewInIsolated);
     },
     specs(scope) {
       const raw = typeof baseTools.specs === 'function' ? baseTools.specs(scope) : [];
-      if (!effectivePreset && !blockCua) return raw;
+      if (!effectivePreset && !blockCua && !ownerViewInIsolated) return raw;
       return raw.filter((s) => {
         const name = (s && s.function && s.function.name) || (s && s.name) || '';
         if (blockCua && isCuaToolName(name)) return false;
+        if (ownerViewInIsolated && isOwnerPrivateViewViolation(baseTools, name, securityContext)) return false;
         return !effectivePreset || evaluateToolAgainstPreset(name, effectivePreset).allowed;
       });
     },
@@ -270,6 +290,15 @@ function wrapToolsForTurn(baseTools, turnState, effectivePreset = null, emitEven
           code: 'CUA_SOCIAL_DOMAIN_DENIED',
           errorCode: 'CUA_SOCIAL_DOMAIN_DENIED',
           error: 'Computer Use is physically unavailable to social or external sessions',
+        };
+      }
+      if (ownerViewInIsolated && isOwnerPrivateViewViolation(baseTools, name, securityContext)) {
+        return {
+          ok: false,
+          denied: true,
+          code: 'TOOL_DENIED_BY_SOCIAL_GUARD',
+          errorCode: 'SOCIAL_ISOLATED_PRIVILEGE_DENIED',
+          error: `安全隔离：已处于 social_isolated 域的会话禁止通过提权视图执行工具 ${name}`,
         };
       }
       if (effectivePreset) {
@@ -360,8 +389,27 @@ export function createHarnessRuntime({
   persistRuns = false,
   log = () => {},
   maxSubtaskDepth = MAX_SUBTASK_DEPTH,
+  maxQueueDepthPerSession = undefined,
+  maxGlobalQueueDepth = undefined,
+  maxQueueWaitMs = undefined,
 } = {}) {
   const logger = typeof log === 'function' ? log : () => {};
+  const resolvePositiveBound = (raw, fallback) => {
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
+  };
+  const defaultMaxQueueDepthPerSession = resolvePositiveBound(
+    maxQueueDepthPerSession ?? config?.harness?.maxQueueDepthPerSession,
+    8,
+  );
+  const defaultMaxGlobalQueueDepth = resolvePositiveBound(
+    maxGlobalQueueDepth ?? config?.harness?.maxGlobalQueueDepth,
+    64,
+  );
+  const defaultMaxQueueWaitMs = resolvePositiveBound(
+    maxQueueWaitMs ?? config?.harness?.maxQueueWaitMs,
+    60_000,
+  );
   const resolveGrantedRegistry = () => (
     grantedReadPaths && typeof grantedReadPaths.grant === 'function'
       ? grantedReadPaths
@@ -398,6 +446,14 @@ export function createHarnessRuntime({
 
   /** @type {Map<string, object>} sessionId -> TurnState */
   const activeTurns = new Map();
+  /** @type {Map<string, Array<{ resolve: Function, signal: AbortSignal | null, cleanup: Function, enqueuedAt: number }>>} sessionId -> FIFO waiter queue */
+  const pendingTurnQueues = new Map();
+  let queueEnqueuedCount = 0;
+  let queueRejectedCount = 0;
+  let queueTimeoutCount = 0;
+  let maxObservedQueueWaitMs = 0;
+  /** @type {Set<string>} sessionIds whose turn slot is reserved for a woken FIFO waiter */
+  const reservedTurnSids = new Set();
   /** @type {Map<string, Array<object>>} sessionId -> 待办 steer 队列（空闲会话） */
   const pendingSteers = new Map();
   /** @type {Map<string, object>} subtaskId -> SubtaskRecord */
@@ -514,6 +570,10 @@ export function createHarnessRuntime({
   // 安全上下文单调继承护栏：只淘汰超限的已结束非隔离会话；隔离域上下文独立高上限，绝不误降权。
   function rememberSessionSecurityContext(sid, sec) {
     if (!sid || !sec) return;
+    const prev = sessionSecurityContexts.get(sid);
+    if (prev && isIsolatedSecurityContext(prev) && !isIsolatedSecurityContext(sec)) {
+      return;
+    }
     if (sessionSecurityContexts.has(sid)) sessionSecurityContexts.delete(sid);
     sessionSecurityContexts.set(sid, sec);
     let nonIsolatedCount = 0;
@@ -1081,6 +1141,173 @@ export function createHarnessRuntime({
     };
   }
 
+  function wakeNextTurnWaiter(sid) {
+    if (!sid) return;
+    const q = pendingTurnQueues.get(sid);
+    if (!q || !q.length) {
+      pendingTurnQueues.delete(sid);
+      return;
+    }
+    if (draining) {
+      pendingTurnQueues.delete(sid);
+      for (const w of q) {
+        try { w.cleanup(); } catch {}
+        try { w.resolve({ ok: false, draining: true, code: 'RUNTIME_DRAINING', error: '核心正在安全排空准备重启，暂不接收新回合（' + (drainReason || 'core_restart_drain') + '）' }); } catch {}
+      }
+      return;
+    }
+    while (q.length > 0) {
+      const next = q.shift();
+      if (!q.length) pendingTurnQueues.delete(sid);
+      try { next.cleanup(); } catch {}
+      if (next.signal && next.signal.aborted) {
+        try { next.resolve({ ok: false, aborted: true, reason: String(next.signal.reason || 'aborted') }); } catch {}
+        continue;
+      }
+      reservedTurnSids.add(sid);
+      next.resolve({ ok: true, reserved: true });
+      return;
+    }
+  }
+
+  function countGlobalPendingQueueDepth() {
+    let total = 0;
+    for (const q of pendingTurnQueues.values()) {
+      if (Array.isArray(q)) total += q.length;
+    }
+    return total;
+  }
+
+  function getQueueTelemetry() {
+    const perSession = {};
+    let totalPending = 0;
+    for (const [sid, q] of pendingTurnQueues.entries()) {
+      const len = Array.isArray(q) ? q.length : 0;
+      if (len > 0) {
+        perSession[sid] = len;
+        totalPending += len;
+      }
+    }
+    return {
+      totalPending,
+      queuedSessions: Object.keys(perSession).length,
+      perSession,
+      enqueuedCount: queueEnqueuedCount,
+      rejectedCount: queueRejectedCount,
+      timeoutCount: queueTimeoutCount,
+      maxObservedWaitMs: maxObservedQueueWaitMs,
+      limits: {
+        maxQueueDepthPerSession: defaultMaxQueueDepthPerSession,
+        maxGlobalQueueDepth: defaultMaxGlobalQueueDepth,
+        maxQueueWaitMs: defaultMaxQueueWaitMs,
+      },
+    };
+  }
+
+  function waitForTurnSlot(sid, signal = null, waitOpts = {}) {
+    if (signal && signal.aborted) {
+      return Promise.resolve({ ok: false, aborted: true, reason: String(signal.reason || 'aborted') });
+    }
+    const effMaxPerSession = resolvePositiveBound(waitOpts?.maxQueueDepthPerSession, defaultMaxQueueDepthPerSession);
+    const effMaxGlobal = resolvePositiveBound(waitOpts?.maxGlobalQueueDepth, defaultMaxGlobalQueueDepth);
+    const effMaxWaitMs = resolvePositiveBound(waitOpts?.maxQueueWaitMs, defaultMaxQueueWaitMs);
+    const existing = pendingTurnQueues.get(sid);
+    const sessionDepth = existing ? existing.length : 0;
+    if (sessionDepth >= effMaxPerSession) {
+      queueRejectedCount += 1;
+      return Promise.resolve({
+        ok: false,
+        overloaded: true,
+        code: 'QUEUE_FULL',
+        sessionId: sid,
+        queueDepth: sessionDepth,
+        maxQueueDepth: effMaxPerSession,
+        error: `该会话排队深度已达上限（${sessionDepth}/${effMaxPerSession}），请稍后重试`,
+      });
+    }
+    const globalDepth = countGlobalPendingQueueDepth();
+    if (globalDepth >= effMaxGlobal) {
+      queueRejectedCount += 1;
+      return Promise.resolve({
+        ok: false,
+        overloaded: true,
+        code: 'QUEUE_FULL',
+        scope: 'global',
+        sessionId: sid,
+        queueDepth: globalDepth,
+        maxQueueDepth: effMaxGlobal,
+        error: `全局回合排队深度已达上限（${globalDepth}/${effMaxGlobal}），请稍后重试`,
+      });
+    }
+    return new Promise((resolve) => {
+      let q = pendingTurnQueues.get(sid);
+      if (!q) {
+        q = [];
+        pendingTurnQueues.set(sid, q);
+      }
+      const enqueuedAt = Date.now();
+      let settled = false;
+      let onAbort = null;
+      let timer = null;
+      const removeEntryFromQueue = () => {
+        const list = pendingTurnQueues.get(sid);
+        if (list) {
+          const idx = list.indexOf(entry);
+          if (idx >= 0) list.splice(idx, 1);
+          if (!list.length) pendingTurnQueues.delete(sid);
+        }
+      };
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (onAbort && signal && typeof signal.removeEventListener === 'function') {
+          try { signal.removeEventListener('abort', onAbort); } catch {}
+        }
+        onAbort = null;
+      };
+      const entry = {
+        signal,
+        enqueuedAt,
+        cleanup,
+        resolve(result) {
+          if (settled) return;
+          settled = true;
+          const waitedMs = Math.max(0, Date.now() - enqueuedAt);
+          if (waitedMs > maxObservedQueueWaitMs) maxObservedQueueWaitMs = waitedMs;
+          cleanup();
+          resolve(result);
+        },
+      };
+      if (signal && typeof signal.addEventListener === 'function') {
+        onAbort = () => {
+          removeEntryFromQueue();
+          entry.resolve({ ok: false, aborted: true, reason: String(signal.reason || 'aborted') });
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      if (effMaxWaitMs > 0 && Number.isFinite(effMaxWaitMs)) {
+        timer = setTimeout(() => {
+          removeEntryFromQueue();
+          queueTimeoutCount += 1;
+          const waitedMs = Math.max(0, Date.now() - enqueuedAt);
+          entry.resolve({
+            ok: false,
+            timeout: true,
+            code: 'QUEUE_TIMEOUT',
+            sessionId: sid,
+            waitedMs,
+            maxQueueWaitMs: effMaxWaitMs,
+            error: `排队等待回合槽位超时（${waitedMs}ms >= ${effMaxWaitMs}ms）`,
+          });
+        }, effMaxWaitMs);
+      }
+      queueEnqueuedCount += 1;
+      q.push(entry);
+    });
+  }
+
   /**
    * 编排运行一个会话回合（支持多会话并发、实时 steer 注入与 AbortController 中止）。
    */
@@ -1099,12 +1326,64 @@ export function createHarnessRuntime({
         error: '核心正在安全排空准备重启，暂不接收新回合（' + (drainReason || 'core_restart_drain') + '）',
       };
     }
-    if (activeTurns.has(sid)) {
+    let holdsReservation = false;
+    const queueWhenBusy = opts?.queueWhenBusy === true;
+    if (activeTurns.has(sid) || reservedTurnSids.has(sid)) {
+      if (!queueWhenBusy) {
+        return {
+          ok: false,
+          busy: true,
+          sessionId: sid,
+          error: '该会话已有正在运行的回合（可调用 steer 注入指令或 abort 中止）',
+        };
+      }
+      const waitRes = await waitForTurnSlot(sid, opts?.signal || null, {
+        maxQueueDepthPerSession: opts?.maxQueueDepthPerSession,
+        maxGlobalQueueDepth: opts?.maxGlobalQueueDepth,
+        maxQueueWaitMs: opts?.maxQueueWaitMs,
+      });
+      if (!waitRes || waitRes.ok !== true) {
+        return {
+          ok: false,
+          sessionId: sid,
+          ...(waitRes && waitRes.aborted ? { aborted: true, reason: waitRes.reason || 'aborted', error: '排队等待回合期间已中止' } : {}),
+          ...(waitRes && waitRes.draining ? { draining: true, code: waitRes.code || 'RUNTIME_DRAINING', error: waitRes.error } : {}),
+          ...(waitRes && waitRes.overloaded ? {
+            overloaded: true,
+            code: waitRes.code || 'QUEUE_FULL',
+            queueDepth: waitRes.queueDepth,
+            maxQueueDepth: waitRes.maxQueueDepth,
+            ...(waitRes.scope ? { scope: waitRes.scope } : {}),
+            error: waitRes.error,
+          } : {}),
+          ...(waitRes && waitRes.timeout ? {
+            timeout: true,
+            code: waitRes.code || 'QUEUE_TIMEOUT',
+            waitedMs: waitRes.waitedMs,
+            maxQueueWaitMs: waitRes.maxQueueWaitMs,
+            error: waitRes.error,
+          } : {}),
+        };
+      }
+      holdsReservation = true;
+    }
+
+    const releaseEarlyReservation = () => {
+      if (holdsReservation) {
+        holdsReservation = false;
+        reservedTurnSids.delete(sid);
+        wakeNextTurnWaiter(sid);
+      }
+    };
+
+    if (opts?.signal && opts.signal.aborted) {
+      releaseEarlyReservation();
       return {
         ok: false,
-        busy: true,
+        aborted: true,
         sessionId: sid,
-        error: '该会话已有正在运行的回合（可调用 steer 注入指令或 abort 中止）',
+        reason: String(opts.signal.reason || 'external_abort'),
+        error: '回合启动前已被外部信号中止',
       };
     }
 
@@ -1131,6 +1410,7 @@ export function createHarnessRuntime({
         ...(rawTurnPerm !== undefined ? { permissionMode: rawTurnPerm } : {}),
       });
       if (!cfgRes || cfgRes.ok === false) {
+        releaseEarlyReservation();
         return {
           ok: false,
           code: (cfgRes && cfgRes.code) || 'PROVIDER_UNCONFIGURED',
@@ -1141,6 +1421,7 @@ export function createHarnessRuntime({
     } else if (rawTurnProvider !== undefined && String(rawTurnProvider || '').trim()) {
       const targetPid = String(rawTurnProvider).trim();
       if (!isTargetProviderConfigured(targetPid)) {
+        releaseEarlyReservation();
         return {
           ok: false,
           code: 'PROVIDER_UNCONFIGURED',
@@ -1157,9 +1438,11 @@ export function createHarnessRuntime({
         : (opts && opts.turnOpts && opts.turnOpts.grantedReadPaths !== undefined ? opts.turnOpts.grantedReadPaths : undefined));
     if (rawTurnGrantedPaths !== undefined && rawTurnGrantedPaths !== null) {
       if (!Array.isArray(rawTurnGrantedPaths)) {
+        releaseEarlyReservation();
         throw new Error('grantedReadPaths 必须是数组');
       }
       if (rawTurnGrantedPaths.length > MAX_TURN_GRANTED_READ_PATHS) {
+        releaseEarlyReservation();
         throw new Error('单轮最多附带 ' + MAX_TURN_GRANTED_READ_PATHS + ' 条外部只读路径');
       }
       if (rawTurnGrantedPaths.length > 0) {
@@ -1231,6 +1514,8 @@ export function createHarnessRuntime({
     const turnRunId = String(opts.runId || ephemeralRunId(sid, turnId));
     const turnTaskRunManager = opts.taskRunManager || taskRunManager;
     let createdEphemeralRun = false;
+    const turnManagedBy = opts && opts.managedBy ? String(opts.managedBy).trim() : null;
+    const turnOriginMeta = opts && opts.origin ? String(opts.origin).trim() : null;
     if (!opts.runId && turnTaskRunManager?.store) {
       const existing = turnTaskRunManager.store.getRun(turnRunId);
       if (!existing) {
@@ -1241,7 +1526,14 @@ export function createHarnessRuntime({
           workspaceId: String(opts.workspaceId || opts.turnOpts?.workspaceId || opts.turnOpts?.workspace || `session_${sid}`),
           presetRevision: String(opts.preset?.revision || opts.turnOpts?.preset?.revision || getSessionPreset(sid)?.revision || 'v4.2.6-preview.1'),
           budget: opts.budget || opts.turnOpts?.budget || null,
-          metadata: { ephemeral: true, ordinarySessionTurn: true, sessionId: sid, turnId },
+          metadata: {
+            ephemeral: true,
+            ordinarySessionTurn: true,
+            sessionId: sid,
+            turnId,
+            ...(turnManagedBy ? { managedBy: turnManagedBy } : {}),
+            ...(turnOriginMeta ? { origin: turnOriginMeta } : {}),
+          },
           autoStart: true,
         });
         createdEphemeralRun = true;
@@ -1252,6 +1544,8 @@ export function createHarnessRuntime({
       turnId,
       runId: turnRunId,
       sessionId: sid,
+      managedBy: turnManagedBy,
+      origin: turnOriginMeta,
       parentSessionId: opts && opts.parentSessionId ? String(opts.parentSessionId) : null,
       subtaskId: opts && opts.subtaskId ? String(opts.subtaskId) : null,
       status: 'running',
@@ -1280,8 +1574,31 @@ export function createHarnessRuntime({
       onSteer: typeof opts?.onSteer === 'function' ? opts.onSteer : null,
     };
 
+    if (holdsReservation) {
+      holdsReservation = false;
+      reservedTurnSids.delete(sid);
+    }
     activeTurns.set(sid, turnState);
     stats.totalTurns++;
+
+    let externalSignalCleanup = null;
+    if (opts?.signal && typeof opts.signal.addEventListener === 'function') {
+      const onExtAbort = () => {
+        abort(sid, String(opts.signal.reason || 'external_abort'));
+      };
+      if (opts.signal.aborted) {
+        onExtAbort();
+      } else {
+        opts.signal.addEventListener('abort', onExtAbort, { once: true });
+        externalSignalCleanup = () => {
+          try { opts.signal.removeEventListener('abort', onExtAbort); } catch {}
+        };
+      }
+    }
+
+    const userOnEvent = typeof opts?.onEvent === 'function'
+      ? opts.onEvent
+      : (typeof opts?.onTurnEvent === 'function' ? opts.onTurnEvent : null);
 
     const emitUserEvent = (ev) => {
       turnState.eventsCount++;
@@ -1308,8 +1625,8 @@ export function createHarnessRuntime({
         turnState.abortedEmitted = true;
       }
       watchTurnEvent({ sessionId: sid, turnId, event: ev });
-      if (typeof opts?.onEvent === 'function') {
-        try { opts.onEvent(ev); } catch { /* 不让观测回调中断回合 */ }
+      if (userOnEvent) {
+        try { userOnEvent(ev); } catch { /* 不让观测回调中断回合 */ }
       }
     };
 
@@ -1322,47 +1639,89 @@ export function createHarnessRuntime({
       ? opts.preset
       : presetStore.resolveEffective(turnPresetId, { ptcEnabled: turnPtcOverride });
 
+    const existingSelfSec = sessionSecurityContexts.get(sid) || null;
+    const parentChainSec = (() => {
+      if (opts && opts.parentSessionId) {
+        return findAncestorIsolatedSecurityContext(String(opts.parentSessionId).trim(), null);
+      }
+      const subId = subtaskBySession.get(sid);
+      const rec = subId ? subtasks.get(subId) : null;
+      if (rec && rec.securityContext && isIsolatedSecurityContext(rec.securityContext)) {
+        return rec.securityContext;
+      }
+      if (rec && rec.parentSessionId) {
+        return findAncestorIsolatedSecurityContext(String(rec.parentSessionId).trim(), null);
+      }
+      return null;
+    })();
+    const isAuthorizedAurabotOwnerPrivate = Boolean(
+      !isIsolatedSecurityContext(existingSelfSec)
+      && !isIsolatedSecurityContext(parentChainSec)
+      && !isGroupLikeSessionId(sid)
+      && String(opts?.origin || '').trim() === 'aurabot'
+      && opts?.ownerPrivateAuthorized === true
+      && opts?.identityDomain === 'owner_private'
+      && opts?.isExternal === false
+      && opts?.sourceTrust === 'owner'
+      && opts?.readonly !== true
+      && effectivePreset?.readonly !== true
+    );
     const inheritedSec = findAncestorIsolatedSecurityContext(sid, opts && opts.parentSessionId);
-    const mergedSecurityOpts = {
-      ...(opts && opts.turnOpts ? opts.turnOpts : {}),
-      ...(inheritedSec ? {
-        channel: inheritedSec.channel,
-        sourceChannel: inheritedSec.sourceChannel,
-        ...(inheritedSec.origin ? { origin: inheritedSec.origin } : {}),
-        identityDomain: inheritedSec.identityDomain,
-        domain: inheritedSec.domain,
-        sourceTrust: inheritedSec.sourceTrust,
-        isExternal: inheritedSec.isExternal,
-        ...(inheritedSec.readonly ? { readonly: true } : {}),
-      } : {}),
-      ...(opts && opts.channel !== undefined ? { channel: opts.channel } : {}),
-      ...(opts && opts.sourceChannel !== undefined ? { sourceChannel: opts.sourceChannel } : {}),
-      ...(opts && opts.origin !== undefined ? { origin: opts.origin } : {}),
-      ...(opts && opts.identityDomain !== undefined ? { identityDomain: opts.identityDomain } : {}),
-      ...(opts && opts.domain !== undefined ? { domain: opts.domain } : {}),
-      ...(opts && opts.sourceTrust !== undefined ? { sourceTrust: opts.sourceTrust } : {}),
-      ...(opts && opts.isExternal !== undefined ? { isExternal: opts.isExternal } : {}),
-      ...(opts && opts.readonly === true ? { readonly: true } : {}),
-      ...(opts && opts.parentSessionId !== undefined ? { parentSessionId: opts.parentSessionId } : {}),
-      // 单调不降权：若自身或任意祖先已处于隔离/外部域，本次 opts 绝不能洗白为 owner_private
-      ...(inheritedSec && isIsolatedSecurityContext(inheritedSec) ? {
-        identityDomain: 'social_isolated',
-        domain: 'social_isolated',
-        sourceTrust: 'untrusted',
-        isExternal: true,
-        channel: inheritedSec.channel || 'qq',
-        sourceChannel: inheritedSec.sourceChannel || inheritedSec.channel || 'qq',
-        ...(inheritedSec.origin ? { origin: inheritedSec.origin } : {}),
-        ...(inheritedSec.readonly ? { readonly: true } : {}),
-      } : {}),
-    };
-    const turnSecurityContext = resolveTurnSecurityContext({
-      sessionId: sid,
-      turnOpts: mergedSecurityOpts,
-      preset: effectivePreset,
-    });
+    const turnSecurityContext = isAuthorizedAurabotOwnerPrivate
+      ? Object.freeze({
+          sessionId: sid,
+          domain: 'owner_private',
+          identityDomain: 'owner_private',
+          channel: String(opts?.channel || 'qq').trim() || 'qq',
+          sourceChannel: String(opts?.sourceChannel || opts?.channel || 'qq').trim() || 'qq',
+          origin: 'aurabot',
+          ...(opts?.parentSessionId ? { parentSessionId: String(opts.parentSessionId).trim() } : {}),
+          sourceTrust: 'owner',
+          isExternal: false,
+          blockCua: true,
+        })
+      : resolveTurnSecurityContext({
+          sessionId: sid,
+          turnOpts: {
+            ...(opts && opts.turnOpts ? opts.turnOpts : {}),
+            ...(inheritedSec ? {
+              channel: inheritedSec.channel,
+              sourceChannel: inheritedSec.sourceChannel,
+              ...(inheritedSec.origin ? { origin: inheritedSec.origin } : {}),
+              identityDomain: inheritedSec.identityDomain,
+              domain: inheritedSec.domain,
+              sourceTrust: inheritedSec.sourceTrust,
+              isExternal: inheritedSec.isExternal,
+              ...(inheritedSec.readonly ? { readonly: true } : {}),
+            } : {}),
+            ...(opts && opts.channel !== undefined ? { channel: opts.channel } : {}),
+            ...(opts && opts.sourceChannel !== undefined ? { sourceChannel: opts.sourceChannel } : {}),
+            ...(opts && opts.origin !== undefined ? { origin: opts.origin } : {}),
+            ...(opts && opts.identityDomain !== undefined ? { identityDomain: opts.identityDomain } : {}),
+            ...(opts && opts.domain !== undefined ? { domain: opts.domain } : {}),
+            ...(opts && opts.sourceTrust !== undefined ? { sourceTrust: opts.sourceTrust } : {}),
+            ...(opts && opts.isExternal !== undefined ? { isExternal: opts.isExternal } : {}),
+            ...(opts && opts.readonly === true ? { readonly: true } : {}),
+            ...(opts && opts.parentSessionId !== undefined ? { parentSessionId: opts.parentSessionId } : {}),
+            // 单调不降权：若自身或任意祖先已处于隔离/外部域，本次 opts 绝不能洗白为 owner_private
+            ...(inheritedSec && isIsolatedSecurityContext(inheritedSec) ? {
+              identityDomain: 'social_isolated',
+              domain: 'social_isolated',
+              sourceTrust: 'untrusted',
+              isExternal: true,
+              channel: inheritedSec.channel || 'qq',
+              sourceChannel: inheritedSec.sourceChannel || inheritedSec.channel || 'qq',
+              ...(inheritedSec.origin ? { origin: inheritedSec.origin } : {}),
+              ...(inheritedSec.readonly ? { readonly: true } : {}),
+            } : {}),
+          },
+          preset: effectivePreset,
+        });
     rememberSessionSecurityContext(sid, turnSecurityContext);
     turnState.securityContext = turnSecurityContext;
+    if (turnSecurityContext.origin && !turnState.origin) {
+      turnState.origin = turnSecurityContext.origin;
+    }
 
     let sessionGrants = sessionPermissionGrants.get(sid);
     if (!sessionGrants) {
@@ -1432,6 +1791,38 @@ export function createHarnessRuntime({
     delete baseTurnOpts.attachments;
     delete baseTurnOpts.grantedReadPaths;
 
+    const extraConsumeSteers = typeof opts?.consumeSteers === 'function' ? opts.consumeSteers : null;
+    const consumeAllSteers = () => {
+      const runtimeBatch = consumeSteersFromTurn(turnState);
+      if (!extraConsumeSteers) return runtimeBatch;
+      let extra = [];
+      try {
+        const res = extraConsumeSteers();
+        if (Array.isArray(res)) extra = res;
+      } catch { extra = []; }
+      return extra.length ? [...extra, ...runtimeBatch] : runtimeBatch;
+    };
+
+    const reqRuntimeContext = opts && opts.runtimeContext !== undefined
+      ? opts.runtimeContext
+      : (opts && opts.turnOpts && opts.turnOpts.runtimeContext !== undefined ? opts.turnOpts.runtimeContext : undefined);
+    const reqLatestImages = Array.isArray(opts?.latestImages)
+      ? opts.latestImages
+      : (Array.isArray(opts?.turnOpts?.latestImages) ? opts.turnOpts.latestImages : undefined);
+    const reqStripImages = opts?.stripImages === true || opts?.turnOpts?.stripImages === true;
+    const reqAutoCompact = typeof opts?.autoCompact === 'boolean'
+      ? opts.autoCompact
+      : (typeof opts?.turnOpts?.autoCompact === 'boolean' ? opts.turnOpts.autoCompact : undefined);
+    const reqMaxTokens = (opts?.maxTokens !== undefined && Number.isFinite(Number(opts.maxTokens)) && Number(opts.maxTokens) > 0)
+      ? Math.floor(Number(opts.maxTokens))
+      : undefined;
+    const reqCompactWatermarkRatio = (opts?.compactWatermarkRatio !== undefined && Number.isFinite(Number(opts.compactWatermarkRatio)))
+      ? Number(opts.compactWatermarkRatio)
+      : undefined;
+    const reqKeepTailFrames = (opts?.keepTailFrames !== undefined && Number.isFinite(Number(opts.keepTailFrames)) && Number(opts.keepTailFrames) > 0)
+      ? Math.floor(Number(opts.keepTailFrames))
+      : undefined;
+
     const turnOpts = {
       ...baseTurnOpts,
       ...(opts && opts.parentSessionId ? { parentSessionId: String(opts.parentSessionId) } : {}),
@@ -1440,10 +1831,18 @@ export function createHarnessRuntime({
       channel: turnSecurityContext.channel,
       sourceChannel: turnSecurityContext.sourceChannel,
       ...(turnSecurityContext.origin ? { origin: turnSecurityContext.origin } : {}),
+      ...(turnManagedBy ? { managedBy: turnManagedBy } : {}),
       ...(turnSecurityContext.readonly ? { readonly: true } : {}),
       sourceTrust: turnSecurityContext.sourceTrust,
       isExternal: turnSecurityContext.isExternal,
       ...(hasExplicitMaxSteps ? { maxSteps: explicitMaxSteps } : {}),
+      ...(reqMaxTokens !== undefined ? { maxTokens: reqMaxTokens } : {}),
+      ...(reqCompactWatermarkRatio !== undefined ? { compactWatermarkRatio: reqCompactWatermarkRatio } : {}),
+      ...(reqKeepTailFrames !== undefined ? { keepTailFrames: reqKeepTailFrames } : {}),
+      ...(reqAutoCompact !== undefined ? { autoCompact: reqAutoCompact } : {}),
+      ...(reqRuntimeContext !== undefined ? { runtimeContext: reqRuntimeContext } : {}),
+      ...(reqLatestImages !== undefined ? { latestImages: reqLatestImages } : {}),
+      ...(reqStripImages ? { stripImages: true } : {}),
       ...(effectiveProvider ? { provider: effectiveProvider } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),
       ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
@@ -1481,15 +1880,15 @@ export function createHarnessRuntime({
         signal: abortController.signal,
       },
       systemContext: dynamicSystemContext,
-      consumeSteers: () => consumeSteersFromTurn(turnState),
-      drainSteers: () => consumeSteersFromTurn(turnState),
+      consumeSteers: consumeAllSteers,
+      drainSteers: consumeAllSteers,
       peekSteers: () => turnState.steerQueue.slice(),
       harness: {
         turnId,
         sessionId: sid,
         signal: abortController.signal,
-        consumeSteers: () => consumeSteersFromTurn(turnState),
-        drainSteers: () => consumeSteersFromTurn(turnState),
+        consumeSteers: consumeAllSteers,
+        drainSteers: consumeAllSteers,
         peekSteers: () => turnState.steerQueue.slice(),
       },
     };
@@ -1837,6 +2236,7 @@ export function createHarnessRuntime({
         ...(res.loopGuardTriggered ? { loopGuardTriggered: true, repeatCount: res.repeatCount, reason: res.reason } : {}),
         ...(res.huanqiBreak ? { huanqiBreak: res.huanqiBreak } : {}),
         ...(res.delegated ? { delegated: res.delegated } : {}),
+        ...(res.usage ? { usage: res.usage } : {}),
       };
       return watchFinalResult;
     } catch (err) {
@@ -1894,6 +2294,10 @@ export function createHarnessRuntime({
         }
       }
       if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (externalSignalCleanup) {
+        externalSignalCleanup();
+        externalSignalCleanup = null;
+      }
       if (onAbortListener) {
         try { abortController.signal.removeEventListener('abort', onAbortListener); } catch { /* ignore */ }
       }
@@ -1922,6 +2326,7 @@ export function createHarnessRuntime({
       if (activeTurns.get(sid) === turnState) {
         activeTurns.delete(sid);
         notifyDrainWaitersIfIdle();
+        wakeNextTurnWaiter(sid);
       }
       if (disposeRequested && activeTurns.size === 0 && ownedRunStore && runStore) {
         try { runStore.close(); } catch { /* ignore shutdown close errors */ }
@@ -2467,6 +2872,8 @@ export function createHarnessRuntime({
             step: activeTurn.step,
             steps: activeTurn.steps,
             maxSteps: activeTurn.maxSteps,
+            managedBy: activeTurn.managedBy || null,
+            origin: activeTurn.origin || null,
             elapsedMs: Date.now() - activeTurn.startedAt,
           }
         : null,
@@ -2628,6 +3035,8 @@ export function createHarnessRuntime({
     const activeList = [...activeTurns.values()].map((t) => ({
       turnId: t.turnId,
       sessionId: t.sessionId,
+      managedBy: t.managedBy || null,
+      origin: t.origin || null,
       parentSessionId: t.parentSessionId,
       subtaskId: t.subtaskId,
       status: t.status,
@@ -2784,6 +3193,14 @@ export function createHarnessRuntime({
 
   function dispose(reason = 'runtime_shutdown') {
     disposeRequested = true;
+    for (const [sid, q] of [...pendingTurnQueues.entries()]) {
+      pendingTurnQueues.delete(sid);
+      for (const w of q) {
+        try { w.cleanup(); } catch {}
+        try { w.resolve({ ok: false, aborted: true, reason: String(reason || 'runtime_shutdown') }); } catch {}
+      }
+    }
+    reservedTurnSids.clear();
     const ids = [...activeTurns.keys()];
     for (const sid of ids) {
       abort(sid, reason);
@@ -2845,6 +3262,15 @@ export function createHarnessRuntime({
     setSessionPreset,
     getSessionPreset,
     getSessionEngineSnapshot,
+    getSessionSecurityContext: (sid) => {
+      const key = String(sid || '').trim();
+      return key ? (sessionSecurityContexts.get(key) || null) : null;
+    },
+    isSessionIsolated: (sid) => {
+      const key = String(sid || '').trim();
+      if (!key) return false;
+      return isIsolatedSecurityContext(sessionSecurityContexts.get(key));
+    },
     runStore,
     taskRunManager,
     promptTraceStore,
@@ -2858,8 +3284,10 @@ export function createHarnessRuntime({
     pinFocusItem,
     unpinFocusItem,
     listCompileManifests,
+    getQueueTelemetry,
     getCacheStats: () => ({
       activeTurns: activeTurns.size,
+      pendingQueueDepth: countGlobalPendingQueueDepth(),
       pendingSteers: pendingSteers.size,
       subtasks: subtasks.size,
       sessionTelemetry: sessionTelemetry.size,
@@ -2874,6 +3302,9 @@ export function createHarnessRuntime({
         sessionToolViews: MAX_SESSION_TOOL_VIEWS,
         nonIsolatedSecurityContexts: MAX_NON_ISOLATED_SECURITY_CONTEXTS,
         isolatedSecurityContexts: MAX_ISOLATED_SECURITY_CONTEXTS,
+        maxQueueDepthPerSession: defaultMaxQueueDepthPerSession,
+        maxGlobalQueueDepth: defaultMaxGlobalQueueDepth,
+        maxQueueWaitMs: defaultMaxQueueWaitMs,
       },
     }),
     view,

@@ -1512,9 +1512,12 @@ if (config.soul && config.soul.root) retiredJsonlCandidates.push(path.join(confi
 if (config.ledger && config.ledger.file) retiredJsonlCandidates.push(config.ledger.file);
 if (config.dataDir) retiredJsonlCandidates.push(path.join(config.dataDir, 'ledger', '02-墨.jsonl'));
 
+const ledgerEnabled = !(config && config.ledger && config.ledger.enabled === false);
 let ledgerService = null;
 try {
-  if (metaDbFile && (fs.existsSync(metaDbFile) || !isSafeReadonlyOrManaged)) {
+  if (!ledgerEnabled) {
+    if (!config.quiet) console.log('  [墨/SQLite] config.ledger.enabled=false，已按配置停用 LedgerService');
+  } else if (metaDbFile && (fs.existsSync(metaDbFile) || !isSafeReadonlyOrManaged)) {
     const dbExistedBefore = fs.existsSync(metaDbFile);
     if (!dbExistedBefore && !isSafeReadonlyOrManaged) {
       fs.mkdirSync(path.dirname(metaDbFile), { recursive: true });
@@ -1591,6 +1594,9 @@ const echoKernel = createEchoMemoryKernel({
 globalThis.__echoKernel = echoKernel;
 loop.__echoKernel = echoKernel;
 loop.__hmmObserver = async ({ sessionId, text, milestone = false }) => {
+  if (config?.hmm?.enabled === false) {
+    return { ok: true, skipped: true, reason: 'hmm-disabled' };
+  }
   if (!metaDbFile || !fs.existsSync(metaDbFile)) return null;
   const graphPath = process.env.SOUL_ECHO_GRAPH || path.join(path.dirname(metaDbFile), 'echo-graph.db');
   let metaSt = null;

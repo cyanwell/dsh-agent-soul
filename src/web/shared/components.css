@@ -68,6 +68,7 @@
   font-family: var(--font-mono);
   font-size: 11.5px;
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
   color: var(--text-muted);
   padding: 1px 6px;
   border-radius: var(--radius-pill);
@@ -197,6 +198,17 @@
   gap: 6px;
 }
 
+.as-input:focus-visible,
+.as-select:focus-visible,
+.as-textarea:focus-visible,
+.as-switch:focus-visible,
+.as-btn:focus-visible,
+.as-chip:focus-visible,
+.as-nav-item:focus-visible {
+  outline: 2px solid var(--focus-ring, var(--accent-ice));
+  outline-offset: 2px;
+}
+
 .as-chip {
   display: inline-flex;
   align-items: center;
@@ -206,6 +218,7 @@
   border-radius: var(--radius-pill);
   font-size: 11.5px;
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
   color: var(--text-secondary);
   background: rgba(15, 22, 38, 0.56);
   border: 1px solid var(--border-subtle);
@@ -781,10 +794,7 @@ button.as-chip {
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  transition:
-    color var(--dur-fast) var(--ease-out),
-    background var(--dur-base) var(--ease-out),
-    transform 170ms var(--ease-spring);
+  transition: transform 170ms var(--ease-spring);
 }
 
 .as-tab::after {
@@ -954,8 +964,7 @@ button.as-chip {
   font-size: 13px;
   transition:
     border-color var(--dur-fast) var(--ease-out),
-    box-shadow var(--dur-fast) var(--ease-out),
-    background var(--dur-fast) var(--ease-out);
+    box-shadow var(--dur-fast) var(--ease-out);
 }
 
 .as-input::placeholder,

@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getActiveToolLogClient, tryParseToolPtr, FOLDED_ARG_SENTINEL_RE } from './digest-protocol.mjs';
+import { getActiveKernel, BATCH_OPEN_MAX_ITEMS, BATCH_OPEN_DEFAULT_MAX_BYTES } from '../native/kernel-client.mjs';
 import { FRAME } from '../session/frame.mjs';
 import {
   createSessionPinRegistry,
@@ -341,6 +342,184 @@ async function loadSessionFramesReadonlyAsync(store, sessionId, dataDir = null) 
     } catch { /* fall through */ }
   }
   return null;
+}
+
+/**
+ * 批量回页多门牌 v4log 帧（优先走 Rust kernel POST /kernel/batch_open 快路径，
+ * kernel 离线、超时或报错时无感回落现有 JSONL 读盘路径）。
+ * 严格遵守 <= 128 项与 maxBytes 字节上限截断。
+ */
+export async function batchReadV4LogFrames(ptrs, {
+  kernel = null,
+  store = null,
+  dataDir = null,
+  maxBytes = BATCH_OPEN_DEFAULT_MAX_BYTES,
+  timeoutMs = 4000,
+} = {}) {
+  if (!Array.isArray(ptrs) || ptrs.length === 0) {
+    return { ok: true, engine: 'empty', requested: 0, found: 0, missing: 0, truncated: false, totalBytes: 0, results: [] };
+  }
+  const clientTruncated = ptrs.length > BATCH_OPEN_MAX_ITEMS;
+  const capped = ptrs.slice(0, BATCH_OPEN_MAX_ITEMS);
+  const effMaxBytes = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0
+    ? Math.max(1, Math.floor(Number(maxBytes)))
+    : BATCH_OPEN_DEFAULT_MAX_BYTES;
+
+  const parsedEntries = [];
+  for (let i = 0; i < capped.length; i += 1) {
+    const raw = capped[i];
+    if (typeof raw === 'string') {
+      const p = tryParseV4LogPtr(raw);
+      if (p) parsedEntries.push({ index: i, sessionId: p.sessionId, seq: p.seq, ptr: p.basePtr });
+      else parsedEntries.push({ index: i, sessionId: null, seq: null, ptr: raw, error: 'INVALID_PTR' });
+    } else if (raw && typeof raw === 'object') {
+      const sid = String(raw.sessionId || raw.session_id || '').trim();
+      const seq = Number(raw.seq);
+      if (sid && !sid.includes('..') && !/[\\/\0:]/.test(sid) && Number.isInteger(seq) && seq >= 0) {
+        parsedEntries.push({ index: i, sessionId: sid, seq, ptr: raw.ptr || `v4log:${sid}#seq=${seq}` });
+      } else if (typeof raw.ptr === 'string') {
+        const p = tryParseV4LogPtr(raw.ptr);
+        if (p) parsedEntries.push({ index: i, sessionId: p.sessionId, seq: p.seq, ptr: p.basePtr });
+        else parsedEntries.push({ index: i, sessionId: null, seq: null, ptr: raw.ptr, error: 'INVALID_PTR' });
+      } else {
+        parsedEntries.push({ index: i, sessionId: null, seq: null, ptr: null, error: 'INVALID_PTR' });
+      }
+    } else {
+      parsedEntries.push({ index: i, sessionId: null, seq: null, ptr: null, error: 'INVALID_PTR' });
+    }
+  }
+
+  const validEntries = parsedEntries.filter((e) => e.sessionId && Number.isInteger(e.seq));
+  const activeKernel = kernel || getActiveKernel();
+
+  // Fast path: Rust kernel POST /kernel/batch_open
+  if (validEntries.length > 0 && activeKernel && typeof activeKernel.batchOpenFrames === 'function') {
+    const kernelReady = typeof activeKernel.isReady === 'function' ? activeKernel.isReady() : true;
+    if (kernelReady) {
+      try {
+        const kRes = await activeKernel.batchOpenFrames(
+          validEntries.map((e) => ({ sessionId: e.sessionId, seq: e.seq })),
+          { maxBytes: effMaxBytes, timeoutMs },
+        );
+        if (kRes && kRes.ok && Array.isArray(kRes.results)) {
+          const byValidIdx = new Map();
+          for (const item of kRes.results) {
+            if (item && Number.isInteger(item.index)) {
+              byValidIdx.set(item.index, item);
+            }
+          }
+          const results = [];
+          let found = 0;
+          let missing = 0;
+          let vIdx = 0;
+          for (const entry of parsedEntries) {
+            if (!entry.sessionId) {
+              missing += 1;
+              results.push({ index: entry.index, ptr: entry.ptr, ok: false, found: false, error: entry.error || 'INVALID_PTR' });
+              continue;
+            }
+            const kItem = byValidIdx.get(vIdx++);
+            if (kItem && kItem.found && kItem.frame) {
+              found += 1;
+              results.push({
+                index: entry.index,
+                ptr: entry.ptr,
+                sessionId: entry.sessionId,
+                seq: entry.seq,
+                ok: true,
+                found: true,
+                frame: kItem.frame,
+                bytes: kItem.bytes ?? null,
+              });
+            } else {
+              missing += 1;
+              results.push({
+                index: entry.index,
+                ptr: entry.ptr,
+                sessionId: entry.sessionId,
+                seq: entry.seq,
+                ok: Boolean(kItem?.ok),
+                found: false,
+                ...(kItem?.error ? { error: kItem.error } : {}),
+              });
+            }
+          }
+          return {
+            ok: true,
+            engine: 'rust-kernel-batch-open',
+            requested: capped.length,
+            ...(clientTruncated ? { requestedTotal: ptrs.length, clientTruncated: true } : {}),
+            found,
+            missing,
+            truncated: Boolean(kRes.truncated || clientTruncated),
+            totalBytes: Number(kRes.totalBytes) || 0,
+            results,
+          };
+        }
+      } catch {
+        // Silent fallback to local JSONL read path
+      }
+    }
+  }
+
+  // Fallback path: local JSONL read grouped by sessionId
+  const sessionFrameCache = new Map();
+  const uniqueSids = [...new Set(validEntries.map((e) => e.sessionId))];
+  for (const sid of uniqueSids) {
+    const frames = await loadSessionFramesReadonlyAsync(store, sid, dataDir);
+    const bySeq = new Map();
+    if (Array.isArray(frames)) {
+      for (const f of frames) {
+        if (f && Number.isInteger(Number(f.seq))) {
+          bySeq.set(Number(f.seq), f);
+        }
+      }
+    }
+    sessionFrameCache.set(sid, bySeq);
+  }
+
+  const results = [];
+  let found = 0;
+  let missing = 0;
+  let totalBytes = 0;
+  let byteTruncated = false;
+
+  for (const entry of parsedEntries) {
+    if (!entry.sessionId) {
+      missing += 1;
+      results.push({ index: entry.index, ptr: entry.ptr, ok: false, found: false, error: entry.error || 'INVALID_PTR' });
+      continue;
+    }
+    const bySeq = sessionFrameCache.get(entry.sessionId);
+    const frame = bySeq ? bySeq.get(entry.seq) : null;
+    if (!frame) {
+      missing += 1;
+      results.push({ index: entry.index, ptr: entry.ptr, sessionId: entry.sessionId, seq: entry.seq, ok: true, found: false, error: 'FRAME_NOT_FOUND' });
+      continue;
+    }
+    const bytes = Buffer.byteLength(JSON.stringify(frame), 'utf8');
+    if (totalBytes + bytes > effMaxBytes) {
+      byteTruncated = true;
+      missing += 1;
+      results.push({ index: entry.index, ptr: entry.ptr, sessionId: entry.sessionId, seq: entry.seq, ok: false, found: false, error: 'MAX_BYTES_EXCEEDED' });
+      continue;
+    }
+    totalBytes += bytes;
+    found += 1;
+    results.push({ index: entry.index, ptr: entry.ptr, sessionId: entry.sessionId, seq: entry.seq, ok: true, found: true, frame, bytes });
+  }
+
+  return {
+    ok: true,
+    engine: 'jsonl-fallback',
+    requested: capped.length,
+    ...(clientTruncated ? { requestedTotal: ptrs.length, clientTruncated: true } : {}),
+    found,
+    missing,
+    truncated: Boolean(clientTruncated || byteTruncated),
+    totalBytes,
+    results,
+  };
 }
 
 function isAmbiguousResponse(res) {
@@ -795,6 +974,16 @@ export function createToolLogReadDef({
           limit: Math.max(1, Math.min(50, Number(args.limit) || 20)),
         });
         return res || { ok: false, error: 'tool log search unavailable' };
+      }
+
+      if (Array.isArray(args.ptrs) && args.ptrs.length > 0) {
+        return batchReadV4LogFrames(args.ptrs, {
+          kernel: execCtx?.kernel || null,
+          store: activeStore,
+          dataDir,
+          maxBytes: args.maxBytes && Number(args.maxBytes) > 0 ? Number(args.maxBytes) : BATCH_OPEN_DEFAULT_MAX_BYTES,
+          timeoutMs: args.timeoutMs && Number(args.timeoutMs) > 0 ? Number(args.timeoutMs) : 4000,
+        });
       }
 
       if (!ptr) {

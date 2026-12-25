@@ -21,7 +21,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { FRAME } from '../session/frame.mjs';
+import { FRAME, ATTACHMENT_ID_RE, sanitizeAttachmentRef } from '../session/frame.mjs';
 import { estimateTokens, frameTokens } from './context-budget.mjs';
 import { buildRuntimeTail, normalizeTailSections } from './runtime-tail.mjs';
 import {
@@ -78,6 +78,77 @@ import {
   prepareOpenQuestionsHandoff,
   verifyOpenQuestionsHandoff,
 } from '../memory/huanqi/open-questions-ledger.mjs';
+import { validateHuanqiRepairPlan } from '../organs/huanqi-repair-plan.mjs';
+
+/**
+ * 补救方案契约校验桥接层（可选/可观测，仅向外部返回匿名校验结论，绝不回传原文或路径）。
+ */
+export function validateTargetedRepairPlanBridge(bridgeInput) {
+  if (!bridgeInput || typeof bridgeInput !== 'object') return null;
+  if (bridgeInput.context && bridgeInput.proposal) {
+    return validateHuanqiRepairPlan(bridgeInput.context, bridgeInput.proposal);
+  }
+  return { ok: false, disposition: 'keep-original', canApply: false, code: 'INVALID_BRIDGE_INPUT' };
+}
+
+/**
+ * 计算手动换气双指标：
+ *   - compactorSavedTokens：压缩器估算的历史整理节省量
+ *   - nextTurnNetFreedTokens：按相同预算与输入重新编译后的下一轮净释放空间
+ *   - backfilledByCandidateHistory：是否因候选历史回填抵消了压缩收益
+ */
+export function computeManualHuanqiDualMetrics({
+  compactorSavedTokens = 0,
+  beforeNextTurnTokens = null,
+  afterNextTurnTokens = null,
+  budgetTokens = null,
+  targetWatermark = null,
+  reserveTokens = null,
+} = {}) {
+  const compSaved = Math.max(0, Math.round(Number(compactorSavedTokens) || 0));
+  const hasBefore = beforeNextTurnTokens !== null && beforeNextTurnTokens !== undefined && Number.isFinite(Number(beforeNextTurnTokens));
+  const hasAfter = afterNextTurnTokens !== null && afterNextTurnTokens !== undefined && Number.isFinite(Number(afterNextTurnTokens));
+  const beforeTok = hasBefore ? Math.max(0, Math.round(Number(beforeNextTurnTokens))) : null;
+  const afterTok = hasAfter ? Math.max(0, Math.round(Number(afterNextTurnTokens))) : null;
+  const budgetTok = budgetTokens !== null && budgetTokens !== undefined && Number.isFinite(Number(budgetTokens)) && Number(budgetTokens) > 0
+    ? Math.round(Number(budgetTokens))
+    : null;
+  const rawNetFreed = (beforeTok !== null && afterTok !== null) ? (beforeTok - afterTok) : null;
+  const nextTurnNetFreedTokens = rawNetFreed !== null ? rawNetFreed : 0;
+  const backfilledByCandidateHistory = Boolean(
+    compSaved > 0
+    && rawNetFreed !== null
+    && rawNetFreed < Math.max(1, Math.floor(compSaved * 0.5))
+  );
+  const effTargetWatermark = targetWatermark !== null && targetWatermark !== undefined && Number.isFinite(Number(targetWatermark))
+    ? Math.min(0.95, Math.max(0.1, Number(targetWatermark)))
+    : null;
+  const effReserveTokens = reserveTokens !== null && reserveTokens !== undefined && Number.isFinite(Number(reserveTokens)) && Number(reserveTokens) >= 0
+    ? Math.round(Number(reserveTokens))
+    : null;
+  let targetCeilingTokens = null;
+  if (budgetTok !== null) {
+    const byWm = effTargetWatermark !== null ? Math.floor(budgetTok * effTargetWatermark) : budgetTok;
+    const byReserve = effReserveTokens !== null ? Math.max(0, budgetTok - effReserveTokens) : budgetTok;
+    if (effTargetWatermark !== null || effReserveTokens !== null) {
+      targetCeilingTokens = Math.min(byWm, byReserve);
+    }
+  }
+  const targetReached = (targetCeilingTokens !== null && afterTok !== null)
+    ? afterTok <= targetCeilingTokens
+    : null;
+  return {
+    compactorSavedTokens: compSaved,
+    nextTurnNetFreedTokens,
+    nextTurnBeforeTokens: beforeTok,
+    nextTurnAfterTokens: afterTok,
+    backfilledByCandidateHistory,
+    targetWatermark: effTargetWatermark,
+    reserveTokens: effReserveTokens,
+    targetCeilingTokens,
+    targetReached,
+  };
+}
 
 export const SIX_SLOT_ORDER = Object.freeze([
   'persona',
@@ -319,6 +390,98 @@ export function canonicalizeTools(tools) {
   }
   normalized.sort((a, b) => compareLex(a.name, b.name));
   return normalized.map((x) => x.spec);
+}
+
+/**
+ * 保留数组顺序的工具规范化：仅对每个工具 schema 内部 key 做字典序规范化，不重排工具顺序。
+ * 供 append-only tiered 工具表使用，确保已冻结前缀位置逐字节稳定。
+ */
+export function canonicalizeToolsPreserveOrder(tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return [];
+  const out = [];
+  for (const t of tools) {
+    if (!t || typeof t !== 'object') continue;
+    out.push(canonicalizeJsonValue(t));
+  }
+  return out;
+}
+
+/**
+ * Append-Only 分层工具表规范化：
+ *   - Zone A（核心常驻工具 baseSpecs）：按工具名字典序冻结在前缀；
+ *   - Zone B（扩展组 appendedGroupSpecsList）：按激活轮次单调追加到末尾，每组内部做字典序规范化，
+ *     绝不插进 Zone A 中部破坏工具前缀缓存。
+ */
+export function canonicalizeTieredToolsAppendOnly(baseSpecs, appendedGroupSpecsList = []) {
+  const zoneA = canonicalizeTools(baseSpecs);
+  const seenNames = new Set();
+  for (const spec of zoneA) {
+    const name = String((spec && spec.function && spec.function.name) || (spec && spec.name) || '').trim();
+    if (name) seenNames.add(name);
+  }
+  const zoneB = [];
+  const groups = Array.isArray(appendedGroupSpecsList) ? appendedGroupSpecsList : [];
+  for (const groupSpecs of groups) {
+    if (!Array.isArray(groupSpecs) || groupSpecs.length === 0) continue;
+    const sortedGroup = canonicalizeTools(groupSpecs);
+    for (const spec of sortedGroup) {
+      const name = String((spec && spec.function && spec.function.name) || (spec && spec.name) || '').trim();
+      if (name && seenNames.has(name)) continue;
+      if (name) seenNames.add(name);
+      zoneB.push(spec);
+    }
+  }
+  return zoneA.concat(zoneB);
+}
+
+/**
+ * KV-Cache 盈亏平衡评估（纯函数）：
+ *   比较「未来预计剩余回合累计节省」与「打断前缀缓存后一次重算净惩罚成本」。
+ */
+export function evaluateCacheBreakEven({
+  savedTokens = 0,
+  brokenPrefixTokens = 0,
+  expectedTurnsRemaining = 4,
+  missPenaltyRatio = undefined,
+  cacheReadRatio = undefined,
+  usageRatio = undefined,
+  emergencyThreshold = 0.88,
+} = {}) {
+  const safeSaved = Math.max(0, Number(savedTokens) || 0);
+  const safeBroken = Math.max(0, Number(brokenPrefixTokens) || 0);
+  const turns = Number.isFinite(Number(expectedTurnsRemaining))
+    ? Math.max(0, Number(expectedTurnsRemaining))
+    : 4;
+  const penalty = Number.isFinite(Number(missPenaltyRatio))
+    ? clamp(Number(missPenaltyRatio), 0, 1)
+    : (Number.isFinite(Number(cacheReadRatio)) ? clamp(1 - Number(cacheReadRatio), 0, 1) : 0.9);
+  const expectedGainTokens = Math.round(safeSaved * turns);
+  const cacheBreakCostTokens = Math.round(safeBroken * penalty);
+  const breakEvenRatio = cacheBreakCostTokens > 0
+    ? Number((expectedGainTokens / cacheBreakCostTokens).toFixed(4))
+    : (expectedGainTokens > 0 ? Infinity : 0);
+  const emergencyBypass = Boolean(
+    Number.isFinite(Number(usageRatio)) && Number(usageRatio) >= emergencyThreshold
+  );
+  const profitable = expectedGainTokens >= cacheBreakCostTokens && (safeSaved > 0 || safeBroken === 0);
+  const shouldReject = Boolean(!emergencyBypass && safeBroken > 0 && expectedGainTokens < cacheBreakCostTokens);
+  const hint = shouldReject
+    ? `预计节省 ${expectedGainTokens} tokens 小于前缀重算成本 ${cacheBreakCostTokens} tokens（breakEvenRatio=${breakEvenRatio}），建议优先使用无损掩码`
+    : null;
+  return {
+    profitable,
+    shouldReject,
+    emergencyBypass,
+    savedTokens: Math.round(safeSaved),
+    brokenPrefixTokens: Math.round(safeBroken),
+    expectedTurnsRemaining: turns,
+    missPenaltyRatio: penalty,
+    expectedGainTokens,
+    cacheBreakCostTokens,
+    breakEvenRatio,
+    netExpectedTokens: expectedGainTokens - cacheBreakCostTokens,
+    hint,
+  };
 }
 
 /**
@@ -1268,11 +1431,35 @@ function prepareMessageForFingerprint(msg) {
  * 计算本次模型请求的前缀 SHA-256 指纹链（覆盖规范化 tools[] 与逐条 messages[]）。
  * 对超大 base64 图片块先折算短 SHA-256 摘要，避免每步重复 JSON.stringify 数 MB 原始图像。
  */
-export function computePrefixFingerprint(messages, tools = []) {
-  const canonicalTools = canonicalizeTools(tools);
+export function computePrefixFingerprint(messages, tools = [], opts = {}) {
+  const preserveToolOrder = Boolean(opts && opts.preserveToolOrder === true);
+  const canonicalTools = preserveToolOrder
+    ? canonicalizeToolsPreserveOrder(tools)
+    : canonicalizeTools(tools);
   const toolsJson = JSON.stringify(canonicalTools);
   const toolsHash = sha256Hex(toolsJson);
   const toolsTokens = canonicalTools.length ? estimateTokens(toolsJson) : 0;
+  const toolEntries = [];
+  let prevToolCumHash = '';
+  let toolCumTokens = 0;
+  for (let i = 0; i < canonicalTools.length; i++) {
+    const spec = canonicalTools[i];
+    const specJson = JSON.stringify(spec);
+    const toolHash = sha256Hex(specJson);
+    const tokens = estimateTokens(specJson);
+    const name = String((spec && spec.function && spec.function.name) || (spec && spec.name) || '');
+    const cumulativeHash = sha256Hex(prevToolCumHash + '\0' + toolHash);
+    toolCumTokens += tokens;
+    toolEntries.push({
+      index: i,
+      name,
+      toolHash,
+      tokens,
+      cumulativeHash,
+      cumulativeTokens: toolCumTokens,
+    });
+    prevToolCumHash = cumulativeHash;
+  }
 
   const list = Array.isArray(messages) ? messages : [];
   const entries = [];
@@ -1305,6 +1492,7 @@ export function computePrefixFingerprint(messages, tools = []) {
     toolsHash,
     toolsTokens,
     toolsCount: canonicalTools.length,
+    toolEntries,
     systemHash: entries[0] && entries[0].role === 'system' ? entries[0].msgHash : null,
     systemTokens: entries[0] && entries[0].role === 'system' ? entries[0].tokens : 0,
     messageCount: entries.length,
@@ -1334,23 +1522,69 @@ export function analyzePrefixCacheStability(prevFp, currFp) {
       currMessageCount: curr.messageCount,
       breakAtIndex: -1,
       breakReason: 'first_request',
+      firstDiffSlot: 'none',
+      historyBoundaryChanged: false,
+      toolSchemaVersionChanged: false,
+      toolsPrefixStableCount: 0,
+      toolsAppendedOnly: false,
+      toolPrefixPreserved: true,
+      toolAppendDeltaTokens: 0,
     };
   }
 
   if (prevFp.toolsHash !== curr.toolsHash) {
+    const prevTools = Array.isArray(prevFp.toolEntries) ? prevFp.toolEntries : [];
+    const currTools = Array.isArray(curr.toolEntries) ? curr.toolEntries : [];
+    const minToolLen = Math.min(prevTools.length, currTools.length);
+    let toolsPrefixStableCount = 0;
+    let matchedToolTokensRaw = 0;
+    for (let i = 0; i < minToolLen; i++) {
+      const pt = prevTools[i];
+      const ct = currTools[i];
+      if (pt && ct && pt.toolHash === ct.toolHash && pt.name === ct.name) {
+        toolsPrefixStableCount += 1;
+        matchedToolTokensRaw += Number(ct.tokens) || 0;
+      } else {
+        break;
+      }
+    }
+    const toolsAppendedOnly = Boolean(
+      prevTools.length > 0
+      && toolsPrefixStableCount === prevTools.length
+      && currTools.length > prevTools.length
+    );
+    const prevTotal = prevFp.totalTokens || 0;
+    const currTotal = curr.totalTokens || 0;
+    const prefixMatchTokens = toolsAppendedOnly
+      ? (prevFp.toolsTokens > 0
+          ? Math.min(prevFp.toolsTokens, curr.toolsTokens || 0)
+          : Math.min(curr.toolsTokens || 0, matchedToolTokensRaw))
+      : 0;
+    const prefixMatchRatio = prevTotal > 0 ? Math.min(1, Number((prefixMatchTokens / prevTotal).toFixed(6))) : 0;
+    const currPrefixRatio = currTotal > 0 ? Math.min(1, Number((prefixMatchTokens / currTotal).toFixed(6))) : 0;
+    const toolAppendDeltaTokens = toolsAppendedOnly
+      ? Math.max(0, (curr.toolsTokens || 0) - prefixMatchTokens)
+      : 0;
     return {
       isFirstRequest: false,
       prefixStable: false,
-      prefixMatchTokens: 0,
-      prevTotalTokens: prevFp.totalTokens,
-      currTotalTokens: curr.totalTokens,
-      prefixMatchRatio: 0,
-      currPrefixRatio: 0,
+      prefixMatchTokens,
+      prevTotalTokens: prevTotal,
+      currTotalTokens: currTotal,
+      prefixMatchRatio,
+      currPrefixRatio,
       matchedMessages: 0,
       prevMessageCount: prevFp.messageCount,
       currMessageCount: curr.messageCount,
       breakAtIndex: -1,
-      breakReason: 'tools_changed',
+      breakReason: toolsAppendedOnly ? 'tools_appended' : 'tools_changed',
+      firstDiffSlot: 'tools',
+      historyBoundaryChanged: prevFp.messageCount !== curr.messageCount,
+      toolSchemaVersionChanged: true,
+      toolsPrefixStableCount,
+      toolsAppendedOnly,
+      toolPrefixPreserved: toolsAppendedOnly,
+      toolAppendDeltaTokens,
     };
   }
 
@@ -1359,6 +1593,7 @@ export function analyzePrefixCacheStability(prevFp, currFp) {
   const minLen = Math.min(prevFp.entries.length, curr.entries.length);
   let breakAtIndex = -1;
   let breakReason = null;
+  let firstDiffSlot = 'none';
 
   for (let i = 0; i < minLen; i++) {
     const pe = prevFp.entries[i];
@@ -1370,22 +1605,29 @@ export function analyzePrefixCacheStability(prevFp, currFp) {
       breakAtIndex = i;
       if (i === 0 && (pe.role === 'system' || ce.role === 'system')) {
         breakReason = 'system_prompt_changed';
+        firstDiffSlot = 'system';
       } else if (pe.role === 'tool' || ce.role === 'tool') {
         breakReason = 'history_tool_result_mutated';
+        firstDiffSlot = 'history';
       } else if (pe.role === 'user' || ce.role === 'user') {
         breakReason = 'history_user_mutated';
+        firstDiffSlot = 'history';
       } else {
         breakReason = 'history_message_mutated';
+        firstDiffSlot = 'history';
       }
       break;
     }
   }
 
   let prefixStable = breakAtIndex === -1;
+  let historyBoundaryChanged = prevFp.messageCount !== curr.messageCount;
   if (prefixStable && curr.entries.length < prevFp.entries.length) {
     prefixStable = false;
     breakAtIndex = curr.entries.length;
     breakReason = 'history_truncated_or_compacted';
+    firstDiffSlot = 'history';
+    historyBoundaryChanged = true;
   }
 
   const prevTotal = prevFp.totalTokens || 0;
@@ -1406,6 +1648,13 @@ export function analyzePrefixCacheStability(prevFp, currFp) {
     currMessageCount: curr.messageCount,
     breakAtIndex,
     breakReason,
+    firstDiffSlot,
+    historyBoundaryChanged,
+    toolSchemaVersionChanged: false,
+    toolsPrefixStableCount: curr.toolsCount,
+    toolsAppendedOnly: false,
+    toolPrefixPreserved: true,
+    toolAppendDeltaTokens: 0,
   };
 }
 
@@ -1517,6 +1766,7 @@ const DIALOG_FRAME_TYPES = new Set([
 
 export const DELEGATED_TASK_CLOSED_EVENT = 'delegated_task_closed';
 export const COMPANION_BUS_NOTE_EVENT = 'companion_bus_note';
+export const DEFAULT_MAX_ACTIVE_IMAGES = 4;
 export const MAX_PROJECTED_BUS_NOTES_PER_USER = 4;
 export const MAX_BUS_NOTE_CHARS = 120;
 
@@ -1916,6 +2166,85 @@ export const DEFAULT_MIN_COMPACT_TOKENS = 2000;
 export const DEFAULT_MIN_SAVED_TOKENS = 1000;
 export const CONSERVATION_ANCHORS_HEADER = '【关键信息守恒锚点（Conservation Anchors）】';
 const MAX_CONSERVATION_ROWS = 96;
+const DEFAULT_TARGETED_REPAIR_MAX_ROWS = 24;
+const DEFAULT_TARGETED_REPAIR_MAX_TOKENS = 1200;
+const DEFAULT_TARGETED_REPAIR_MAX_MS = 250;
+const DEFAULT_TARGETED_REPAIR_NO_IMPROVE_LIMIT = 2;
+
+function anonymousCountsByType(items) {
+  const counts = {};
+  if (!Array.isArray(items)) return counts;
+  for (const item of items) {
+    const rawType = item && typeof item === 'object' ? String(item.type || 'unknown') : 'unknown';
+    const key = rawType.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48) || 'unknown';
+    counts[key] = (counts[key] || 0) + 1;
+  }
+  const sorted = {};
+  for (const k of Object.keys(counts).sort()) sorted[k] = counts[k];
+  return sorted;
+}
+
+function getExactRestoreRequiredCount(auditObj) {
+  if (!auditObj || typeof auditObj !== 'object') return 0;
+  if (Number.isFinite(Number(auditObj.exactRestoreRequiredCount))) {
+    return Math.max(0, Math.floor(Number(auditObj.exactRestoreRequiredCount)));
+  }
+  return Array.isArray(auditObj.restoreRequired) ? auditObj.restoreRequired.length : 0;
+}
+
+function getMissingCriticalCount(auditObj) {
+  if (!auditObj || typeof auditObj !== 'object') return 0;
+  if (Number.isFinite(Number(auditObj.missingCriticalCount))) {
+    return Math.max(0, Math.floor(Number(auditObj.missingCriticalCount)));
+  }
+  return Array.isArray(auditObj.missingCritical) ? auditObj.missingCritical.length : 0;
+}
+
+function extractTemporalVersionQualifiers(text) {
+  const s = String(text || '');
+  const parts = [];
+  const verMatch = s.match(/\bv\d+(?:\.\d+){1,3}(?:-[A-Za-z0-9._-]+)?\b/i);
+  if (verMatch) parts.push(`ver=${verMatch[0]}`);
+  const dateMatch = s.match(/\b20\d{2}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2})?Z?)?\b/);
+  if (dateMatch) parts.push(`at=${dateMatch[0]}`);
+  return parts;
+}
+
+function buildQualifiedConflictFact(conflict, frameEntries, faithfulFactForUnit) {
+  const baseFact = faithfulFactForUnit(conflict);
+  if (!baseFact) return '';
+  const qualifiers = [];
+  const subj = sanitizeAnchorFactText(conflict?.subject || '', 48);
+  if (subj) qualifiers.push(`subject=${subj}`);
+  const status = String(conflict?.status || 'contradicted').replace(/[^A-Za-z0-9_-]/g, '_');
+  qualifiers.push(`status=${status}`);
+  const fullSentence = findContainingSentenceInEntries(baseFact, frameEntries, 180) || baseFact;
+  qualifiers.push(...extractTemporalVersionQualifiers(fullSentence));
+  const condMatch = fullSentence.match(/(?:仅当|除非|如果|若|在.{1,20}时|until|unless|only if|when)\s*[^，。；;]{1,36}/i);
+  if (condMatch) qualifiers.push(`cond=${sanitizeAnchorFactText(condMatch[0], 40)}`);
+  const qualStr = qualifiers.length ? `[限定:${qualifiers.join('|')}] ` : '';
+  return `${qualStr}${baseFact}`;
+}
+
+function auditFailureScoreTuple(auditObj) {
+  const conflicts = Array.isArray(auditObj?.conflicts) ? auditObj.conflicts.length : 0;
+  const exactReq = getExactRestoreRequiredCount(auditObj);
+  const missingCrit = getMissingCriticalCount(auditObj);
+  const retention = Number(auditObj?.retention || 0);
+  const critRetention = Number(auditObj?.criticalRetention || 0);
+  return { conflicts, exactReq, missingCrit, retention, critRetention };
+}
+
+function isAuditStrictlyBetter(candAudit, baseAudit) {
+  const c = auditFailureScoreTuple(candAudit);
+  const b = auditFailureScoreTuple(baseAudit);
+  if (c.conflicts !== b.conflicts) return c.conflicts < b.conflicts;
+  if (c.exactReq !== b.exactReq) return c.exactReq < b.exactReq;
+  if (c.missingCrit !== b.missingCrit) return c.missingCrit < b.missingCrit;
+  const cRetSum = c.retention + c.critRetention;
+  const bRetSum = b.retention + b.critRetention;
+  return cRetSum > bRetSum + 1e-6;
+}
 
 /**
  * 解析 Huanqi 压缩保真度与密度门控开关（v4.3.2 默认 true；
@@ -2091,6 +2420,11 @@ export function applyHuanqiCompactionFidelityGate({
         conflictCount: 0,
         preMissingCriticalCount: 0,
         missingCriticalCount: 0,
+        preExactRestoreRequiredCount: 0,
+        exactRestoreRequiredCount: 0,
+        missingCriticalByType: {},
+        conflictByType: {},
+        targetedRepair: { triggered: false, rounds: 0, addedRows: 0, addedTokens: 0, elapsedMs: 0, stopReason: 'disabled', improved: false, budgetExhausted: false },
         reasons: [],
         elapsedMs: Number((performance.now() - t0).toFixed(4)),
       },
@@ -2134,6 +2468,11 @@ export function applyHuanqiCompactionFidelityGate({
         conflictCount: 0,
         preMissingCriticalCount: 0,
         missingCriticalCount: 0,
+        preExactRestoreRequiredCount: 0,
+        exactRestoreRequiredCount: 0,
+        missingCriticalByType: {},
+        conflictByType: {},
+        targetedRepair: { triggered: false, rounds: 0, addedRows: 0, addedTokens: 0, elapsedMs: 0, stopReason: 'empty_source', improved: false, budgetExhausted: false },
         reasons: [],
         elapsedMs: Number((performance.now() - t0).toFixed(4)),
       },
@@ -2302,7 +2641,9 @@ export function applyHuanqiCompactionFidelityGate({
 
   const appendAnchorLines = (baseText, items) => {
     const anchorLines = items.map((item) => {
-      const tag = item.kind === 'conflict_restore' ? `conflict-restore/${item.type}` : item.type;
+      const tag = item.kind === 'conflict_restore'
+        ? `conflict-restore/${item.type}`
+        : (item.kind === 'conflict_qualified' ? `conflict-qualified/${item.type}` : item.type);
       return `- ${item.raw} ; [${tag}] ${item.ptr}`;
     });
     if (baseText.includes(CONSERVATION_ANCHORS_HEADER)) {
@@ -2317,43 +2658,215 @@ export function applyHuanqiCompactionFidelityGate({
     applied = true;
   }
 
-  // Second pass: if all high-weight critical & obligation anchors were scheduled yet overall
-  // retention I(orig -> summary) still sits below minRetention, promote the highest-weight
-  // remaining missing units within remaining maxRestoreAnchors budget (never starving obligations).
+  // Second pass: targeted fidelity repair triggered NOT only when retention < threshold,
+  // but also when retention ratios pass while exactRestoreRequiredCount > 0 or conflictCount > 0.
+  // Enforces triple hard caps (maxRows, maxTokens, maxMs) + consecutive no-improve early stop.
+  // NEVER raises MAX_CONSERVATION_ROWS above 96 and NEVER lowers fidelity gate thresholds.
   const effectiveMinRetention = Number.isFinite(Number(auditOpts.minRetention))
     ? Number(auditOpts.minRetention)
     : (finalAudit.thresholds?.minRetention ?? 0.75);
-  if (!finalAudit.pass && finalAudit.retention < effectiveMinRetention && restoredItems.length < maxRestoreAnchors) {
-    const remainingBudget = maxRestoreAnchors - restoredItems.length;
-    const secondaryMissing = (finalAudit.unitBreakdown || [])
-      .filter((u) => u && (u.status === 'missing' || u.status === 'partial') && Number(u.weight) >= 1.0)
-      .sort((a, b) => b.weight * (1 - b.support) - a.weight * (1 - a.support));
-    const secondaryItems = [];
-    for (const u of secondaryMissing) {
-      if (secondaryItems.length >= remainingBudget) break;
-      const fact = faithfulFactForUnit(u);
-      if (!fact) continue;
-      const dedupKey = u.key || JSON.stringify([u.type, u.subject, u.value ?? fact, u.polarity]);
-      if (seenKeys.has(dedupKey) || seenFacts.has(fact.toLowerCase())) continue;
-      seenKeys.add(dedupKey);
-      seenFacts.add(fact.toLowerCase());
-      const loc = locateSourcePointerForUnit(u, frameEntries, sessionId, coveredFromSeq, coveredToSeq);
-      secondaryItems.push({
-        kind: 'retention_restore',
-        type: u.type || 'proposition',
-        status: u.status,
-        weight: Number(u.weight) || 1.2,
-        raw: fact,
-        seq: loc.seq,
-        ptr: loc.ptr,
-        reason: 'retention_below_threshold',
-      });
-    }
-    if (secondaryItems.length > 0) {
-      restoredItems.push(...secondaryItems);
-      finalSummaryText = appendAnchorLines(finalSummaryText, secondaryItems);
-      finalAudit = audit(finalSummaryText);
-      applied = true;
+  const repairMaxRowsCap = Number.isFinite(Number(opts?.targetedRepairMaxRows))
+    ? Math.max(0, Math.floor(Number(opts.targetedRepairMaxRows)))
+    : DEFAULT_TARGETED_REPAIR_MAX_ROWS;
+  const repairMaxTokensCap = Number.isFinite(Number(opts?.targetedRepairMaxTokens))
+    ? Math.max(0, Math.floor(Number(opts.targetedRepairMaxTokens)))
+    : DEFAULT_TARGETED_REPAIR_MAX_TOKENS;
+  const repairMaxMsCap = Number.isFinite(Number(opts?.targetedRepairMaxMs))
+    ? Math.max(1, Number(opts.targetedRepairMaxMs))
+    : DEFAULT_TARGETED_REPAIR_MAX_MS;
+  const repairNoImproveLimit = Number.isFinite(Number(opts?.targetedRepairMaxNoImproveSteps))
+    ? Math.max(1, Math.floor(Number(opts.targetedRepairMaxNoImproveSteps)))
+    : DEFAULT_TARGETED_REPAIR_NO_IMPROVE_LIMIT;
+
+  const needsTargetedRepair = !finalAudit.pass && (
+    finalAudit.retention < effectiveMinRetention
+    || getExactRestoreRequiredCount(finalAudit) > 0
+    || (Array.isArray(finalAudit.conflicts) && finalAudit.conflicts.length > 0)
+  );
+  const initialRemainingBudget = Math.max(0, maxRestoreAnchors - restoredItems.length);
+  const repairPlanValidation = opts?.repairPlanBridge
+    ? validateTargetedRepairPlanBridge(opts.repairPlanBridge)
+    : null;
+
+  const targetedRepair = {
+    triggered: false,
+    rounds: 0,
+    addedRows: 0,
+    addedTokens: 0,
+    elapsedMs: 0,
+    stopReason: 'not_needed',
+    maxRows: Math.min(initialRemainingBudget, repairMaxRowsCap),
+    maxTokens: repairMaxTokensCap,
+    maxMs: repairMaxMsCap,
+    noImproveStop: false,
+    improved: false,
+    budgetExhausted: !finalAudit.pass && initialRemainingBudget === 0,
+    ...(repairPlanValidation ? { repairPlanValidation } : {}),
+  };
+
+  // Deduplication keyed on (seq, ptr, type, normalizedFact, qualifiers)
+  // so verified identical evidence is reused while cross-time / cross-version / cross-seq
+  // changes are NEVER collapsed.
+  const verifiedEvidenceKeys = new Set();
+  for (const existing of restoredItems) {
+    const qual = extractTemporalVersionQualifiers(existing.raw).join('|');
+    verifiedEvidenceKeys.add(`${existing.seq ?? 'none'}\0${existing.ptr || ''}\0${existing.type || ''}\0${String(existing.raw || '').toLowerCase()}\0${qual}`);
+  }
+
+  if (needsTargetedRepair) {
+    if (initialRemainingBudget === 0 || targetedRepair.maxRows === 0) {
+      targetedRepair.stopReason = 'row_budget_exhausted';
+      targetedRepair.budgetExhausted = true;
+    } else if (repairMaxTokensCap === 0) {
+      targetedRepair.stopReason = 'token_budget_exhausted';
+      targetedRepair.budgetExhausted = true;
+    } else {
+      targetedRepair.triggered = true;
+      const repairT0 = performance.now();
+      let noImproveSteps = 0;
+      const maxRounds = Math.min(6, targetedRepair.maxRows);
+
+      while (!finalAudit.pass && targetedRepair.rounds < maxRounds) {
+        const elapsed = performance.now() - repairT0;
+        if (elapsed >= repairMaxMsCap) {
+          targetedRepair.stopReason = 'time_budget_exhausted';
+          targetedRepair.budgetExhausted = true;
+          break;
+        }
+        const remRows = targetedRepair.maxRows - targetedRepair.addedRows;
+        const remTokens = repairMaxTokensCap - targetedRepair.addedTokens;
+        if (remRows <= 0) {
+          targetedRepair.stopReason = 'row_budget_exhausted';
+          targetedRepair.budgetExhausted = true;
+          break;
+        }
+        if (remTokens <= 0) {
+          targetedRepair.stopReason = 'token_budget_exhausted';
+          targetedRepair.budgetExhausted = true;
+          break;
+        }
+
+        const roundCandidates = [];
+        const pushRoundItem = (item) => {
+          if (roundCandidates.length >= remRows) return false;
+          const qual = extractTemporalVersionQualifiers(item.raw).join('|');
+          const evKey = `${item.seq ?? 'none'}\0${item.ptr || ''}\0${item.type || ''}\0${String(item.raw || '').toLowerCase()}\0${qual}`;
+          if (verifiedEvidenceKeys.has(evKey)) return false;
+          const estLineTokens = estimateTokens(`- ${item.raw} ; [${item.kind}/${item.type}] ${item.ptr}`);
+          if (targetedRepair.addedTokens + roundCandidates.reduce((a, x) => a + x._estTok, 0) + estLineTokens > repairMaxTokensCap) {
+            return false;
+          }
+          verifiedEvidenceKeys.add(evKey);
+          roundCandidates.push({ ...item, _estTok: estLineTokens });
+          return true;
+        };
+
+        // 1. Conflict qualification: preserve seq/time/version/subject/polarity/condition boundary.
+        //    NEVER auto-adopt latest value to overwrite historical constraints.
+        for (const c of (finalAudit.conflicts || [])) {
+          if (roundCandidates.length >= remRows) break;
+          const qFact = buildQualifiedConflictFact(c, frameEntries, faithfulFactForUnit);
+          if (!qFact) continue;
+          const loc = locateSourcePointerForUnit(c, frameEntries, sessionId, coveredFromSeq, coveredToSeq);
+          pushRoundItem({
+            kind: 'conflict_qualified',
+            type: c.type || 'proposition',
+            status: c.status || 'contradicted',
+            weight: 10,
+            raw: qFact,
+            seq: loc.seq,
+            ptr: loc.ptr,
+            reason: c.reason || 'conflict_qualified_preserve_boundary',
+          });
+        }
+
+        // 2. Exact restore required units (status !== SUPPORTED or support < 1), preserving seq/ptr & polarity
+        const exactList = Array.isArray(finalAudit.restoreRequired) ? finalAudit.restoreRequired : [];
+        for (const u of exactList.slice().sort((a, b) => (Number(b.weight) || 0) - (Number(a.weight) || 0))) {
+          if (roundCandidates.length >= remRows) break;
+          const fact = faithfulFactForUnit(u);
+          if (!fact) continue;
+          const loc = locateSourcePointerForUnit(u, frameEntries, sessionId, coveredFromSeq, coveredToSeq);
+          pushRoundItem({
+            kind: 'critical_restore',
+            type: u.type || 'critical',
+            status: u.status || 'missing',
+            weight: Number(u.weight) || 2.0,
+            raw: fact,
+            seq: loc.seq,
+            ptr: loc.ptr,
+            reason: 'exact_restore_required',
+          });
+        }
+
+        // 3. Remaining missing/partial units when retention < effectiveMinRetention
+        if (finalAudit.retention < effectiveMinRetention) {
+          const secondaryMissing = (finalAudit.unitBreakdown || [])
+            .filter((u) => u && (u.status === 'missing' || u.status === 'partial') && Number(u.weight) >= 1.0)
+            .sort((a, b) => b.weight * (1 - b.support) - a.weight * (1 - a.support));
+          for (const u of secondaryMissing) {
+            if (roundCandidates.length >= remRows) break;
+            const fact = faithfulFactForUnit(u);
+            if (!fact) continue;
+            const loc = locateSourcePointerForUnit(u, frameEntries, sessionId, coveredFromSeq, coveredToSeq);
+            const dedupKey = u.key || JSON.stringify([u.type, u.subject, u.value ?? fact, u.polarity, loc.seq]);
+            if (seenKeys.has(dedupKey) && seenFacts.has(fact.toLowerCase())) continue;
+            seenKeys.add(dedupKey);
+            seenFacts.add(fact.toLowerCase());
+            pushRoundItem({
+              kind: 'retention_restore',
+              type: u.type || 'proposition',
+              status: u.status,
+              weight: Number(u.weight) || 1.2,
+              raw: fact,
+              seq: loc.seq,
+              ptr: loc.ptr,
+              reason: 'retention_below_threshold',
+            });
+          }
+        }
+
+        if (roundCandidates.length === 0) {
+          targetedRepair.stopReason = (targetedRepair.addedTokens >= repairMaxTokensCap)
+            ? 'token_budget_exhausted'
+            : 'no_more_repair_candidates';
+          break;
+        }
+
+        targetedRepair.rounds += 1;
+        const cleanRoundItems = roundCandidates.map(({ _estTok, ...rest }) => rest);
+        const roundTokens = roundCandidates.reduce((a, x) => a + x._estTok, 0);
+        const trialSummary = appendAnchorLines(finalSummaryText, cleanRoundItems);
+        const trialAudit = audit(trialSummary);
+
+        targetedRepair.addedRows += cleanRoundItems.length;
+        targetedRepair.addedTokens += roundTokens;
+
+        if (trialAudit.pass || isAuditStrictlyBetter(trialAudit, finalAudit)) {
+          restoredItems.push(...cleanRoundItems);
+          finalSummaryText = trialSummary;
+          finalAudit = trialAudit;
+          applied = true;
+          targetedRepair.improved = true;
+          noImproveSteps = 0;
+          if (finalAudit.pass) {
+            targetedRepair.stopReason = 'passed';
+            break;
+          }
+        } else {
+          noImproveSteps += 1;
+          if (noImproveSteps >= repairNoImproveLimit) {
+            targetedRepair.noImproveStop = true;
+            targetedRepair.stopReason = 'early_stop_no_improvement';
+            break;
+          }
+        }
+      }
+
+      if (targetedRepair.stopReason === 'not_needed') {
+        targetedRepair.stopReason = finalAudit.pass ? 'passed' : 'max_rounds_reached';
+      }
+      targetedRepair.elapsedMs = Number((performance.now() - repairT0).toFixed(4));
     }
   }
 
@@ -2441,8 +2954,15 @@ export function applyHuanqiCompactionFidelityGate({
       restoredItems,
       preConflictCount: preAudit.conflicts.length,
       conflictCount: finalAudit.conflicts.length,
-      preMissingCriticalCount: preAudit.missingCritical.length,
-      missingCriticalCount: finalAudit.missingCritical.length,
+      preMissingCriticalCount: getMissingCriticalCount(preAudit),
+      missingCriticalCount: getMissingCriticalCount(finalAudit),
+      preExactRestoreRequiredCount: getExactRestoreRequiredCount(preAudit),
+      exactRestoreRequiredCount: getExactRestoreRequiredCount(finalAudit),
+      preMissingCriticalByType: preAudit.missingCriticalByType || anonymousCountsByType(preAudit.missingCritical),
+      missingCriticalByType: finalAudit.missingCriticalByType || anonymousCountsByType(finalAudit.missingCritical),
+      preConflictByType: preAudit.conflictByType || anonymousCountsByType(preAudit.conflicts),
+      conflictByType: finalAudit.conflictByType || anonymousCountsByType(finalAudit.conflicts),
+      targetedRepair,
       reasons: finalAudit.reasons,
       elapsedMs: Number((performance.now() - t0).toFixed(4)),
     },
@@ -2461,6 +2981,12 @@ function planNativeCompaction({
   budgetTokens = undefined,
   minCompactTokens = undefined,
   minSavedTokens = undefined,
+  rejectNonPositiveSavings = false,
+  cacheBreakEven = undefined,
+  enforceCacheBreakEven = false,
+  expectedTurnsRemaining = undefined,
+  cacheBreakPenaltyRatio = undefined,
+  usageRatio = undefined,
 } = {}) {
   const sid = String(sessionId || '').trim();
   if (!store || !sid) {
@@ -2549,6 +3075,9 @@ function planNativeCompaction({
     ? Math.max(0, Math.floor(Number(minSavedTokens)))
     : (autoGuard ? defaultMinSaved : 0);
 
+  const autoRejectNonPositive = normReason === 'watermark'
+    || normReason === 'huanqi-break'
+    || normReason === 'huanqi-intervene';
   const built = buildCompactionSlicePlan({
     sid,
     rawFrames,
@@ -2558,8 +3087,15 @@ function planNativeCompaction({
     reason: normReason,
     force: Boolean(force),
     dryRun: Boolean(dryRun),
+    budgetTokens: Number.isFinite(bTok) && bTok > 0 ? bTok : undefined,
     minCompactTokens: effMinCompactTokens,
     minSavedTokens: effMinSavedTokens,
+    rejectNonPositiveSavings: Boolean(rejectNonPositiveSavings || autoRejectNonPositive),
+    cacheBreakEven,
+    enforceCacheBreakEven: Boolean(enforceCacheBreakEven),
+    expectedTurnsRemaining,
+    cacheBreakPenaltyRatio,
+    usageRatio,
   });
 
   if (!force && !dryRun && effMinCompactTokens > 0 && built.toCompactTokens < effMinCompactTokens) {
@@ -2594,8 +3130,15 @@ function buildCompactionSlicePlan({
   reason,
   force,
   dryRun,
+  budgetTokens = undefined,
   minCompactTokens = 0,
   minSavedTokens = 0,
+  rejectNonPositiveSavings = false,
+  cacheBreakEven = undefined,
+  enforceCacheBreakEven = false,
+  expectedTurnsRemaining = undefined,
+  cacheBreakPenaltyRatio = undefined,
+  usageRatio = undefined,
 }) {
   const toCompact = active.slice(0, cut);
   const tailKept = active.slice(cut);
@@ -2631,8 +3174,15 @@ function buildCompactionSlicePlan({
     reason,
     force: Boolean(force),
     dryRun: Boolean(dryRun),
+    budgetTokens,
     minCompactTokens,
     minSavedTokens,
+    rejectNonPositiveSavings: Boolean(rejectNonPositiveSavings),
+    cacheBreakEven,
+    enforceCacheBreakEven: Boolean(enforceCacheBreakEven),
+    expectedTurnsRemaining,
+    cacheBreakPenaltyRatio,
+    usageRatio,
   };
 }
 
@@ -2644,6 +3194,64 @@ const UNRECOVERABLE_ORIGIN_REASONS = new Set([
   'ambiguous_origin',
 ]);
 
+function buildAnonymousCandidateDiagnostic(fidelity, plan, proposedAfterTokens = null, rawSavedTokens = null, actualSavedTokens = 0) {
+  const restoreBudget = Number(fidelity?.restoreBudget || 0);
+  const restoredAnchors = Number(fidelity?.restoredAnchors || 0);
+  const restoreBudgetRemaining = Number.isFinite(Number(fidelity?.restoreBudgetRemaining))
+    ? Math.max(0, Number(fidelity.restoreBudgetRemaining))
+    : Math.max(0, restoreBudget - restoredAnchors);
+  return {
+    cut: Number.isInteger(plan?.cut) ? plan.cut : null,
+    frames: Array.isArray(plan?.toCompact) ? plan.toCompact.length : 0,
+    reasons: Array.isArray(fidelity?.reasons) ? fidelity.reasons.slice(0, 12) : [],
+    retention: fidelity?.retention ?? null,
+    preRetention: fidelity?.preRetention ?? null,
+    criticalRetention: fidelity?.criticalRetention ?? null,
+    preCriticalRetention: fidelity?.preCriticalRetention ?? null,
+    conflictCount: Number(fidelity?.conflictCount || 0),
+    missingCriticalCount: Number(fidelity?.missingCriticalCount || 0),
+    exactRestoreRequiredCount: Number(fidelity?.exactRestoreRequiredCount ?? fidelity?.missingCriticalCount ?? 0),
+    missingCriticalByType: fidelity?.missingCriticalByType && typeof fidelity.missingCriticalByType === 'object'
+      ? { ...fidelity.missingCriticalByType }
+      : {},
+    conflictByType: fidelity?.conflictByType && typeof fidelity.conflictByType === 'object'
+      ? { ...fidelity.conflictByType }
+      : {},
+    restoreBudget,
+    restoredAnchors,
+    restoreBudgetRemaining,
+    obligationCount: Number(fidelity?.obligationCount || 0),
+    missingObligationCount: Number(fidelity?.missingObligationCount || 0),
+    proposedBeforeTokens: Number(plan?.beforeTokens || 0),
+    proposedAfterTokens: Number.isFinite(Number(proposedAfterTokens)) ? Number(proposedAfterTokens) : null,
+    proposedSavedTokens: Number.isFinite(Number(rawSavedTokens))
+      ? Math.max(0, Math.round(Number(rawSavedTokens)))
+      : (Number.isFinite(Number(proposedAfterTokens)) ? Math.max(0, Number(plan?.beforeTokens || 0) - Number(proposedAfterTokens)) : 0),
+    actualSavedTokens: Math.max(0, Math.round(Number(actualSavedTokens) || 0)),
+    targetedRepair: fidelity?.targetedRepair ? { ...fidelity.targetedRepair } : null,
+  };
+}
+
+function isCandidateCloserToPassing(cand, best) {
+  const cf = cand?.fidelity || {};
+  const bf = best?.fidelity || {};
+  const cReasons = Array.isArray(cf.reasons) ? cf.reasons.length : 99;
+  const bReasons = Array.isArray(bf.reasons) ? bf.reasons.length : 99;
+  if (cReasons !== bReasons) return cReasons < bReasons;
+  const cConf = Number(cf.conflictCount || 0);
+  const bConf = Number(bf.conflictCount || 0);
+  if (cConf !== bConf) return cConf < bConf;
+  const cExact = Number(cf.exactRestoreRequiredCount ?? cf.missingCriticalCount ?? 0);
+  const bExact = Number(bf.exactRestoreRequiredCount ?? bf.missingCriticalCount ?? 0);
+  if (cExact !== bExact) return cExact < bExact;
+  const cMiss = Number(cf.missingCriticalCount || 0);
+  const bMiss = Number(bf.missingCriticalCount || 0);
+  if (cMiss !== bMiss) return cMiss < bMiss;
+  const cRet = Number(cf.retention || 0) + Number(cf.criticalRetention || 0);
+  const bRet = Number(bf.retention || 0) + Number(bf.criticalRetention || 0);
+  return cRet > bRet + 1e-6;
+}
+
 function buildFidelityBlockDetails(fidelity, plan, proposedAfterTokens = null, adaptiveFallback = null) {
   if (!fidelity || !fidelity.enabled || fidelity.pass) return null;
   const restoreBudget = Number(fidelity.restoreBudget || 0);
@@ -2651,6 +3259,12 @@ function buildFidelityBlockDetails(fidelity, plan, proposedAfterTokens = null, a
   const restoreBudgetRemaining = Number.isFinite(Number(fidelity.restoreBudgetRemaining))
     ? Math.max(0, Number(fidelity.restoreBudgetRemaining))
     : Math.max(0, restoreBudget - restoredAnchors);
+  const missingCriticalCount = Number(fidelity.missingCriticalCount || 0);
+  const exactRestoreRequiredCount = Number(fidelity.exactRestoreRequiredCount ?? missingCriticalCount);
+  const proposedBeforeTokens = Number(plan?.beforeTokens || 0);
+  const proposedSavedTokens = Number.isFinite(Number(proposedAfterTokens))
+    ? Math.max(0, proposedBeforeTokens - Number(proposedAfterTokens))
+    : 0;
   return {
     blocked: true,
     reasons: Array.isArray(fidelity.reasons) ? fidelity.reasons.slice() : [],
@@ -2659,7 +3273,14 @@ function buildFidelityBlockDetails(fidelity, plan, proposedAfterTokens = null, a
     criticalRetention: fidelity.criticalRetention ?? null,
     preCriticalRetention: fidelity.preCriticalRetention ?? null,
     conflictCount: Number(fidelity.conflictCount || 0),
-    missingCriticalCount: Number(fidelity.missingCriticalCount || 0),
+    missingCriticalCount,
+    exactRestoreRequiredCount,
+    missingCriticalByType: fidelity.missingCriticalByType && typeof fidelity.missingCriticalByType === 'object'
+      ? { ...fidelity.missingCriticalByType }
+      : {},
+    conflictByType: fidelity.conflictByType && typeof fidelity.conflictByType === 'object'
+      ? { ...fidelity.conflictByType }
+      : {},
     restoredAnchors,
     restoreBudget,
     restoreBudgetRemaining,
@@ -2667,8 +3288,15 @@ function buildFidelityBlockDetails(fidelity, plan, proposedAfterTokens = null, a
     missingObligationCount: Number(fidelity.missingObligationCount || 0),
     missingObligationSeqs: Array.isArray(fidelity.missingObligationSeqs) ? fidelity.missingObligationSeqs.slice(0, 32) : [],
     proposedCompactFrames: Array.isArray(plan?.toCompact) ? plan.toCompact.length : 0,
-    proposedBeforeTokens: Number(plan?.beforeTokens || 0),
+    proposedBeforeTokens,
     proposedAfterTokens: Number.isFinite(Number(proposedAfterTokens)) ? Number(proposedAfterTokens) : null,
+    proposedSavedTokens,
+    actualSavedTokens: 0,
+    elapsedMs: Number(fidelity.elapsedMs || 0),
+    ...(fidelity.targetedRepair ? { targetedRepair: { ...fidelity.targetedRepair } } : {}),
+    ...(adaptiveFallback?.initialCandidate ? { initialCandidate: adaptiveFallback.initialCandidate } : {}),
+    ...(adaptiveFallback?.bestCandidate ? { bestCandidate: adaptiveFallback.bestCandidate } : {}),
+    ...(adaptiveFallback ? { scanCount: Number(adaptiveFallback.attemptCount || 0) } : {}),
     ...(adaptiveFallback ? { adaptiveFallback } : {}),
   };
 }
@@ -2686,11 +3314,51 @@ function buildCompactionCandidate(store, plan, { summaryText, timelineState, wor
   const fidelity = gateOut.fidelity;
   const summaryTokens = estimateTokens(finalSummaryText);
   const afterTokens = summaryTokens + plan.tailTokens;
-  const rawSavedTokens = Math.max(0, plan.beforeTokens - afterTokens);
+  const signedSavedTokens = plan.beforeTokens - afterTokens;
+  const rawSavedTokens = Math.max(0, signedSavedTokens);
   const ptr = `v4log:${plan.sid}#seq=${plan.coveredFromSeq}-${plan.coveredToSeq}`;
   const fidelityBlocked = Boolean(fidelity.enabled && !fidelity.pass);
-  const lowSavingsBlocked = Boolean(!fidelityBlocked && !plan.force && Number(plan.minSavedTokens) > 0 && rawSavedTokens < Number(plan.minSavedTokens));
-  const wouldCommit = !fidelityBlocked && !lowSavingsBlocked;
+  const negativeSavingsBlocked = Boolean(
+    !fidelityBlocked
+    && (plan.rejectNonPositiveSavings === true || !plan.force)
+    && signedSavedTokens <= 0
+  );
+  const lowSavingsBlocked = Boolean(
+    !fidelityBlocked
+    && !negativeSavingsBlocked
+    && !plan.force
+    && Number(plan.minSavedTokens) > 0
+    && rawSavedTokens < Number(plan.minSavedTokens)
+  );
+  const wantCacheBreakEven = plan.cacheBreakEven !== false && (
+    plan.cacheBreakEven === true
+    || plan.enforceCacheBreakEven === true
+    || plan.reason === 'watermark'
+  );
+  const effUsageRatio = Number.isFinite(Number(plan.usageRatio))
+    ? Number(plan.usageRatio)
+    : (Number.isFinite(Number(plan.budgetTokens)) && Number(plan.budgetTokens) > 0
+        ? plan.beforeTokens / Number(plan.budgetTokens)
+        : undefined);
+  const cacheBreakEven = wantCacheBreakEven
+    ? evaluateCacheBreakEven({
+        savedTokens: rawSavedTokens,
+        brokenPrefixTokens: plan.tailTokens,
+        expectedTurnsRemaining: plan.expectedTurnsRemaining ?? 4,
+        missPenaltyRatio: plan.cacheBreakPenaltyRatio,
+        usageRatio: effUsageRatio,
+      })
+    : null;
+  const cacheBreakEvenBlocked = Boolean(
+    !fidelityBlocked
+    && !negativeSavingsBlocked
+    && !lowSavingsBlocked
+    && !plan.force
+    && plan.enforceCacheBreakEven === true
+    && cacheBreakEven
+    && cacheBreakEven.shouldReject
+  );
+  const wouldCommit = !fidelityBlocked && !negativeSavingsBlocked && !lowSavingsBlocked && !cacheBreakEvenBlocked;
   return {
     plan,
     summaryText,
@@ -2700,10 +3368,14 @@ function buildCompactionCandidate(store, plan, { summaryText, timelineState, wor
     fidelity,
     summaryTokens,
     afterTokens,
+    signedSavedTokens,
     rawSavedTokens,
     ptr,
     fidelityBlocked,
+    negativeSavingsBlocked,
     lowSavingsBlocked,
+    cacheBreakEven,
+    cacheBreakEvenBlocked,
     wouldCommit,
   };
 }
@@ -2763,6 +3435,15 @@ function tryAdaptiveSafeBatchFallback(store, initialCandidate, { threadState, no
     ? Math.max(1, Math.min(16, Math.floor(Number(checkpointOpts.maxAdaptiveFallbackAttempts))))
     : 8;
 
+  const fallbackT0 = performance.now();
+  const initialDiag = buildAnonymousCandidateDiagnostic(
+    initialCandidate.fidelity,
+    initialCandidate.plan,
+    initialCandidate.afterTokens,
+    initialCandidate.rawSavedTokens,
+    0,
+  );
+  let bestFailedCand = initialCandidate;
   const triedCuts = new Set([initialCut]);
   const attempts = [];
   let bestPass = null;
@@ -2782,13 +3463,23 @@ function tryAdaptiveSafeBatchFallback(store, initialCandidate, { threadState, no
       reason: basePlan.reason,
       force: basePlan.force,
       dryRun: basePlan.dryRun,
+      budgetTokens: basePlan.budgetTokens,
       minCompactTokens: basePlan.minCompactTokens,
       minSavedTokens: basePlan.minSavedTokens,
+      rejectNonPositiveSavings: basePlan.rejectNonPositiveSavings,
+      cacheBreakEven: basePlan.cacheBreakEven,
+      enforceCacheBreakEven: basePlan.enforceCacheBreakEven,
+      expectedTurnsRemaining: basePlan.expectedTurnsRemaining,
+      cacheBreakPenaltyRatio: basePlan.cacheBreakPenaltyRatio,
+      usageRatio: basePlan.usageRatio,
     });
     const cand = buildDeterministicCandidateForPlan(store, subPlan, { threadState, now, checkpointOpts });
     const positiveSavings = cand.rawSavedTokens > 0;
     const minCompactOk = basePlan.force || basePlan.dryRun || !(basePlan.minCompactTokens > 0) || subPlan.toCompactTokens >= basePlan.minCompactTokens;
     const accepted = Boolean(cand.wouldCommit && (!cand.fidelity.enabled || cand.fidelity.pass) && positiveSavings && minCompactOk);
+    if (!accepted && isCandidateCloserToPassing(cand, bestFailedCand)) {
+      bestFailedCand = cand;
+    }
     attempts.push({
       cut: safeCut,
       frames: subPlan.toCompact.length,
@@ -2801,6 +3492,9 @@ function tryAdaptiveSafeBatchFallback(store, initialCandidate, { threadState, no
       restoreBudgetRemaining: Number.isFinite(Number(cand.fidelity?.restoreBudgetRemaining))
         ? Math.max(0, Number(cand.fidelity.restoreBudgetRemaining))
         : Math.max(0, Number(cand.fidelity?.restoreBudget || 0) - Number(cand.fidelity?.restoredAnchors || 0)),
+      missingCriticalCount: Number(cand.fidelity?.missingCriticalCount || 0),
+      exactRestoreRequiredCount: Number(cand.fidelity?.exactRestoreRequiredCount ?? cand.fidelity?.missingCriticalCount ?? 0),
+      conflictCount: Number(cand.fidelity?.conflictCount || 0),
       obligationCount: Number(cand.fidelity?.obligationCount || 0),
       missingObligationCount: Number(cand.fidelity?.missingObligationCount || 0),
       missingObligationSeqs: Array.isArray(cand.fidelity?.missingObligationSeqs)
@@ -2846,6 +3540,7 @@ function tryAdaptiveSafeBatchFallback(store, initialCandidate, { threadState, no
     }
   }
 
+  const fallbackElapsedMs = Number((performance.now() - fallbackT0).toFixed(4));
   if (bestPass) {
     return {
       candidate: bestPass,
@@ -2857,6 +3552,16 @@ function tryAdaptiveSafeBatchFallback(store, initialCandidate, { threadState, no
         finalFrames: bestPass.plan.toCompact.length,
         initialReasons: initReasons.slice(0, 8),
         attemptCount: attempts.length,
+        scanCount: attempts.length,
+        elapsedMs: fallbackElapsedMs,
+        initialCandidate: initialDiag,
+        bestCandidate: buildAnonymousCandidateDiagnostic(
+          bestPass.fidelity,
+          bestPass.plan,
+          bestPass.afterTokens,
+          bestPass.rawSavedTokens,
+          bestPass.rawSavedTokens,
+        ),
         attempts,
       },
     };
@@ -2871,6 +3576,16 @@ function tryAdaptiveSafeBatchFallback(store, initialCandidate, { threadState, no
       initialFrames: initialCandidate.plan.toCompact.length,
       finalFrames: 0,
       attemptCount: attempts.length,
+      scanCount: attempts.length,
+      elapsedMs: fallbackElapsedMs,
+      initialCandidate: initialDiag,
+      bestCandidate: buildAnonymousCandidateDiagnostic(
+        bestFailedCand.fidelity,
+        bestFailedCand.plan,
+        bestFailedCand.afterTokens,
+        bestFailedCand.rawSavedTokens,
+        0,
+      ),
       attempts,
     },
   };
@@ -2911,13 +3626,16 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
     conflictCount: fidelity.conflictCount,
     fidelityPass: fidelity.pass,
     fidelity,
+    ...(cand.cacheBreakEven ? { cacheBreakEven: cand.cacheBreakEven } : {}),
     ...(adaptiveFallback ? { adaptiveFallback } : {}),
   };
 
   const fidelityBlockDetails = buildFidelityBlockDetails(fidelity, activePlan, afterTokens, adaptiveFallback);
   const effectiveSkippedReason = cand.fidelityBlocked
     ? 'fidelity-blocked'
-    : (cand.lowSavingsBlocked ? 'low-savings' : null);
+    : (cand.negativeSavingsBlocked
+        ? 'no-net-savings'
+        : (cand.lowSavingsBlocked ? 'low-savings' : (cand.cacheBreakEvenBlocked ? 'cache-break-even-rejected' : null)));
 
   if (activePlan.dryRun) {
     return {
@@ -2944,6 +3662,7 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
       timelineState: cand.timelineState,
       telemetry,
       fidelity,
+      ...(cand.cacheBreakEven ? { cacheBreakEven: cand.cacheBreakEven } : {}),
       ...(adaptiveFallback ? { adaptiveFallback } : {}),
       preview: finalSummaryText.slice(0, 1600),
       fullText: finalSummaryText,
@@ -2972,7 +3691,32 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
       ptr,
       telemetry,
       fidelity,
+      ...(cand.cacheBreakEven ? { cacheBreakEven: cand.cacheBreakEven } : {}),
       ...(adaptiveFallback ? { adaptiveFallback } : {}),
+    };
+  }
+
+  if (cand.negativeSavingsBlocked) {
+    return {
+      ok: true,
+      compacted: false,
+      wouldCommit: false,
+      dryRun: false,
+      sessionId: activePlan.sid,
+      reason: activePlan.reason,
+      skippedReason: 'no-net-savings',
+      fidelityBlockDetails: null,
+      format: CHECKPOINT_TIMELINE_FORMAT,
+      beforeTokens: activePlan.beforeTokens,
+      afterTokens: activePlan.beforeTokens,
+      proposedAfterTokens: afterTokens,
+      savedTokens: 0,
+      proposedSavedTokens: cand.signedSavedTokens ?? (activePlan.beforeTokens - afterTokens),
+      toCompactTokens: activePlan.toCompactTokens,
+      ptr,
+      telemetry,
+      fidelity,
+      ...(cand.cacheBreakEven ? { cacheBreakEven: cand.cacheBreakEven } : {}),
     };
   }
 
@@ -2996,6 +3740,31 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
       ptr,
       telemetry,
       fidelity,
+      ...(cand.cacheBreakEven ? { cacheBreakEven: cand.cacheBreakEven } : {}),
+    };
+  }
+
+  if (cand.cacheBreakEvenBlocked) {
+    return {
+      ok: true,
+      compacted: false,
+      wouldCommit: false,
+      dryRun: false,
+      sessionId: activePlan.sid,
+      reason: activePlan.reason,
+      skippedReason: 'cache-break-even-rejected',
+      fidelityBlockDetails: null,
+      format: CHECKPOINT_TIMELINE_FORMAT,
+      beforeTokens: activePlan.beforeTokens,
+      afterTokens: activePlan.beforeTokens,
+      proposedAfterTokens: afterTokens,
+      savedTokens: 0,
+      proposedSavedTokens: rawSavedTokens,
+      toCompactTokens: activePlan.toCompactTokens,
+      ptr,
+      telemetry,
+      fidelity,
+      cacheBreakEven: cand.cacheBreakEven,
     };
   }
 
@@ -3066,6 +3835,7 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
     timelineState: cand.timelineState,
     telemetry,
     fidelity,
+    ...(cand.cacheBreakEven ? { cacheBreakEven: cand.cacheBreakEven } : {}),
     ...(adaptiveFallback ? { adaptiveFallback } : {}),
     preview: finalSummaryText.slice(0, 1600),
   };
@@ -3087,12 +3857,18 @@ export function compactNativeSession({
   budgetTokens = undefined,
   minCompactTokens = undefined,
   minSavedTokens = undefined,
+  rejectNonPositiveSavings = false,
+  cacheBreakEven = undefined,
+  enforceCacheBreakEven = false,
+  expectedTurnsRemaining = undefined,
+  cacheBreakPenaltyRatio = undefined,
+  usageRatio = undefined,
   checkpointOpts = {},
 } = {}) {
   const effectiveRatio = ratio !== undefined
     ? ratio
     : (compactRatio !== undefined ? compactRatio : DEFAULT_CONTEXT_MANAGER_OPTS.compactRatio);
-  const plan = planNativeCompaction({ store, sessionId, reason, keepTailFrames, ratio: effectiveRatio, maxFrames, force, dryRun, budgetTokens, minCompactTokens, minSavedTokens });
+  const plan = planNativeCompaction({ store, sessionId, reason, keepTailFrames, ratio: effectiveRatio, maxFrames, force, dryRun, budgetTokens, minCompactTokens, minSavedTokens, rejectNonPositiveSavings, cacheBreakEven, enforceCacheBreakEven, expectedTurnsRemaining, cacheBreakPenaltyRatio, usageRatio });
   if (plan.done) return plan.result;
 
   const now = new Date();
@@ -3140,6 +3916,12 @@ export async function compactNativeSessionAsync({
   budgetTokens = undefined,
   minCompactTokens = undefined,
   minSavedTokens = undefined,
+  rejectNonPositiveSavings = false,
+  cacheBreakEven = undefined,
+  enforceCacheBreakEven = false,
+  expectedTurnsRemaining = undefined,
+  cacheBreakPenaltyRatio = undefined,
+  usageRatio = undefined,
   llm = null,
   cachedMessages = null,
   callOpts = {},
@@ -3148,7 +3930,7 @@ export async function compactNativeSessionAsync({
   const effectiveRatio = ratio !== undefined
     ? ratio
     : (compactRatio !== undefined ? compactRatio : DEFAULT_CONTEXT_MANAGER_OPTS.compactRatio);
-  const plan = planNativeCompaction({ store, sessionId, reason, keepTailFrames, ratio: effectiveRatio, maxFrames, force, dryRun, budgetTokens, minCompactTokens, minSavedTokens });
+  const plan = planNativeCompaction({ store, sessionId, reason, keepTailFrames, ratio: effectiveRatio, maxFrames, force, dryRun, budgetTokens, minCompactTokens, minSavedTokens, rejectNonPositiveSavings, cacheBreakEven, enforceCacheBreakEven, expectedTurnsRemaining, cacheBreakPenaltyRatio, usageRatio });
   if (plan.done) return plan.result;
 
   const now = new Date();
@@ -3371,11 +4153,108 @@ export function toolCallStepKey(turnId, step, callId) {
   return JSON.stringify([turnId ?? null, step, callId]);
 }
 
+function normalizeHydratedImageResult(resolved, fallbackMime) {
+  const defaultMime = String(fallbackMime || 'image/png').trim() || 'image/png';
+  if (!resolved) return { ok: false, reason: 'missing_or_expired' };
+  if (Buffer.isBuffer(resolved) || resolved instanceof Uint8Array) {
+    const buf = Buffer.isBuffer(resolved) ? resolved : Buffer.from(resolved);
+    if (!buf.length) return { ok: false, reason: 'empty_blob' };
+    return {
+      ok: true,
+      block: { type: 'image_url', image_url: { url: `data:${defaultMime};base64,${buf.toString('base64')}` } },
+    };
+  }
+  if (typeof resolved === 'string') {
+    const s = resolved.trim();
+    if (!s) return { ok: false, reason: 'empty_blob' };
+    const url = /^data:[^;]+;base64,.+/i.test(s) ? s : `data:${defaultMime};base64,${s}`;
+    return { ok: true, block: { type: 'image_url', image_url: { url } } };
+  }
+  if (typeof resolved !== 'object') return { ok: false, reason: 'invalid_resolver_result' };
+  if (resolved.ok === false) {
+    return { ok: false, reason: String(resolved.reason || 'missing_or_expired') };
+  }
+  if (resolved.type === 'image_url') {
+    const url = typeof resolved.image_url === 'string'
+      ? resolved.image_url.trim()
+      : (resolved.image_url && typeof resolved.image_url.url === 'string' ? resolved.image_url.url.trim() : '');
+    if (url) return { ok: true, block: { type: 'image_url', image_url: { url } } };
+    return { ok: false, reason: 'invalid_image_url' };
+  }
+  const directUrl = typeof resolved.dataUrl === 'string'
+    ? resolved.dataUrl.trim()
+    : (typeof resolved.url === 'string' ? resolved.url.trim() : '');
+  if (directUrl) {
+    return { ok: true, block: { type: 'image_url', image_url: { url: directUrl } } };
+  }
+  const mime = String(resolved.mime || resolved.mediaType || resolved.mimeType || defaultMime).trim() || defaultMime;
+  if (Buffer.isBuffer(resolved.buffer) || resolved.buffer instanceof Uint8Array) {
+    const buf = Buffer.isBuffer(resolved.buffer) ? resolved.buffer : Buffer.from(resolved.buffer);
+    if (!buf.length) return { ok: false, reason: 'empty_blob' };
+    return {
+      ok: true,
+      block: { type: 'image_url', image_url: { url: `data:${mime};base64,${buf.toString('base64')}` } },
+    };
+  }
+  const b64 = typeof resolved.dataBase64 === 'string'
+    ? resolved.dataBase64.trim()
+    : (typeof resolved.base64 === 'string'
+      ? resolved.base64.trim()
+      : (typeof resolved.data === 'string' ? resolved.data.trim() : ''));
+  if (b64) {
+    return {
+      ok: true,
+      block: { type: 'image_url', image_url: { url: `data:${mime};base64,${b64}` } },
+    };
+  }
+  return { ok: false, reason: String(resolved.reason || 'missing_or_expired') };
+}
+
+function resolveImageAttachmentBlock(ref, frame, { attachmentResolver, attachmentsDir }) {
+  if (!ref || !ATTACHMENT_ID_RE.test(ref.id)) {
+    return { ok: false, reason: 'invalid_ref' };
+  }
+  if (typeof attachmentResolver === 'function') {
+    try {
+      const resolved = attachmentResolver(ref, frame);
+      return normalizeHydratedImageResult(resolved, ref.mime);
+    } catch {
+      return { ok: false, reason: 'resolver_error' };
+    }
+  }
+  const dirStr = typeof attachmentsDir === 'string' ? attachmentsDir.trim() : '';
+  if (dirStr) {
+    const binPath = path.join(dirStr, `${ref.id}.bin`);
+    try {
+      const buf = fs.readFileSync(binPath);
+      if (!buf.length) return { ok: false, reason: 'empty_blob' };
+      return {
+        ok: true,
+        block: {
+          type: 'image_url',
+          image_url: { url: `data:${ref.mime};base64,${buf.toString('base64')}` },
+        },
+      };
+    } catch (err) {
+      const code = err && err.code;
+      return { ok: false, reason: code === 'ENOENT' ? 'blob_missing_on_disk' : 'blob_unreadable' };
+    }
+  }
+  return { ok: false, reason: 'no_resolver_or_dir' };
+}
+
+function formatImageDegradedPlaceholder(ref) {
+  return `[图片附件未水合/已过期: ${ref.id} (${ref.mime}, ${ref.bytes}B)]`;
+}
+
 /** 将历史帧序列转为消息数组并定位锚点 user 索引（自动合并并发 TOOL_CALL，绝不产生连续两条 user，且 messages 中 0 条中间 system）。 */
 export function framesToDialogWithMeta(frames, {
   latestImages = null,
   anchorUserSeq = null,
   turnThinkingMap = null,
+  attachmentResolver = null,
+  attachmentsDir = null,
+  maxActiveImages = DEFAULT_MAX_ACTIVE_IMAGES,
   stickyImagesUntilEpoch = DEFAULT_CONTEXT_MANAGER_OPTS.stickyImagesUntilEpoch,
   maxStickyImages = DEFAULT_CONTEXT_MANAGER_OPTS.maxStickyImages,
   repairToolProtocol = false,
@@ -3385,6 +4264,9 @@ export function framesToDialogWithMeta(frames, {
   let anchorUserIndex = -1;
   const targetSeq = Number.isFinite(Number(anchorUserSeq)) ? Number(anchorUserSeq) : null;
   const hasLatestImages = Array.isArray(latestImages) && latestImages.length > 0;
+  const imageLimit = (maxActiveImages !== null && maxActiveImages !== undefined && Number.isFinite(Number(maxActiveImages)))
+    ? Math.max(0, Math.floor(Number(maxActiveImages)))
+    : DEFAULT_MAX_ACTIVE_IMAGES;
   const keepStickyImages = stickyImagesUntilEpoch === true;
   const imgBudget = Math.max(1, Math.floor(Number(maxStickyImages) || DEFAULT_CONTEXT_MANAGER_OPTS.maxStickyImages));
   const stepAssistants = new Map();
@@ -3442,6 +4324,8 @@ export function framesToDialogWithMeta(frames, {
 
   let pendingClosureNotes = [];
   let pendingBusNotes = [];
+  let hydratedImageCount = 0;
+  const degradedAttachments = [];
 
   for (let idx = 0; idx < list.length; idx++) {
     const f = list[idx];
@@ -3483,31 +4367,61 @@ export function framesToDialogWithMeta(frames, {
         }
         pendingBusNotes = [];
 
-        let keepImgs = null;
+        const rawAtts = Array.isArray(f.attachments) ? f.attachments : [];
+        const imgsForFrame = [];
+        const fallbackNotes = [];
+
+        for (const rawAtt of rawAtts) {
+          const ref = sanitizeAttachmentRef(rawAtt);
+          if (!ref) {
+            if (rawAtt && typeof rawAtt === 'object' && String(rawAtt.kind || '').trim().toLowerCase() === 'image') {
+              fallbackNotes.push('[图片附件未水合/已过期: invalid]');
+              degradedAttachments.push({ id: null, reason: 'invalid_ref' });
+            }
+            continue;
+          }
+          if (ref.kind !== 'image') {
+            const label = ref.filename ? `${ref.filename} · ${ref.id}` : ref.id;
+            fallbackNotes.push(`[文件附件引用: ${label} (${ref.mime}, ${ref.bytes}B)]`);
+            continue;
+          }
+          if (hydratedImageCount >= imageLimit) {
+            fallbackNotes.push(formatImageDegradedPlaceholder(ref));
+            degradedAttachments.push({ id: ref.id, reason: 'active_cap_reached' });
+            continue;
+          }
+          const resolved = resolveImageAttachmentBlock(ref, f, { attachmentResolver, attachmentsDir });
+          if (resolved.ok && resolved.block) {
+            imgsForFrame.push(resolved.block);
+            hydratedImageCount += 1;
+          } else {
+            fallbackNotes.push(formatImageDegradedPlaceholder(ref));
+            degradedAttachments.push({ id: ref.id, reason: resolved.reason || 'missing_or_expired' });
+          }
+        }
+
         if (keepImageIndices.has(idx) && Array.isArray(f.images) && f.images.length) {
-          const restored = [];
           for (const im of f.images) {
             if (!im || typeof im !== 'object') continue;
             if (im.type === 'image_url' && im.image_url) {
-              restored.push({ type: 'image_url', image_url: im.image_url });
+              imgsForFrame.push({ type: 'image_url', image_url: im.image_url });
             } else if (im.data) {
-              restored.push({
+              imgsForFrame.push({
                 type: 'image',
                 mediaType: String(im.mediaType || im.media_type || 'image/png'),
                 data: String(im.data),
               });
             } else if (im.url) {
-              restored.push({ type: 'image_url', image_url: { url: String(im.url) } });
+              imgsForFrame.push({ type: 'image_url', image_url: { url: String(im.url) } });
             }
           }
-          if (restored.length) keepImgs = restored;
         }
         const prevBeforeUser = msgs.length ? msgs[msgs.length - 1] : null;
         const prevUserMeta = (prevBeforeUser && prevBeforeUser.role === 'user')
           ? getSyntheticCheckpointMeta(prevBeforeUser)
           : null;
-        const combinedUserText = [closurePrefix, busNotesPrefix, String(f.text || '')].filter(Boolean).join('\n\n');
-        pushMergedUserMessage(msgs, combinedUserText, keepImgs);
+        const combinedUserText = [closurePrefix, busNotesPrefix, String(f.text || ''), ...fallbackNotes].filter(Boolean).join('\n\n');
+        pushMergedUserMessage(msgs, combinedUserText, imgsForFrame.length ? imgsForFrame : null);
         const curUserMsg = msgs[msgs.length - 1];
         if (curUserMsg && curUserMsg.role === 'user') {
           if (prevBeforeUser === curUserMsg && prevUserMeta && prevUserMeta.isSyntheticCheckpoint) {
@@ -3695,14 +4609,22 @@ export function framesToDialogWithMeta(frames, {
     }
   }
 
+  const danglingClosureNotesCount = pendingClosureNotes.length;
+
   const anchor = msgs[anchorUserIndex];
   const messages = pairToolMessages(msgs, repairToolProtocol, frameOwners);
-  return { messages, anchorUserIndex: anchor ? messages.indexOf(anchor) : -1 };
+  return {
+    messages,
+    anchorUserIndex: anchor ? messages.indexOf(anchor) : -1,
+    hydratedImageCount,
+    degradedAttachments,
+    danglingClosureNotesCount,
+  };
 }
 
 /** 将历史帧序列转为消息数组（自动合并并发 TOOL_CALL，绝不产生连续两条 user）。 */
-export function framesToDialogMessages(frames, { latestImages = null } = {}) {
-  return framesToDialogWithMeta(frames, { latestImages }).messages;
+export function framesToDialogMessages(frames, opts = {}) {
+  return framesToDialogWithMeta(frames, opts).messages;
 }
 
 function attachBlocksToUserMessage(msg, matBlock, tailBlock) {
@@ -4100,23 +5022,45 @@ export function buildSixSlotsTelemetry({
   prefixMatchRatio = null,
   prefixCacheMode = DEFAULT_CONTEXT_MANAGER_OPTS.prefixCacheMode,
   vctxArbitration = null,
+  toolsEstimation = null,
+  exactComponents = null,
   sampled = true,
 } = {}) {
   const b = sixSlotBreakdown && typeof sixSlotBreakdown === 'object' ? sixSlotBreakdown : {};
   const systemTok = Math.max(0, Math.round((Number(b.persona) || 0) + (Number(b.manual) || 0)));
   const toolsTok = Math.max(0, Math.round(Number(toolsTokens) || 0));
+  const protocolOverheadTokens = toolsTok > 0 ? 8 : 0;
   const staticSkeletonTok = Math.max(0, Math.round(Number(b.index) || 0));
   const historyTok = Math.max(0, Math.round((Number(b.history) || 0) + (Number(b.input) || 0)));
   const rawMaterialTok = Math.max(0, Math.round(Number(b.material) || 0));
   const memTok = Math.max(0, Math.round(Number(memoryTokens) || 0));
   const dynamicTailTok = Math.max(0, rawMaterialTok - Math.min(rawMaterialTok, memTok));
   const sumSlots = systemTok + toolsTok + staticSkeletonTok + historyTok + dynamicTailTok + memTok;
-  const effTotal = Number.isFinite(Number(totalTokens)) && Number(totalTokens) > 0
-    ? Math.max(sumSlots, Math.round(Number(totalTokens)))
+  const compiledTotalTokens = Number.isFinite(Number(totalTokens)) && Number(totalTokens) > 0
+    ? Math.round(Number(totalTokens))
     : sumSlots;
+  const effTotal = Math.max(sumSlots, compiledTotalTokens);
   const effBudget = Math.max(1, Math.round(Number(budgetTokens) || DEFAULT_CONTEXT_MANAGER_OPTS.maxTokens));
   const denom = Math.max(1, effTotal);
   const lockedPrefixTokens = systemTok + toolsTok + staticSkeletonTok;
+  const fiveSegmentSum = systemTok + staticSkeletonTok + historyTok + dynamicTailTok + memTok;
+  const estimatorDeltaTokens = sumSlots - compiledTotalTokens;
+
+  const reconciliation = {
+    slotSumTokens: sumSlots,
+    fiveSegmentSum,
+    compiledTotalTokens,
+    compiledBudgetTokens: effBudget,
+    protocolOverheadTokens,
+    estimatorDeltaTokens,
+    estimatorSources: {
+      slotText: 'estimateSegmentedTokens',
+      messageEnvelope: 'charsPerToken+4',
+      tools: toolsEstimation && toolsEstimation.stage ? toolsEstimation.stage : 'caller_or_canonical',
+    },
+    ...(toolsEstimation ? { toolsEstimation } : {}),
+    ...(exactComponents ? { exactComponents } : {}),
+  };
 
   const makeSlot = (tok, locked) => ({
     tokens: tok,
@@ -4138,7 +5082,9 @@ export function buildSixSlotsTelemetry({
     sampled: Boolean(sampled),
     budgetTokens: effBudget,
     totalTokens: effTotal,
+    compiledTotalTokens,
     watermarkRatio: roundRatio(effTotal / effBudget),
+    reconciliation,
     prefixCacheBoundary: {
       lockedPrefixTokens,
       lockedPrefixRatio: roundRatio(lockedPrefixTokens / denom),
@@ -5011,14 +5957,22 @@ export function assembleSixSlotMessages({
 
   const dsbDecisionSummary = memoryPackerResult ? buildDsbDecisionSummary(memoryPackerResult) : null;
   const sysPrefixHash = sha1Short(stableSystemContent);
+  const exactComponents = {
+    systemMsgTokens: countMsg(systemMsg),
+    historyMsgTokens: countCtx(assembled.slice(1)),
+    runtimeTailMsgTokens: builtTail ? countMsg({ role: 'user', content: builtTail.text }) : 0,
+    toolsTokens: normalizedToolsTokens,
+    toolsProtocolOverheadTokens: toolsProtocolOverhead,
+  };
   const sixSlots = buildSixSlotsTelemetry({
     sixSlotBreakdown,
-    toolsTokens,
+    toolsTokens: normalizedToolsTokens,
     memoryTokens: memoryPackerResult && memoryPackerResult.ok ? Number(memoryPackerResult.usedTokens) || 0 : 0,
     budgetTokens: budget,
     totalTokens,
     systemPrefixHash: sysPrefixHash,
     vctxArbitration,
+    exactComponents,
     sampled: true,
   });
 
@@ -5067,6 +6021,9 @@ export function prepareHarnessContext({
   ephemeralTail = '',
   anchorUserSeq = null,
   latestImages = null,
+  attachmentResolver = null,
+  attachmentsDir = null,
+  maxActiveImages = DEFAULT_MAX_ACTIVE_IMAGES,
   ephemeralSystemAlerts = '',
   tailSections = [],
   runtimeTail = true,
@@ -5102,6 +6059,8 @@ export function prepareHarnessContext({
   autoCompact = true,
   readonly = false,
   tools = null,
+  toolLoadMode = undefined,
+  preserveToolOrder = false,
   currentTurnId = null,
   isLifecycleActive = null,
   getActiveRawOutput = null,
@@ -5150,6 +6109,12 @@ export function prepareHarnessContext({
   const effectiveFoldingMode = foldingMode !== undefined
     ? foldingMode
     : (effectiveCacheMode === 'cache-aware-turn-fold' ? DEFAULT_CONTEXT_MANAGER_OPTS.foldingMode : 'fixed');
+  // ★ 自动推导暂存附件目录：<dataDir>/attachments（store.root 为 <dataDir>/sessions），保证 loop.mjs 零改动即可端到端水合
+  const effectiveAttachmentsDir = (typeof attachmentsDir === 'string' && attachmentsDir.trim())
+    ? attachmentsDir.trim()
+    : (store && typeof store.root === 'string' && store.root.trim()
+      ? path.join(path.dirname(store.root), 'attachments')
+      : null);
 
   const loadAndProject = (forceBatchFold = false) => {
     const paged = readActiveFramesPaged(store, sid);
@@ -5225,17 +6190,30 @@ export function prepareHarnessContext({
       latestImages,
       anchorUserSeq,
       turnThinkingMap: turnThinkingMap && turnThinkingMap.size > 0 ? turnThinkingMap : null,
+      attachmentResolver,
+      attachmentsDir: effectiveAttachmentsDir,
+      maxActiveImages,
       stickyImagesUntilEpoch,
       maxStickyImages,
       repairToolProtocol: true,
     });
+    const effectivePreserveToolOrder = Boolean(preserveToolOrder || String(toolLoadMode || '').trim().toLowerCase() === 'tiered');
+    const fpReadyTools = effectivePreserveToolOrder ? canonicalizeToolsPreserveOrder(tools) : canonicalizeTools(tools);
     const computedToolsTokens = Array.isArray(tools) && tools.length > 0
-      ? estimateTokensForTokenizer(JSON.stringify(canonicalizeTools(tools)), effectiveTokenizerId)
+      ? estimateTokensForTokenizer(JSON.stringify(fpReadyTools), effectiveTokenizerId)
       : 0;
     const callerToolsTokens = Number.isFinite(Number(toolsTokens)) && Number(toolsTokens) > 0
       ? Math.round(Number(toolsTokens))
       : 0;
     const toolsEstimatedTokens = Math.max(computedToolsTokens, callerToolsTokens);
+    const toolsEstimation = {
+      stage: 'prepareHarnessContext',
+      tokenizerId: effectiveTokenizerId,
+      computedToolsTokens,
+      callerToolsTokens,
+      toolsEstimatedTokens,
+      protocolOverheadTokens: toolsEstimatedTokens > 0 ? 8 : 0,
+    };
     const assembled = assembleSixSlotMessages({
       persona,
       manual,
@@ -5272,7 +6250,7 @@ export function prepareHarnessContext({
       deferCommit: true,
       tokenizerId: effectiveTokenizerId,
     });
-    return { raw, win, openQuestionsState, folded: projected, dialogMeta, assembled };
+    return { raw, win, openQuestionsState, folded: projected, dialogMeta, assembled, toolsEstimation };
   };
 
   let pass = loadAndProject(false);
@@ -5329,12 +6307,23 @@ export function prepareHarnessContext({
     }
   }
 
+  const effectivePreserveToolOrder = Boolean(preserveToolOrder || String(toolLoadMode || '').trim().toLowerCase() === 'tiered');
   const prefixFingerprint = Array.isArray(tools)
-    ? computePrefixFingerprint(pass.assembled.messages, tools)
+    ? computePrefixFingerprint(pass.assembled.messages, tools, { preserveToolOrder: effectivePreserveToolOrder })
     : null;
   const enrichedSixSlots = pass.assembled.sixSlots
     ? {
       ...pass.assembled.sixSlots,
+      reconciliation: {
+        ...(pass.assembled.sixSlots.reconciliation || {}),
+        ...(pass.toolsEstimation ? {
+          toolsEstimation: pass.toolsEstimation,
+          estimatorSources: {
+            ...((pass.assembled.sixSlots.reconciliation && pass.assembled.sixSlots.reconciliation.estimatorSources) || {}),
+            tools: 'prepareHarnessContext.canonicalizeTools',
+          },
+        } : {}),
+      },
       prefixCacheBoundary: {
         ...pass.assembled.sixSlots.prefixCacheBoundary,
         prefixCacheMode: effectiveCacheMode,
@@ -5387,6 +6376,9 @@ export function prepareHarnessContext({
     ...(pass.openQuestionsState ? { openQuestionsState: pass.openQuestionsState } : {}),
     prefixCacheMode: effectiveCacheMode,
     anchorUserIndex: pass.dialogMeta.anchorUserIndex,
+    hydratedImageCount: pass.dialogMeta.hydratedImageCount,
+    degradedAttachments: pass.dialogMeta.degradedAttachments,
+    danglingClosureNotesCount: pass.dialogMeta.danglingClosureNotesCount,
     foldedTools: foldedToolsObj,
     stepMasked: stepMaskedObj,
     foldingState: pass.folded.foldingState || null,

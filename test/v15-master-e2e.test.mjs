@@ -163,7 +163,7 @@ test('v1.5.0 总装端到端：SQLite《墨》首装种子 + 受控写 + 双向�
     assert.equal(obs.json.ok, true);
     assert.equal(obs.json.turn, 1);
 
-    const hmmSt = await req(port, 'GET', '/api/echo/hmm/state?session=e2e-s1');
+    const hmmSt = await req(port, 'GET', '/api/echo/hmm/state?session=e2e-s1', null, token);
     assert.equal(hmmSt.status, 200);
     assert.equal(hmmSt.json.ok, true);
 

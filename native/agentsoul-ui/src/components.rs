@@ -1,4 +1,4 @@
-//! The 6 master AgentSoul Harness UI components (state models + invariants).
+//! The 8 master AgentSoul Harness UI components (state models + invariants).
 //!
 //! 1. Floating Island Top Bar
 //! 2. ION 1px Gradient Chamfer Composer
@@ -6,6 +6,8 @@
 //! 4. Streaming Thinking Capsule
 //! 5. Hunk-level Diff Review Card
 //! 6. Dynamic Folding Watermark Pill (`🟢/🟡/🔴 % · 📌 x/5`)
+//! 7. Permission Gate Card (Low-risk inline amber banner vs High-risk focal modal)
+//! 8. Pause & Take Over Bar (mid-task course correction)
 
 /// Honest folding badge semantics (never conflate model-context folding with UI truncation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -316,7 +318,6 @@ impl DiffReviewCard {
 /// Watermark severity tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WatermarkLevel {
-    /// `< 60%`
     /// `< 30%` (aligned with backend dynamic adaptive folding v4.0)
     Green,
     /// `30% ..= 59%`
@@ -381,5 +382,370 @@ impl WatermarkPill {
 impl Default for WatermarkPill {
     fn default() -> Self {
         Self::new(42, 2)
+    }
+}
+
+/// Risk tier for [`PermissionGateCard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PermissionRisk {
+    /// Low-risk action: rendered as an inline amber banner inside the flow.
+    Low,
+    /// High-risk / destructive action: rendered as a focal modal overlay.
+    High,
+}
+
+impl PermissionRisk {
+    pub const fn presentation_label(self) -> &'static str {
+        match self {
+            PermissionRisk::Low => "INLINE AMBER BANNER",
+            PermissionRisk::High => "FOCAL MODAL",
+        }
+    }
+
+    pub const fn risk_label(self) -> &'static str {
+        match self {
+            PermissionRisk::Low => "LOW RISK",
+            PermissionRisk::High => "HIGH RISK",
+        }
+    }
+}
+
+/// Decision lifecycle for [`PermissionGateCard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PermissionDecision {
+    Pending,
+    Approved,
+    Rejected,
+    EditedAndApproved,
+}
+
+impl PermissionDecision {
+    pub const fn label(self) -> &'static str {
+        match self {
+            PermissionDecision::Pending => "PENDING",
+            PermissionDecision::Approved => "APPROVED",
+            PermissionDecision::Rejected => "REJECTED",
+            PermissionDecision::EditedAndApproved => "EDITED & APPROVED",
+        }
+    }
+}
+
+/// (7) Permission Gate Card: Low-risk inline amber banner vs High-risk focal modal
+/// with `Approve` / `Reject` / `Edit & Approve` states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionGateCard {
+    pub id: String,
+    pub risk: PermissionRisk,
+    pub tool_name: String,
+    pub command_preview: String,
+    pub edited_command: String,
+    pub rationale: String,
+    pub decision: PermissionDecision,
+    pub editing: bool,
+}
+
+impl PermissionGateCard {
+    pub fn sample_low() -> Self {
+        let cmd = "write_file native/agentsoul-ui/docs/notes.md".to_string();
+        Self {
+            id: "perm-low-1".into(),
+            risk: PermissionRisk::Low,
+            tool_name: "write_file".into(),
+            edited_command: cmd.clone(),
+            command_preview: cmd,
+            rationale: "Creates a workspace documentation file inside allowed scope.".into(),
+            decision: PermissionDecision::Pending,
+            editing: false,
+        }
+    }
+
+    pub fn sample_high() -> Self {
+        let cmd = "cargo clean --manifest-path native/agentsoul-ui/Cargo.toml".to_string();
+        Self {
+            id: "perm-high-1".into(),
+            risk: PermissionRisk::High,
+            tool_name: "run_command".into(),
+            edited_command: format!("{cmd} --dry-run"),
+            command_preview: cmd,
+            rationale: "Deletes compiled build cache across all targets; review before running.".into(),
+            decision: PermissionDecision::Pending,
+            editing: false,
+        }
+    }
+
+    pub const fn is_modal(&self) -> bool {
+        matches!(self.risk, PermissionRisk::High)
+    }
+
+    pub const fn presentation_label(&self) -> &'static str {
+        self.risk.presentation_label()
+    }
+
+    pub const fn decision_label(&self) -> &'static str {
+        self.decision.label()
+    }
+
+    pub fn effective_command(&self) -> &str {
+        if self.decision == PermissionDecision::EditedAndApproved {
+            &self.edited_command
+        } else {
+            &self.command_preview
+        }
+    }
+
+    pub fn approve(&mut self) {
+        self.editing = false;
+        self.decision = PermissionDecision::Approved;
+    }
+
+    pub fn reject(&mut self) {
+        self.editing = false;
+        self.decision = PermissionDecision::Rejected;
+    }
+
+    pub fn begin_edit(&mut self) {
+        self.editing = true;
+    }
+
+    pub fn cancel_edit(&mut self) {
+        self.editing = false;
+    }
+
+    pub fn set_edited_command(&mut self, cmd: impl Into<String>) {
+        self.edited_command = cmd.into();
+    }
+
+    pub fn approve_edited(&mut self) {
+        self.editing = false;
+        if self.edited_command.trim().is_empty() {
+            self.edited_command = self.command_preview.clone();
+        }
+        self.decision = PermissionDecision::EditedAndApproved;
+    }
+
+    pub fn reset(&mut self) {
+        self.editing = false;
+        self.decision = PermissionDecision::Pending;
+    }
+}
+
+/// Lifecycle state for [`PauseTakeoverBar`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TakeoverState {
+    Running,
+    Paused,
+    TakingOver,
+    Resumed,
+}
+
+impl TakeoverState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            TakeoverState::Running => "RUNNING",
+            TakeoverState::Paused => "PAUSED",
+            TakeoverState::TakingOver => "USER TAKEOVER",
+            TakeoverState::Resumed => "RESUMED",
+        }
+    }
+}
+
+/// (8) Pause & Take Over mid-task course correction bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseTakeoverBar {
+    pub state: TakeoverState,
+    pub active_step: String,
+    pub step_index: u32,
+    pub total_steps: u32,
+    pub correction_note: String,
+    pub submitted_correction: Option<String>,
+}
+
+impl PauseTakeoverBar {
+    pub fn sample() -> Self {
+        Self {
+            state: TakeoverState::Running,
+            active_step: "Verify APCA luminance contrast across 8 DesktopCanvas palettes".into(),
+            step_index: 3,
+            total_steps: 5,
+            correction_note: "Keep light-mode accent hues unchanged; nudge lightness only.".into(),
+            submitted_correction: None,
+        }
+    }
+
+    pub const fn is_agent_halted(&self) -> bool {
+        matches!(self.state, TakeoverState::Paused | TakeoverState::TakingOver)
+    }
+
+    pub const fn status_label(&self) -> &'static str {
+        self.state.label()
+    }
+
+    pub fn progress_label(&self) -> String {
+        format!("STEP {}/{}", self.step_index, self.total_steps.max(1))
+    }
+
+    pub fn pause(&mut self) {
+        self.state = TakeoverState::Paused;
+    }
+
+    pub fn toggle_pause(&mut self) {
+        if self.is_agent_halted() {
+            self.resume();
+        } else {
+            self.pause();
+        }
+    }
+
+    pub fn begin_takeover(&mut self) {
+        self.state = TakeoverState::TakingOver;
+    }
+
+    pub fn set_correction_note(&mut self, note: impl Into<String>) {
+        self.correction_note = note.into();
+    }
+
+    pub fn submit_correction(&mut self) {
+        let trimmed = self.correction_note.trim();
+        if !trimmed.is_empty() {
+            self.submitted_correction = Some(trimmed.to_string());
+        }
+        self.state = TakeoverState::Resumed;
+    }
+
+    pub fn resume(&mut self) {
+        self.state = TakeoverState::Resumed;
+    }
+
+    pub fn reset(&mut self) {
+        self.state = TakeoverState::Running;
+        self.submitted_correction = None;
+    }
+}
+
+/// Shared contract ensuring all master AgentSoul Harness primitives support
+/// seven-state consistency (`idle/hover/press/focus/selected/disabled/reduced-motion`)
+/// and discoverable keyboard shortcuts (Constitution Rule 6 & Rule 7).
+pub trait HarnessPrimitive {
+    fn primitive_id(&self) -> &'static str;
+    fn display_title(&self) -> &'static str;
+    fn shortcut_hint(&self) -> &'static str;
+
+    fn supports_seven_states(&self) -> bool {
+        true
+    }
+
+    fn resolve_interaction(
+        &self,
+        hovered: bool,
+        pressed: bool,
+        focused: bool,
+        selected: bool,
+        disabled: bool,
+        reduced_motion: bool,
+    ) -> crate::tokens::InteractionState {
+        crate::tokens::InteractionState::resolve(
+            hovered,
+            pressed,
+            focused,
+            selected,
+            disabled,
+            reduced_motion,
+        )
+    }
+}
+
+impl HarnessPrimitive for FloatingIslandTopBar {
+    fn primitive_id(&self) -> &'static str {
+        "floating_island_top_bar"
+    }
+    fn display_title(&self) -> &'static str {
+        "Floating Island Top Bar"
+    }
+    fn shortcut_hint(&self) -> &'static str {
+        "Ctrl+K"
+    }
+}
+
+impl HarnessPrimitive for IonComposer {
+    fn primitive_id(&self) -> &'static str {
+        "ion_composer"
+    }
+    fn display_title(&self) -> &'static str {
+        "ION Chamfer Composer"
+    }
+    fn shortcut_hint(&self) -> &'static str {
+        "Ctrl+Enter"
+    }
+}
+
+impl HarnessPrimitive for ToolGroupCard {
+    fn primitive_id(&self) -> &'static str {
+        "tool_group_card"
+    }
+    fn display_title(&self) -> &'static str {
+        "Tool-Group Collapsible Card"
+    }
+    fn shortcut_hint(&self) -> &'static str {
+        "Enter / Space"
+    }
+}
+
+impl HarnessPrimitive for ThinkingCapsule {
+    fn primitive_id(&self) -> &'static str {
+        "thinking_capsule"
+    }
+    fn display_title(&self) -> &'static str {
+        "Streaming Thinking Capsule"
+    }
+    fn shortcut_hint(&self) -> &'static str {
+        "Alt+T"
+    }
+}
+
+impl HarnessPrimitive for DiffReviewCard {
+    fn primitive_id(&self) -> &'static str {
+        "diff_review_card"
+    }
+    fn display_title(&self) -> &'static str {
+        "Hunk Diff Review Card"
+    }
+    fn shortcut_hint(&self) -> &'static str {
+        "A / R / U"
+    }
+}
+
+impl HarnessPrimitive for WatermarkPill {
+    fn primitive_id(&self) -> &'static str {
+        "watermark_pill"
+    }
+    fn display_title(&self) -> &'static str {
+        "Dynamic Folding Watermark Pill"
+    }
+    fn shortcut_hint(&self) -> &'static str {
+        "Ctrl+Shift+M"
+    }
+}
+
+impl HarnessPrimitive for PermissionGateCard {
+    fn primitive_id(&self) -> &'static str {
+        "permission_gate_card"
+    }
+    fn display_title(&self) -> &'static str {
+        "Permission Gate Card"
+    }
+    fn shortcut_hint(&self) -> &'static str {
+        "Y / N / E"
+    }
+}
+
+impl HarnessPrimitive for PauseTakeoverBar {
+    fn primitive_id(&self) -> &'static str {
+        "pause_takeover_bar"
+    }
+    fn display_title(&self) -> &'static str {
+        "Pause & Take Over Bar"
+    }
+    fn shortcut_hint(&self) -> &'static str {
+        "Esc / Space"
     }
 }

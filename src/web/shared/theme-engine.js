@@ -315,7 +315,7 @@ export const FALLBACK_THEMES = Object.freeze([
       "text": {
         "primary": "#EFF8FF",
         "secondary": "#B5CCE5",
-        "muted": "#8FAFCC",
+        "muted": "#A8BACB",
         "code": "#DCF6FF"
       },
       "accent": {
@@ -3383,7 +3383,13 @@ export function compileThemeCss(rawTheme, rawOverrides = {}, runtimeMeta = {}) {
     `--pt-recorded: color-mix(in srgb, ${onyxPrimary} 22%, ${onyxSecondary});`,
   ];
 
-  const cssText = `:root {\n  ${rootVars.join('\n  ')}\n}\n:root .onyx, .onyx {\n  ${onyxVars.join('\n  ')}\n}`;
+  const rootSel = isLight
+    ? ':root:not([data-color-scheme="dark"]):not([data-theme="dark"])'
+    : ':root:not([data-color-scheme="light"]):not([data-theme="paper"]):not([data-theme="light"])';
+  const onyxSel = isLight
+    ? ':root:not([data-color-scheme="dark"]):not([data-theme="dark"]) .onyx, .onyx:not([data-color-scheme="dark"]):not([data-theme="dark"])'
+    : ':root:not([data-color-scheme="light"]):not([data-theme="paper"]):not([data-theme="light"]) .onyx, .onyx:not([data-color-scheme="light"]):not([data-theme="paper"]):not([data-theme="light"])';
+  const cssText = `${rootSel} {\n  ${rootVars.join('\n  ')}\n}\n${onyxSel} {\n  ${onyxVars.join('\n  ')}\n}`;
   return {
     cssText,
     colorScheme: isLight ? 'light' : 'dark',

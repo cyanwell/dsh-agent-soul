@@ -1,5 +1,5 @@
 <!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><title>agent-soul</title>
-<meta name='viewport' content='width=device-width,initial-scale=1'><meta name='agentsoul-build' content='1.0.5'>
+<meta name='viewport' content='width=device-width,initial-scale=1'><meta name='agentsoul-build' content='4.6.2'>
 <link rel='stylesheet' href='/aurora.css'>
 <script src='/aurora.js' defer></script>
 <style>
@@ -54,7 +54,7 @@ td:first-child{color:var(--dim);width:40%}
 .pill{display:inline-block;padding:1px 7px;border:1px solid var(--line);font-size:11.5px;color:var(--dim)}
 .pill.ok{color:var(--green);border-color:var(--as-edge-ok)}.pill.no{color:var(--red);border-color:var(--as-edge-err)}
 footer{border-top:1px solid var(--line);display:flex;align-items:center;gap:18px;padding:0 22px;font-size:11.5px;color:var(--dim2);grid-row:2/3;grid-column:1/3;background:var(--panel)}
-footer .dot{width:5px;height:5px;background:var(--green);border-radius:50%;display:inline-block;margin-right:6px;box-shadow:0 0 6px var(--green)}
+footer .dot{width:5px;height:5px;background:var(--green);border-radius:50%;display:inline-block;margin-right:6px}
 footer .r{margin-left:auto;display:flex;gap:16px}
 footer span{color:var(--dim)}
 footer button{background:none;border:1px solid var(--line);color:var(--dim);font-family:inherit;font-size:11.5px;padding:2px 9px;cursor:pointer}
@@ -71,15 +71,15 @@ footer button:hover{color:var(--ink);border-color:var(--dim)}
 .sk .v{color:var(--dim2)}
 @keyframes skp{0%,100%{opacity:.55}50%{opacity:.85}}
 .sk{animation:skp 1.6s ease-in-out infinite}
-@media (prefers-reduced-motion:reduce){.sk{animation:none}}
+@media (prefers-reduced-motion:reduce){.sk,.card .v.ph,#trend{animation:none!important;transition:none!important}}
 
 /* ── 极光接入（2026-11-10）：光系统一走 aurora.css 的变量；只补表面、不碰布局 ── */
 main{background:var(--as-scrim-mid);position:relative}
 nav,footer,.bar{background:var(--as-nav)}
 .card,.ocard,.mcard,.stat,.motto,.msg,.errbox{border-radius:var(--as-r-sm);box-shadow:var(--as-shadow)}
-.card .v,.stat b,.ocard .v,.mcard .v,.wnum b,.bar span{font-variant-numeric:tabular-nums}
+.card .v,.stat b,.ocard .v,.mcard .v,.wnum b,.bar span,td,.pill,header .t,footer span,nav .ver{font-variant-numeric:tabular-nums}
 h1,h2{text-shadow:var(--as-text-shadow)}
-:focus-visible{outline:2px solid var(--as-pend);outline-offset:2px}
+:focus-visible{outline:2px solid var(--as-pend);outline-offset:2px;border-radius:4px}
 /* ── 2026-11-11 · 趋势卡（sparkline）：概览页第一次有「线」而不只有「数」 ──
    数据源：/api/overview 的 series（进程内环形缓冲，60 点 ≈ 半小时）。
    ★ SVG 用 viewBox + preserveAspectRatio=none 自适应宽度，path 不依赖像素宽度；
@@ -115,7 +115,7 @@ main{padding:16px 14px 22px}
 }
 </style></head><body>
 <nav><div class='brand'>agent<i>·</i>soul<em>CONSOLE</em></div>
-<a href='/' class='on'><b></b>星系</a><a href='/chat'><b></b>调度 LLM</a><a href='/organs'><b></b>器官</a><a href='/'><b></b>星系</a><a href='/diary'><b></b>日记</a><a href='/yantai'><b></b>砚台</a><a href='/settings'><b></b>设置</a>
+<a href='/' class='on'><b></b>星系</a><a href='/chat'><b></b>调度 LLM</a><a href='/organs'><b></b>器官</a><a href='/diary'><b></b>日记</a><a href='/yantai'><b></b>砚台</a><a href='/settings'><b></b>设置</a>
 <div class='sp'></div><div class='ver' id='buildver'>—</div></nav>
 <main>
 <header><h1 class='as-title'>概览</h1><span class='t' id='took'></span></header>

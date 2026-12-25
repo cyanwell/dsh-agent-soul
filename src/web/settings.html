@@ -12,9 +12,9 @@
   .set-shell {
     display: grid;
     grid-template-columns: 242px minmax(0, 1fr);
-    gap: 18px;
+    gap: 16px;
     align-items: start;
-    padding-bottom: 92px;
+    padding-bottom: 112px;
   }
   .set-nav {
     position: sticky;
@@ -409,6 +409,134 @@
     box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
   }
 
+  /* 全局模型同步卡片：内嵌于文档流底部（绝不 position:fixed 遮挡任何表单或保存按钮） */
+  .gm-sync-card {
+    position: relative;
+    width: 100%;
+    background: var(--bg-surface, rgba(15, 22, 38, 0.84));
+    color: var(--text-primary, #eaf3fa);
+    border: 1px solid var(--border-subtle, rgba(148, 179, 255, 0.16));
+    border-radius: var(--radius-md, 12px);
+    padding: 16px 18px;
+    font-size: 13px;
+  }
+  .gm-sync-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 6px;
+  }
+  .gm-sync-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text-primary, #eaf3fa);
+  }
+  .gm-sync-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .gm-sync-desc {
+    color: var(--text-secondary, #c3d3e1);
+    font-size: 12.5px;
+    line-height: 1.55;
+  }
+  .gm-sync-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .gm-sync-actions button {
+    font: inherit;
+    font-size: 12.5px;
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border-default, rgba(148, 179, 255, 0.22));
+    background: var(--bg-elevated, rgba(24, 34, 58, 0.88));
+    color: var(--text-primary, #eaf3fa);
+    cursor: pointer;
+    transition: border-color 140ms ease, background 140ms ease;
+  }
+  .gm-sync-actions button:hover {
+    border-color: var(--border-glow, rgba(147, 197, 253, 0.42));
+  }
+  #gm-sync-msg {
+    color: var(--text-secondary, #c3d3e1);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    word-break: break-word;
+  }
+  #gm-sync-msg:empty {
+    display: none;
+  }
+  .gm-sync-modal {
+    position: fixed;
+    inset: 0;
+    z-index: 10000;
+    background: var(--as-overlay, rgba(5, 8, 16, 0.72));
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .gm-sync-modal form {
+    background: var(--bg-surface-strong, #121a2e);
+    color: var(--text-primary, #eef3ff);
+    border: 1px solid var(--border-default, rgba(148, 179, 255, 0.28));
+    border-radius: 14px;
+    padding: 16px 20px;
+    width: min(360px, 100%);
+    box-shadow: var(--shadow-elevated, 0 18px 48px rgba(0, 0, 0, 0.48));
+    font-size: 13px;
+  }
+  .gm-sync-modal input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 7px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-default, rgba(148, 179, 255, 0.24));
+    background: var(--bg-input, rgba(10, 15, 28, 0.84));
+    color: var(--text-primary, #eef3ff);
+    font: inherit;
+  }
+  .gm-sync-modal button {
+    font: inherit;
+    font-size: 12.5px;
+    cursor: pointer;
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border-default, rgba(148, 179, 255, 0.24));
+    background: var(--bg-elevated, rgba(24, 34, 58, 0.88));
+    color: var(--text-primary, #eef3ff);
+  }
+  #gm-modal-confirm {
+    background: var(--accent-ice, #76a9fa);
+    border-color: var(--accent-ice, #76a9fa);
+    color: var(--bg-void, #070a12);
+    font-weight: 600;
+  }
+  .prov-meta,
+  .cap-chip,
+  .diff-row,
+  #cfgStats,
+  #baBudgetPreview {
+    font-variant-numeric: tabular-nums;
+  }
+  .prov-card:focus-visible,
+  .set-nav a:focus-visible,
+  .mcp-box summary:focus-visible,
+  .gm-sync-toggle:focus-visible,
+  .gm-sync-actions button:focus-visible,
+  .gm-sync-modal button:focus-visible,
+  .gm-sync-modal input:focus-visible {
+    outline: 2px solid var(--accent-ice, #76a9fa);
+    outline-offset: 2px;
+  }
+
   @media (max-width: 920px) {
     .set-shell { grid-template-columns: 1fr; }
     .set-nav { position: static; flex-direction: row; flex-wrap: wrap; gap: 6px; }
@@ -416,6 +544,15 @@
     .set-nav .set-nav-sep { flex: 0 0 100%; }
     .set-nav #groupNavLinks { display: contents; }
     .field-row { grid-template-columns: 1fr; gap: 6px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .gm-sync-card,
+    .save-dock,
+    .prov-card,
+    .set-nav a {
+      transition: none !important;
+      animation: none !important;
+    }
   }
 </style>
 </head>
@@ -802,6 +939,22 @@
       <div id="configGroupsHost" style="display:flex;flex-direction:column;gap:18px">
         <div class="as-card"><div class="as-empty">加载配置字段中…</div></div>
       </div>
+
+      <!-- global-model-sync-card（文档流内嵌卡片，零悬浮遮挡） -->
+      <section id="global-model-sync-card" class="as-card gm-sync-card sec-anchor" aria-label="全局模型同步">
+        <div class="gm-sync-head">
+          <h2 class="gm-sync-title">全局模型同步</h2>
+          <span class="as-pill info">核心 · 会话 · AuraBot</span>
+        </div>
+        <div id="gm-sync-body" class="gm-sync-body">
+          <div class="gm-sync-desc">一键同步核心、全部会话与 aurabot 分身模型（不遮挡表单与保存按钮）。</div>
+          <div class="gm-sync-actions">
+            <button type="button" id="gm-sync-fixed">一键设置全局模型</button>
+            <button type="button" id="gm-follow-host">分身跟随宿主模型</button>
+          </div>
+          <div id="gm-sync-msg" role="status" aria-live="polite"></div>
+        </div>
+      </section>
     </div>
   </div>
 </div>
@@ -985,7 +1138,9 @@ function computePending() {
 function updateSaveDock() {
   const st = computePending();
   const dock = $('saveDock');
-  dock.classList.toggle('show', st.count > 0 || st.clientInvalid);
+  const showDock = st.count > 0 || st.clientInvalid;
+  dock.classList.toggle('show', showDock);
+  document.body.classList.toggle('has-save-dock', showDock);
   $('dockTitle').textContent = st.clientInvalid
     ? '存在参数校验冲突，请修正后再保存'
     : ('有 ' + st.count + ' 项改动待原子写入');
@@ -2306,28 +2461,20 @@ window.addEventListener('DOMContentLoaded', () => {
   }
 });
 </script>
-<!-- global-model-sync-card -->
-<div id="global-model-sync-card" style="position:fixed;right:16px;bottom:16px;z-index:9999;background:var(--panel-bg,#1c2230);color:var(--text,#e5e9f0);border:1px solid rgba(128,140,170,.35);border-radius:10px;padding:10px 12px;max-width:320px;box-shadow:0 8px 24px rgba(0,0,0,.25);font-size:12px">
-  <div style="font-weight:600;margin-bottom:6px">全局模型同步</div>
-  <div style="opacity:.8;margin-bottom:8px">一键同步核心、全部会话与 aurabot 分身模型</div>
-  <button type="button" id="gm-sync-fixed" style="margin-right:6px;margin-bottom:6px;cursor:pointer">一键设置全局模型</button>
-  <button type="button" id="gm-follow-host" style="cursor:pointer">分身跟随宿主模型</button>
-  <div id="gm-sync-msg" style="margin-top:6px;opacity:.85;word-break:break-all"></div>
-</div>
-<div id="global-model-sync-modal" role="dialog" aria-modal="true" aria-labelledby="gm-modal-title" hidden style="position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,.45);display:none;align-items:center;justify-content:center">
-  <form id="gm-sync-form" style="background:var(--panel-bg,#1c2230);color:var(--text,#e5e9f0);border:1px solid rgba(128,140,170,.45);border-radius:12px;padding:16px;width:min(360px,92vw);box-shadow:0 12px 32px rgba(0,0,0,.35);font-size:13px">
+<div id="global-model-sync-modal" class="gm-sync-modal" role="dialog" aria-modal="true" aria-labelledby="gm-modal-title" hidden>
+  <form id="gm-sync-form">
     <div id="gm-modal-title" style="font-weight:600;margin-bottom:10px">设置全局统一模型</div>
     <label style="display:block;margin-bottom:8px">
-      <div style="opacity:.85;margin-bottom:4px">模型名</div>
-      <input id="gm-input-model" type="text" value="kimi-k3.2-flash" placeholder="输入全局统一使用的模型名" style="width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:1px solid rgba(128,140,170,.45);background:rgba(0,0,0,.2);color:inherit" required />
+      <div style="color:var(--text-secondary,#a6b4d0);margin-bottom:4px">模型名</div>
+      <input id="gm-input-model" type="text" value="kimi-k3.2-flash" placeholder="输入全局统一使用的模型名" required />
     </label>
     <label style="display:block;margin-bottom:12px">
-      <div style="opacity:.85;margin-bottom:4px">供应商 ID（可留空沿用当前）</div>
-      <input id="gm-input-provider" type="text" value="" placeholder="留空沿用当前" style="width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:1px solid rgba(128,140,170,.45);background:rgba(0,0,0,.2);color:inherit" />
+      <div style="color:var(--text-secondary,#a6b4d0);margin-bottom:4px">供应商 ID（可留空沿用当前）</div>
+      <input id="gm-input-provider" type="text" value="" placeholder="留空沿用当前" />
     </label>
     <div style="display:flex;justify-content:flex-end;gap:8px">
-      <button type="button" id="gm-modal-cancel" style="cursor:pointer;padding:6px 12px">取消</button>
-      <button type="submit" id="gm-modal-confirm" style="cursor:pointer;padding:6px 12px">应用同步</button>
+      <button type="button" id="gm-modal-cancel">取消</button>
+      <button type="submit" id="gm-modal-confirm">应用同步</button>
     </div>
   </form>
 </div>

@@ -8,6 +8,7 @@ import { decodeOutput } from '../util/decode.mjs';
 import { runChildProcess } from '../harness/child-process.mjs';
 import { DEFAULT_SKIP_DIRS, DEFAULT_SCAN_TIMEOUT_MS, isSensitivePath } from '../harness/coder-tools.mjs';
 import { summarizeWriteFileArg, summarizeEditDeltaArg } from './digest-protocol.mjs';
+import { registerToolActivateGroup } from './registry.mjs';
 import { isBlockedExternalPath, assertShellCommandNoSensitiveReadLeak } from '../security/granted-read-paths.mjs';
 
 const SCAN_YIELD_EVERY = 24;
@@ -758,6 +759,9 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       return body + '\n[exit 0]';
     },
   });
+
+  // ── tool_activate_group（tiered 分层按需工具路由组激活器，幂等注册） ──
+  registerToolActivateGroup(registry);
 
   // ★ 2026-11-07 新增：叫醒主导。
   //   之前这个 LLM 只有 4 个文件类工具（读/写/列/跑），**它不知道自己是Agent、

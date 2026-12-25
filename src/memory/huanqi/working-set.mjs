@@ -677,6 +677,58 @@ export function computeWorkingSetBreakdown({
   };
 }
 
+export const AUTO_COMPACT_STATES = Object.freeze({
+  NOT_INVOKED: 'not_invoked',
+  GATE_REJECTED: 'gate_rejected',
+  CANDIDATE_FAILED: 'candidate_failed',
+  COMMIT_FAILED: 'commit_failed',
+  COMMITTED: 'committed',
+});
+
+const VALID_AUTO_COMPACT_STATES = new Set(Object.values(AUTO_COMPACT_STATES));
+
+/**
+ * 构建每轮自动换气五态结构化遥测（匿名枚举与数值，零原文/路径/标识符值）。
+ */
+export function buildAutoCompactTelemetry({
+  state = AUTO_COMPACT_STATES.NOT_INVOKED,
+  reasonCode = 'not_needed',
+  threshold = null,
+  calibratedWatermark = null,
+  budgetTokens = null,
+  historySlotTokens = null,
+  backoffActive = false,
+  backoffCount = 0,
+  fallbackAttempts = 0,
+  estimatedNetSave = 0,
+  actualNetSave = 0,
+  fidelityBlocked = false,
+  errorCode = null,
+} = {}) {
+  const safeState = VALID_AUTO_COMPACT_STATES.has(state) ? state : AUTO_COMPACT_STATES.NOT_INVOKED;
+  const toNum = (v) => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? Number(v) : null);
+  const toInt = (v) => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? Math.max(0, Math.round(Number(v))) : 0);
+  const normReason = String(reasonCode || 'unspecified').replace(/[^A-Za-z0-9._:-]/g, '_').slice(0, 64) || 'unspecified';
+  const normErr = errorCode ? (String(errorCode).replace(/[^A-Za-z0-9._:-]/g, '_').slice(0, 64) || null) : null;
+  const normThreshold = toNum(threshold);
+  const normCalWm = toNum(calibratedWatermark);
+  return {
+    state: safeState,
+    reasonCode: normReason,
+    threshold: normThreshold === null ? null : Number(normThreshold.toFixed(4)),
+    calibratedWatermark: normCalWm === null ? null : Number(normCalWm.toFixed(4)),
+    budgetTokens: toNum(budgetTokens) === null ? null : Math.max(0, Math.round(Number(budgetTokens))),
+    historySlotTokens: toNum(historySlotTokens) === null ? null : Math.max(0, Math.round(Number(historySlotTokens))),
+    backoffActive: Boolean(backoffActive),
+    backoffCount: toInt(backoffCount),
+    fallbackAttempts: toInt(fallbackAttempts),
+    estimatedNetSave: toInt(estimatedNetSave),
+    actualNetSave: toInt(actualNetSave),
+    fidelityBlocked: Boolean(fidelityBlocked),
+    ...(normErr ? { errorCode: normErr } : {}),
+  };
+}
+
 /**
  * Cache-Aware 换气 Stage 2（整段检查点纪元切换）守门函数：
  * 只有在 Stage 1 步级无损遮蔽后仍超水位、且历史体量充足、且预计净省值得击穿一次 KV Cache 时才放行。
@@ -1333,6 +1385,8 @@ export default {
   SCHMITT_STATES,
   DEFAULT_SCHMITT_CONFIG,
   computeWorkingSetBreakdown,
+  AUTO_COMPACT_STATES,
+  buildAutoCompactTelemetry,
   shouldTriggerEpochCompaction,
   extractPagedOutContract,
   computeWorkingSetNovelty,

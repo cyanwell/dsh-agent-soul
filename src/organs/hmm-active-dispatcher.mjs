@@ -440,6 +440,9 @@ export function createHmmActiveDispatcher({
     groupId = undefined,
     peerId = undefined,
   } = {}) {
+    if (config && config.hmm && config.hmm.enabled === false) {
+      return { ok: true, skipped: true, reason: 'hmm-disabled' };
+    }
     const ts = Number.isFinite(Number(explicitNowMs)) ? Number(explicitNowMs) : nowMs();
     const sid = String(sessionId == null ? '' : sessionId).trim() || 'default';
     const win = ensureWindow(sid, {

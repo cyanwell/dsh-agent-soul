@@ -1,8 +1,8 @@
 use super::search_subtab::render_echo_open_drawer;
 use super::starmap_layout::{
-    classify_star_magnitude, classify_star_node, ensure_starmap_layout, hit_test_projected_stars,
-    project_star_3d, render_relation_filter_pill, star_class_color, ProjectedStar, StarMagnitude,
-    StarNodeClass,
+    classify_star_magnitude, classify_star_node, contains_case_insensitive, ensure_starmap_layout,
+    hit_test_projected_stars, project_star_3d, render_relation_filter_pill, star_class_color,
+    ProjectedStar, StarMagnitude, StarNodeClass,
 };
 use crate::api::{ApiHub, SearchMode};
 use crate::models::GraphTopologyNode;
@@ -62,10 +62,10 @@ pub(super) fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut 
         }
         if !search_needle.is_empty() {
             for (idx, n) in topo.nodes.iter().enumerate() {
-                if n.label.to_lowercase().contains(&search_needle)
-                    || n.id.to_lowercase().contains(&search_needle)
-                    || n.ptr.to_lowercase().contains(&search_needle)
-                    || n.source.to_lowercase().contains(&search_needle)
+                if contains_case_insensitive(&n.label, &search_needle)
+                    || contains_case_insensitive(&n.id, &search_needle)
+                    || contains_case_insensitive(&n.ptr, &search_needle)
+                    || contains_case_insensitive(&n.source, &search_needle)
                 {
                     search_matches.push((idx, n.id.clone(), n.ptr.clone()));
                 }
@@ -297,11 +297,12 @@ pub(super) fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut 
                 {
                     let pick = state.star_map.search_match_cursor % match_cnt;
                     state.star_map.search_match_cursor = (pick + 1) % match_cnt;
-                    let (idx, nid, ptr) = &search_matches[pick];
-                    state.star_map.selected_node_id = Some(nid.clone());
-                    focus_node_idx = Some(*idx);
-                    if !ptr.trim().is_empty() {
-                        ptr_to_open = Some(ptr.clone());
+                    if let Some((idx, nid, ptr)) = search_matches.get(pick) {
+                        state.star_map.selected_node_id = Some(nid.clone());
+                        focus_node_idx = Some(*idx);
+                        if !ptr.trim().is_empty() {
+                            ptr_to_open = Some(ptr.clone());
+                        }
                     }
                 }
                 if action_pill_button(
@@ -495,7 +496,7 @@ pub(super) fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut 
             .and_then(|sel_id| {
                 let topo = state.graph_topology.as_ref()?;
                 let idx = topo.nodes.iter().position(|n| n.id == sel_id)?;
-                let node = topo.nodes[idx].clone();
+                let node = topo.nodes.get(idx)?.clone();
                 let rel = state
                     .star_map
                     .node_primary_relations
@@ -930,10 +931,10 @@ fn render_starmap_3d_canvas(
     for (idx, node) in topo.nodes.iter().enumerate() {
         id_to_idx.insert(node.id.as_str(), idx);
         if !search_needle.is_empty()
-            && (node.label.to_lowercase().contains(&search_needle)
-                || node.id.to_lowercase().contains(&search_needle)
-                || node.ptr.to_lowercase().contains(&search_needle)
-                || node.source.to_lowercase().contains(&search_needle))
+            && (contains_case_insensitive(&node.label, &search_needle)
+                || contains_case_insensitive(&node.id, &search_needle)
+                || contains_case_insensitive(&node.ptr, &search_needle)
+                || contains_case_insensitive(&node.source, &search_needle))
         {
             search_hits.insert(idx);
         }
@@ -1007,7 +1008,7 @@ fn render_starmap_3d_canvas(
     let visible_projected: Vec<ProjectedStar> = projected
         .iter()
         .copied()
-        .filter(|st| node_vis_fade[st.index] > 0.15)
+        .filter(|st| node_vis_fade.get(st.index).copied().unwrap_or(0.0) > 0.15)
         .collect();
     let hovered_idx = resp
         .hover_pos()
@@ -1102,8 +1103,9 @@ fn render_starmap_3d_canvas(
             continue;
         }
 
-        let pa = projected[ia];
-        let pb = projected[ib];
+        let (Some(&pa), Some(&pb)) = (projected.get(ia), projected.get(ib)) else {
+            continue;
+        };
         let avg_z = (pa.depth_z + pb.depth_z) * 0.5;
         let depth_factor = ((avg_z + 1.35) / 2.65).clamp(0.24, 1.0);
         let spotlight =
@@ -1245,20 +1247,28 @@ fn render_starmap_3d_canvas(
 
     // 7. Painter's Algorithm：按 depth_z 从远到近绘制克制三档星等 + 锐利星核
     let mut draw_order: Vec<usize> = (0..n).collect();
-    draw_order.sort_by(|&a, &b| projected[a].depth_z.total_cmp(&projected[b].depth_z));
+    draw_order.sort_by(|&a, &b| {
+        let za = projected.get(a).map(|s| s.depth_z).unwrap_or(0.0);
+        let zb = projected.get(b).map(|s| s.depth_z).unwrap_or(0.0);
+        za.total_cmp(&zb)
+    });
 
     let mut label_candidates: Vec<(i32, usize, Pos2, f32, String, Color32, f32, u8, bool)> =
         Vec::with_capacity(48);
 
     for idx in draw_order {
-        let vis_fade = node_vis_fade[idx];
+        let vis_fade = node_vis_fade.get(idx).copied().unwrap_or(0.0);
         if vis_fade <= 0.03 {
             continue;
         }
-        let st = projected[idx];
-        let node = &topo.nodes[idx];
-        let class = node_classes[idx];
-        let mag = magnitudes[idx];
+        let (Some(&st), Some(node), Some(&class), Some(&mag)) = (
+            projected.get(idx),
+            topo.nodes.get(idx),
+            node_classes.get(idx),
+            magnitudes.get(idx),
+        ) else {
+            continue;
+        };
         let rel = state
             .star_map
             .node_primary_relations
@@ -1591,8 +1601,8 @@ fn render_starmap_3d_canvas(
 
     // 9. 悬停暗玻璃信息浮窗（展示星区、平台、度数与 1-hop 关系构成）
     if let Some(hit_i) = hovered_idx {
-        if let Some(node) = topo.nodes.get(hit_i) {
-            let anchor = projected[hit_i].screen;
+        if let (Some(node), Some(proj)) = (topo.nodes.get(hit_i), projected.get(hit_i)) {
+            let anchor = proj.screen;
             let rel = state
                 .star_map
                 .node_primary_relations

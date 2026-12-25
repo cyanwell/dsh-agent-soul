@@ -19,6 +19,7 @@ import {
   compactNativeSession,
   compactNativeSessionAsync,
   canonicalizeTools,
+  canonicalizeTieredToolsAppendOnly,
   computePrefixFingerprint,
   analyzePrefixCacheStability,
   repairToolMessageProtocol,
@@ -33,6 +34,8 @@ import {
 import { createTokenUsageCalibrator } from '../llm/token-estimate.mjs';
 import { TIME_AWARENESS_MANUAL_NOTE, formatCheckpointTailAge } from './checkpoint-timeline.mjs';
 import { syncSessionThreads, loadThreadSidecar } from './session-threads.mjs';
+import { indexDbPath } from '../db/meta-path.mjs';
+import { syncNativeSessionToEcho } from '../memory/v4-self-echo-sync.mjs';
 import { classifyHuanqiTargetSession } from '../organs/huanqi-native-compact.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
 import { createProcessGuard } from './process-guard.mjs';
@@ -52,7 +55,15 @@ import { ToolExecutor } from '../harness/tool-executor.mjs';
 import { createRunContextV1 } from '../harness/run-context.mjs';
 import { DEFAULT_POLICY, evaluateToolPolicy } from '../harness/tool-policy.mjs';
 import { createTaskWatchdog, computeCallSignature } from '../harness/watchdog.mjs';
-import { resolveEffectiveToolDef } from '../tools/registry.mjs';
+import {
+  resolveEffectiveToolDef,
+  normalizeToolLoadMode,
+  resolveToolGroup,
+  filterSpecsForTieredMode,
+  listToolGroupsFromSpecsOrMap,
+  createToolActivateGroupDef,
+  TOOL_ACTIVATE_GROUP_NAME,
+} from '../tools/registry.mjs';
 import {
   formatReflexTailSection,
   selectNaturalAside,
@@ -61,6 +72,8 @@ import {
 } from '../memory/echo-kernel.mjs';
 import {
   computeWorkingSetBreakdown,
+  AUTO_COMPACT_STATES,
+  buildAutoCompactTelemetry,
   shouldTriggerEpochCompaction,
   extractPagedOutContract,
   createPagedOutRegistry,
@@ -393,6 +406,99 @@ function parsePositiveInt(val, fallback) {
   return Math.floor(n);
 }
 
+export function resolveToolLoadMode(turnOpts = {}, config = {}) {
+  const raw = (turnOpts && turnOpts.toolLoadMode)
+    || (config && config.harness && config.harness.toolLoadMode)
+    || (config && config.toolLoadMode)
+    || 'full';
+  return normalizeToolLoadMode(raw);
+}
+
+const FAIL_OUTPUT_MAX_CHARS = 12000;
+const FAIL_STDOUT_MAX_CHARS = 8000;
+const FAIL_STDERR_MAX_CHARS = 6000;
+const FAIL_CONTENT_MAX_CHARS = 16000;
+
+function toNullableNonNegInt(value) {
+  if (value === undefined || value === null || value === '' || typeof value === 'boolean') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.round(n);
+}
+
+function toNullableFiniteNumber(value) {
+  if (value === undefined || value === null || value === '' || typeof value === 'boolean') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  return n;
+}
+
+function clipBoundedText(text, maxChars) {
+  const s = String(text ?? '');
+  if (s.length <= maxChars) return s;
+  return s.slice(0, maxChars) + '\n...[truncated]';
+}
+
+export function formatFailedToolContent(r) {
+  const baseReason = String((r && (r.reason || r.error)) || '未知').trim() || '未知';
+  const candidates = [];
+  if (r && typeof r === 'object') candidates.push(r);
+  if (r && r.rawResult && typeof r.rawResult === 'object') candidates.push(r.rawResult);
+  if (r && r.rawResult && r.rawResult.rawResult && typeof r.rawResult.rawResult === 'object') {
+    candidates.push(r.rawResult.rawResult);
+  }
+
+  let exitCode = null;
+  let outputText = '';
+  let stdoutText = '';
+  let stderrText = '';
+  for (const src of candidates) {
+    if (exitCode === null) {
+      if (typeof src.exitCode === 'number' && Number.isFinite(src.exitCode)) exitCode = src.exitCode;
+      else if (typeof src.exit_code === 'number' && Number.isFinite(src.exit_code)) exitCode = src.exit_code;
+    }
+    if (!outputText && typeof src.output === 'string' && src.output.trim()) {
+      outputText = src.output.trim();
+    }
+    if (!stdoutText && typeof src.stdout === 'string' && src.stdout.trim()) {
+      stdoutText = src.stdout.trim();
+    }
+    if (!stderrText && typeof src.stderr === 'string' && src.stderr.trim()) {
+      stderrText = src.stderr.trim();
+    }
+  }
+
+  let header = '[失败] ' + baseReason;
+  if (exitCode !== null) {
+    const exitRe = new RegExp(`(?:exit(?:\\s*code)?|code)\\s*[=:]?\\s*${exitCode}(?!\\d)`, 'i');
+    if (!exitRe.test(header)) {
+      header += ` (exitCode=${exitCode})`;
+    }
+  }
+
+  const parts = [header];
+  const isDupOfReason = (txt) => {
+    const norm = txt.trim();
+    return !norm || norm === baseReason;
+  };
+
+  if (outputText && !isDupOfReason(outputText)) {
+    parts.push(clipBoundedText(outputText, FAIL_OUTPUT_MAX_CHARS));
+    if (stderrText && !isDupOfReason(stderrText) && !outputText.includes(stderrText)) {
+      parts.push('[stderr]\n' + clipBoundedText(stderrText, FAIL_STDERR_MAX_CHARS));
+    }
+  } else {
+    if (stdoutText && !isDupOfReason(stdoutText)) {
+      parts.push('[stdout]\n' + clipBoundedText(stdoutText, FAIL_STDOUT_MAX_CHARS));
+    }
+    if (stderrText && !isDupOfReason(stderrText) && !stdoutText.includes(stderrText)) {
+      parts.push('[stderr]\n' + clipBoundedText(stderrText, FAIL_STDERR_MAX_CHARS));
+    }
+  }
+
+  return clipBoundedText(parts.join('\n'), FAIL_CONTENT_MAX_CHARS);
+}
+
 /**
  * 解析回合步数上限：
  *   优先级：turnOpts.maxSteps > config.harness?.maxSteps > config.agent?.maxSteps > DEFAULT_MAX_STEPS (120)
@@ -512,9 +618,13 @@ export class AgentLoop {
     this.__sessionModelConfigs = new Map();
     this.__sessionPrefixFingerprints = new Map();
     this.__sessionEngineSnapshots = new Map();
+    this.__sessionProviderUsage = new Map();
+    this.__sessionActivatedToolGroups = new Map();
     this.__maxSessionModelConfigs = 512;
     this.__maxSessionPrefixFingerprints = 256;
     this.__maxSessionEngineSnapshots = 256;
+    this.__maxSessionProviderUsage = 256;
+    this.__maxSessionActivatedToolGroups = 256;
     // ★ v4.1：按 sessionId 隔离的有界预算快照 Map（上限 64 条 LRU），根治多会话并发覆写 /api/context/vitals；
     //   同时保留 __lastBudget / __budgetSession 字段用于向后兼容旧调用方。
     this.__sessionBudgets = new Map();
@@ -565,6 +675,8 @@ export class AgentLoop {
     this.__lastRuntimeTails?.clear?.();
     this.__sessionPrefixFingerprints?.clear?.();
     this.__sessionEngineSnapshots?.clear?.();
+    this.__sessionProviderUsage?.clear?.();
+    this.__sessionActivatedToolGroups?.clear?.();
     this.__sessionBudgets?.clear?.();
     this.__activeTurnOutputs?.clear?.();
     this.__sessionPinRegistries?.clear?.();
@@ -973,6 +1085,7 @@ export class AgentLoop {
         sixSlots: budgetSnap.sixSlots || null,
         dsbDecisionSummary: budgetSnap.dsbDecisionSummary || null,
         foldingState: budgetSnap.foldingState || null,
+        autoCompactTelemetry: budgetSnap.autoCompactTelemetry || null,
         at: budgetSnap.at || new Date().toISOString(),
       };
       const tmp = `${fp}.tmp.${process.pid}.${Date.now()}`;
@@ -1074,6 +1187,47 @@ export class AgentLoop {
     if (!st) return null;
     if (Date.now() >= st.cooldownUntilMs) return null;
     return st;
+  }
+
+  /** 获取指定会话最近一次真实供应商 usage 读数（缺失严格保持 null，绝不填 0）。 */
+  getSessionProviderUsage(sessionId) {
+    const sid = String(sessionId || '').trim();
+    const rec = (sid && this.__sessionProviderUsage instanceof Map) ? this.__sessionProviderUsage.get(sid) : null;
+    if (!rec) {
+      return {
+        lastProviderInputTokens: null,
+        lastProviderCacheReadTokens: null,
+        lastProviderCacheHitRatio: null,
+        updatedAt: null,
+        step: null,
+        turnId: null,
+      };
+    }
+    return { ...rec };
+  }
+
+  /** 获取指定会话已激活的工具组集合（tiered 分层按需工具路由，会话隔离）。 */
+  getSessionActivatedToolGroups(sessionId) {
+    const sid = String(sessionId || '').trim() || 'default';
+    if (!(this.__sessionActivatedToolGroups instanceof Map)) {
+      this.__sessionActivatedToolGroups = new Map();
+    }
+    let set = this.__sessionActivatedToolGroups.get(sid);
+    if (!set) {
+      set = new Set(['core']);
+      this.#setBoundedMap(this.__sessionActivatedToolGroups, sid, set, this.__maxSessionActivatedToolGroups || 256);
+    }
+    return set;
+  }
+
+  /** 为指定会话激活一个扩展工具组（下一轮 schema 动态可见，触发 toolSchemaVersionChanged）。 */
+  activateSessionToolGroup(sessionId, group) {
+    const g = String(group || '').trim().toLowerCase();
+    if (!g) return false;
+    const set = this.getSessionActivatedToolGroups(sessionId);
+    set.add(g);
+    this.#setBoundedMap(this.__sessionActivatedToolGroups, String(sessionId || '').trim() || 'default', set, this.__maxSessionActivatedToolGroups || 256);
+    return true;
   }
 
   /** 读取指定会话的实时引擎快照（六槽位 token、缓存命中率、模型与思考强度）；未采样过返回 null，不捏造全 0 遥测。 */
@@ -1241,8 +1395,13 @@ export class AgentLoop {
     const rtInfo = this.__runtimeInfo || globalThis.__agentSoulRuntimeInfo || DEFAULT_RUNTIME_INFO;
     const runtimeLine = `\n\nAgentSoul runtime v${rtInfo.version || 'unknown'} · source=${rtInfo.sourceDir || ''}`;
     const reg = (opts && opts.tools) || this.tools;
-    const toolLine = reg && reg.tools && reg.tools.size
-      ? '\n\n可用工具：' + [...reg.tools.keys()].sort().join('、')
+    const isTieredMode = normalizeToolLoadMode(opts && opts.toolLoadMode) === 'tiered';
+    const visibleNames = Array.isArray(opts && opts.visibleToolNames)
+      ? opts.visibleToolNames
+      : (reg && reg.tools && reg.tools.size ? [...reg.tools.keys()] : []);
+    const toolLine = visibleNames.length
+      ? '\n\n可用工具：' + [...new Set(visibleNames)].sort().join('、')
+        + (isTieredMode ? '\n（分层工具模式：扩展工具组按需通过 tool_activate_group 激活）' : '')
       : '\n\n当前没有注册任何工具。';
     const toolLogNote = reg && reg.tools && reg.tools.has('tool_log_read')
       ? '\n\n' + TOOL_LOG_READ_MANUAL_NOTE
@@ -1426,6 +1585,19 @@ export class AgentLoop {
   async turn(sessionId, onEvent, turnOpts = {}) {
     const emit = (e) => { try { onEvent && onEvent(e); } catch { /* 不让 UI 错误毁掉回合 */ } };
     const activeTools = (turnOpts && turnOpts.tools) || this.tools;
+    const toolLoadMode = resolveToolLoadMode(turnOpts, this.config);
+    const sessionActiveToolGroups = this.getSessionActivatedToolGroups(sessionId);
+    const listTurnToolGroups = () => {
+      if (activeTools && typeof activeTools.listToolGroups === 'function') {
+        return activeTools.listToolGroups({ activeGroups: sessionActiveToolGroups });
+      }
+      if (activeTools && activeTools.tools instanceof Map) {
+        return listToolGroupsFromSpecsOrMap(activeTools.tools, { activeGroups: sessionActiveToolGroups });
+      }
+      const specs = activeTools && typeof activeTools.specs === 'function' ? activeTools.specs() : [];
+      return listToolGroupsFromSpecsOrMap(specs, { activeGroups: sessionActiveToolGroups });
+    };
+    const activateTurnToolGroup = (group) => this.activateSessionToolGroup(sessionId, group);
     const baseLlmCallOpts = (turnOpts && turnOpts.llmCall) || {};
     const currentTurnId = (turnOpts && typeof turnOpts.turnId === 'string' && turnOpts.turnId.trim())
       ? turnOpts.turnId.trim()
@@ -1477,6 +1649,23 @@ export class AgentLoop {
         } catch (error) {
           if (!String(error?.message || '').includes('duplicate tool registration')) throw error;
         }
+      }
+    }
+    if (toolLoadMode === 'tiered' && !executionToolExecutor.getTool(TOOL_ACTIVATE_GROUP_NAME)) {
+      const activatorDef = createToolActivateGroupDef(activeTools);
+      try {
+        executionToolExecutor.register({
+          ...activatorDef,
+          handler: (args, executionCtx) => activatorDef.handler(args, {
+            ...executionCtx,
+            turnTools: activeTools,
+            listToolGroups: listTurnToolGroups,
+            activateToolGroup: activateTurnToolGroup,
+            toolLoadMode,
+          }),
+        });
+      } catch (error) {
+        if (!String(error?.message || '').includes('duplicate tool registration')) throw error;
       }
     }
     const activeWatchdog = (turnOpts && turnOpts.watchdog === true)
@@ -1635,7 +1824,7 @@ export class AgentLoop {
 
     const prepareToolArtifact = async (call, r, { durationMs, parallel = false, batchSize = 1, callOrdinal = 0, execKey = null }) => {
       const ok = Boolean(r && r.ok);
-      let content = ok ? String(r.content ?? '') : ('[失败] ' + ((r && (r.reason || r.error)) || '未知'));
+      let content = ok ? String(r.content ?? '') : formatFailedToolContent(r);
       if (ok && !content.trim() && r && typeof r === 'object') {
         const fallbackObj = (r.rawResult && typeof r.rawResult === 'object') ? r.rawResult : r;
         if (typeof fallbackObj.content === 'string' && fallbackObj.content.trim()) {
@@ -2011,6 +2200,7 @@ export class AgentLoop {
       };
     };
 
+    let lastBuildPrepared = null;
     const callLlmWithAbort = (messages, specs, onDelta, runtimeTail = null) => {
       // ★ 包尾随单次调用的 callOpts 走（messages 永远只是正文）：LlmClient 在报文组装时把它接在最后，
       //   chatRetry 的每次重试、400 降级重发都用同一份正文 + 同一份包尾，包尾始终在最后。
@@ -2546,6 +2736,9 @@ export class AgentLoop {
           onEvent: emit,
           toolPolicy: activeToolPolicy,
           approved: true,
+          toolLoadMode,
+          activateToolGroup: activateTurnToolGroup,
+          listToolGroups: listTurnToolGroups,
           pinRegistry: turnPinRegistry,
           foldingFeedbackState,
           isPtrMasked: (ptr) => Boolean(ptr && (sessionCommittedMasked.has(ptr) || foldingFeedbackState.maskedPtrsThisTurn.has(ptr))),
@@ -2980,11 +3173,73 @@ export class AgentLoop {
         : null;
 
       // 先取 specs() 并按工具名+schema 键字典序规范化（同回合工具表未变时直接复用缓存，降每步 CPU/GC）
-      const rawSpecs = activeTools && typeof activeTools.specs === 'function' ? activeTools.specs() : [];
-      const toolsKey = rawSpecs.length + ':' + rawSpecs.map((t) => (t && t.name) || '').join('\0');
+      // ★ tiered 分层按需工具路由：默认只暴露精简核心工具 + 已激活扩展组 + tool_activate_group
+      const rawSpecsUnfiltered = activeTools && typeof activeTools.specs === 'function'
+        ? (toolLoadMode === 'tiered'
+          ? activeTools.specs('global', { mode: 'tiered', activeGroups: sessionActiveToolGroups })
+          : activeTools.specs())
+        : [];
+      const rawSpecs = toolLoadMode === 'tiered'
+        ? filterSpecsForTieredMode(rawSpecsUnfiltered, sessionActiveToolGroups, {
+            toolsMap: activeTools && activeTools.tools instanceof Map ? activeTools.tools : null,
+            ensureActivator: true,
+          })
+        : rawSpecsUnfiltered;
+      const visibleToolNames = rawSpecs
+        .map((t) => (t && (t.name || (t.function && t.function.name))) || '')
+        .filter(Boolean);
+      const orderedActiveGroups = [...sessionActiveToolGroups];
+      const toolsKey = toolLoadMode + ':' + (toolLoadMode === 'tiered' ? orderedActiveGroups.join(',') + '|' : '') + rawSpecs.length + ':' + visibleToolNames.join('\0');
       let canonicalSpecs;
       if (toolsKey === cachedToolsKey) {
         canonicalSpecs = cachedCanonicalSpecs;
+      } else if (toolLoadMode === 'tiered') {
+        const toolsMap = activeTools && activeTools.tools instanceof Map ? activeTools.tools : null;
+        const baseSpecs = [];
+        const groupSpecsMap = new Map();
+        const getSpecNameLocal = (spec) => String((spec && (spec.name || (spec.function && spec.function.name))) || '').trim();
+        for (const spec of rawSpecs) {
+          const name = getSpecNameLocal(spec);
+          if (!name) continue;
+          const def = toolsMap ? toolsMap.get(name) : null;
+          const group = resolveToolGroup(name, def || spec);
+          if (group === 'core' || name === TOOL_ACTIVATE_GROUP_NAME) {
+            baseSpecs.push(spec);
+          } else {
+            let bucket = groupSpecsMap.get(group);
+            if (!bucket) {
+              bucket = [];
+              groupSpecsMap.set(group, bucket);
+            }
+            bucket.push(spec);
+          }
+        }
+        const appendedGroupSpecsList = [];
+        const emittedGroups = new Set(['core']);
+        for (const g of orderedActiveGroups) {
+          if (g === 'core') continue;
+          if (g === 'all' || g === '*') {
+            const rest = [...groupSpecsMap.keys()].filter((k) => !emittedGroups.has(k)).sort();
+            for (const rg of rest) {
+              appendedGroupSpecsList.push(groupSpecsMap.get(rg));
+              emittedGroups.add(rg);
+            }
+            continue;
+          }
+          if (groupSpecsMap.has(g) && !emittedGroups.has(g)) {
+            appendedGroupSpecsList.push(groupSpecsMap.get(g));
+            emittedGroups.add(g);
+          }
+        }
+        for (const [rg, specsList] of groupSpecsMap.entries()) {
+          if (!emittedGroups.has(rg)) {
+            appendedGroupSpecsList.push(specsList);
+            emittedGroups.add(rg);
+          }
+        }
+        canonicalSpecs = canonicalizeTieredToolsAppendOnly(baseSpecs, appendedGroupSpecsList);
+        cachedToolsKey = toolsKey;
+        cachedCanonicalSpecs = canonicalSpecs;
       } else {
         canonicalSpecs = canonicalizeTools(rawSpecs);
         cachedToolsKey = toolsKey;
@@ -2992,6 +3247,8 @@ export class AgentLoop {
       }
       const headerSlots = this.#buildSixSlotParts(sessionId, {
         tools: activeTools,
+        toolLoadMode,
+        visibleToolNames,
         preset: (turnOpts && turnOpts.preset) || null,
         sessionIndex: rawSessionIndex,
         extraSystemContext: rawExtraCtx,
@@ -3300,6 +3557,8 @@ export class AgentLoop {
         autoCompact: allowSyncAutoCompact,
         readonly: readonlyEnabled(),
         tools: canonicalSpecs,
+        toolLoadMode,
+        preserveToolOrder: toolLoadMode === 'tiered',
         checkpointOpts: stepCheckpointOpts,
         packerMode: effectivePackerMode,
         memoryCandidates: effectiveMemoryCandidates,
@@ -3321,6 +3580,7 @@ export class AgentLoop {
       });
 
       // 先做无副作用装配，再结合真实 usage 校准值与切模型窗口变化决定是否触发异步两段式检查点压缩
+      lastBuildPrepared = buildPrepared;
       let prepared = buildPrepared(false);
       // 同步记录当前会话自适应水位档位与已遮蔽条目（支撑极端超限只驱逐已折帧）
       if (prepared.foldingState && prepared.foldingState.band) {
@@ -3361,31 +3621,110 @@ export class AgentLoop {
       });
 
       const activeCompactBackoff = shrunkByModelSwitch ? null : this.getCompactBackoff(sessionId);
-      if (
-        turnOpts?.autoCompact !== false
+      const canRunAutoCompact = turnOpts?.autoCompact !== false
         && !readonlyEnabled()
         && epochGate.allow
         && !activeCompactBackoff
-        && prepared.frames.length > keepTailCfg
-      ) {
+        && prepared.frames.length > keepTailCfg;
+
+      const disabledOrReadonly = turnOpts?.autoCompact === false || readonlyEnabled();
+      let autoCompactTelemetry = buildAutoCompactTelemetry({
+        state: (!disabledOrReadonly && !epochGate.allow)
+          ? AUTO_COMPACT_STATES.GATE_REJECTED
+          : AUTO_COMPACT_STATES.NOT_INVOKED,
+        reasonCode: turnOpts?.autoCompact === false
+          ? 'auto_compact_disabled'
+          : (readonlyEnabled()
+            ? 'readonly_mode'
+            : (!epochGate.allow
+              ? (epochGate.reason || 'gate_rejected')
+              : (activeCompactBackoff
+                ? 'backoff_cooldown'
+                : (prepared.frames.length <= keepTailCfg ? 'below_min_frames' : 'not_invoked')))),
+        threshold: watermarkRatioCfg,
+        calibratedWatermark,
+        budgetTokens: stepBudgetTokens,
+        historySlotTokens,
+        backoffActive: Boolean(activeCompactBackoff),
+        backoffCount: activeCompactBackoff ? (Number(activeCompactBackoff.consecutiveFailures) || 0) : 0,
+        estimatedNetSave: Number(epochGate.estNetSave || 0),
+        actualNetSave: 0,
+      });
+
+      if (canRunAutoCompact) {
         const preCompactFrames = Array.isArray(prepared.frames) ? prepared.frames.slice(0, Math.max(0, prepared.frames.length - keepTailCfg)) : [];
-        const cRes = await compactNativeSessionAsync({
-          store: this.store,
-          sessionId,
-          reason: shrunkByModelSwitch ? 'model-switch' : 'watermark',
-          keepTailFrames: keepTailCfg,
-          ratio: compactRatioCfg,
-          maxFrames: Number.MAX_SAFE_INTEGER,
-          force: shrunkByModelSwitch,
-          budgetTokens: stepBudgetTokens,
-          llm: this.llm,
-          cachedMessages: prevStepMessages,
-          callOpts: llmCallOpts,
-          checkpointOpts: stepCheckpointOpts,
-        });
-        if (cRes && cRes.ok && cRes.compacted) {
+        let cRes = null;
+        let compactErr = null;
+        try {
+          cRes = await compactNativeSessionAsync({
+            store: this.store,
+            sessionId,
+            reason: shrunkByModelSwitch ? 'model-switch' : 'watermark',
+            keepTailFrames: keepTailCfg,
+            ratio: compactRatioCfg,
+            maxFrames: Number.MAX_SAFE_INTEGER,
+            force: shrunkByModelSwitch,
+            budgetTokens: stepBudgetTokens,
+            llm: this.llm,
+            cachedMessages: prevStepMessages,
+            callOpts: llmCallOpts,
+            checkpointOpts: stepCheckpointOpts,
+          });
+        } catch (err) {
+          compactErr = err;
+        }
+        const fallbackAttempts = Number(cRes?.adaptiveFallback?.attemptCount || cRes?.telemetry?.adaptiveFallback?.attemptCount || 0);
+        if (compactErr || !cRes || cRes.ok === false) {
+          const errCode = (cRes && (cRes.code || cRes.skippedReason))
+            || (compactErr && (compactErr.code || compactErr.name))
+            || 'compact_commit_error';
+          const backoff = this.recordCompactSkipBackoff(sessionId, errCode, cRes && cRes.fidelityBlockDetails ? cRes.fidelityBlockDetails : null);
+          autoCompactTelemetry = buildAutoCompactTelemetry({
+            state: AUTO_COMPACT_STATES.COMMIT_FAILED,
+            reasonCode: errCode,
+            errorCode: errCode,
+            threshold: watermarkRatioCfg,
+            calibratedWatermark,
+            budgetTokens: stepBudgetTokens,
+            historySlotTokens,
+            backoffActive: Boolean(backoff),
+            backoffCount: backoff ? (Number(backoff.consecutiveFailures) || 1) : 1,
+            fallbackAttempts,
+            estimatedNetSave: Number(cRes?.proposedSavedTokens ?? epochGate.estNetSave ?? 0),
+            actualNetSave: 0,
+            fidelityBlocked: false,
+          });
+          emit({
+            kind: 'context_compact_skipped',
+            type: 'context_compact_skipped',
+            sessionId,
+            step: steps,
+            reason: errCode,
+            skippedReason: errCode,
+            watermark: Number(calibratedWatermark.toFixed(4)),
+            consecutiveFailures: backoff ? backoff.consecutiveFailures : 1,
+            cooldownMs: backoff ? backoff.cooldownMs : 0,
+            cooldownUntilMs: backoff ? backoff.cooldownUntilMs : 0,
+            autoCompactTelemetry,
+            error: compactErr ? String(compactErr.message || compactErr) : (cRes && cRes.error ? String(cRes.error) : errCode),
+          });
+        } else if (cRes.compacted) {
           asyncCompacted = cRes;
           this.clearCompactBackoff(sessionId);
+          autoCompactTelemetry = buildAutoCompactTelemetry({
+            state: AUTO_COMPACT_STATES.COMMITTED,
+            reasonCode: cRes.reason || (shrunkByModelSwitch ? 'model-switch' : 'watermark'),
+            threshold: watermarkRatioCfg,
+            calibratedWatermark,
+            budgetTokens: stepBudgetTokens,
+            historySlotTokens,
+            backoffActive: false,
+            backoffCount: 0,
+            fallbackAttempts,
+            estimatedNetSave: Number(cRes.proposedSavedTokens ?? epochGate.estNetSave ?? cRes.savedTokens ?? 0),
+            actualNetSave: Number(cRes.savedTokens || 0),
+            fidelityBlocked: false,
+          });
           // epoch 压缩切换新纪元：清理旧纪元的单调前缀遮蔽锁定表
           sessionCommittedMasked.clear();
           // P0-07: 换气 × ECHO 双向契约——向工作集传完整 pagedOutBindings（含 epoch/sourceId/namespace/acl/contentHash）而非裸门牌
@@ -3417,8 +3756,22 @@ export class AgentLoop {
         } else {
           // ★ P0 修复（原 loop.mjs:3008 静默吞错）：结构化记录 skip 原因、发射诊断事件并启用指数退避冷却
           const skipReason = (cRes && (cRes.skippedReason || cRes.reason))
-            || (!cRes || !cRes.ok ? ((cRes && cRes.code) || 'compact_error') : 'compact_not_applied');
+            || 'compact_not_applied';
           const backoff = this.recordCompactSkipBackoff(sessionId, skipReason, cRes && cRes.fidelityBlockDetails ? cRes.fidelityBlockDetails : null);
+          autoCompactTelemetry = buildAutoCompactTelemetry({
+            state: AUTO_COMPACT_STATES.CANDIDATE_FAILED,
+            reasonCode: skipReason,
+            threshold: watermarkRatioCfg,
+            calibratedWatermark,
+            budgetTokens: stepBudgetTokens,
+            historySlotTokens,
+            backoffActive: Boolean(backoff),
+            backoffCount: backoff ? (Number(backoff.consecutiveFailures) || 1) : 1,
+            fallbackAttempts,
+            estimatedNetSave: Number(cRes?.proposedSavedTokens ?? epochGate.estNetSave ?? 0),
+            actualNetSave: 0,
+            fidelityBlocked: skipReason === 'fidelity-blocked',
+          });
           const diagPayload = {
             kind: 'context_compact_skipped',
             type: 'context_compact_skipped',
@@ -3430,6 +3783,7 @@ export class AgentLoop {
             consecutiveFailures: backoff ? backoff.consecutiveFailures : 1,
             cooldownMs: backoff ? backoff.cooldownMs : 0,
             cooldownUntilMs: backoff ? backoff.cooldownUntilMs : 0,
+            autoCompactTelemetry,
             ...(cRes && cRes.fidelityBlockDetails ? { fidelityBlockDetails: cRes.fidelityBlockDetails } : {}),
             ...(cRes && cRes.error ? { error: String(cRes.error) } : {}),
           };
@@ -3447,6 +3801,7 @@ export class AgentLoop {
                 consecutiveFailures: backoff.consecutiveFailures,
                 cooldownMs: backoff.cooldownMs,
                 watermark: Number(calibratedWatermark.toFixed(4)),
+                autoCompactTelemetry,
               });
             } catch { /* 诊断帧写入失败绝不打断主对话 */ }
           }
@@ -3468,6 +3823,7 @@ export class AgentLoop {
         sixSlots: prepared.sixSlots || null,
         dsbDecisionSummary: prepared.dsbDecisionSummary || null,
         foldingState: prepared.foldingState || null,
+        autoCompactTelemetry,
       });
 
       const compactedInfo = asyncCompacted || prepared.compacted;
@@ -3516,7 +3872,7 @@ export class AgentLoop {
           } catch { /* trace journal failure does not interrupt model execution */ }
         }
       }
-      let currFp = prepared.prefixFingerprint || computePrefixFingerprint(messages, canonicalSpecs);
+      let currFp = prepared.prefixFingerprint || computePrefixFingerprint(messages, canonicalSpecs, { preserveToolOrder: toolLoadMode === 'tiered' });
       const prevFp = this.__sessionPrefixFingerprints.get(sessionId) || null;
       let stability = analyzePrefixCacheStability(prevFp, currFp);
       this.#setBoundedMap(this.__sessionPrefixFingerprints, sessionId, currFp, this.__maxSessionPrefixFingerprints);
@@ -3539,6 +3895,7 @@ export class AgentLoop {
         stability,
         compacted: Boolean(compactedInfo && compactedInfo.compacted),
         overflowRetried: false,
+        autoCompactTelemetry,
         thrashDiagnostics: this.__pagedOutRegistry ? this.__pagedOutRegistry.getThrashDiagnostics(sessionId) : null,
       });
 
@@ -3549,14 +3906,23 @@ export class AgentLoop {
             ...baseDraft,
             status,
             ...(extra.errorCode ? { errorCode: extra.errorCode } : {}),
+            reconciliation: {
+              ...(baseDraft.reconciliation || {}),
+              ...(extra.usage && extra.usage.inputTokens !== undefined && extra.usage.inputTokens !== null && Number.isFinite(Number(extra.usage.inputTokens)) ? {
+                providerInputTokens: Math.max(0, Math.round(Number(extra.usage.inputTokens))),
+                providerDeltaFromCompiled: Math.round(Number(extra.usage.inputTokens)) - Number(baseDraft.reconciliation?.compiledTotalTokens ?? prepared.totalTokens ?? 0),
+              } : {}),
+            },
             cache: {
               ...(baseDraft.cache || {}),
               ...(extra.usage ? {
                 inputTokens: extra.usage.inputTokens ?? null,
                 outputTokens: extra.usage.outputTokens ?? null,
-                cacheReadTokens: extra.usage.cacheReadTokens ?? 0,
-                cacheWriteTokens: extra.usage.cacheWriteTokens ?? 0,
+                cacheReadTokens: extra.usage.cacheReadTokens ?? null,
+                cacheWriteTokens: extra.usage.cacheWriteTokens ?? null,
                 cacheHitRatio: extra.usage.cacheHitRatio ?? null,
+                cacheHitRate: extra.usage.cacheHitRate ?? extra.usage.cacheHitRatio ?? null,
+                cacheFieldPresent: Boolean(extra.usage.cacheFieldPresent),
               } : {}),
             },
             at: extra.at || new Date().toISOString(),
@@ -3718,7 +4084,7 @@ export class AgentLoop {
               prepared = buildPrepared(false);
               messages = prepared.messages;
               runtimeTail = prepared.runtimeTail || null;
-              currFp = prepared.prefixFingerprint || computePrefixFingerprint(messages, canonicalSpecs);
+              currFp = prepared.prefixFingerprint || computePrefixFingerprint(messages, canonicalSpecs, { preserveToolOrder: toolLoadMode === 'tiered' });
               stability = analyzePrefixCacheStability(prevFp, currFp);
               this.#setBoundedMap(this.__sessionPrefixFingerprints, sessionId, currFp, this.__maxSessionPrefixFingerprints);
               ccpReport = buildCcpReport({
@@ -3812,6 +4178,7 @@ export class AgentLoop {
                 keepTailFrames: Math.min(keepTailCfg, 8),
                 compactRatio: compactRatioCfg,
                 force: true,
+                rejectNonPositiveSavings: true,
               });
               if (cRes && cRes.ok && cRes.compacted) {
                 nativeCompact = cRes;
@@ -3859,24 +4226,58 @@ export class AgentLoop {
           && this.llm && this.llm.stat && this.llm.stat.usage && this.llm.stat.usageSeq === this.llm.stat.callSeq
           ? this.llm.stat.usage
           : null);
-      const usageTelemetry = stepUsage ? {
-        protocol: stepUsage.protocol || effectiveProfile.protocol || 'openai',
-        inputTokens: stepUsage.inputTokens ?? stepUsage.promptTokens ?? null,
-        outputTokens: stepUsage.outputTokens ?? stepUsage.completionTokens ?? null,
-        cacheReadTokens: stepUsage.cacheReadTokens ?? 0,
-        cacheWriteTokens: stepUsage.cacheWriteTokens ?? 0,
-        cacheMissTokens: stepUsage.cacheMissTokens ?? null,
-        cacheHitRatio: stepUsage.cacheHitRatio ?? 0,
-        totalTokens: stepUsage.totalTokens ?? null,
-      } : null;
+      const usageTelemetry = stepUsage ? (() => {
+        const inputTok = toNullableNonNegInt(stepUsage.inputTokens ?? stepUsage.promptTokens);
+        const outputTok = toNullableNonNegInt(stepUsage.outputTokens ?? stepUsage.completionTokens);
+        const rawRead = stepUsage.cacheReadTokens ?? stepUsage.cachedTokens ?? stepUsage.cache_read_tokens;
+        const cacheReadTok = toNullableNonNegInt(rawRead);
+        const hasRead = cacheReadTok !== null;
+        const rawWrite = stepUsage.cacheWriteTokens ?? stepUsage.cache_creation_input_tokens;
+        const cacheWriteTok = toNullableNonNegInt(rawWrite);
+        const hasWrite = cacheWriteTok !== null;
+        const rawRatio = stepUsage.cacheHitRatio ?? stepUsage.cacheHitRate;
+        const parsedRatio = toNullableFiniteNumber(rawRatio);
+        const hasRatio = parsedRatio !== null;
+        const hitRatio = hasRatio
+          ? parsedRatio
+          : (hasRead && inputTok !== null && inputTok > 0 ? Number((cacheReadTok / inputTok).toFixed(6)) : null);
+        return {
+          protocol: stepUsage.protocol || effectiveProfile.protocol || 'openai',
+          inputTokens: inputTok,
+          outputTokens: outputTok,
+          cacheReadTokens: cacheReadTok,
+          cacheWriteTokens: cacheWriteTok,
+          cacheMissTokens: toNullableNonNegInt(stepUsage.cacheMissTokens),
+          cacheHitRatio: hitRatio,
+          cacheHitRate: hitRatio,
+          cacheFieldPresent: hasRead || hasWrite || hasRatio,
+          totalTokens: toNullableNonNegInt(stepUsage.totalTokens),
+        };
+      })() : null;
+      const telemetryAt = new Date().toISOString();
+      const prevProviderUsage = this.getSessionProviderUsage(sessionId);
+      const measuredInputTok = usageTelemetry ? toNullableNonNegInt(usageTelemetry.inputTokens) : null;
+      const measuredCacheReadTok = usageTelemetry ? toNullableNonNegInt(usageTelemetry.cacheReadTokens) : null;
+      const measuredCacheHitRatio = usageTelemetry ? toNullableFiniteNumber(usageTelemetry.cacheHitRatio) : null;
+      if (measuredInputTok !== null || measuredCacheReadTok !== null || measuredCacheHitRatio !== null) {
+        this.#setBoundedMap(this.__sessionProviderUsage, sessionId, {
+          lastProviderInputTokens: measuredInputTok !== null ? measuredInputTok : prevProviderUsage.lastProviderInputTokens,
+          lastProviderCacheReadTokens: measuredCacheReadTok !== null ? measuredCacheReadTok : prevProviderUsage.lastProviderCacheReadTokens,
+          lastProviderCacheHitRatio: measuredCacheHitRatio !== null ? measuredCacheHitRatio : prevProviderUsage.lastProviderCacheHitRatio,
+          updatedAt: telemetryAt,
+          step: steps,
+          turnId: currentTurnId,
+        }, this.__maxSessionProviderUsage || 256);
+      }
+      const liveProviderUsage = this.getSessionProviderUsage(sessionId);
       prevStepMessages = messages;
       prevStepBudget = stepBudgetTokens;
-      if (usageTelemetry && Number(usageTelemetry.inputTokens) > 0 && this.__tokenCalibrator) {
+      if (measuredInputTok !== null && measuredInputTok > 0 && this.__tokenCalibrator) {
         this.__tokenCalibrator.observe({
           modelId: effectiveProfile.model,
           sessionId,
           estimatedTokens: prepared.totalTokens,
-          actualInputTokens: usageTelemetry.inputTokens,
+          actualInputTokens: measuredInputTok,
         });
       }
 
@@ -3884,8 +4285,19 @@ export class AgentLoop {
       const tailTelemetry = runtimeTail
         ? { chars: runtimeTail.chars, sections: runtimeTail.sections.map((s) => s.id) }
         : null;
-      const telemetryAt = new Date().toISOString();
       const recordedManifest = persistStepManifest('ok', { usage: usageTelemetry, at: telemetryAt });
+      const liveReconciliation = ccpReport.reconciliation
+        ? {
+            ...ccpReport.reconciliation,
+            providerInputTokens: measuredInputTok,
+            providerDeltaFromCompiled: measuredInputTok !== null
+              ? (measuredInputTok - Number(ccpReport.reconciliation.compiledTotalTokens ?? prepared.totalTokens ?? 0))
+              : null,
+            lastProviderInputTokens: liveProviderUsage.lastProviderInputTokens,
+            lastProviderCacheReadTokens: liveProviderUsage.lastProviderCacheReadTokens,
+            lastProviderCacheHitRatio: liveProviderUsage.lastProviderCacheHitRatio,
+          }
+        : null;
       const stepWorkingSet = {
         ...computeWorkingSetBreakdown({
           slotTokens: prepared.slotTokens,
@@ -3900,6 +4312,7 @@ export class AgentLoop {
       const liveSixSlots = prepared.sixSlots
         ? {
           ...prepared.sixSlots,
+          ...(liveReconciliation ? { reconciliation: liveReconciliation } : {}),
           prefixCacheBoundary: {
             ...prepared.sixSlots.prefixCacheBoundary,
             prefixStable: stability.prefixStable,
@@ -3935,6 +4348,14 @@ export class AgentLoop {
         currPrefixRatio: stability.currPrefixRatio,
         breakAtIndex: stability.breakAtIndex,
         breakReason: stability.breakReason,
+        firstDiffSlot: stability.firstDiffSlot || 'none',
+        historyBoundaryChanged: Boolean(stability.historyBoundaryChanged),
+        toolSchemaVersionChanged: Boolean(stability.toolSchemaVersionChanged),
+        toolsPrefixStableCount: Number(stability.toolsPrefixStableCount) || 0,
+        toolsAppendedOnly: Boolean(stability.toolsAppendedOnly),
+        toolPrefixPreserved: stability.toolPrefixPreserved !== false,
+        toolAppendDeltaTokens: Number(stability.toolAppendDeltaTokens) || 0,
+        autoCompactTelemetry,
         prefixHash: currFp.fullHash.slice(0, 16),
         systemPrefixHash: prepared.systemPrefixHash,
         toolsHash: currFp.toolsHash.slice(0, 16),
@@ -3944,14 +4365,22 @@ export class AgentLoop {
         watchdog: liveWatchdogStats,
         ccpVersion: CCP_VERSION,
         ccpSegments: ccpReport.segments,
+        reconciliation: liveReconciliation,
+        providerInputTokens: measuredInputTok,
+        lastProviderInputTokens: liveProviderUsage.lastProviderInputTokens,
+        lastProviderCacheReadTokens: liveProviderUsage.lastProviderCacheReadTokens,
+        lastProviderCacheHitRatio: liveProviderUsage.lastProviderCacheHitRatio,
+        toolLoadMode,
         totalContextTokens: prepared.totalTokens,
         budgetTokens: prepared.budgetTokens,
         watermarkRatio: prepared.watermarkRatio,
         usage: usageTelemetry,
-        cacheReadTokens: usageTelemetry ? usageTelemetry.cacheReadTokens : 0,
-        cacheWriteTokens: usageTelemetry ? usageTelemetry.cacheWriteTokens : 0,
+        cacheReadTokens: usageTelemetry ? usageTelemetry.cacheReadTokens : null,
+        cacheWriteTokens: usageTelemetry ? usageTelemetry.cacheWriteTokens : null,
         cacheMissTokens: usageTelemetry ? usageTelemetry.cacheMissTokens : null,
         cacheHitRatio: usageTelemetry ? usageTelemetry.cacheHitRatio : null,
+        cacheHitRate: usageTelemetry ? usageTelemetry.cacheHitRate : null,
+        cacheFieldPresent: usageTelemetry ? Boolean(usageTelemetry.cacheFieldPresent) : false,
         runtimeTail: tailTelemetry,
         foldedTools: prepared.foldedTools,
         stepMasked: prepared.stepMasked,
@@ -3979,6 +4408,20 @@ export class AgentLoop {
         prefixMatchRatio: stability.prefixMatchRatio,
         currPrefixRatio: stability.currPrefixRatio,
         breakReason: stability.breakReason,
+        firstDiffSlot: stability.firstDiffSlot || 'none',
+        historyBoundaryChanged: Boolean(stability.historyBoundaryChanged),
+        toolSchemaVersionChanged: Boolean(stability.toolSchemaVersionChanged),
+        toolsPrefixStableCount: Number(stability.toolsPrefixStableCount) || 0,
+        toolsAppendedOnly: Boolean(stability.toolsAppendedOnly),
+        toolPrefixPreserved: stability.toolPrefixPreserved !== false,
+        toolAppendDeltaTokens: Number(stability.toolAppendDeltaTokens) || 0,
+        autoCompactTelemetry,
+        reconciliation: liveReconciliation,
+        providerInputTokens: measuredInputTok,
+        lastProviderInputTokens: liveProviderUsage.lastProviderInputTokens,
+        lastProviderCacheReadTokens: liveProviderUsage.lastProviderCacheReadTokens,
+        lastProviderCacheHitRatio: liveProviderUsage.lastProviderCacheHitRatio,
+        toolLoadMode,
         prefixHash: currFp.fullHash.slice(0, 16),
         systemPrefixHash: prepared.systemPrefixHash,
         toolsHash: currFp.toolsHash.slice(0, 16),
@@ -4108,6 +4551,7 @@ export class AgentLoop {
                 keepTailFrames: keepTailCfg,
                 compactRatio: compactRatioCfg,
                 force: true,
+                rejectNonPositiveSavings: true,
               });
               this.store.append(sid, FRAME.EVENT, {
                 kind: 'huanqi-intervene-result',
@@ -4576,12 +5020,66 @@ export class AgentLoop {
       return { text: lastText, steps, maxSteps };
     }
 
-    // 到达步数上限（结构化友好停顿 + 一键无缝续跑回执）
+    // 到达步数上限（无工具强制收尾兜底 + 结构化友好停顿 + 一键无缝续跑回执）
     failOpenSteps();
-    emitFocus({ phase: 'idle', tool: null, label: '已达步数上限，等待续跑' });
     const limitMessage = unlimited
       ? `无限续航模式已触及单回合防失控安全上限（${steps} / ${stepCap} 步），阶段成果已保存，可一键继续续航。`
       : `当前回合已达到步数上限（${steps} / ${maxSteps} 步），阶段成果已保存，可一键继续执行。`;
+
+    let stepLimitFinalized = false;
+    if ((!lastText || !String(lastText).trim()) && !(signal && signal.aborted)) {
+      if (turnOpts?.disableStepLimitFinalize !== true && this.llm && typeof lastBuildPrepared === 'function') {
+        try {
+          const finalizePrepared = lastBuildPrepared(false);
+          const finalizeMessages = repairToolMessageProtocol([
+            ...(Array.isArray(finalizePrepared.messages) ? finalizePrepared.messages : []),
+            {
+              role: 'user',
+              content: '[系统收尾指令] 当前工具调用步数已达上限，请停止调用任何工具，直接依据上方已经查到的记忆与工具结果，用自然、简洁、诚实的中文回答用户问题；若有未查清之处如实说明。',
+            },
+          ]);
+          let finalizedBuf = '';
+          const finRes = await callLlmWithAbort(
+            finalizeMessages,
+            [],
+            (ch) => {
+              if (signal && signal.aborted) return;
+              if (ch && ch.type === 'text' && ch.delta) {
+                finalizedBuf += ch.delta;
+                emit({ kind: 'delta', ...ch });
+              }
+            },
+            finalizePrepared.runtimeTail || null,
+          );
+          const finalizedText = String((finRes && finRes.text) || finalizedBuf || '').trim();
+          if (finalizedText) {
+            lastText = finalizedText;
+            stepLimitFinalized = true;
+            this.store.append(sessionId, FRAME.ASSISTANT, {
+              text: finalizedText,
+              turnId: currentTurnId,
+              step: steps,
+              stepLimitFinalized: true,
+            });
+            emit({ kind: 'text', text: finalizedText });
+          }
+        } catch (finErr) {
+          console.warn('[agent/loop] 步数上限无工具收尾调用失败，降级返回 limitMessage:', String((finErr && finErr.message) || finErr).slice(0, 160));
+        }
+      }
+      if (!lastText || !String(lastText).trim()) {
+        lastText = limitMessage;
+        this.store.append(sessionId, FRAME.ASSISTANT, {
+          text: limitMessage,
+          turnId: currentTurnId,
+          step: steps,
+          stepLimitFallback: true,
+        });
+        emit({ kind: 'text', text: limitMessage });
+      }
+    }
+
+    emitFocus({ phase: 'idle', tool: null, label: '已达步数上限，等待续跑' });
 
     this.store.append(sessionId, FRAME.EVENT, {
       kind: 'step-limit',
@@ -4589,6 +5087,7 @@ export class AgentLoop {
       maxSteps,
       ...(unlimited ? { safetyCap: stepCap } : {}),
       canContinue: true,
+      ...(stepLimitFinalized ? { stepLimitFinalized: true } : {}),
       message: limitMessage,
     });
     emit({
@@ -4597,6 +5096,7 @@ export class AgentLoop {
       maxSteps,
       ...(unlimited ? { safetyCap: stepCap } : {}),
       canContinue: true,
+      ...(stepLimitFinalized ? { stepLimitFinalized: true } : {}),
       message: limitMessage,
     });
     return {
@@ -4604,6 +5104,7 @@ export class AgentLoop {
       steps,
       maxSteps,
       ...(unlimited ? { safetyCap: stepCap } : {}),
+      ...(stepLimitFinalized ? { stepLimitFinalized: true } : {}),
       maxStepsReached: true,
       canContinue: true,
     };
@@ -4613,12 +5114,25 @@ export class AgentLoop {
       // ★ v4.0：释放活跃回合隔离桶至全局 LRU，并推进显式 pin 跨回合 TTL
       try { this.releaseActiveTurnOutputs(currentTurnId); } catch { /* ignore */ }
       try { turnPinRegistry.advanceTurn(); } catch { /* ignore */ }
-      // ★ 轮末异步增量维护会话线索 sidecar（绝不阻塞主循环，只读模式不写盘，Design §5.1）
+      // ★ 轮末异步增量维护会话线索 sidecar 与原生 v4-self ECHO 索引（绝不阻塞主循环，只读模式不写盘）
       if (!readonlyEnabled() && this.store && sessionId) {
         const stRef = this.store;
         const ckOpts = checkpointBaseCfg;
+        const selfSyncEnabled = this.config?.echoLive?.nativeSelfSync !== false;
+        const selfDbPath = selfSyncEnabled
+          ? (this.config?.echoLive?.dbPath || indexDbPath(this.config))
+          : '';
         setImmediate(() => {
           syncSessionThreads({ store: stRef, sessionId, persist: true, readonly: false, opts: ckOpts }).catch(() => {});
+          if (selfSyncEnabled && selfDbPath) {
+            syncNativeSessionToEcho({
+              dbPath: selfDbPath,
+              sessionsRoot: stRef.root,
+              sessionId,
+              store: stRef,
+              readonly: false,
+            }).catch(() => {});
+          }
         });
       }
     }

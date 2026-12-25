@@ -1608,10 +1608,11 @@ async fn call_core_aurabot_turn(
             .to_bytes();
         let raw_text = String::from_utf8_lossy(&bytes).to_string();
         let parsed_resp: CoreTurnResponse = serde_json::from_str(&raw_text).map_err(|e| {
+            let preview: String = raw_text.chars().take(200).collect();
             format!(
                 "解析 Core 响应失败 (HTTP {}): {e} body={}",
                 status.as_u16(),
-                &raw_text[..raw_text.len().min(200)]
+                preview
             )
         })?;
         if !status.is_success() || !parsed_resp.ok {
@@ -1965,8 +1966,14 @@ fn build_runtime_allowed_media_roots(aurabot_dir: &Path, cfg: &AurabotConfig) ->
 /// 脱敏日志中的图片源标识：剥离 HTTP(S) URL 的查询串（防止泄露 `rkey`/`token`/`sig` 等签名参数）并执行凭据脱敏。
 fn redact_media_key_for_log(key: &str) -> String {
     let trimmed = key.trim();
-    let base = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://")
-        || trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://")
+    let base = if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        || trimmed
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
     {
         trimmed.split('?').next().unwrap_or(trimmed)
     } else {
@@ -1994,12 +2001,11 @@ fn sanitize_image_fetch_error(err: &str) -> String {
         return "本地图片缓存路径不在允许目录内".to_string();
     }
     if let Some(pos) = err.find("HTTP ") {
-        let code: String = err[pos + 5..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        if code.len() == 3 {
-            return format!("图片服务器返回 HTTP {code}");
+        if let Some(rest) = err.get(pos + 5..) {
+            let code: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if code.len() == 3 {
+                return format!("图片服务器返回 HTTP {code}");
+            }
         }
     }
     if err.contains("DNS") || lower.contains("dns") {
@@ -4384,5 +4390,21 @@ mod tests {
 
         ob_srv.await.unwrap();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn utf8_redaction_and_error_sanitizer_handle_multibyte_cjk() {
+        let long_cjk = "你好世界测试".repeat(60);
+        assert!(redact_media_key_for_log(&long_cjk).len() > 0);
+        assert_eq!(
+            redact_media_key_for_log("https://example.com/a.png?token=secret123"),
+            "https://example.com/a.png"
+        );
+        assert!(redact_media_key_for_log("中文前缀://foo?bar=1").contains("中文前缀"));
+        assert_eq!(
+            sanitize_image_fetch_error("下载失败 HTTP 404 未找到"),
+            "图片服务器返回 HTTP 404"
+        );
+        assert_eq!(sanitize_image_fetch_error("HTTP "), "图片拉取失败");
     }
 }

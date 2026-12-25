@@ -42,7 +42,7 @@
   transition: background var(--motion-fast) ease, border-color var(--motion-fast) ease, color var(--motion-fast) ease;
 }
 .ov-root .ov-launcher:hover { color: var(--foreground); border-color: color-mix(in srgb, var(--foreground) 22%, var(--border)); }
-.ov-root .ov-launcher:focus-visible { outline: 1px solid var(--ring); outline-offset: 2px; }
+.ov-root .ov-launcher:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .ov-root .ov-launcher[aria-expanded="true"] { border-color: color-mix(in srgb, var(--primary) 55%, var(--border)); color: var(--foreground); }
 .ov-root .ov-launcher-sub { font-size: 11.5px; font-weight: 400; color: var(--muted-foreground); font-variant-numeric: tabular-nums; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ov-root .ov-launcher-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted-foreground); flex: none; }
@@ -90,7 +90,7 @@
   transition: background-color 140ms ease, color 140ms ease, opacity 140ms ease;
 }
 .ov-root .ov-icon-btn:hover { background: color-mix(in srgb, var(--foreground) 8%, transparent); color: var(--foreground); opacity: 1; }
-.ov-root .ov-icon-btn:focus-visible { box-shadow: 0 0 0 1.5px var(--border); opacity: 1; }
+.ov-root .ov-icon-btn:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; opacity: 1; }
 .ov-root .ov-icon-btn[aria-pressed="true"] { color: var(--foreground); opacity: 0.85; }
 .ov-root .ov-pin-svg { width: 13px; height: 13px; display: block; transition: transform 140ms ease; transform: rotate(35deg); }
 .ov-root .ov-icon-btn[aria-pressed="true"] .ov-pin-svg { transform: rotate(0deg); }
@@ -103,7 +103,8 @@
   border: 0; background: transparent; color: var(--secondary-foreground); font: inherit; font-size: 12.5px; text-align: left;
   padding: 6px 8px; border-radius: 6px; cursor: pointer;
 }
-.ov-root .ov-menu button:hover, .ov-root .ov-menu button:focus-visible { background: color-mix(in srgb, var(--secondary) 68%, transparent); color: var(--foreground); outline: none; }
+.ov-root .ov-menu button:hover, .ov-root .ov-menu button:focus-visible { background: color-mix(in srgb, var(--secondary) 68%, transparent); color: var(--foreground); }
+.ov-root .ov-menu button:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 
 /* 主导航：4 行 32px，步距 33px */
 .ov-root .ov-nav { padding: 2px 4px 6px; display: flex; flex-direction: column; gap: 1px; }
@@ -114,7 +115,7 @@
   transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease;
 }
 .ov-root .ov-nav-row:hover { background: color-mix(in srgb, var(--secondary) 68%, transparent); color: var(--foreground); }
-.ov-root .ov-nav-row:focus-visible { box-shadow: 0 0 0 1px var(--ring); }
+.ov-root .ov-nav-row:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 .ov-root .ov-nav-icon { width: 16px; height: 16px; flex: none; display: inline-flex; align-items: center; justify-content: center; color: var(--secondary-foreground); opacity: 0.88; }
 .ov-root .ov-nav-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ov-root .ov-nav-chev { flex: none; color: var(--muted-foreground); opacity: 0.72; }
@@ -125,7 +126,7 @@
   display: flex; align-items: center; gap: 6px; width: 100%; min-height: 24px; padding: 4px 6px 4px 8px;
   border: 0; border-radius: 8px; background: transparent; color: var(--foreground); font: inherit; text-align: left; cursor: pointer; outline: none;
 }
-.ov-root .pt-ov-toggle:focus-visible { box-shadow: 0 0 0 1px var(--ring); }
+.ov-root .pt-ov-toggle:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 .ov-root .pt-ov-title { font-size: 12px; line-height: 16px; font-weight: 500; opacity: 0.5; transition: opacity var(--motion-base) ease; }
 .ov-root .pt-ov-badge {
   font-size: 11.5px; line-height: 1; font-weight: 500; padding: 2px 6px; border-radius: 9999px;
@@ -254,7 +255,23 @@
 }
 .ov-root .ov-dash-frame iframe { width: 100%; height: 100%; border: 0; display: block; background: var(--card); }
 
+.ov-root .pt-ov-badge,
+.ov-root .ov-launcher-sub,
+.ov-root .ov-sub-meta,
+.ov-root .pt-progress-pct,
+.ov-root .pt-trail-dur,
+.ov-root .pt-progress-foot,
+.ov-root .pt-ov-quota-pills {
+  font-variant-numeric: tabular-nums;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ov-root .pt-trail-dot, .ov-root .ov-launcher-dot { animation: none !important; }
   .ov-root .pt-dot-progress-fill, .ov-root .pt-ov-qpill-bar, .ov-root .ov-panel { transition: none !important; }
+}
+[data-motion="reduced"] .ov-root .pt-trail-dot,
+[data-motion="reduced"] .ov-root .ov-launcher-dot,
+[data-motion="zen"] .ov-root .pt-trail-dot,
+[data-motion="zen"] .ov-root .ov-launcher-dot {
+  animation: none !important;
 }

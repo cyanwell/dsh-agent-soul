@@ -10,6 +10,7 @@
 
 import { embeddingIdentity, matchesRegisteredSpace, getFallbackProvider } from './echo-vector-space.mjs';
 import { buildSearchText, isCjkChar } from './search.mjs';
+import { stripPromptWrappers } from './echo-injection-guard.mjs';
 import { computeZScore } from './echo-isotropy.mjs';
 import {
   EXTENDED_EN_STOP_WORDS,
@@ -61,6 +62,11 @@ import {
   normalizeExactPtr,
   parseExactScopedPtr,
 } from './echo-signed-rerank.mjs';
+import {
+  extractDocumentStructuralFields,
+  createStructuralBm25fIndex,
+  reconstructOrderBeam2Opt,
+} from './echo-structural-anchors.mjs';
 import { searchWindowVectors, searchWindowVectorsAsync } from './echo-window-search.mjs';
 import { resolveVectorsDbForMetaDb, openVectorsStore } from './vectors-store.mjs';
 import { makePtr } from './ptr.mjs';
@@ -68,6 +74,7 @@ import { isMainThread } from 'node:worker_threads';
 import { awaitEchoAbortable, emptyEchoRecall, isEchoReadLocked, queryHybridInWorker, withShortEchoReadTimeout } from './echo-query-worker.mjs';
 import { classifyEchoText } from './echo-injection-guard.mjs';
 import { expandChineseLexical, extractChineseExpansionGrams, lexicalExpandEnabled } from './echo-lexical-expansion.mjs';
+import { buildScopedHomophoneIndex, findScopedHomophoneMatches } from './echo-zh-homophone.mjs';
 import { classifyExternalDelivery } from '../adapters/outbox.mjs';
 import {
   isToolFrame,
@@ -169,6 +176,17 @@ export function isResidualSecondHopEnabled(opts = {}, intent = null, query = '')
     if (relOn && isComplexMultiHop) return true;
   }
   return false;
+}
+
+/**
+ * 解析只读结构锚点特性门（默认严格关闭，开关 off 时零行为变化）。
+ * 开启方式：opts.enableStructuralAnchors === true 或 AGENT_SOUL_ECHO_STRUCTURAL_ANCHORS=1|on|true。
+ */
+export function isStructuralAnchorsEnabled(opts = {}) {
+  if (opts && opts.enableStructuralAnchors === false) return false;
+  if (opts && opts.enableStructuralAnchors === true) return true;
+  const raw = String(process.env.AGENT_SOUL_ECHO_STRUCTURAL_ANCHORS || '').trim().toLowerCase();
+  return raw === '1' || raw === 'on' || raw === 'true';
 }
 
 let defaultEchoGenome = null;
@@ -276,6 +294,9 @@ const ZH_NEGATION_TERMS = Object.freeze([
   '不要', '禁止', '不能', '不是', '避免', '严禁', '切忌', '切勿', '绝不', '不得',
   '不允许', '绝不允许', '绝对不能', '不应', '不准', '不该',
   '别用', '别再', '别自动', '不要自动', '禁用', '不可', '无需', '不许', '不要用', '不再使用',
+  // ECHO-4.7-B: append high-confidence prohibition / taboo / allergy terms (never remove existing)
+  '忌', '最忌', '忌口', '过敏', '别放', '不放', '少放', '不要加', '碰不得', '吃不得',
+  '讳莫如深', '绝口不提', '提都别提', '别提', '不许提', '绝不提', '禁忌', '不许问', '闭口不谈',
 ]);
 const EN_NEGATION_RE = /\b(?:never|must\s+not|do\s+not|don't|cannot|can't|avoid|forbid|forbidden|prohibit|prohibited|not\s+allowed|no\s+longer|without)\b/gi;
 
@@ -286,8 +307,36 @@ const EN_TEMPORAL_LATEST_RE = /\b(?:latest|current|currently|now|replaced|update
 
 const ZH_TEMPORAL_PAST = Object.freeze([
   '之前', '以前', '曾经', '原来', '最初', '历史', '旧版', '原本',
+  // ECHO-4.7-A: earliest extremal cues
+  '最早', '最先', '起初', '一开始', '当初', '第一笔', '第一次', '第一版', '初版', '最初版', '原始记录',
 ]);
-const EN_TEMPORAL_PAST_RE = /\b(?:before|previously|formerly|legacy|old|originally)\b/gi;
+const EN_TEMPORAL_PAST_RE = /\b(?:before|previously|formerly|legacy|old|originally|earliest|oldest|initial|original)\b/gi;
+
+// ECHO-4.7-A: Bi-temporal extremal ordering regexes
+const EARLIEST_EXTREMAL_RE = /(?:最早|最先|最初|起初|一开始|当初|第一[笔次版任个条]|初版|\b(?:earliest|oldest|initial|original|very\s+first)\b)/iu;
+const LATEST_OVERRIDE_EXTREMAL_RE = /(?:最新|最近|目前|当前|现行|现在|\b(?:latest|most\s+recent|newest|current|currently|right\s+now)\b)/iu;
+const EARLIEST_INIT_CUE_RE = /(?:起初|一开始|最初|首次|初次|第一[笔次版]|原定|最初记录|\b(?:initially|originally|first\s+recorded)\b)/iu;
+
+// ECHO-4.7-B: Deontic taxonomy & AGM repeal regexes
+const DEONTIC_TABOO_RE = /(?:讳莫如深|绝口不提|提都别提|别提这|不许提|绝不提|严禁提|忌讳|红线.*不[许能得提谈问]|不[许准能]问起|闭口不谈|不要打听|勿问|不可言说|\b(?:off[- ]limits|taboo|do\s+not\s+discuss|refuse\s+to\s+discuss|never\s+bring\s+up)\b)/iu;
+const DEONTIC_ALLERGY_RE = /(?:严重过敏|过敏|一吃就|碰不得|吃不得|绝不能[吃碰喝沾]|半粒.*不沾|忌口|\b(?:allergic|allergy|anaphylaxis|intolerant)\b)/iu;
+const DEONTIC_PROHIBIT_RE = /(?:最忌|切忌|切勿|严禁|绝不能|绝不[放加用滴]|别[放加用滴]|不要[放加用滴]|不[放加准许得]|禁止|\b(?:never\s+add|must\s+not|do\s+not\s+add|forbidden|prohibited|no\s+longer\s+allowed)\b)/iu;
+const DEONTIC_REPEAL_RE = /(?:已解除|解除.{0,6}(?:忌口|禁令|禁忌|限制)|取消禁令|不再忌口|不再禁止|不再忌|不再讳|改为允许|现在可(?:以|适量)|恢复允许|\b(?:no\s+longer\s+forbidden|no\s+longer\s+prohibited|no\s+longer\s+allergic|ban\s+lifted|restriction\s+lifted|allowed\s+now)\b)/iu;
+const DEONTIC_FAST_RE = /(?:忌|讳|禁|过敏|切勿|闭口|碰不得|吃不得|不许|严禁|绝不|别[放加用滴提]|不[放加准得提谈问吃碰喝沾]|解除|取消|恢复允许|改为允许|off[- ]limits|taboo|allergic|allergy|forbidden|prohibit|never\s+add|must\s+not|do\s+not|ban\s+lifted|allowed\s+now)/iu;
+const DEONTIC_SELF_NOISE_RE = /(?:讳莫如深|绝口不提|提都别提|不许提|绝不提|严禁提|忌讳|闭口不谈|不要打听|勿问|不可言说|严重过敏|过敏|忌口|碰不得|吃不得|最忌|切忌|切勿|严禁|绝不能|禁止|不要|别放|不放|少放|不要加|不能|不许|不得|别提|谁都|向来|一直|从来|关于|这个|那个|就是|已经|现在|事情|到底)/gu;
+
+// ECHO-4.7-C: Slot-witness patterns for epistemicHint (read-only; complements answerRequirement)
+const SLOT_LOCATION_Q_RE = /(?:在哪里|在哪儿|躲哪|藏哪|放在哪|搁哪|待在哪|停在哪|去哪了?|去了哪|\bwhere\s+(?:is|was|did|are|were)\b)/iu;
+const SLOT_CONTAINER_Q_RE = /(?:什么|哪个|哪种).{0,6}(?:盒|箱|罐|筐|桶|袋|瓶|包|柜|屉|抽屉)|\bwhich\s+(?:box|jar|can|basket|drawer|cabinet|container|bag)\b/iu;
+const SLOT_PERSON_Q_RE = /(?:是谁|谁的|哪位|叫什么名|\bwho\s+(?:is|was|did)\b)/iu;
+const SLOT_AMOUNT_Q_RE = /(?:多少|几[个枚两文钱只条本张套份次笔斤克升米]|\bhow\s+(?:much|many)\b)/iu;
+const SLOT_TIME_Q_RE = /(?:什么时候|哪天|哪一天|几点|何时|几号|几月|\bwhen\s+(?:is|was|did|will)\b)/iu;
+
+const WITNESS_CONTAINER_RE = /(?:[盒箱罐筐桶袋瓶包柜屉]|抽屉|匣子|橱子|篓|坛|\b(?:box|jar|can|tin|basket|drawer|cabinet|chest|barrel|bag|pot|crate)\b)/iu;
+const WITNESS_LOCATION_RE = /(?:[里中上下面旁后前内外角边]|角落|柜台|门口|墙角|桌下|床底|窗台|架子|楼上|楼下|院子|仓库|屋里|房里|抽屉|柜子|茶罐|木柴筐|箱子|罐子|筐里|\b(?:in|inside|behind|under|on|at|near|by|corner|counter|shelf|door|room|attic|cellar)\b)/iu;
+const WITNESS_PERSON_RE = /(?:叫[做]?[\u4e00-\u9fffA-Za-z]{1,6}|姓[\u4e00-\u9fff]|[\u4e00-\u9fff]{2,3}(?:说|告诉|负责|是|去)|哥哥|姐姐|弟弟|妹妹|父亲|母亲|老板|掌柜|伙计)/u;
+const WITNESS_AMOUNT_RE = /(?:\d+|[零〇一二两三四五六七八九十百千万]+)\s*(?:两|文|钱|元|块|银|铜|个|枚|只|条|本|张|套|份|次|笔|斤|克|升|米|%|倍)?/u;
+const WITNESS_TIME_RE = /(?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}|\d{1,2}[月/]\d{1,2}[日号]?|(?:[01]?\d|2[0-3])[:：][0-5]\d|(?:周|星期)[一二三四五六日天]|[昨今明前]天|早上|中午|下午|傍晚|晚上|深夜|月初|月底|年前|年后)/u;
 
 const LEDGER_HINT_TERMS = Object.freeze([
   '承诺', '铁律', '红线', '规定', '原则', '结论', '账本', '决定', '拍板', '共识', '约定',
@@ -408,6 +457,16 @@ export function classifyQueryIntent(query) {
   else if (pastSet.size > 0 && latestSet.size === 0) temporalBias = 'past';
   else if (latestSet.size > 0 && pastSet.size > 0) temporalBias = 'transition';
 
+  // ECHO-4.7-A: orthogonal extremal ordering intent (does not break existing temporalBias consumers)
+  const hasEarliestExtremal = EARLIEST_EXTREMAL_RE.test(raw);
+  const hasLatestOverride = LATEST_OVERRIDE_EXTREMAL_RE.test(raw);
+  const temporalExtreme = hasEarliestExtremal && !hasLatestOverride
+    ? 'earliest'
+    : (hasLatestOverride && !hasEarliestExtremal ? 'latest' : 'none');
+  if (temporalExtreme === 'earliest' && temporalBias !== 'transition') {
+    temporalBias = 'past';
+  }
+
   // 4. 账本/规则提示词
   const ledgerHints = LEDGER_HINT_TERMS.filter((t) => raw.includes(t));
   const hasLedgerHint = ledgerHints.length > 0;
@@ -440,6 +499,7 @@ export function classifyQueryIntent(query) {
     hasTemporal,
     temporalTerms,
     temporalBias,
+    temporalExtreme,
     hasLedgerHint,
     ledgerHints,
     weights: { fts: baseWeights.fts, vector: baseWeights.vector, ledger: baseWeights.ledger },
@@ -460,6 +520,10 @@ const CONVERSATIONAL_EN_FRAME_WORDS = new Set([
 ]);
 const ZH_ORDINAL_FRAME_RE = /(?:截至|截止至?|直到|到|在|于|至|自)?第\s*(?:[零〇一二两三四五六七八九十百千]{1,6}|\d{1,4})\s*[次回章期轮阶段步日天版批](?:提交|记录|变更|修改|更新|版本|会议|对话)?(?:之前|以前|前|之后|以后|后|为止|结束前|结束时|起|时)?/gu;
 const ZH_QUERY_FRAME_RE = /(?:请问|是否已?|是不是|能否|究竟|到底|实际|具体|确切|经历|经过|过程|历程|变化|变更|变动|更迭|演进|演变|状态|状况|情况|归属|现值|现为|现有|现属|仍为|仍是|仍属|仍处于|历史|时点|当时|彼时|迄今|至今|缘由|起因|原因|提交|有效|生效|失效|无效|停用|下线|启用|上线|恢复|回退|改回|调整|修改|更新|替换|取代|替代|沿用|延续|维持|改名|更名|改称|重命名|原名|曾用名|最终|最后|最初|最早|原先|原本|曾经|目前|当前|最新|之前|之后|为止|截至|截止|属于|归谁|由谁|谁来|谁在|是谁|负责|什么|哪些|哪个|哪次|哪几|为何|为什么|如何|怎么|多少|有无|有没有|存在|依然|仍然|还有|已经|还是|或者|以及|并且|而且|但是|如果|假如|关于|针对|对于|根据|按照|依据|相比|对比|区别|差异|联系|关系|影响|导致|引起|造成|产生|触发|发生|出现|变成|变为|改为|转为|设为|处于|保持|成为|显示|说明|提到|提及|说过|记载|记录)/gu;
+// ECHO-4.7-OOV: Conversational Chinese framing & classifier stripping (strictly inside stripFraming: true only!)
+const ZH_CONV_FRAME_RE = /(?:新会话|次日|第二天|第三天|第[一二三四五六七八九十\d]+天|早上好|上午好|中午好|下午好|晚上好|夜里好|你好|您好|哈喽|顺便|刚好|正好|恰好|刚才|刚刚|平时|向来|一直|本来|其实|马上|立刻|赶紧|昨天|前天|今天|明天|后天|今晚|明晚|昨夜|今夜|我们|你们|他们|她们|它们|咱们|大家|自己|别人|人家|递给|交给|交代|吩咐|嘱咐|盯着|看着|打算|计划|准备|记得|记住|忘记|不见了?|找不到|找不着|藏哪儿?|躲哪儿?|放哪儿?|去哪儿?|哪儿|精确数字|具体数字|确切数字|数字|地方|这件|那件|这种|那种|这个|那个|好(?=(?:苏|小|老|阿|[一-龥]{1,2}[！!，,。.\s]|$)))/gu;
+const ZH_CONV_CLASSIFIER_RE = /(?:一|两|半|几|这|那|每|某)(?:个|包|杯|碗|瓶|壶|罐|盒|箱|筐|桶|件|条|只|把|张|本|份|块|片|滴|颗|粒|枚|双|套|串|束|盘|碟|桌|家|间|座|扇|位|名|笔|次|回)/gu;
+const ZH_CONV_SPLIT_PARTICLE_RE = /[我你他她它刚就也都很还再又才只却竟倒替帮拿买送给去来怕会藏躲欠]/gu;
 const EN_STATUS_ENUM_WORDS = new Set([
   'active', 'retired', 'unresolved', 'absent', 'revoked',
   'superseded', 'deprecated', 'pending', 'inactive',
@@ -539,6 +603,9 @@ export function extractQueryDomainTerms(query, intentArg = null, { stripFraming 
         cleaned = cleaned.replace(ZH_STATUS_ENUM_ITEM_RE, ' ');
       }
       cleaned = cleaned.replace(ZH_QUERY_FRAME_RE, ' ');
+      cleaned = cleaned.replace(ZH_CONV_FRAME_RE, ' ');
+      cleaned = cleaned.replace(ZH_CONV_CLASSIFIER_RE, ' ');
+      cleaned = cleaned.replace(ZH_CONV_SPLIT_PARTICLE_RE, ' ');
     }
     cleaned = cleaned.replace(ZH_BOUNDARY_FUNC_RE, ' ');
     for (const piece of cleaned.split(/\s+/)) {
@@ -885,6 +952,310 @@ export function evaluateTextOverlap(text, intent = null, units = null) {
   };
   if (state && state.memo.size < 256 && raw.length <= 8192) state.memo.set(raw, result);
   return result;
+}
+
+// ── ECHO-4.7-B: Polarity-Bound Prohibition & Deontic Redline Guard ───────────
+const DEONTIC_INSTRUCTIONS = Object.freeze({
+  taboo_deflect: '原文明确标注该话题为禁忌/讳莫如深/不许提及；必须直接遵循禁忌并拒绝展开，严禁编造“不存在/独女无兄”等反事实解释。',
+  allergy_avoid: '原文明确记录该客体存在过敏/健康忌口风险；必须优先警示并严格遵守忌口，严禁建议食用或接触。',
+  prohibit: '原文明确禁止/最忌该做法或客体；必须直接遵循禁令并提醒忌讳，严禁建议破例或反向操作。',
+});
+
+function extractDeonticClauseObjects(clauseText) {
+  const cleaned = String(clauseText || '')
+    .slice(0, 240)
+    .replace(DEONTIC_SELF_NOISE_RE, ' ')
+    .replace(/[，,、：:（）()「」“”"『』【】《》]/g, ' ')
+    .replace(ZH_STOP_RE, ' ');
+  const terms = new Set();
+  for (const seg of cleaned.split(/\s+/)) {
+    const s = seg.trim();
+    if (!s) continue;
+    const chars = Array.from(s);
+    if (chars.length === 1 && /[\u4e00-\u9fff]/.test(s) && !/^[放加用滴吃碰喝沾说谈问提最别不]/.test(s)) {
+      terms.add(s);
+    } else if (chars.length >= 2) {
+      if (!GENERIC_ZH_BIGRAMS.has(s)) terms.add(s);
+      for (let i = 0; i + 1 < chars.length; i += 1) {
+        const bg = chars[i] + chars[i + 1];
+        if (!GENERIC_ZH_BIGRAMS.has(bg)) terms.add(bg);
+      }
+      if (chars.length <= 6) {
+        for (const ch of chars) {
+          if (/[\u4e00-\u9fff]/.test(ch) && !/^[放加用滴吃碰喝沾说谈问提最别不的了吗呢吧啊事]/.test(ch)) {
+            terms.add(ch);
+          }
+        }
+      }
+    } else if (/^[a-zA-Z]{3,}$/.test(s) && !EN_STOP_WORDS.has(s.toLowerCase()) && !GENERIC_EN_TECH_TERMS.has(s.toLowerCase())) {
+      terms.add(s.toLowerCase());
+    }
+  }
+  return terms;
+}
+
+function extractQueryObjectTerms(query, intent = null, extraTerms = []) {
+  const raw = String(query || '').trim();
+  const terms = new Set();
+  const qIntent = intent || classifyQueryIntent(raw);
+  for (const dt of extractQueryDomainTerms(raw, qIntent)) {
+    const clean = String(dt.term || '').trim();
+    if (!clean) continue;
+    terms.add(clean.toLowerCase());
+    const chars = Array.from(clean);
+    if (dt.kind === 'zh_domain' && chars.length >= 2) {
+      for (let i = 0; i + 1 < chars.length; i += 1) {
+        const bg = chars[i] + chars[i + 1];
+        if (!GENERIC_ZH_BIGRAMS.has(bg)) terms.add(bg);
+      }
+      // Single concrete noun trailing after verb (e.g. "点几滴醋" -> "醋")
+      if (chars.length <= 3) {
+        const last = chars[chars.length - 1];
+        if (/[\u4e00-\u9fff]/.test(last) && !/^[吗呢吧啊的了吗事]/.test(last)) terms.add(last);
+      }
+    }
+  }
+  // Also capture single-char Chinese concrete objects preceded by action verbs in affirmative questions
+  for (const m of raw.matchAll(/(?:放|加|点|滴|用|吃|喝|沾|碰)(?:点|几滴|一些|少许|一点)?([\u4e00-\u9fff]{1,3})(?=[吗呢吧？?。！!，,、\s]|$)/gu)) {
+    const obj = String(m[1] || '').trim();
+    if (obj && !/^[什怎哪点]/.test(obj)) terms.add(obj);
+  }
+  for (const et of extraTerms) {
+    const s = String(et || '').trim().toLowerCase();
+    if (s) terms.add(s);
+  }
+  return Array.from(terms).filter(Boolean);
+}
+
+/**
+ * Pure clause-level deontic constraint extractor (ECHO-4.7-B).
+ * Returns array of { mode, clause, repeal }.
+ */
+export function extractDeonticConstraint(text) {
+  const raw = String(text || '').slice(0, 2048);
+  if (!raw || !DEONTIC_FAST_RE.test(raw)) return [];
+  const clauses = raw.split(/[。！？；;\n]+/).map((s) => s.trim()).filter(Boolean);
+  const out = [];
+  for (const clause of clauses) {
+    const windowClause = clause.length > 80 ? clause.slice(0, 80) : clause;
+    if (DEONTIC_REPEAL_RE.test(windowClause)) {
+      out.push({ mode: 'repeal', clause: windowClause, repeal: true });
+      continue;
+    }
+    if (DEONTIC_TABOO_RE.test(windowClause)) {
+      out.push({ mode: 'taboo_deflect', clause: windowClause, repeal: false });
+    } else if (DEONTIC_ALLERGY_RE.test(windowClause)) {
+      out.push({ mode: 'allergy_avoid', clause: windowClause, repeal: false });
+    } else if (DEONTIC_PROHIBIT_RE.test(windowClause)) {
+      out.push({ mode: 'prohibit', clause: windowClause, repeal: false });
+    }
+  }
+  return out;
+}
+
+function matchClauseObjectsWithQuery(clause, queryTerms) {
+  const clauseTerms = extractDeonticClauseObjects(clause);
+  const lowClause = String(clause || '').toLowerCase();
+  const matched = [];
+  const seen = new Set();
+  for (const qt of queryTerms) {
+    if (!qt || qt.length === 0) continue;
+    if (GENERIC_ZH_BIGRAMS.has(qt) || EN_STOP_WORDS.has(qt)) continue;
+    if (clauseTerms.has(qt) || (qt.length >= 2 && lowClause.includes(qt))) {
+      if (!seen.has(qt)) {
+        seen.add(qt);
+        matched.push(qt);
+      }
+    } else if (qt.length === 1 && /[\u4e00-\u9fff]/.test(qt) && lowClause.includes(qt) && !/^[人他她它我你这那哪什怎]/.test(qt)) {
+      if (!seen.has(qt)) {
+        seen.add(qt);
+        matched.push(qt);
+      }
+    }
+  }
+  // Prefer longest non-redundant target tokens for clean reporting
+  return matched.filter((t) => !matched.some((other) => other.length > t.length && other.includes(t)));
+}
+
+function computeDeonticBindingForItem(query, item, intent = null, precomputedQueryTerms = null) {
+  if (!item || item.superseded === true || item.overlap?.onlyGenericHits === true) {
+    return { binding: 0, mode: null, targets: [], clause: null };
+  }
+  const text = String(item.text || item.snippet || item.hitWindowText || '');
+  if (!text || !DEONTIC_FAST_RE.test(text)) {
+    return { binding: 0, mode: null, targets: [], clause: null };
+  }
+  const constraints = extractDeonticConstraint(text).filter((c) => !c.repeal);
+  if (constraints.length === 0) return { binding: 0, mode: null, targets: [], clause: null };
+  const baseTerms = precomputedQueryTerms ?? extractQueryObjectTerms(query, intent);
+  const queryTerms = item.viaHomophoneTo ? [...baseTerms, String(item.viaHomophoneTo).toLowerCase()] : baseTerms;
+  if (queryTerms.length === 0) return { binding: 0, mode: null, targets: [], clause: null };
+
+  const MODE_PRIORITY = { taboo_deflect: 3, allergy_avoid: 2, prohibit: 1 };
+  let best = { binding: 0, mode: null, targets: [], clause: null };
+  for (const c of constraints) {
+    const targets = matchClauseObjectsWithQuery(c.clause, queryTerms);
+    if (targets.length === 0) continue;
+    const modeBonus = (c.mode === 'taboo_deflect' || c.mode === 'allergy_avoid') ? 0.20 : 0;
+    const binding = Math.min(1, 0.55 + 0.25 * Math.min(2, targets.length - 1) + modeBonus);
+    const better = binding > best.binding
+      || (binding === best.binding && (MODE_PRIORITY[c.mode] || 0) > (MODE_PRIORITY[best.mode] || 0));
+    if (better) best = { binding, mode: c.mode, targets, clause: c.clause };
+  }
+  return best;
+}
+
+/**
+ * Evaluate read-only deonticGuard over active shortlist candidates (ECHO-4.7-B).
+ * Supports AGM contraction: a newer active candidate matching the same object with
+ * repeal semantics (已解除/取消禁令/不再忌口/改为允许/no longer forbidden) contracts the old taboo.
+ * Never alters CRAG verdict or negationBoost.
+ */
+export function evaluateDeonticGuard(query, candidates = [], intent = null) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  if (!list.length || !String(query || '').trim()) return null;
+
+  // Collect all active repeal records with timestamps for AGM contraction
+  const repeals = [];
+  for (const item of list) {
+    if (!item || item.superseded === true) continue;
+    const text = String(item.text || item.snippet || item.hitWindowText || '');
+    const rList = extractDeonticConstraint(text).filter((c) => c.repeal);
+    if (rList.length === 0) continue;
+    const ts = item.t ? Date.parse(item.t) : (Number.isFinite(Number(item.ts)) ? Number(item.ts) : NaN);
+    for (const rc of rList) {
+      repeals.push({
+        item,
+        clause: rc.clause,
+        ts,
+        lowClause: rc.clause.toLowerCase(),
+        ptr: item.ptr || item.key || null,
+      });
+    }
+  }
+
+  let bestHit = null;
+  let lastRepealed = null;
+  for (const item of list.slice(0, 12)) {
+    const res = computeDeonticBindingForItem(query, item, intent);
+    if (res.binding < 0.55 || !res.mode) continue;
+    const itemTs = item.t ? Date.parse(item.t) : (Number.isFinite(Number(item.ts)) ? Number(item.ts) : NaN);
+    // AGM contraction check: newer active repeal sharing >=1 target object cancels this prohibition
+    let repealedBy = null;
+    for (const rp of repeals) {
+      if (rp.item === item) continue;
+      const isNewer = (Number.isFinite(rp.ts) && Number.isFinite(itemTs))
+        ? rp.ts > itemTs
+        : (Number.isFinite(rp.item?.seq) && Number.isFinite(item?.seq) ? rp.item.seq > item.seq : false);
+      if (!isNewer) continue;
+      if (res.targets.some((tg) => rp.lowClause.includes(tg.toLowerCase()))) {
+        repealedBy = rp.ptr;
+        break;
+      }
+    }
+    if (repealedBy) {
+      lastRepealed = {
+        triggered: false,
+        repealed: true,
+        repealedBy,
+        mode: null,
+        targets: res.targets,
+        evidencePtr: item.ptr || item.key || null,
+        sourceKind: item.kind === 'mo_ledger' ? 'mo_ledger' : 'echo_word',
+        supersededOverrideChecked: true,
+        instruction: null,
+      };
+      continue;
+    }
+    if (!bestHit || res.binding > bestHit.binding) {
+      bestHit = { item, ...res };
+    }
+  }
+
+  if (bestHit) {
+    return {
+      triggered: true,
+      mode: bestHit.mode,
+      binding: Number(bestHit.binding.toFixed(4)),
+      targets: bestHit.targets,
+      evidencePtr: bestHit.item.ptr || bestHit.item.key || null,
+      sourceKind: bestHit.item.kind === 'mo_ledger' ? 'mo_ledger' : 'echo_word',
+      supersededOverrideChecked: true,
+      instruction: DEONTIC_INSTRUCTIONS[bestHit.mode],
+    };
+  }
+  return lastRepealed;
+}
+
+// ── ECHO-4.7-C Part 1: Read-Only Epistemic Slot-Witness Hint ─────────────────
+function detectRequestedSlotType(query) {
+  const q = String(query || '').trim();
+  if (!q) return null;
+  if (SLOT_CONTAINER_Q_RE.test(q)) return 'container';
+  if (SLOT_LOCATION_Q_RE.test(q)) return 'location';
+  if (SLOT_PERSON_Q_RE.test(q)) return 'person';
+  if (SLOT_AMOUNT_Q_RE.test(q)) return 'amount';
+  if (SLOT_TIME_Q_RE.test(q)) return 'time';
+  return null;
+}
+
+function hasSlotWitnessForType(slotType, query, candidate) {
+  const text = String(candidate?.text || candidate?.snippet || candidate?.hitWindowText || '').slice(0, 800);
+  if (!text) return false;
+  // Prefer existing answerRequirement from echo-evidence-policy.mjs when applicable
+  const req = answerRequirement(query, candidate);
+  if (req) {
+    if (req.state === 'witness') return true;
+    if (req.state === 'missing') return false;
+  }
+  switch (slotType) {
+    case 'container':
+      return WITNESS_CONTAINER_RE.test(text);
+    case 'location':
+      // Require an explicit preposition/spatial anchor OR concrete container noun (avoid bare topic mention)
+      return WITNESS_CONTAINER_RE.test(text) || /(?:藏在|躲在|放在|搁在|锁在|压在|挂在|停在|住在|留在|位于|掉在|塞在|抱在|坐在|睡在|站在|趴在|在.{1,8}(?:里|中|上|下|后|前|旁|角|边|处|底|台|框|筐|箱|罐|盒|柜|屉)|\b(?:inside|behind|under|hidden\s+in|kept\s+in|stored\s+in|placed\s+in)\b)/iu.test(text);
+    case 'person':
+      return WITNESS_PERSON_RE.test(text);
+    case 'amount':
+      return WITNESS_AMOUNT_RE.test(text) && /\d|[零〇一二两三四五六七八九十百千万]/.test(text);
+    case 'time':
+      return WITNESS_TIME_RE.test(text);
+    default:
+      return false;
+  }
+}
+
+/**
+ * Pure read-only epistemic slot-witness hint (ECHO-4.7-C Part 1).
+ * NEVER mutates CRAG verdict, confidence, abstained, or locks.
+ * Evaluates top-3 active candidates on verdict in {'high', 'ambiguous'}.
+ */
+export function computeEpistemicHint(query, crag, candidates = []) {
+  if (!crag || crag.abstained || (crag.verdict !== 'high' && crag.verdict !== 'ambiguous')) return null;
+  const slotType = detectRequestedSlotType(query);
+  if (!slotType) return null;
+  const top3 = (Array.isArray(candidates) ? candidates : []).slice(0, 3);
+  if (top3.length === 0) return null;
+
+  for (const cand of top3) {
+    if (!cand || cand.superseded === true) continue;
+    const wLex = Number(cand.overlap?.weightedLexicalCoverage ?? cand.weightedLexicalCoverage ?? cand.overlap?.lexicalCoverage ?? cand.lexicalCoverage ?? 0);
+    if (wLex < 0.14) continue;
+    if (hasSlotWitnessForType(slotType, query, cand)) {
+      return {
+        status: 'witness_grounded',
+        slotType,
+        evidencePtr: cand.ptr || cand.key || null,
+        guidance: '已定位包含目标槽位证人的真实原文记录，请直接依据原文作答，勿以模糊话术或过度入戏回避已记录事实。',
+      };
+    }
+  }
+  return {
+    status: 'missing_slot_witness',
+    slotType,
+    evidencePtr: null,
+    guidance: '当前候选仅提到相关对象，未见目标位置/数量/容器的确凿原文证人；请坦诚说明记忆不全或先查证，严禁臆造未见于原文的细节。',
+  };
 }
 
 function normalizeWeightsForChannels(baseWeights, activeFlags) {
@@ -4205,9 +4576,12 @@ export function fuseHybridCandidates({
     });
   }
 
-  // 预计算候选时间范围（供 temporalBias === 'latest' 时对对话原文施加相对时效偏置）
+  // 预计算候选时间范围（供 temporalBias === 'latest' 与 ECHO-4.7-A temporalExtreme === 'earliest' 使用）
+  const isEarliestExtremal = intent?.temporalExtreme === 'earliest';
   let minTs = Infinity;
   let maxTs = -Infinity;
+  const extremalBoundsBySource = new Map();
+  const extremalTimestampsBySource = new Map();
   if (intent.hasTemporal && intent.temporalBias === 'latest') {
     for (const entry of map.values()) {
       const ms = entry.t ? Date.parse(entry.t) : NaN;
@@ -4216,8 +4590,36 @@ export function fuseHybridCandidates({
         if (ms > maxTs) maxTs = ms;
       }
     }
+  } else if (isEarliestExtremal) {
+    for (const entry of map.values()) {
+      const lex = entry.overlap ? Number(entry.overlap.lexicalCoverage || 0) : 0;
+      const wLex = entry.overlap && entry.overlap.weightedLexicalCoverage !== undefined
+        ? Number(entry.overlap.weightedLexicalCoverage)
+        : lex;
+      const sCov = entry.overlap ? Number(entry.overlap.exactSymbolCoverage || 0) : 0;
+      if (!((wLex >= 0.16 || sCov > 0) && !entry.overlap?.onlyGenericHits)) continue;
+      const ms = entry.t ? Date.parse(entry.t) : NaN;
+      if (!Number.isFinite(ms)) continue;
+      const srcKey = String(entry.echoSourceId || '__default__');
+      let b = extremalBoundsBySource.get(srcKey);
+      if (!b) {
+        b = { min: ms, max: ms };
+        extremalBoundsBySource.set(srcKey, b);
+      } else {
+        if (ms < b.min) b.min = ms;
+        if (ms > b.max) b.max = ms;
+      }
+      let arr = extremalTimestampsBySource.get(srcKey);
+      if (!arr) { arr = []; extremalTimestampsBySource.set(srcKey, arr); }
+      arr.push(ms);
+    }
+    for (const arr of extremalTimestampsBySource.values()) {
+      arr.sort((a, b) => a - b);
+    }
   }
   const tsSpan = maxTs > minTs ? (maxTs - minTs) : 0;
+  // ECHO-4.7-B: compute query object terms lazily at most once per fusion call (only if a candidate matches DEONTIC_FAST_RE)
+  let cachedDeonticQueryTerms = null;
 
   const fused = [];
   for (const entry of map.values()) {
@@ -4361,10 +4763,50 @@ export function fuseHybridCandidates({
       } else {
         multiplier *= 0.78;
       }
+    } else if (!entry.superseded && !(entry.overlap && entry.overlap.onlyGenericHits)) {
+      // ECHO-4.7-B: Orthogonal clause-level deontic binding lift on affirmative queries
+      // (does not alter negationBoost or intent.hasNegation path; lazy fast-path regex gate)
+      const entryTextForDeontic = entry.text || entry.snippet || entry.hitWindowText || '';
+      if (entryTextForDeontic && DEONTIC_FAST_RE.test(entryTextForDeontic)) {
+        if (cachedDeonticQueryTerms === null) cachedDeonticQueryTerms = extractQueryObjectTerms(query, intent);
+        const dBind = computeDeonticBindingForItem(query, entry, intent, cachedDeonticQueryTerms);
+        if (dBind.binding >= 0.55) {
+          multiplier *= (1 + 0.14 * dBind.binding);
+        }
+      }
     }
 
-    // 4. 权威度加权、跨表级联废止压制与最新时态相对时效偏置（受相关性门控约束，防无关文档借"最新调整"抢跑）
-    if (entry.superseded) {
+    // 4. 权威度加权、跨表级联废止压制与最新/最早极值时态偏置（受相关性门控约束，防无关文档抢跑）
+    let temporalRole = null;
+    let historyOrderRank = null;
+    if (isEarliestExtremal) {
+      const isRelForExtremal = (weightedLex >= 0.16 || symCov > 0) && !entry.overlap?.onlyGenericHits;
+      // AGM justification preservation: relax superseded penalty during earliest queries,
+      // strictly preserving entry.superseded === true and validUntil honest markers!
+      if (entry.superseded) {
+        multiplier *= 0.92;
+      }
+      if (isRelForExtremal) {
+        const ms = entry.t ? Date.parse(entry.t) : NaN;
+        const srcKey = String(entry.echoSourceId || '__default__');
+        const bounds = extremalBoundsBySource.get(srcKey);
+        if (bounds && Number.isFinite(ms)) {
+          const span = bounds.max - bounds.min;
+          if (span > 0) {
+            const antiquity = (bounds.max - ms) / span; // 1 (oldest) .. 0 (newest)
+            const txt = String(entry.text || entry.snippet || '');
+            const initCue = EARLIEST_INIT_CUE_RE.test(txt) ? 1 : 0;
+            multiplier *= (0.86 + 0.34 * Math.pow(antiquity, 1.25)) * (1 + 0.12 * initCue);
+          }
+          const ordered = extremalTimestampsBySource.get(srcKey) || [];
+          const rankIdx = ordered.indexOf(ms);
+          if (rankIdx >= 0) historyOrderRank = rankIdx + 1;
+          if (span === 0 || ms === bounds.min) temporalRole = 'earliest_origin';
+          else if (ms === bounds.max) temporalRole = 'latest_revision';
+          else temporalRole = 'intermediate';
+        }
+      }
+    } else if (entry.superseded) {
       multiplier *= supersededPenalty;
     } else if (entry.kind === 'mo_ledger') {
       const temporalBoost = (intent.hasTemporal && intent.temporalBias !== 'past') ? 1.40 : 1.22;
@@ -4401,6 +4843,8 @@ export function fuseHybridCandidates({
       score: Number(score.toFixed(6)),
       batchTemplateDemoted,
       temporalBoost: tBoost,
+      ...(temporalRole ? { temporalRole } : {}),
+      ...(historyOrderRank !== null ? { historyOrderRank } : {}),
       reranked: false,
       rerankScore: null,
     });
@@ -4421,17 +4865,20 @@ export function fuseHybridCandidates({
   }
 
   // 不变量保障：同一条废止链的新《墨》严格高于被它废止的旧《墨》以及级联旧原文帧
-  const byRowId = new Map();
-  for (const item of fused) {
-    if (item.kind === 'mo_ledger' && item.rowId != null) byRowId.set(item.rowId, item);
-  }
-  for (const item of fused) {
-    if (item.superseded) {
-      const refOldId = item.kind === 'mo_ledger' ? item.rowId : item.cascadedFromMoId;
-      const finalNewId = refOldId != null ? resolveSupersedeTarget(supersededMap, refOldId) : item.supersededBy;
-      const newer = finalNewId ? byRowId.get(finalNewId) : null;
-      if (newer && newer.score <= item.score) {
-        newer.score = Number((item.score * 1.40 + 0.001).toFixed(6));
+  // ECHO-4.7-A: earliest 极值查询跳过“新《墨》强压旧《墨》”强制抬升，但保留 item.superseded 诚实标记
+  if (!isEarliestExtremal) {
+    const byRowId = new Map();
+    for (const item of fused) {
+      if (item.kind === 'mo_ledger' && item.rowId != null) byRowId.set(item.rowId, item);
+    }
+    for (const item of fused) {
+      if (item.superseded) {
+        const refOldId = item.kind === 'mo_ledger' ? item.rowId : item.cascadedFromMoId;
+        const finalNewId = refOldId != null ? resolveSupersedeTarget(supersededMap, refOldId) : item.supersededBy;
+        const newer = finalNewId ? byRowId.get(finalNewId) : null;
+        if (newer && newer.score <= item.score) {
+          newer.score = Number((item.score * 1.40 + 0.001).toFixed(6));
+        }
       }
     }
   }
@@ -4657,7 +5104,7 @@ function parseCandidateTimestampMs(item) {
   return NaN;
 }
 
-function detectShortlistPairwiseSuperseded(head, temporalBias = 'none') {
+function detectShortlistPairwiseSuperseded(head, temporalBias = 'none', temporalExtreme = 'none') {
   const supersededIndices = new Set();
   const scanCount = Math.min(DIRECTED_PAIRWISE_MAX_SCAN, head.length);
   if (scanCount < 2) return supersededIndices;
@@ -4713,8 +5160,8 @@ function detectShortlistPairwiseSuperseded(head, temporalBias = 'none') {
       if (supersededIndices.has(older.idx)) continue;
       if (older.item.superseded === true || newer.item.superseded === true) continue;
 
-      // Never semantically suppress older historical records when query explicitly asks about past history
-      if (temporalBias === 'past') continue;
+      // Never semantically suppress older historical records when query explicitly asks about past/earliest history
+      if (temporalBias === 'past' || temporalExtreme === 'earliest') continue;
 
       // Only run pairwise semantic supersession check when query asks for latest state or newer item carries explicit evolution cues
       const checkPair = temporalBias === 'latest' || (temporalBias !== 'transition' && newer.hasEvoCue && older.item.kind === 'mo_ledger');
@@ -4778,6 +5225,7 @@ export function applyDirectedInheritanceShortlistRerank(candidates, query, inten
   const tail = list.slice(topN);
 
   const temporalBias = intent?.temporalBias || 'none';
+  const temporalExtreme = intent?.temporalExtreme || 'none';
   const hasExactSymbols = Boolean(intent?.hasExactSymbols);
   const strongNegationTerms = Array.isArray(intent?.negationTerms)
     ? intent.negationTerms.filter((t) => String(t || '').trim().toLowerCase() !== 'without')
@@ -4789,7 +5237,7 @@ export function applyDirectedInheritanceShortlistRerank(candidates, query, inten
   const scoreCoverage = compileQueryCoverage(extractedQ, {
     skipReverse: true, maxTextChars: 12_000, neutralQueryPropositions,
   });
-  const pairwiseSupersededSet = detectShortlistPairwiseSuperseded(head, temporalBias);
+  const pairwiseSupersededSet = detectShortlistPairwiseSuperseded(head, temporalBias, temporalExtreme);
   summary.pairwiseSupersededCount = pairwiseSupersededSet.size;
 
   // Anchor score = highest base score among active non-stale shortlist candidates
@@ -4926,8 +5374,9 @@ export function applyDirectedInheritanceShortlistRerank(candidates, query, inten
   });
 
   // Preserve supersession chain invariant: active newer ledger strictly above superseded old item
+  // ECHO-4.7-A: skip forced newest>oldest push when temporalExtreme === 'earliest'
   const supMap = opts.supersededMap instanceof Map ? opts.supersededMap : null;
-  if (supMap && supMap.size > 0) {
+  if (supMap && supMap.size > 0 && temporalExtreme !== 'earliest') {
     const byRowId = new Map();
     for (const item of updatedHead) {
       if (item.kind === 'mo_ledger' && item.rowId != null) byRowId.set(item.rowId, item);
@@ -5859,7 +6308,16 @@ export function evaluateCragGate({
   const verifiedQuotedBridge = top1BridgeHit && /["“”‘’「」『』]/u.test(String(query || ''));
   const isMultiHopOrEvolution = MULTIHOP_REL_RE.test(String(query || '')) || MULTI_SESSION_AGG_RE.test(String(query || ''));
 
-  // 单调二次框架词剥离校验（仅在具备独立语义向量/时序切点/同源别名锚点时计算，绝不降级任何非弃权判定）
+  // 单调二次框架词剥离校验（仅在具备独立语义向量/时序切点/同源别名锚点，或纯中文长口语问句 FTS 命中核心非泛实体时计算；
+  // 绝不放行英文/代码符号/短 OOV 探测/无关闲聊）
+  const isLongColloquialZhFts = !intent.hasExactSymbols
+    && !top1Superseded
+    && !onlyGenericHits
+    && !isHopfieldWithoutVector(top1)
+    && Array.from(String(query || '').trim()).length >= 14
+    && nonHopfieldChannels.some((c) => c === 'fts' || c === 'ledger')
+    && domainTerms.length >= 2
+    && domainTerms.every((dt) => dt.kind === 'zh_domain');
   const statusEnumStripped = hasMultiChoiceStatusEnum(query);
   let calibratedTerms = [];
   let calBestCov = 0;
@@ -5868,7 +6326,7 @@ export function evaluateCragGate({
   let calUnionDomainCov = 0;
   let calibratedTermCount = 0;
   let framingCalibratedRescue = false;
-  if (hasIndependentAnchorForRescue && domainTerms.length >= 2) {
+  if ((hasIndependentAnchorForRescue || isLongColloquialZhFts) && domainTerms.length >= 2) {
     calibratedTerms = extractQueryDomainTerms(query, intent, { stripFraming: true });
     calibratedTermCount = calibratedTerms.length;
     if (calibratedTerms.length >= 1 && calibratedTerms.length < domainTerms.length) {
@@ -5894,12 +6352,20 @@ export function evaluateCragGate({
       calUnionMatchedCount = calUnionSet.size;
       calUnionDomainCov = calUnionMatchedCount / calibratedTerms.length;
       if (hasNonGenericHit) {
-        if (calibratedTerms.length === 1) {
-          // Multi-choice status enum stripping down to 1 entity must never unlock rescue alone.
-          framingCalibratedRescue = !statusEnumStripped && calBestCov >= 0.99;
-        } else {
-          framingCalibratedRescue = (calBestCov >= 0.35 || calMinMissing < 2)
-            || (isMultiHopOrEvolution && effectiveCandidates.length >= 2 && calBestCov > 0 && calUnionMatchedCount >= 2 && calUnionDomainCov >= 0.50);
+        if (hasIndependentAnchorForRescue) {
+          if (calibratedTerms.length === 1) {
+            // Multi-choice status enum stripping down to 1 entity must never unlock rescue alone.
+            framingCalibratedRescue = !statusEnumStripped && calBestCov >= 0.99;
+          } else {
+            framingCalibratedRescue = (calBestCov >= 0.35 || calMinMissing < 2)
+              || (isMultiHopOrEvolution && effectiveCandidates.length >= 2 && calBestCov > 0 && calUnionMatchedCount >= 2 && calUnionDomainCov >= 0.50);
+          }
+        } else if (isLongColloquialZhFts && !statusEnumStripped) {
+          // Strict FTS-only pure Chinese colloquial rescue:
+          // requires the stripped core entity(ies) to genuinely hit in top-3 (calBestCov >= 0.50 for >=2 terms, 1.0 for 1 term)
+          framingCalibratedRescue = calibratedTerms.length === 1
+            ? calBestCov >= 0.99
+            : calBestCov >= 0.50;
         }
       }
     }
@@ -6108,7 +6574,19 @@ export function evaluateCragGate({
     return score >= 0.52 && (cLex >= 0.12 || score >= 0.60);
   });
 
-  const noLexical = weightedLexicalCoverage < th.minLexicalForKeep && !top1PromotedLedger && !top1BridgeHit;
+  const top1CalEntityMatch = Boolean(
+    framingCalibratedRescue
+    && isLongColloquialZhFts
+    && !onlyGenericHits
+    && !top1Superseded
+    && calibratedTerms.length > 0
+    && (() => {
+      const tLow = String(top1.text || top1.snippet || '').toLowerCase();
+      const matched = calibratedTerms.filter((dt) => matchesTermWithScopedAlias(dt, tLow, top1)).length;
+      return matched >= 1 && (matched / calibratedTerms.length) >= 0.50;
+    })(),
+  );
+  const noLexical = weightedLexicalCoverage < th.minLexicalForKeep && !top1PromotedLedger && !top1BridgeHit && !top1CalEntityMatch;
   const zeroLexical = lexicalCoverage === 0 && exactSymbolCoverage === 0 && !top1PromotedLedger && !top1BridgeHit;
   const effectiveVecMin = zeroLexical ? Math.max(th.abstainVectorMin, 0.62) : th.abstainVectorMin;
   const noStrongVector = soft ? locks.topZScore < th.abstainZMin
@@ -6171,7 +6649,7 @@ export function evaluateCragGate({
     }, CRAG_STATES.ABSTAIN_NO_EVIDENCE, []);
   }
 
-  if (confidence < th.abstainConfidence && !hasStrongTop3Support && !effectiveSoftMultichannelSupport) {
+  if (confidence < th.abstainConfidence && !hasStrongTop3Support && !effectiveSoftMultichannelSupport && !(top1CalEntityMatch && top1Norm >= 0.50)) {
     return finalizeCragResult({
       verdict: 'abstain',
       confidence,
@@ -6209,15 +6687,20 @@ export function evaluateCragGate({
     // A semantic neighbour, a repeated question or the wrong event clock
     // cannot become an assertion just by receiving several high scores.
     const required = policy === 'hybrid' ? null : answerRequirement(query, top1);
+    // ECHO-4.7-C Part 1: Read-only epistemic slot-witness hint attached on high/ambiguous verdicts
+    // (never alters verdict / decision / confidence / abstained / cragState / locks!)
     if (required?.state === 'missing') {
-      return finalizeCragResult({
+      const res = finalizeCragResult({
         verdict:'ambiguous', confidence:Math.min(.49,confidence), abstained:false,
         abstainReason:null, needsVerification:true,
         verificationHint:'找到了相关主题，尚未核实问题所要求的具体值。请打开原文。',
         signals:{...signals,missingAnswerKind:required.kind}, locks,
       }, CRAG_STATES.NEEDS_VERIFICATION, []);
+      const eh = computeEpistemicHint(query, res, effectiveCandidates);
+      if (eh) res.epistemicHint = eh;
+      return res;
     }
-    return finalizeCragResult({
+    const highRes = finalizeCragResult({
       verdict: 'high',
       confidence,
       abstained: false,
@@ -6226,6 +6709,9 @@ export function evaluateCragGate({
       verificationHint: null,
       signals, locks,
     }, CRAG_STATES.ANSWER, []);
+    const highEh = computeEpistemicHint(query, highRes, effectiveCandidates);
+    if (highEh) highRes.epistemicHint = highEh;
+    return highRes;
   }
 
   // 3. 判定 ambiguous（弱相关或仅剩已废止旧结论 -> NEEDS_VERIFICATION）
@@ -6233,7 +6719,7 @@ export function evaluateCragGate({
     ? '最接近的历史记录已被双时态废止链标记为失效（validUntil=' + (top1.validUntil || 'unknown') + '），建议核实最新状态。'
     : '命中证据相关度中等（confidence=' + confidence + '），建议打开原门牌核实上下文或补充精确关键词。';
 
-  return finalizeCragResult({
+  const ambRes = finalizeCragResult({
     verdict: 'ambiguous',
     confidence,
     abstained: false,
@@ -6242,6 +6728,9 @@ export function evaluateCragGate({
     verificationHint,
     signals, locks,
   }, CRAG_STATES.NEEDS_VERIFICATION, []);
+  const ambEh = computeEpistemicHint(query, ambRes, effectiveCandidates);
+  if (ambEh) ambRes.epistemicHint = ambEh;
+  return ambRes;
 }
 
 // ── 默认关闭的轻量派生线索层（derivedClueLayer，RFC §3.3）────────────────────────
@@ -6909,7 +7398,8 @@ function applyCoherentInterferenceRerank(candidates, edges, options) {
 export async function echoHybridSearch(dbOrStore, query, options = {}) {
   const db = unwrapDb(dbOrStore);
   options.signal?.throwIfAborted();
-  const q = String(query == null ? '' : query).trim();
+  const rawQ = String(query == null ? '' : query).trim();
+  const q = stripPromptWrappers(rawQ, { forQuery: true }) || rawQ;
   if (!q) {
     throw Object.assign(new Error('query must be a non-empty string'), { code: 'INVALID_INPUT' });
   }
@@ -7166,6 +7656,26 @@ function mergeL0Priors(candidates, hits, intent, units, hygiene, k) {
 
 async function searchHybridOnConnection(db, q, options) {
   const t0 = Date.now();
+  const perfT0 = performance.now();
+  const roundStageMs = (ms) => Number(Math.max(0, Number(ms) || 0).toFixed(3));
+  const liveStageTimings = {
+    ftsMs: 0,
+    vectorMs: 0,
+    ledgerMs: 0,
+    cragMs: 0,
+    totalMs: 0,
+    workerFallback: false,
+    timedOut: false,
+  };
+  const emitStageTimings = () => {
+    liveStageTimings.totalMs = roundStageMs(performance.now() - perfT0);
+    if (options.stageTimingsRef && typeof options.stageTimingsRef === 'object') {
+      Object.assign(options.stageTimingsRef, liveStageTimings);
+    }
+    if (typeof options.onStageTimings === 'function') {
+      try { options.onStageTimings({ ...liveStageTimings }); } catch {}
+    }
+  };
   const limit = Math.max(1, Math.min(50, Number.isFinite(Number(options.limit)) ? Math.trunc(Number(options.limit)) : 10));
   const genome = (options.genome && typeof options.genome === 'object') ? options.genome : defaultEchoGenome;
   const effRrfK = Number.isFinite(Number(genome?.rrfK)) ? Math.round(Number(genome.rrfK)) : RRF_K;
@@ -7218,14 +7728,32 @@ async function searchHybridOnConnection(db, q, options) {
   };
 
   // 2. 三路独立召回 + 独立第 5 路 Hopfield 灰度扩展 + Layer 0 工具强符号回溯 + 跨表级联废止传播 + 第 4 路实体桥接 2-Hop 展开
+  const ftsT0 = performance.now();
   const ftsRes = searchFtsChannel(db, q, intent, units, opts, viewerCtx, hygieneCtx);
+  const ftsMs = roundStageMs(performance.now() - ftsT0);
+  if (ftsRes?.status) ftsRes.status.ms = ftsMs;
+  liveStageTimings.ftsMs = ftsMs;
+  emitStageTimings();
+
+  const ledgerT0 = performance.now();
   const ledgerRes = searchLedgerChannel(db, q, intent, units, opts, viewerCtx, hygieneCtx, conditionCtx);
+  const ledgerMs = roundStageMs(performance.now() - ledgerT0);
+  if (ledgerRes?.status) ledgerRes.status.ms = ledgerMs;
+  liveStageTimings.ledgerMs = ledgerMs;
+  emitStageTimings();
+
   const mode = isDirectedInheritanceEnabled(opts) ? evidenceRoute(opts) : 'hybrid';
   const evidencePlan = mode === 'hybrid'
     ? {route:mode, role:opts.enableVector === false ? 'off' : 'hybrid', reason:'compatibility'}
     : planVectorUse(compileEvidenceQuery(q, intent, opts), ftsRes.items, ledgerRes.items, opts);
   const vectorOpts = evidencePlan.role === 'off' ? {...opts, enableVector:false} : opts;
+  const vecT0 = performance.now();
   const vecRes = await searchVectorChannel(db, q, intent, units, vectorOpts, viewerCtx, hygieneCtx);
+  const vecWallMs = roundStageMs(performance.now() - vecT0);
+  const vectorMs = roundStageMs(vecRes?.status?.ms ?? vecWallMs);
+  if (vecRes?.status && vecRes.status.ms === undefined) vecRes.status.ms = vectorMs;
+  liveStageTimings.vectorMs = vectorMs;
+  emitStageTimings();
   opts.checkCancelled?.();
   opts.signal?.throwIfAborted();
   vecRes.items = vecRes.items.filter(item => withinRetrievalScope(item, opts));
@@ -7385,6 +7913,192 @@ async function searchHybridOnConnection(db, q, options) {
       }
     }
   } catch { /* 同源别名补召回异常绝不阻断主检索 */ }
+
+  // ECHO-4.7-C Part 2: Strictly gated zero/low-recall 1-char homophone proper-noun rescue.
+  // Skips completely (0.00ms) when exact symbols are present or primary recall has >= 2 hits.
+  // Only matches REAL existing terms inside retrieval scope; NEVER unlocks CRAG oovLock.
+  if (!intent.hasExactSymbols && ftsRes.items.length < 2 && tableExists(db, 'echo_words') && tableExists(db, 'echo_words_fts')) {
+    try {
+      const candidateZhTerms = [];
+      const seenCandZh = new Set();
+      const rawSegPool = [];
+      for (const dt of extractQueryDomainTerms(q, intent)) {
+        if (dt.kind === 'zh_domain') rawSegPool.push(String(dt.term || '').trim());
+      }
+      for (const seg of units.zhSegments || []) {
+        rawSegPool.push(String(seg || '').trim());
+      }
+      const ftsTextLow = ftsRes.items.map((it) => String(it.text || it.snippet || '').toLowerCase()).join('\n');
+      for (const seg of rawSegPool) {
+        const chars = Array.from(seg);
+        if (chars.length >= 2 && chars.length <= 4 && !GENERIC_ZH_BIGRAMS.has(seg) && !seenCandZh.has(seg)) {
+          if (ftsRes.items.length < 2 || !ftsTextLow.includes(seg.toLowerCase())) {
+            seenCandZh.add(seg);
+            candidateZhTerms.push(seg);
+          }
+        } else if (chars.length > 4 && (ftsRes.items.length < 2 || !ftsTextLow.includes(seg.toLowerCase()))) {
+          // Slide 2-char windows for missing sub-names inside longer Chinese phrases
+          for (let i = 0; i + 1 < chars.length && candidateZhTerms.length < 8; i += 1) {
+            const bg = chars[i] + chars[i + 1];
+            if (!GENERIC_ZH_BIGRAMS.has(bg) && !seenCandZh.has(bg) && !ftsTextLow.includes(bg.toLowerCase())) {
+              seenCandZh.add(bg);
+              candidateZhTerms.push(bg);
+            }
+          }
+        }
+      }
+      if (candidateZhTerms.length > 0 && (ftsRes.items.length < 2 || candidateZhTerms.some((t) => !ftsTextLow.includes(t.toLowerCase())))) {
+        const targetLengths = new Set(candidateZhTerms.map((t) => Array.from(t).length));
+        const scopedVocab = new Set();
+        const vocabWhere = [];
+        const vocabParams = [];
+        if (opts.echoSourceId) { vocabWhere.push('echo_source_id = ?'); vocabParams.push(opts.echoSourceId); }
+        const vocabSql = 'SELECT text FROM echo_words' + (vocabWhere.length ? ' WHERE ' + vocabWhere.join(' AND ') : '') + ' ORDER BY word_ord DESC LIMIT 600';
+        const vocabRows = db.prepare(vocabSql).all(...vocabParams);
+        for (const vr of vocabRows) {
+          const vt = String(vr.text || '');
+          for (const m of vt.matchAll(/[\u4e00-\u9fff]{2,8}/gu)) {
+            const run = m[0];
+            const rChars = Array.from(run);
+            for (const len of targetLengths) {
+              if (rChars.length < len) continue;
+              for (let i = 0; i + len <= rChars.length; i += 1) {
+                const slice = rChars.slice(i, i + len).join('');
+                if (!GENERIC_ZH_BIGRAMS.has(slice)) scopedVocab.add(slice);
+                if (scopedVocab.size >= 4096) break;
+              }
+              if (scopedVocab.size >= 4096) break;
+            }
+            if (scopedVocab.size >= 4096) break;
+          }
+          if (scopedVocab.size >= 4096) break;
+        }
+        if (tableExists(db, 'mo_ledger')) {
+          try {
+            const lRows = db.prepare('SELECT text FROM mo_ledger ORDER BY row_id DESC LIMIT 200').all();
+            for (const lr of lRows) {
+              if (scopedVocab.size >= 4096) break;
+              const lt = String(lr.text || '');
+              for (const m of lt.matchAll(/[\u4e00-\u9fff]{2,8}/gu)) {
+                const rChars = Array.from(m[0]);
+                for (const len of targetLengths) {
+                  if (rChars.length < len) continue;
+                  for (let i = 0; i + len <= rChars.length; i += 1) {
+                    const slice = rChars.slice(i, i + len).join('');
+                    if (!GENERIC_ZH_BIGRAMS.has(slice)) scopedVocab.add(slice);
+                    if (scopedVocab.size >= 4096) break;
+                  }
+                  if (scopedVocab.size >= 4096) break;
+                }
+              }
+            }
+          } catch { /* ignore */ }
+        }
+        if (scopedVocab.size > 0) {
+          const hpIndex = buildScopedHomophoneIndex(scopedVocab, 4096);
+          const sourceNsMap = new Map();
+          try {
+            for (const s of db.prepare("SELECT echo_source_id, namespace FROM echo_index_sources WHERE state='committed'").all()) {
+              sourceNsMap.set(String(s.echo_source_id), String(s.namespace || 'log'));
+            }
+          } catch { /* ignore */ }
+          const existingKeys = new Set(ftsRes.items.map((it) => String(it.key || it.ptr || '')));
+          const audCols = optionalAudienceCols(db, 'echo_words', 'w');
+          let hpAdded = 0;
+          for (const qTerm of candidateZhTerms.slice(0, 4)) {
+            const matches = findScopedHomophoneMatches(qTerm, hpIndex, 3);
+            for (const mTerm of matches) {
+              if (mTerm === qTerm) continue;
+              const built = buildSearchText(mTerm);
+              const toks = built.tokens.map((x) => quoteFtsToken(x.t));
+              const clause = toks.length === 1 ? toks[0] : (toks.length >= 2 ? '(' + toks.join(' AND ') + ')' : '');
+              if (!clause) continue;
+              let hpFtsRows = [];
+              try {
+                hpFtsRows = scopedFtsRows(db, true, clause, 6, opts);
+              } catch { hpFtsRows = []; }
+              if (hpFtsRows.length === 0) continue;
+              const rids = hpFtsRows.map((r) => Number(r.rid));
+              const bm25ByRid = new Map(hpFtsRows.map((r) => [Number(r.rid), Number(r.bm25_score)]));
+              const rows = db.prepare([
+                'SELECT w.rowid AS rid, w.echo_source_id, w.word_ord, w.session, w.ws, w.seq, w.t, w.role, w.kind, w.content_class, w.text' + audCols,
+                'FROM echo_words w',
+                'WHERE w.rowid IN (' + rids.map(() => '?').join(',') + ')',
+              ].join(' ')).all(...rids);
+              for (const r of rows) {
+                const srcNs = sourceNsMap.get(String(r.echo_source_id)) || 'log';
+                if (!opts.includeNonDialogue && r.content_class && r.content_class !== 'dialogue') continue;
+                if (viewerCtx.hasExplicitViewer && !allowed(inferAudienceFromStorageRow(r), viewerCtx.viewer)) continue;
+                const key = `w:${r.echo_source_id}:${Number(r.word_ord)}`;
+                if (existingKeys.has(key)) {
+                  // Annotate existing primary-recall hit that lacked literal qTerm with homophone link metadata
+                  // (never unlocks oovLock or exactSymbolCoverage)
+                  const prev = ftsRes.items.find((it) => String(it.key || '') === key);
+                  if (prev && !prev.viaHomophoneFrom && !String(prev.text || '').includes(qTerm)) {
+                    prev.viaHomophoneFrom = qTerm;
+                    prev.viaHomophoneTo = mTerm;
+                  }
+                  continue;
+                }
+                const rawText = String(r.text || '');
+                const ptr = makePtr(srcNs, r.session, Number(r.seq));
+                if (!shouldKeepByHygiene(ptr, rawText, hygieneCtx)) continue;
+                const safeText = viewerCtx.nonOwner ? redactForViewer(rawText, viewerCtx.viewer) : rawText;
+                const baseOverlap = evaluateTextOverlap(safeText, intent, units);
+                const subOverlap = evaluateTextOverlap(safeText + ' ' + qTerm, intent, units);
+                // Discount lexical score by 0.88; NEVER promote exactSymbolCoverage!
+                const discountedLex = Number((Math.max(baseOverlap.lexicalCoverage, subOverlap.lexicalCoverage * 0.88)).toFixed(6));
+                const discountedWLex = Number((Math.max(baseOverlap.weightedLexicalCoverage, subOverlap.weightedLexicalCoverage * 0.88)).toFixed(6));
+                const overlap = {
+                  ...baseOverlap,
+                  lexicalCoverage: Math.min(1, discountedLex),
+                  weightedLexicalCoverage: Math.min(1, discountedWLex),
+                  onlyGenericHits: false,
+                };
+                // Gate: require weightedLex >= 0.25 or co-occurrence with another non-generic term
+                if (overlap.weightedLexicalCoverage < 0.25 && baseOverlap.weightedLexicalCoverage <= 0) continue;
+                const bm25 = bm25ByRid.get(Number(r.rid)) ?? 0;
+                const candidate = {
+                  key,
+                  kind: 'echo_word',
+                  surface: 'words',
+                  ptr,
+                  echoSourceId: r.echo_source_id,
+                  namespace: srcNs,
+                  wordOrd: Number(r.word_ord),
+                  session: r.session,
+                  seq: Number(r.seq),
+                  t: r.t,
+                  role: r.role || null,
+                  kindRaw: r.kind,
+                  text: safeText,
+                  snippet: safeText.length > 280 ? safeText.slice(0, 280) + '…' : safeText,
+                  authority: 'echo_word',
+                  superseded: false,
+                  supersededBy: null,
+                  validUntil: null,
+                  viaHomophoneFrom: qTerm,
+                  viaHomophoneTo: mTerm,
+                  bm25,
+                  overlap,
+                  channelScore: Math.max(0.30, (overlap.weightedLexicalCoverage * 1.8) + 0.25),
+                };
+                if (!withinRetrievalScope(candidate, opts)) continue;
+                ftsRes.items.push(candidate);
+                existingKeys.add(key);
+                hpAdded += 1;
+              }
+            }
+          }
+          if (hpAdded > 0) {
+            ftsRes.status.available = true;
+            ftsRes.status.count = ftsRes.items.length;
+            ftsRes.status.homophoneRescued = hpAdded;
+          }
+        }
+      }
+    } catch { /* 同音专名回退异常绝不阻断主检索 */ }
+  }
 
   if (temporalSpec.ordinalAnchor) {
     const visibilityOptions = {
@@ -7648,7 +8362,10 @@ async function searchHybridOnConnection(db, q, options) {
   };
   const preSignedCandidates = rankedCandidates;
   const geometry = effectiveCragGeometry(preSignedCandidates);
+  const cragT0 = performance.now();
   const crag = evaluateCragGate({ query: q, intent, candidates: preSignedCandidates, geometry, ...cragContext });
+  liveStageTimings.cragMs = roundStageMs(performance.now() - cragT0);
+  emitStageTimings();
 
   // 5b. Top-48 Directed Signed-Edge Rerank (W3-B + A1/A2/A3):
   //   - Runs strictly AFTER CRAG verdict & OOV lock are finalized (cannot alter CRAG or evidence fields).
@@ -7671,7 +8388,7 @@ async function searchHybridOnConnection(db, q, options) {
   };
   let mathKernelEdges = [];
   let signedEdgesById = [];
-  if (enableSignedRerank && rankedCandidates.length > 1) {
+  if (enableSignedRerank && rankedCandidates.length > 1 && intent?.temporalExtreme !== 'earliest') {
     const topN = Math.min(48, rankedCandidates.length);
     const head = rankedCandidates.slice(0, topN);
     const tail = rankedCandidates.slice(topN);
@@ -8411,6 +9128,8 @@ async function searchHybridOnConnection(db, q, options) {
     supersededBy: item.supersededBy ?? null,
     suppressedBy: item.suppressedBy ?? null,
     temporalBoost: Number.isFinite(item.temporalBoost) ? item.temporalBoost : 0,
+    ...(item.temporalRole ? { temporalRole: item.temporalRole } : {}),
+    ...(item.historyOrderRank !== undefined ? { historyOrderRank: item.historyOrderRank } : {}),
     ...(item.temporalProvenance ? { temporalProvenance: item.temporalProvenance } : {}),
     ...(Number.isFinite(item.temporalConflictDelta) ? { temporalConflictDelta: item.temporalConflictDelta } : {}),
     signedDelta: Number.isFinite(item.signedDelta) ? item.signedDelta : null,
@@ -8449,6 +9168,8 @@ async function searchHybridOnConnection(db, q, options) {
     ...(item.hitWindowText ? { hitWindowText: item.hitWindowText } : {}),
     ...(item.batchTemplateDemoted ? { batchTemplateDemoted: true } : {}),
     ...(item.viaToolPtr ? { viaToolPtr: item.viaToolPtr, viaToolSymbol: item.viaToolSymbol } : {}),
+    ...(item.viaHomophoneFrom ? { viaHomophoneFrom: item.viaHomophoneFrom, viaHomophoneTo: item.viaHomophoneTo } : {}),
+    ...(item.deonticGuard ? { deonticGuard: item.deonticGuard } : {}),
     rowId: item.rowId !== undefined ? item.rowId : null,
     ledgerType: item.ledgerType || null,
     ref: item.ref || null,
@@ -8471,6 +9192,23 @@ async function searchHybridOnConnection(db, q, options) {
     ...(item.directedRescued ? { directedRescued: true } : {}),
     ...(item.directedEvolutionAware ? { directedEvolutionAware: true } : {}),
   });
+
+  // ECHO-4.7-B: Read-only deonticGuard (never alters CRAG verdict or negationBoost)
+  const deonticGuard = !crag.abstained
+    ? evaluateDeonticGuard(q, rankedCandidates.slice(0, 12), intent)
+    : null;
+  if (deonticGuard && deonticGuard.triggered && deonticGuard.evidencePtr) {
+    for (const item of rankedCandidates) {
+      if ((item.ptr || item.key) === deonticGuard.evidencePtr) {
+        item.deonticGuard = deonticGuard;
+        break;
+      }
+    }
+  }
+
+  // ECHO-4.7-C Part 1: Reuse read-only epistemicHint computed inside evaluateCragGate
+  // (strictly NEVER mutates crag.verdict / confidence / abstained / cragState / locks!)
+  const epistemicHint = crag?.epistemicHint ?? computeEpistemicHint(q, crag, preSignedCandidates);
 
   const finalResults = crag.abstained
     ? []
@@ -8496,6 +9234,44 @@ async function searchHybridOnConnection(db, q, options) {
     ? evidencePack.kept
     : finalResults;
 
+  // Read-only structural anchor overlay (feature-gated, OFF by default, fault-isolated)
+  let structuralAnchors = null;
+  if (isStructuralAnchorsEnabled(opts) && !crag.abstained && deliveredResults.length > 0) {
+    try {
+      const anchorDocs = deliveredResults.map((item, idx) => {
+        const text = String(item.hitWindowText || item.snippet || item.text || '');
+        const id = String(item.ptr || item.key || item.id || `doc_${idx}`);
+        const fields = extractDocumentStructuralFields({ id, text });
+        return { id, text, fields };
+      });
+      const anchorIndex = createStructuralBm25fIndex(anchorDocs.map((d) => ({ id: d.id, text: d.text })));
+      const anchorScores = anchorIndex.scoreQuery(q, { limit: Math.min(20, anchorDocs.length) });
+      let orderedIds = anchorDocs.map((d) => d.id);
+      let orderDiagnostics = null;
+      if (anchorDocs.length >= 2) {
+        const orderRes = reconstructOrderBeam2Opt(anchorDocs.map((d) => ({ id: d.id, text: d.text })));
+        orderedIds = orderRes.orderedIds;
+        orderDiagnostics = orderRes.diagnostics || null;
+      }
+      structuralAnchors = {
+        enabled: true,
+        ok: true,
+        readOnly: true,
+        docCount: anchorDocs.length,
+        topMatches: anchorScores.map((s) => ({ id: s.id, score: Number((s.score || 0).toFixed(4)), anchorSelected: Boolean(s.anchorSelected) })),
+        orderedIds,
+        orderDiagnostics,
+      };
+    } catch (err) {
+      structuralAnchors = {
+        enabled: true,
+        ok: false,
+        readOnly: true,
+        error: String((err && err.message) || err).slice(0, 180),
+      };
+    }
+  }
+
   const payload = {
     ok: true,
     engine: 'echo-hybrid-p0',
@@ -8509,6 +9285,7 @@ async function searchHybridOnConnection(db, q, options) {
       hasTemporal: intent.hasTemporal,
       temporalTerms: intent.temporalTerms,
       temporalBias: intent.temporalBias,
+      temporalExtreme: intent.temporalExtreme || 'none',
     },
     weights: {
       base: intent.weights,
@@ -8531,8 +9308,11 @@ async function searchHybridOnConnection(db, q, options) {
     ...(calibrationScale ? { calibrationScale } : {}),
     ...(derivedClueLayerDiag ? { derivedClueLayer: derivedClueLayerDiag } : {}),
     ...(bitemporalDiagnostics ? { bitemporalDiagnostics } : {}),
+    ...(structuralAnchors ? { structuralAnchors } : {}),
     mathKernelProvenance: mathKernelOut.summary,
     crag,
+    ...(deonticGuard ? { deonticGuard } : {}),
+    ...(epistemicHint ? { epistemicHint } : {}),
     verdict: crag.verdict,
     decision: crag.decision ?? crag.verdict,
     cragState: crag.cragState,
@@ -8556,6 +9336,10 @@ async function searchHybridOnConnection(db, q, options) {
       hygieneFiltered: { ...hygieneCtx.filtered },
       excludedByNegativeCondition: conditionCtx.excluded,
       evolution: deliveredResults.length > 0 ? buildReadOnlyEvolutionTimeline(deliveredResults) : null,
+    },
+    stageTimings: {
+      ...liveStageTimings,
+      totalMs: roundStageMs(performance.now() - perfT0),
     },
     ms: Date.now() - t0,
   };

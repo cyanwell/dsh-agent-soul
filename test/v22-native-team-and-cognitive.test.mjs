@@ -132,7 +132,7 @@ test('1. 一等原生插件免手动安装自动激活 + 单实例共享 + 用�
 
   // 验证：空 dataDir/plugins 下，全部一等插件自动产出描述符
   const firstClass = createFirstClassRepoPluginDescriptors({ userPluginsDir });
-  assert.deepEqual(firstClass.map((d) => d.id), ['soul-swarm', 'agent-committee', 'dejavu', 'always-on-intent']);
+  assert.deepEqual(firstClass.map((d) => d.id), ['soul-swarm', 'agent-committee', 'dejavu', 'always-on-intent', 'soul-vm-bridge']);
 
   const builtinPlugins = createBuiltinPluginDescriptors({
     includeTelemetry: false,
@@ -205,7 +205,7 @@ test('1. 一等原生插件免手动安装自动激活 + 单实例共享 + 用�
     assert.equal(rTeamOv.json.engines.sharedWithPluginHost.swarm, true);
     assert.equal(rTeamOv.json.engines.sharedWithPluginHost.committee, true);
 
-    const rCogOv = await reqJson(baseUrl, 'GET', '/api/cognitive/overview');
+    const rCogOv = await reqJson(baseUrl, 'GET', '/api/cognitive/overview', { token: readToken(tmpDir) });
     assert.equal(rCogOv.status, 200);
     assert.equal(rCogOv.json.dejavu.sharedWithPluginHost, true);
 
@@ -214,7 +214,7 @@ test('1. 一等原生插件免手动安装自动激活 + 单实例共享 + 用�
     fs.mkdirSync(fakeUserSwarmDir, { recursive: true });
     fs.writeFileSync(path.join(fakeUserSwarmDir, 'plugin.json'), JSON.stringify({ id: 'soul-swarm', name: 'user-override' }));
     const afterOverride = createFirstClassRepoPluginDescriptors({ userPluginsDir });
-    assert.deepEqual(afterOverride.map((d) => d.id), ['agent-committee', 'dejavu', 'always-on-intent']);
+    assert.deepEqual(afterOverride.map((d) => d.id), ['agent-committee', 'dejavu', 'always-on-intent', 'soul-vm-bridge']);
   } finally {
     await teamHub.dispose();
     cognitiveHub.dispose();
@@ -532,7 +532,7 @@ test('3. 原生认知哨兵内核（DejaVu 3.0 × HMM 状态加权召回 / overv
     });
 
     // 3. GET /api/cognitive/overview 一屏聚合校验
-    const rOv = await reqJson(baseUrl, 'GET', `/api/cognitive/overview?sessionId=${sid}`);
+    const rOv = await reqJson(baseUrl, 'GET', `/api/cognitive/overview?sessionId=${sid}`, { token });
     assert.equal(rOv.status, 200);
     assert.equal(rOv.json.ok, true);
     assert.equal(rOv.json.hmm.sessionId, sid);
@@ -708,7 +708,7 @@ test('4. 向量融合模式 (vector+hmm) + 非回环 403 + 只读模式 403 SOUL
       const rGetTeam = await reqJson(baseUrl, 'GET', '/api/team/overview');
       assert.equal(rGetTeam.status, 200);
 
-      const rGetCog = await reqJson(baseUrl, 'GET', '/api/cognitive/overview');
+      const rGetCog = await reqJson(baseUrl, 'GET', '/api/cognitive/overview', { token });
       assert.equal(rGetCog.status, 200);
 
       const rPostSteer = await reqJson(baseUrl, 'POST', '/api/team/instances/swarm/sw_demo/steer', {
@@ -992,6 +992,7 @@ test('5. QA 守门对抗性回归：H3 Committee 密封/未解密全端点 0 泄
     });
     await handleCognitiveHttp(roCog.req, roCog.res, new URL('http://127.0.0.1/api/cognitive/query'), {
       cognitiveHub,
+      auth: { ok: () => true },
       readonly: true,
     });
     assert.equal(roCog.res.getResult().statusCode, 403);

@@ -9,7 +9,7 @@ mod tool_store;
 mod turbo_proxy;
 
 use axum::{
-    extract::{Path as AxumPath, Query, State},
+    extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
@@ -28,8 +28,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use store::{
-    build_or_refresh_index, read_frames, scan_sessions, search_all, search_rows, search_session,
-    IndexRow, KernelIndex, SessionMeta,
+    batch_open_frames, build_or_refresh_index, is_valid_session_id, read_frames, scan_sessions,
+    search_rows, BatchOpenRequest, IndexRow, KernelIndex, SessionMeta,
 };
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
@@ -38,6 +38,35 @@ use turbo_proxy::{
 };
 
 const DIAG_CACHE_MAX_ENTRIES: usize = 64;
+const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Pure resolver for the kernel's bounded CPU thread cap.
+/// - Default (unset / invalid env): `clamp(1, min(cores, 8))`
+/// - Valid positive `AGENT_SOUL_KERNEL_MAX_THREADS`: `clamp(1, cores)`
+pub(crate) fn resolve_max_threads(raw_env: Option<&str>, cores: usize) -> usize {
+    let safe_cores = cores.max(1);
+    if let Some(raw) = raw_env {
+        if let Ok(parsed) = raw.trim().parse::<usize>() {
+            if parsed >= 1 {
+                return parsed.clamp(1, safe_cores);
+            }
+        }
+    }
+    safe_cores.clamp(1, 8)
+}
+
+/// Process-wide cached bounded thread cap (`AGENT_SOUL_KERNEL_MAX_THREADS` override supported).
+pub(crate) fn kernel_max_threads() -> usize {
+    static MAX_THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_THREADS.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let raw = std::env::var("AGENT_SOUL_KERNEL_MAX_THREADS").ok();
+        resolve_max_threads(raw.as_deref(), cores)
+    })
+}
 
 #[derive(Clone)]
 struct AppState {
@@ -218,14 +247,6 @@ pub(crate) fn current_rss_mb() -> u64 {
         }
     }
     0
-}
-
-fn is_valid_session_id(sid: &str) -> bool {
-    !sid.is_empty()
-        && !sid.contains("..")
-        && !sid.contains('/')
-        && !sid.contains('\\')
-        && !sid.contains('\0')
 }
 
 fn scan_soul_dir(root: &Path) -> CachedSoul {
@@ -445,9 +466,16 @@ async fn overview(State(st): State<AppState>, Query(q): Query<OverviewQuery>) ->
 
     let (sessions_cnt, data_bytes, cache_bytes, search_ms, search_hits) = if built {
         let (sms, shits) = if let Some((sid, rows)) = probe_target {
-            let ts = Instant::now();
-            let h = search_rows(&sid, rows.as_slice(), "会话", 5000).len();
-            (Some(ts.elapsed().as_millis() as u64), h)
+            let res = tokio::task::spawn_blocking(move || {
+                let ts = Instant::now();
+                let h = search_rows(&sid, rows.as_slice(), "会话", 5000).len();
+                (ts.elapsed().as_millis() as u64, h)
+            })
+            .await;
+            match res {
+                Ok((ms, h)) => (Some(ms), h),
+                Err(_) => (None, 0),
+            }
         } else {
             (None, 0)
         };
@@ -525,11 +553,26 @@ async fn search_handler(State(st): State<AppState>, Query(q): Query<SearchQuery>
     }
     ensure_index(&st, false).await;
     let lim = q.limit.unwrap_or(100).clamp(1, 500);
-    let idx = st.index.read();
-    let hits = if let Some(sid) = q.session.as_deref().filter(|s| !s.is_empty()) {
-        search_session(&idx, sid, &needle, lim)
+    let hits = if let Some(sid) = q.session.filter(|s| !s.is_empty()) {
+        let rows_opt = st.index.read().rows_by_sid.get(&sid).cloned();
+        match rows_opt {
+            Some(rows) => tokio::task::spawn_blocking(move || {
+                search_rows(&sid, rows.as_slice(), &needle, lim)
+            })
+            .await
+            .unwrap_or_default(),
+            None => Vec::new(),
+        }
     } else {
-        search_all(&idx, &needle, lim)
+        let (snapshot, total_rows) = {
+            let idx = st.index.read();
+            (idx.search_snapshot(), idx.total_rows)
+        };
+        tokio::task::spawn_blocking(move || {
+            store::search_all_from_snapshot(&snapshot, total_rows, &needle, lim)
+        })
+        .await
+        .unwrap_or_default()
     };
     Json(json!({
         "ok": true,
@@ -568,7 +611,11 @@ async fn session_search_handler(
     let lim = q.limit.unwrap_or(100).clamp(1, 500);
     let rows_opt = st.index.read().rows_by_sid.get(&sid).cloned();
     let hits = match rows_opt {
-        Some(rows) => search_rows(&sid, rows.as_slice(), &needle, lim),
+        Some(rows) => tokio::task::spawn_blocking(move || {
+            search_rows(&sid, rows.as_slice(), &needle, lim)
+        })
+        .await
+        .unwrap_or_default(),
         None => Vec::new(),
     };
     (
@@ -699,18 +746,61 @@ struct PushRowItem {
     text: String,
 }
 
+async fn batch_open_handler(
+    State(st): State<AppState>,
+    Json(payload): Json<BatchOpenRequest>,
+) -> impl IntoResponse {
+    if payload.items.len() > store::BATCH_OPEN_MAX_ITEMS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "BATCH_TOO_LARGE",
+                "maxItems": store::BATCH_OPEN_MAX_ITEMS,
+                "requested": payload.items.len(),
+            })),
+        );
+    }
+    let data_dir = st.data_dir.clone();
+    let items = payload.items;
+    let max_bytes = payload.max_bytes;
+    match tokio::task::spawn_blocking(move || batch_open_frames(&data_dir, &items, max_bytes)).await
+    {
+        Ok(Ok(resp)) => (StatusCode::OK, Json(json!(resp))),
+        Ok(Err((code, msg))) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": code,
+                "detail": msg,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "error": format!("batch_open join error: {}", e),
+            })),
+        ),
+    }
+}
+
 async fn push_row_handler(
     State(st): State<AppState>,
     Json(payload): Json<PushRowPayload>,
-) -> Json<Value> {
-    let lower = payload.row.text.to_lowercase();
-    let row = IndexRow {
-        seq: payload.row.seq,
-        t: payload.row.t.unwrap_or(0),
-        kind: payload.row.kind,
-        text: payload.row.text,
-        lower,
-    };
+) -> impl IntoResponse {
+    if !is_valid_session_id(&payload.session_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid session id" })),
+        );
+    }
+    let row = IndexRow::new(
+        payload.row.seq,
+        payload.row.t.unwrap_or(0),
+        payload.row.kind,
+        payload.row.text,
+    );
 
     // Lock ordering invariant: always acquire `index` before `pending_pushes`.
     let mut idx = st.index.write();
@@ -728,11 +818,14 @@ async fn push_row_handler(
         inserted = idx.merge_row(&payload.session_id, row);
     }
 
-    Json(json!({
-        "ok": true,
-        "queued": queued,
-        "inserted": inserted,
-    }))
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "queued": queued,
+            "inserted": inserted,
+        })),
+    )
 }
 
 #[derive(Deserialize)]
@@ -1341,18 +1434,50 @@ async fn echo_ternary_sync_handler(
 }
 
 async fn echo_ternary_status_handler(State(st): State<AppState>) -> Json<Value> {
-    Json(st.ternary.status())
+    let mgr = st.ternary.clone();
+    match tokio::task::spawn_blocking(move || mgr.status()).await {
+        Ok(val) => Json(val),
+        Err(e) => Json(json!({
+            "ok": false,
+            "error": format!("ternary status join error: {}", e),
+        })),
+    }
 }
 
 async fn echo_ternary_invalidate_handler(
     State(st): State<AppState>,
     Json(req): Json<ternary_index::TernaryInvalidateRequest>,
 ) -> Json<Value> {
-    let invalidated = st.ternary.invalidate(&req);
-    Json(json!({
-        "ok": true,
-        "invalidated": invalidated,
-    }))
+    let mgr = st.ternary.clone();
+    match tokio::task::spawn_blocking(move || mgr.invalidate(&req)).await {
+        Ok(invalidated) => Json(json!({
+            "ok": true,
+            "invalidated": invalidated,
+        })),
+        Err(e) => Json(json!({
+            "ok": false,
+            "error": format!("ternary invalidate join error: {}", e),
+        })),
+    }
+}
+
+async fn request_timeout_guard(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match tokio::time::timeout(HTTP_REQUEST_TIMEOUT, next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({
+                "ok": false,
+                "error": "REQUEST_TIMEOUT",
+                "timeoutSecs": HTTP_REQUEST_TIMEOUT.as_secs(),
+            })),
+        )
+            .into_response(),
+    }
 }
 
 fn build_app(state: AppState) -> Router {
@@ -1366,6 +1491,7 @@ fn build_app(state: AppState) -> Router {
         .route("/kernel/sessions/{id}/search", get(session_search_handler))
         .route("/kernel/sessions/{id}/frames", get(session_frames_handler))
         .route("/kernel/sessions/{id}/recent", get(session_frames_handler))
+        .route("/kernel/batch_open", post(batch_open_handler))
         .route("/kernel/push", post(push_row_handler))
         .route("/kernel/diagnose", get(diagnose_handler))
         .route("/kernel/diagnose/{id}", get(diagnose_by_id_handler))
@@ -1400,6 +1526,8 @@ fn build_app(state: AppState) -> Router {
             "/kernel/aurabot/api",
             agent_soul_aurabot::http_api::api_subrouter(aurabot_api),
         )
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .layer(axum::middleware::from_fn(request_timeout_guard))
         .layer(axum::middleware::from_fn_with_state(
             aurabot_rt,
             aurabot_reload_hook,
@@ -1527,10 +1655,16 @@ async fn main() {
     let cli = parse_args_from(raw_args);
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
-    let aurabot = aurabot_host::AurabotRuntimeState::init_with_core_url(
+    let aurabot = match aurabot_host::AurabotRuntimeState::try_init_with_core_url(
         &cli.data_dir,
         cli.soul_url.as_deref(),
-    );
+    ) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("aurabot init failed: {e}");
+            std::process::exit(1);
+        }
+    };
 
     let ternary_cache_root = cli.data_dir.join("ternary-cache");
     let state = AppState {
@@ -1626,7 +1760,11 @@ async fn main() {
         }
     };
 
-    let app = build_app(state).merge(tool_store::http::router(tool_logs_store));
+    let app = build_app(state).merge(
+        tool_store::http::router(tool_logs_store)
+            .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+            .layer(axum::middleware::from_fn(request_timeout_guard)),
+    );
 
     let listener = match TcpListener::bind(("127.0.0.1", cli.port)).await {
         Ok(l) => l,
@@ -1664,6 +1802,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::search_all;
 
     #[test]
     fn loopback_origin_rules() {
@@ -2897,5 +3036,204 @@ mod tests {
         );
         assert!(validate_cli_args(&vec!["--help".into()]).is_ok());
         assert!(validate_cli_args(&vec!["-V".into()]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn http_batch_open_malformed_json_and_concurrent_read_write_resilience() {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "agent-soul-kernel-http-batch-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        let sdir = dir.join("sessions").join("s_live");
+        fs::create_dir_all(&sdir).unwrap();
+        fs::write(
+            sdir.join("frames.jsonl"),
+            "{\"type\":\"session\",\"id\":\"s_live\",\"t\":1}\n{\"seq\":10,\"type\":\"u\",\"text\":\"你好\"}\n{\"seq\":11,\"type\":\"a\",\"text\":\"world\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            sdir.join("index.jsonl"),
+            "{\"seq\":10,\"t\":1000,\"type\":\"u\",\"text\":\"你好\"}\n",
+        )
+        .unwrap();
+
+        let state = make_test_state(&dir);
+        let app = build_app(state);
+
+        // 1) Malformed JSON -> 400 (never 500 or panic)
+        for uri in ["/kernel/batch_open", "/kernel/push"] {
+            let req = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from("{broken json"))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "uri={uri}");
+        }
+
+        // 2) Truncated binary ternary frame -> 400 (never panic)
+        let req_bad_bin = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("/kernel/echo/ternary/search")
+            .header("content-type", "application/octet-stream")
+            .body(axum::body::Body::from(vec![0xffu8, 0xff, 0xff, 0xff, 1, 2, 3, 4]))
+            .unwrap();
+        let resp_bad_bin = app.clone().oneshot(req_bad_bin).await.unwrap();
+        assert_eq!(resp_bad_bin.status(), StatusCode::BAD_REQUEST);
+
+        // 3) Invalid session id in /kernel/push -> 400
+        let (st_bad_push, _, bad_push) = oneshot_json(
+            &app,
+            http::Method::POST,
+            "/kernel/push",
+            Some(json!({
+                "sessionId": "../evil",
+                "row": { "seq": 1, "t": 1, "type": "u", "text": "x" }
+            })),
+        )
+        .await;
+        assert_eq!(st_bad_push, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_push["ok"], false);
+
+        // 4) Valid POST /kernel/batch_open returns frames in 1 RTT
+        let (st_ok, _, body_ok) = oneshot_json(
+            &app,
+            http::Method::POST,
+            "/kernel/batch_open",
+            Some(json!({
+                "items": [
+                    { "session_id": "s_live", "seq": 10 },
+                    { "sessionId": "s_live", "seq": 11 },
+                    { "ptr": "s_live#999" }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK);
+        assert_eq!(body_ok["ok"], true);
+        assert_eq!(body_ok["found"], 2);
+        assert_eq!(body_ok["missing"], 1);
+        assert_eq!(body_ok["results"][0]["frame"]["text"], "你好");
+        assert_eq!(body_ok["results"][2]["error"], "FRAME_NOT_FOUND");
+
+        // 5) Oversized batch rejected with 400 BATCH_TOO_LARGE
+        let too_many: Vec<Value> = (0..=store::BATCH_OPEN_MAX_ITEMS)
+            .map(|i| json!({ "session_id": "s_live", "seq": i }))
+            .collect();
+        let (st_big, _, body_big) = oneshot_json(
+            &app,
+            http::Method::POST,
+            "/kernel/batch_open",
+            Some(json!({ "items": too_many })),
+        )
+        .await;
+        assert_eq!(st_big, StatusCode::BAD_REQUEST);
+        assert_eq!(body_big["error"], "BATCH_TOO_LARGE");
+
+        // 6) Concurrent /kernel/push + /kernel/search + /kernel/batch_open never deadlock or panic
+        let mut tasks = Vec::new();
+        for i in 0..8 {
+            let a = app.clone();
+            tasks.push(tokio::spawn(async move {
+                let (st, _, _) = oneshot_json(
+                    &a,
+                    http::Method::POST,
+                    "/kernel/push",
+                    Some(json!({
+                        "sessionId": "s_live",
+                        "row": { "seq": 100 + i, "t": 2000 + i, "type": "u", "text": format!("并发测试 {i}") }
+                    })),
+                )
+                .await;
+                assert_eq!(st, StatusCode::OK);
+            }));
+            let a2 = app.clone();
+            tasks.push(tokio::spawn(async move {
+                let (st, _, _) = oneshot_json(
+                    &a2,
+                    http::Method::POST,
+                    "/kernel/batch_open",
+                    Some(json!({
+                        "items": [{ "session_id": "s_live", "seq": 10 }]
+                    })),
+                )
+                .await;
+                assert_eq!(st, StatusCode::OK);
+            }));
+            let a3 = app.clone();
+            tasks.push(tokio::spawn(async move {
+                let req = http::Request::builder()
+                    .method(http::Method::GET)
+                    .uri("/kernel/search?q=你好")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let resp = a3.oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let _ = resp.into_body().collect().await.unwrap();
+            }));
+        }
+        for t in tasks {
+            t.await.expect("concurrent task succeeded");
+        }
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parking_lot_mutex_rwlock_survive_worker_panic_without_poison() {
+        // Verify AppState synchronization primitives remain fully usable even after a thread panics.
+        let mtx = Arc::new(SyncMutex::new(vec![1usize]));
+        let rw = Arc::new(RwLock::new(42usize));
+        let mtx_c = mtx.clone();
+        let rw_c = rw.clone();
+        let h = std::thread::spawn(move || {
+            let mut m = mtx_c.lock();
+            m.push(2);
+            let mut w = rw_c.write();
+            *w = 99;
+            panic!("simulated panic while holding parking_lot locks");
+        });
+        assert!(h.join().is_err());
+        // Locks must remain accessible without poisoning errors or deadlocks
+        assert_eq!(*mtx.lock(), vec![1, 2]);
+        assert_eq!(*rw.read(), 99);
+    }
+
+    #[test]
+    fn test_resolve_max_threads_policy() {
+        // Default: clamp(1, min(cores, 8))
+        assert_eq!(resolve_max_threads(None, 0), 1);
+        assert_eq!(resolve_max_threads(None, 1), 1);
+        assert_eq!(resolve_max_threads(None, 4), 4);
+        assert_eq!(resolve_max_threads(None, 8), 8);
+        assert_eq!(resolve_max_threads(None, 12), 8);
+        assert_eq!(resolve_max_threads(None, 64), 8);
+
+        // Invalid / empty / zero env falls back to default
+        assert_eq!(resolve_max_threads(Some(""), 12), 8);
+        assert_eq!(resolve_max_threads(Some("abc"), 12), 8);
+        assert_eq!(resolve_max_threads(Some("0"), 12), 8);
+        assert_eq!(resolve_max_threads(Some("-2"), 12), 8);
+
+        // Valid positive override clamps to [1, cores]
+        assert_eq!(resolve_max_threads(Some("1"), 12), 1);
+        assert_eq!(resolve_max_threads(Some("3"), 12), 3);
+        assert_eq!(resolve_max_threads(Some("10"), 12), 10);
+        assert_eq!(resolve_max_threads(Some("99"), 12), 12);
+        assert_eq!(resolve_max_threads(Some("4"), 2), 2);
+        assert_eq!(resolve_max_threads(Some(" 6 "), 12), 6);
+
+        let actual = kernel_max_threads();
+        assert!(actual >= 1);
     }
 }

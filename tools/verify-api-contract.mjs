@@ -107,6 +107,7 @@ export function extractModelsMetadata(modelsRsText) {
   const structs = new Set();
   const aliasRules = [];
   const fieldTypes = new Map();
+  const rawFieldRefs = new Map();
 
   let pendingAttrs = [];
   let inStruct = null;
@@ -127,6 +128,7 @@ export function extractModelsMetadata(modelsRsText) {
         const structName = sm[1];
         structs.add(structName);
         fieldTypes.set(structName, new Map());
+        rawFieldRefs.set(structName, new Map());
         const attrJoined = pendingAttrs.join(' ');
         const ra = attrJoined.match(/rename_all\s*=\s*"([^"]+)"/);
         structRenameAll = ra ? ra[1] : null;
@@ -161,6 +163,11 @@ export function extractModelsMetadata(modelsRsText) {
           : (structRenameAll === 'camelCase' ? snakeToCamel(fieldName) : fieldName);
 
         fieldTypes.get(inStruct)?.set(canonicalKey, fieldType);
+        const isMap = /\b(?:HashMap|BTreeMap|IndexMap)\s*</.test(fieldType);
+        const idents = [...new Set((fieldType.match(/\b[A-Z][A-Za-z0-9_]*\b/g) || []))];
+        if (idents.length > 0) {
+          rawFieldRefs.get(inStruct)?.set(canonicalKey, { idents, isMap });
+        }
 
         const aliases = [];
         for (const am of attrJoined.matchAll(/\balias\s*=\s*"([^"]+)"/g)) {
@@ -190,7 +197,97 @@ export function extractModelsMetadata(modelsRsText) {
     }
   }
 
-  return { structs, aliasRules, fieldTypes };
+  const structAliases = new Map();
+  for (const rule of aliasRules) {
+    if (!structAliases.has(rule.structName)) {
+      structAliases.set(rule.structName, []);
+    }
+    structAliases.get(rule.structName).push(rule);
+  }
+
+  const fieldStructRefs = new Map();
+  for (const [structName, fieldsMap] of rawFieldRefs.entries()) {
+    const resolved = new Map();
+    for (const [jsonKey, { idents, isMap }] of fieldsMap.entries()) {
+      const refs = idents.filter((id) => structs.has(id));
+      if (refs.length > 0) {
+        resolved.set(jsonKey, { refs, isMap });
+      }
+    }
+    if (resolved.size > 0) {
+      fieldStructRefs.set(structName, resolved);
+    }
+  }
+
+  return { structs, aliasRules, fieldTypes, structAliases, fieldStructRefs };
+}
+
+/**
+ * 按路由真实对应的 Rust 根结构体递归校验 serde alias 双键冲突：
+ * - 仅在当前 JSON 对象确实对应 `structName` 时检查该 struct 的 `aliasRules`，避免
+ *   `TeamWorkerInfo(name/id)` 等字段规则误报无关路由的 `{ id, name }`；
+ * - 对嵌套结构体字段（含 `Vec<T>` / `Option<T>` / `HashMap<String, T>`）继续精确递归。
+ */
+export function detectStructAliasConflictsInPayload(
+  payload,
+  rootStructName,
+  modelsMeta,
+  { pathPrefix = '$' } = {},
+) {
+  const conflicts = [];
+  if (!rootStructName || !modelsMeta || !modelsMeta.structAliases || !modelsMeta.fieldStructRefs) {
+    return conflicts;
+  }
+
+  function walk(node, structName, jsonPath) {
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) {
+        walk(node[i], structName, `${jsonPath}[${i}]`);
+      }
+      return;
+    }
+    if (!node || typeof node !== 'object') return;
+
+    const keys = Object.keys(node);
+    const keySet = new Set(keys);
+    const rules = modelsMeta.structAliases.get(structName) || [];
+    for (const rule of rules) {
+      if (!keySet.has(rule.canonicalKey)) continue;
+      for (const alias of rule.aliases) {
+        if (keySet.has(alias)) {
+          conflicts.push({
+            jsonPath,
+            structName: rule.structName,
+            canonicalKey: rule.canonicalKey,
+            alias,
+            reason: `object contains both "${rule.canonicalKey}" and serde alias "${alias}"`,
+          });
+        }
+      }
+    }
+
+    const refsMap = modelsMeta.fieldStructRefs.get(structName);
+    if (!refsMap) return;
+    for (const k of keys) {
+      const refInfo = refsMap.get(k);
+      if (!refInfo) continue;
+      const val = node[k];
+      if (refInfo.isMap && val && typeof val === 'object' && !Array.isArray(val)) {
+        for (const [mk, mv] of Object.entries(val)) {
+          for (const childStruct of refInfo.refs) {
+            walk(mv, childStruct, `${jsonPath}.${k}.${mk}`);
+          }
+        }
+      } else {
+        for (const childStruct of refInfo.refs) {
+          walk(val, childStruct, `${jsonPath}.${k}`);
+        }
+      }
+    }
+  }
+
+  walk(payload, rootStructName, pathPrefix);
+  return conflicts;
 }
 
 /**
@@ -621,8 +718,12 @@ export async function collectLiveContractSamples({ repoRoot = DEFAULT_REPO_ROOT 
         }
       }
 
-      // 针对该 Response 及其关联模型规则扫描 alias 双键冲突
-      const aliasConflicts = detectAliasConflictsInPayload(resp.parsed, modelsMeta.aliasRules);
+      // 针对该 Response 及其可达嵌套结构体精确扫描 alias 双键冲突
+      const aliasConflicts = detectStructAliasConflictsInPayload(
+        resp.parsed,
+        spec.rustType,
+        modelsMeta,
+      );
       if (aliasConflicts.length > 0) {
         errors.push({
           id: spec.id,
@@ -661,7 +762,7 @@ export async function collectLiveContractSamples({ repoRoot = DEFAULT_REPO_ROOT 
           getSwarmManager: () => swarmMgr,
           getCommitteeOrchestrator: () => committeeOrch,
         });
-        const instPayload = hub.listInstances({});
+        const instPayload = await hub.listInstances({});
         const workersCount = (instPayload.instances || []).reduce(
           (acc, inst) => acc + (Array.isArray(inst.workers) ? inst.workers.length : 0),
           0,
@@ -674,7 +775,11 @@ export async function collectLiveContractSamples({ repoRoot = DEFAULT_REPO_ROOT 
             reason: 'non-empty fixture violated: total team workers == 0',
           });
         }
-        const aliasConflicts = detectAliasConflictsInPayload(instPayload, modelsMeta.aliasRules);
+        const aliasConflicts = detectStructAliasConflictsInPayload(
+          instPayload,
+          'TeamInstancesResponse',
+          modelsMeta,
+        );
         if (aliasConflicts.length > 0) {
           errors.push({
             id: 'team_instances',
@@ -694,9 +799,15 @@ export async function collectLiveContractSamples({ repoRoot = DEFAULT_REPO_ROOT 
       }
     }
 
-    // 9. 静态审计：api.rs 中引用的所有 GET Response 类型是否都在 models.rs 有定义
+    // 9. 静态审计：api.rs 中引用的所有强类型 GET Response 类型是否都在 models.rs 有定义
+    //    （显式区分动态 JSON 透传 `serde_json::Value`，避免掩盖真实缺失结构体）
     const missingRustStructs = [];
+    const dynamicValueContracts = [];
     for (const c of apiContracts) {
+      if (c.rustType === 'Value') {
+        dynamicValueContracts.push(c);
+        continue;
+      }
       if (!modelsMeta.structs.has(c.rustType)) {
         missingRustStructs.push(c);
       }
@@ -729,6 +840,8 @@ export async function collectLiveContractSamples({ repoRoot = DEFAULT_REPO_ROOT 
         coveredRustResponseTypes: coveredTypes.size,
         uncoveredRustResponseTypes: uncoveredApiTypes,
         modelsAliasRuleCount: modelsMeta.aliasRules.length,
+        dynamicValueContractsCount: dynamicValueContracts.length,
+        dynamicValueContracts,
         missingRustStructs,
       },
     };

@@ -438,12 +438,13 @@ fn short_time_text(raw: &str) -> String {
     if t.is_empty() {
         return "-".to_string();
     }
-    if t.len() >= 19 && t.contains('T') {
-        return t[11..19].to_string();
+    if t.chars().count() >= 19 && t.contains('T') {
+        return crate::panels::safe_char_slice(t, 11, 19).to_string();
     }
     // 毫秒时间戳转换为简短标记
     if t.chars().all(|c| c.is_ascii_digit()) && t.len() >= 10 {
-        return format!("ts:{}", &t[t.len().saturating_sub(6)..]);
+        let tail = t.get(t.len().saturating_sub(6)..).unwrap_or(t);
+        return format!("ts:{tail}");
     }
     truncate_chars(t, 16)
 }
@@ -2263,14 +2264,14 @@ fn normalize_local_prompt_body(raw: &str) -> &str {
     let s = raw.trim();
     if let Some(rest) = s.strip_prefix('[') {
         if let Some(close_idx) = rest.find(']') {
-            let prefix = &rest[..close_idx];
+            let prefix = rest.get(..close_idx).unwrap_or("");
             if prefix.starts_with("派发 ")
                 || prefix.starts_with("唤起 ")
                 || prefix.starts_with("双引擎并发")
                 || prefix.starts_with("红蓝议会")
                 || prefix.starts_with("串联流水线")
             {
-                return rest[close_idx + 1..].trim();
+                return rest.get(close_idx + 1..).unwrap_or("").trim();
             }
         }
     }

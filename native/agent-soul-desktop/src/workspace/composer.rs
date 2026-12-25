@@ -574,9 +574,10 @@ pub fn render_composer(
     let trimmed = input_text.trim();
     if trimmed.starts_with('/') && !trimmed.contains('\n') && !trimmed.contains(' ') {
         let q = trimmed.to_ascii_lowercase();
+        let q_body = q.strip_prefix('/').unwrap_or(&q);
         let matched: Vec<_> = SLASH_ITEMS
             .iter()
-            .filter(|(cmd, desc, _)| cmd.starts_with(&q) || desc.to_lowercase().contains(&q[1..]))
+            .filter(|(cmd, desc, _)| cmd.starts_with(&q) || desc.to_lowercase().contains(q_body))
             .collect();
         if !matched.is_empty() {
             let sl_slot = ui.painter().add(Shape::Noop);
@@ -632,11 +633,11 @@ pub fn render_composer(
 
     // 3. `@` 上下文提及浮窗
     if let Some(at_pos) = input_text.rfind('@') {
-        let after_at = &input_text[at_pos + 1..];
+        let after_at = input_text.get(at_pos + 1..).unwrap_or("");
         let valid_prefix = at_pos == 0
-            || input_text[..at_pos]
-                .chars()
-                .last()
+            || input_text
+                .get(..at_pos)
+                .and_then(|s| s.chars().last())
                 .is_some_and(char::is_whitespace);
         if valid_prefix
             && !after_at.contains(' ')

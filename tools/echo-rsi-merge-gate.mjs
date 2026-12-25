@@ -34,6 +34,7 @@ import {
   verifyReleaseTicketIntegrity,
 } from '../src/memory/echo-gene-vault.mjs';
 import { auditSplits } from './echo-rsi-audit-splits.mjs';
+import { scoreBoundedReplay } from '../src/memory/echo-proof.mjs';
 
 export const MERGE_GATE_SCHEMA = 'echo-rsi-merge-gate/1';
 export const DEFAULT_TICKET_TTL_MS = 24 * 60 * 60 * 1000;
@@ -52,6 +53,57 @@ export const HARD_POLICY_LIMITS = Object.freeze({
   maxP95LatencyMs: 30,
   latencySlackMs: 10,
 });
+
+/**
+ * Evaluate sequential paired replay E-value / Ville barrier guard (Codex Issue 07)
+ * using scoreBoundedReplay from src/memory/echo-proof.mjs.
+ */
+export function evaluateSequentialReplayGuard(
+  baselineScores,
+  candidateScores,
+  { stake = 0.5, candidateIndex = 1, alphaBudget = 0.05, scale = null } = {},
+) {
+  if (!Array.isArray(baselineScores) || !Array.isArray(candidateScores)
+    || baselineScores.length === 0 || baselineScores.length !== candidateScores.length) {
+    return {
+      ok: false,
+      state: 'hold',
+      reason: 'INSUFFICIENT_PAIRED_SAMPLES',
+      allowed: false,
+      count: 0,
+      lower: 0,
+      threshold: null,
+      automaticFactWrite: false,
+    };
+  }
+  const diffs = [];
+  let maxAbs = 0;
+  for (let i = 0; i < baselineScores.length; i += 1) {
+    const d = Number(candidateScores[i]) - Number(baselineScores[i]);
+    if (!Number.isFinite(d)) {
+      return {
+        ok: false,
+        state: 'hold',
+        reason: 'NON_FINITE_PAIRED_SCORE',
+        allowed: false,
+        count: 0,
+        lower: 0,
+        threshold: null,
+        automaticFactWrite: false,
+      };
+    }
+    diffs.push(d);
+    if (Math.abs(d) > maxAbs) maxAbs = Math.abs(d);
+  }
+  const effScale = Number.isFinite(scale) && scale > 0 ? scale : (maxAbs <= 1 ? 1 : maxAbs);
+  const gains = diffs.map((d) => Math.max(-1, Math.min(1, d / effScale)));
+  const res = scoreBoundedReplay(gains, { stake, candidateIndex, alphaBudget });
+  return {
+    ok: res.allowed,
+    scale: round4(effScale),
+    ...res,
+  };
+}
 
 export const DEFAULT_MERGE_GATE_POLICY = HARD_POLICY_LIMITS;
 
@@ -579,6 +631,31 @@ export function evaluateMergeGate({
   gates.approval = { passed: approvalCheck.ok, reason: approvalCheck.ok ? null : approvalCheck.reason };
   if (!approvalCheck.ok) {
     failures.push({ gate: 'approval', reason: approvalCheck.reason });
+  }
+
+  // 8. Sequential E-value / Ville barrier guard (Codex Issue 07 via echo-proof.mjs scoreBoundedReplay)
+  const enforceSequentialGuard = Boolean(policy && policy.enforceSequentialGuard === true);
+  const sequentialHoldout = evaluateSequentialReplayGuard(
+    baselineEval.holdout?.pairedScores,
+    candidateEval.holdout?.pairedScores,
+    {
+      stake: policy?.sequentialStake ?? 0.5,
+      candidateIndex: policy?.candidateIndex ?? 1,
+      alphaBudget: policy?.alphaBudget ?? 0.05,
+    },
+  );
+  gates.sequentialReplay = {
+    passed: enforceSequentialGuard ? sequentialHoldout.allowed : true,
+    enforced: enforceSequentialGuard,
+    ...sequentialHoldout,
+  };
+  if (enforceSequentialGuard && !sequentialHoldout.allowed) {
+    failures.push({
+      gate: 'sequentialReplay',
+      reason: 'SEQUENTIAL_EVALUE_BELOW_BARRIER',
+      lower: sequentialHoldout.lower,
+      threshold: sequentialHoldout.threshold,
+    });
   }
 
   if (failures.length > 0) {

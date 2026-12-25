@@ -21,6 +21,7 @@
 import { createHash } from 'node:crypto';
 import { EvidenceView } from './open-questions-watch.mjs';
 import { DueIndex } from './open-questions-defer.mjs';
+import { stopTable, reconcile } from './open-questions-pursuit.mjs';
 
 export const OPEN_QUESTIONS_SCHEMA_VERSION = 1;
 export const MAX_OPEN_QUESTIONS = 128;
@@ -687,4 +688,73 @@ export function createOpenQuestionsSessionRegistry({
   }
 
   return { getOrCreate, clear, clearAll, has: (sid) => sessions.has(sid), stats };
+}
+
+/**
+ * Read-only optional ranking & anti-farming reconciliation advisory powered by
+ * open-questions-pursuit.mjs (`stopTable` / `reconcile`).
+ * NEVER mutates `manifest` and NEVER writes into `SUMMARY.text` (preserving Issue #80 stable prefix).
+ */
+export function buildOpenQuestionsPursuitAdvice(manifest, { gamma = 1 } = {}) {
+  const items = Array.isArray(manifest?.items) ? manifest.items : [];
+  const safeGamma = Number.isFinite(gamma) && gamma >= 0 && gamma <= 1 ? gamma : 1;
+  const recommendations = [];
+
+  for (const item of items.slice(0, MAX_OPEN_QUESTIONS)) {
+    if (!item || item.status === 'retired' || item.status === 'quarantined') continue;
+    let stopAdvice = null;
+    if (Array.isArray(item.pursuitPeriods) && item.pursuitPeriods.length > 0) {
+      try {
+        const rows = stopTable(item.pursuitPeriods, safeGamma);
+        stopAdvice = rows[0] || null;
+      } catch {
+        stopAdvice = null;
+      }
+    } else {
+      const rem = Number(item?.budget?.remaining);
+      const spent = Number(item?.budget?.spent);
+      const cost = Number.isFinite(spent) && spent > 0 ? Math.min(1, spent / (spent + 1)) : 0.1;
+      const saved = Number.isFinite(rem) && rem > 0 ? Math.min(10, 1 + Math.log1p(rem)) : 1.0;
+      try {
+        const rows = stopTable([{ need: 0.5, natural: 0.1, expire: 0.1, success: 0.7, saved, cost }], safeGamma);
+        stopAdvice = rows[0] || null;
+      } catch {
+        stopAdvice = null;
+      }
+    }
+
+    let reconciliation = null;
+    const hist = item.potentialHistory;
+    if (hist && Array.isArray(hist.D) && Array.isArray(hist.costs)) {
+      try {
+        reconciliation = reconcile(hist.D, hist.costs, hist.verified === undefined ? null : hist.verified);
+      } catch {
+        reconciliation = null;
+      }
+    }
+
+    recommendations.push({
+      id: item.id,
+      status: item.status,
+      decision: stopAdvice ? stopAdvice.decision : 'wait',
+      net: stopAdvice ? stopAdvice.net : 0,
+      option: stopAdvice ? stopAdvice.option : 0,
+      act: stopAdvice ? stopAdvice.act : 0,
+      wait: stopAdvice ? stopAdvice.wait : 0,
+      ...(reconciliation ? { reconciliation } : {}),
+    });
+  }
+
+  recommendations.sort((a, b) => {
+    if (a.decision !== b.decision) return a.decision === 'pursue' ? -1 : 1;
+    if (Math.abs(b.net - a.net) > 1e-12) return b.net - a.net;
+    return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
+  });
+
+  return {
+    advisoryOnly: true,
+    modifiesSummary: false,
+    grantsPermission: false,
+    recommendations,
+  };
 }

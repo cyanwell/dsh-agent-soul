@@ -1,10 +1,10 @@
 use agentsoul_assets::{
     apca_contrast, check_font_bytes, check_font_filename, check_local_font_hint,
     default_manifest, generate_theme, generate_theme_for_archetype, nudge_oklch_for_apca,
-    validate_svg_safe, ColorMode, DecorRole, FontGuardErrorCode, Oklch, Rgba8, SurfaceTier,
-    ThemeArchetype, ThemeSeed, AA_BUFAN_XINGJUE_SHA256, APCA_BODY_MIN_LC,
-    APCA_LARGE_CONTROL_MIN_LC, APCA_MUTED_MIN_LC, DESKTOP_CANVAS_DECOR_ROLES,
-    DESKTOP_CANVAS_PALETTE_SLOTS, NOISE_AMOUNT_MAX, TOKENS_SCHEMA_JSON,
+    validate_svg_safe, validate_theme_apca, ApcaRole, ApcaThreshold, ColorMode, DecorRole,
+    FontGuardErrorCode, Oklch, Rgba8, SurfaceTier, ThemeArchetype, ThemeSeed,
+    AA_BUFAN_XINGJUE_SHA256, APCA_BODY_MIN_LC, APCA_LARGE_CONTROL_MIN_LC, APCA_MUTED_MIN_LC,
+    DESKTOP_CANVAS_DECOR_ROLES, DESKTOP_CANVAS_PALETTE_SLOTS, NOISE_AMOUNT_MAX, TOKENS_SCHEMA_JSON,
 };
 
 #[test]
@@ -61,6 +61,11 @@ fn apca_auto_nudge_lifts_low_contrast_seed() {
 
 #[test]
 fn all_four_archetypes_dark_and_light_pass_apca_gates() {
+    let thresholds = ApcaThreshold {
+        body_lc: APCA_BODY_MIN_LC,
+        muted_lc: APCA_MUTED_MIN_LC,
+        large_control_lc: APCA_LARGE_CONTROL_MIN_LC,
+    };
     for archetype in ThemeArchetype::ALL {
         for mode in [ColorMode::Dark, ColorMode::Light] {
             let theme = generate_theme_for_archetype(archetype, mode)
@@ -74,6 +79,43 @@ fn all_four_archetypes_dark_and_light_pass_apca_gates() {
             assert!(theme.apca_thresholds.body_lc >= APCA_BODY_MIN_LC);
             assert!(theme.apca_thresholds.muted_lc >= APCA_MUTED_MIN_LC);
             assert!(theme.apca_thresholds.large_control_lc >= APCA_LARGE_CONTROL_MIN_LC);
+
+            // Independently re-validate all 6 semantic foreground/background pairs against 75/60/45.
+            let p = &theme.palette;
+            let pairs = [
+                ("text/paper", ApcaRole::Body, p.text_rgba().unwrap(), p.paper_rgba().unwrap()),
+                ("text/soft", ApcaRole::Body, p.text_rgba().unwrap(), p.soft_rgba().unwrap()),
+                ("muted/paper", ApcaRole::Muted, p.muted_rgba().unwrap(), p.paper_rgba().unwrap()),
+                (
+                    "accent/paper",
+                    ApcaRole::LargeControl,
+                    p.accent_rgba().unwrap(),
+                    p.paper_rgba().unwrap(),
+                ),
+                (
+                    "onAccent/accent",
+                    ApcaRole::Body,
+                    p.on_accent_rgba().unwrap(),
+                    p.accent_rgba().unwrap(),
+                ),
+                (
+                    "warm/paper",
+                    ApcaRole::LargeControl,
+                    p.warm_rgba().unwrap(),
+                    p.paper_rgba().unwrap(),
+                ),
+            ];
+            let report = validate_theme_apca(&pairs, thresholds);
+            assert!(
+                report.passed,
+                "{archetype:?} {mode:?} failed independent APCA gate: {:?}",
+                report.failures()
+            );
+            let body_lc = report.entries[0].lc;
+            match mode {
+                ColorMode::Dark => assert!(body_lc < -APCA_BODY_MIN_LC, "expected WoB <= -75, got {body_lc}"),
+                ColorMode::Light => assert!(body_lc > APCA_BODY_MIN_LC, "expected BoW >= +75, got {body_lc}"),
+            }
 
             // Check LG-002 embedded relief alpha floor.
             match mode {
@@ -96,6 +138,139 @@ fn all_four_archetypes_dark_and_light_pass_apca_gates() {
                     decor.contains_key(role),
                     "missing DesktopCanvas decor slot `{role}`"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn all_eight_desktop_canvas_themes_pass_apca_gates() {
+    let manifest = default_manifest();
+    assert_eq!(manifest.themes.len(), 8);
+    let thresholds = ApcaThreshold {
+        body_lc: APCA_BODY_MIN_LC,
+        muted_lc: APCA_MUTED_MIN_LC,
+        large_control_lc: APCA_LARGE_CONTROL_MIN_LC,
+    };
+
+    for entry in &manifest.themes {
+        let p = &entry.palette;
+        let paper = p.paper_rgba().expect("valid paper hex");
+        let text = p.text_rgba().expect("valid text hex");
+        let muted = p.muted_rgba().expect("valid muted hex");
+        let accent = p.accent_rgba().expect("valid accent hex");
+        let on_accent = p.on_accent_rgba().expect("valid onAccent hex");
+        let soft = p.soft_rgba().expect("valid soft hex");
+        let warm = p.warm_rgba().expect("valid warm hex");
+
+        let pairs = [
+            ("text/paper", ApcaRole::Body, text, paper),
+            ("text/soft", ApcaRole::Body, text, soft),
+            ("muted/paper", ApcaRole::Muted, muted, paper),
+            ("accent/paper", ApcaRole::LargeControl, accent, paper),
+            ("onAccent/accent", ApcaRole::Body, on_accent, accent),
+            ("warm/paper", ApcaRole::LargeControl, warm, paper),
+        ];
+        let report = validate_theme_apca(&pairs, thresholds);
+        assert!(
+            report.passed,
+            "DesktopCanvas theme `{}` ({:?}) failed APCA 75/60/45: {:?}",
+            entry.id,
+            entry.mode,
+            report.failures()
+        );
+
+        let body_lc = report.entries[0].lc;
+        match entry.mode {
+            ColorMode::Dark => assert!(
+                body_lc <= -APCA_BODY_MIN_LC,
+                "theme `{}` expected dark polarity WoB <= -75, got {body_lc:.2}",
+                entry.id
+            ),
+            ColorMode::Light => assert!(
+                body_lc >= APCA_BODY_MIN_LC,
+                "theme `{}` expected light polarity BoW >= +75, got {body_lc:.2}",
+                entry.id
+            ),
+        }
+    }
+}
+
+#[test]
+fn zero_webview_crates_in_manifests_and_locks() {
+    let forbidden = [
+        "wry",
+        "tao",
+        "webview",
+        "webview2",
+        "webview2-com",
+        "webview2-com-sys",
+        "webkit",
+        "webkit2gtk",
+        "chromium",
+        "cef",
+        "cef-rs",
+        "electron",
+        "edge-webview",
+        "tauri",
+        "tauri-runtime",
+        "tauri-runtime-wry",
+        "tauri-build",
+        "tauri-macros",
+        "dioxus-desktop",
+        "egui_wry",
+    ];
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let crate_dirs = [manifest_dir.clone(), manifest_dir.join("../agentsoul-ui")];
+
+    for dir in crate_dirs {
+        let cargo_toml_path = dir.join("Cargo.toml");
+        if cargo_toml_path.exists() {
+            let text = std::fs::read_to_string(&cargo_toml_path).expect("read Cargo.toml");
+            let mut in_deps = false;
+            for line in text.lines() {
+                let t = line.trim();
+                if t.starts_with('[') {
+                    in_deps = t.contains("dependencies");
+                    continue;
+                }
+                if in_deps && !t.starts_with('#') {
+                    if let Some((dep, _)) = t.split_once('=') {
+                        let dep_name = dep.trim().trim_matches('"');
+                        assert!(
+                            !forbidden.contains(&dep_name),
+                            "forbidden WebView dependency `{dep_name}` found in {}",
+                            cargo_toml_path.display()
+                        );
+                    }
+                }
+            }
+        }
+
+        let cargo_lock_path = dir.join("Cargo.lock");
+        if cargo_lock_path.exists() {
+            let text = std::fs::read_to_string(&cargo_lock_path).expect("read Cargo.lock");
+            for line in text.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("name = \"") {
+                    if let Some(pkg) = rest.strip_suffix('"') {
+                        assert!(
+                            !forbidden.contains(&pkg),
+                            "forbidden WebView crate `{pkg}` found in {}",
+                            cargo_lock_path.display()
+                        );
+                        // Also reject any crate whose name contains `webview` or `webkit` or `chromium`.
+                        let lower = pkg.to_ascii_lowercase();
+                        assert!(
+                            !lower.contains("webview")
+                                && !lower.contains("webkit")
+                                && !lower.contains("chromium"),
+                            "forbidden browser/WebView crate `{pkg}` found in {}",
+                            cargo_lock_path.display()
+                        );
+                    }
+                }
             }
         }
     }
@@ -309,6 +484,68 @@ fn jouska_461_noise_and_vibrancy_bounds_enforced() {
                 let expected = if mode == ColorMode::Light { 1.16 } else { 1.42 };
                 assert!((t.surface.saturate - expected).abs() < 1e-4);
             }
+        }
+    }
+}
+
+#[test]
+fn apca_auto_nudge_boundary_cases_and_dead_zone_recovery() {
+    // 1. Already-passing seed must NOT be nudged needlessly.
+    let dark_bg = Rgba8::rgb(12, 16, 26);
+    let crisp_fg = Oklch::new(0.95, 0.02, 220.0);
+    let pass_out = nudge_oklch_for_apca(crisp_fg, dark_bg, APCA_BODY_MIN_LC);
+    assert!(!pass_out.nudged);
+    assert!(pass_out.satisfied);
+    assert_eq!(pass_out.original_l, crisp_fg.l);
+
+    // 2. Pure black / white & neutral gray extremes.
+    let mid_gray = Rgba8::rgb(128, 128, 128);
+    let gray_out = nudge_oklch_for_apca(Oklch::new(0.50, 0.0, 0.0), mid_gray, APCA_LARGE_CONTROL_MIN_LC);
+    assert!(gray_out.nudged);
+    assert!(gray_out.satisfied);
+    assert!(gray_out.lc.abs() >= APCA_LARGE_CONTROL_MIN_LC);
+
+    // 3. Mid-tone background polarity transition (L = 0.50 / 0.56 / 0.60).
+    for l_bg in [0.50, 0.56, 0.60] {
+        let bg = Oklch::new(l_bg, 0.03, 240.0).to_srgb();
+        let out = nudge_oklch_for_apca(Oklch::new(l_bg, 0.08, 240.0), bg, APCA_MUTED_MIN_LC);
+        assert!(out.nudged);
+        assert!(
+            out.satisfied && out.lc.abs() >= APCA_MUTED_MIN_LC,
+            "mid-tone bg L={l_bg} failed to converge: Lc={:.2}",
+            out.lc
+        );
+    }
+
+    // 4. Dark-surface halation chroma clamp on high-chroma neon input.
+    let clamped_low = Oklch::new(0.28, 0.35, 195.0).clamp_halation(true);
+    let clamped_high = Oklch::new(0.88, 0.35, 195.0).clamp_halation(true);
+    assert!(clamped_low.c <= 0.11);
+    assert!(clamped_high.c <= 0.19);
+    let neon_out = nudge_oklch_for_apca(Oklch::new(0.32, 0.32, 195.0), dark_bg, APCA_LARGE_CONTROL_MIN_LC);
+    assert!(neon_out.satisfied && neon_out.oklch.c <= 0.19);
+
+    // 5. Semi-transparent foreground compositing preserves polarity.
+    let translucent_light = Rgba8::rgba(255, 255, 255, 180);
+    let lc_wob = apca_contrast(translucent_light, dark_bg);
+    assert!(lc_wob < -APCA_LARGE_CONTROL_MIN_LC, "expected WoB negative Lc, got {lc_wob}");
+    let translucent_dark = Rgba8::rgba(15, 20, 30, 180);
+    let lc_bow = apca_contrast(translucent_dark, Rgba8::rgb(245, 248, 252));
+    assert!(lc_bow > APCA_LARGE_CONTROL_MIN_LC, "expected BoW positive Lc, got {lc_bow}");
+
+    // 6. Unsatisfiable target must terminate cleanly with satisfied == false.
+    let impossible = nudge_oklch_for_apca(Oklch::new(0.50, 0.02, 200.0), mid_gray, 120.0);
+    assert!(impossible.nudged);
+    assert!(!impossible.satisfied);
+
+    // 7. Hostile mid-tone accent (L=0.65 dead zone) recovers across all 4 archetypes × Dark/Light.
+    for arch in ThemeArchetype::ALL {
+        for mode in [ColorMode::Dark, ColorMode::Light] {
+            let mut seed = arch.default_seed(mode);
+            seed.accent = Oklch::new(0.65, 0.22, seed.accent.h);
+            let theme = generate_theme("deadzone-test", "Deadzone", arch, mode, seed)
+                .unwrap_or_else(|e| panic!("deadzone seed failed for {arch:?} {mode:?}: {e}"));
+            assert!(theme.apca_report.passed);
         }
     }
 }

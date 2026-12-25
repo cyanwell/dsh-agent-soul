@@ -15,6 +15,7 @@ import { ToolRegistry } from '../../tools/registry.mjs';
 import { redactBody, redactText } from '../../organs/guard.mjs';
 import { enforceToolAccess } from '../../presence/envelope.mjs';
 import { resolveStaticModelInfo } from '../../llm/providers.mjs';
+import { estimateTokens } from '../../agent/context-budget.mjs';
 // ★ 2026-12：Powertools 请求遥测按来源归类 —— QQ 会话的回合记为 source=chat
 import { withRequestContext } from '../../powertools/telemetry.mjs';
 import {
@@ -652,25 +653,37 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
 
       let res;
       try {
-        // 共享完全体 Harness 步数预算、六槽位上下文管理、换气双栖自愈与全量工具集
-        res = await withRequestContext({ source: 'chat' }, () => loop.turn(sessionId, (ev) => {
+        const useHarness = Boolean(harnessRuntime && typeof harnessRuntime.runTurn === 'function');
+        const onTurnEvent = (ev) => {
           if (ev && ev.kind === 'context_compacted') {
             log(`[aurabot-native] 会话 ${sessionId.slice(0, 14)} 触发换气压缩（${ev.reason}），节省约 ${ev.savedTokens || 0} tokens`);
           }
-        }, {
+        };
+        const turnCommonOpts = {
           tools: filteredToolView,
           channel: 'qq',
           sourceChannel: 'qq',
           origin: 'aurabot',
+          managedBy: 'agentsoul',
           identityDomain: allowBaseTools ? 'owner_private' : 'social_isolated',
-          isExternal: true,
+          ...(allowBaseTools ? { ownerPrivateAuthorized: true, sourceTrust: 'owner', isExternal: false } : { sourceTrust: 'untrusted', isExternal: true }),
           systemContext,
           runtimeContext,
           latestImages: images,
           llmCall: modelSelection ? { ...modelSelection } : undefined,
           signal: abortController.signal,
           consumeSteers,
-        }));
+        };
+        // 统一收归 AgentSoul harnessRuntime 管辖（保留无 harnessRuntime 单测时的 loop.turn 兼容回退）
+        res = useHarness
+          ? await withRequestContext({ source: 'chat' }, () => harnessRuntime.runTurn(sessionId, null, {
+              ...turnCommonOpts,
+              queueWhenBusy: true,
+              persistModelConfig: false,
+              onEvent: onTurnEvent,
+              onTurnEvent,
+            }))
+          : await withRequestContext({ source: 'chat' }, () => loop.turn(sessionId, onTurnEvent, turnCommonOpts));
       } finally {
         if (activeAbort === abortController) activeAbort = null;
       }
@@ -754,8 +767,14 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
       },
       steer(payload) {
         const parsed = extractPayloadParts(payload);
-        if (activeAbort && !activeAbort.signal.aborted && parsed.text && !parsed.images.length) {
-          steerQueue.push(parsed.text);
+        const isHarnessActive = Boolean(harnessRuntime && harnessRuntime.activeTurns && harnessRuntime.activeTurns.has(sessionId));
+        const isActive = (activeAbort && !activeAbort.signal.aborted) || isHarnessActive;
+        if (isActive && parsed.text && !parsed.images.length) {
+          if (isHarnessActive && typeof harnessRuntime.steer === 'function') {
+            harnessRuntime.steer(sessionId, parsed.text, { source: 'aurabot' });
+          } else {
+            steerQueue.push(parsed.text);
+          }
           // 插话自带的记忆召回进本回合之后各步的包尾（只留最近几条，不越攒越多）
           if (parsed.ephemeral.length) turnEphemeral = [...turnEphemeral, ...parsed.ephemeral].slice(-4);
           return Promise.resolve({ ok: true, steered: true, sessionId });
@@ -763,11 +782,16 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
         return this.followup(payload);
       },
       abort(reason = 'aurabot_abort') {
+        let aborted = false;
+        if (harnessRuntime && harnessRuntime.activeTurns && harnessRuntime.activeTurns.has(sessionId) && typeof harnessRuntime.abort === 'function') {
+          const r = harnessRuntime.abort(sessionId, String(reason));
+          aborted = Boolean(r && r.aborted);
+        }
         if (activeAbort && !activeAbort.signal.aborted) {
           try { activeAbort.abort(String(reason)); } catch {}
-          return { ok: true, aborted: true, sessionId };
+          aborted = true;
         }
-        return { ok: false, aborted: false, sessionId };
+        return { ok: aborted, aborted, sessionId };
       },
     };
 
@@ -800,11 +824,23 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
       const effectivePreset = String(agentPreset || 'social').trim() || 'social';
       sessionPresets.set(id, effectivePreset);
       const ws = workspaceRegistry ? await workspaceRegistry.get(workspaceId) : null;
-      store.create((ws && ws.path) || process.cwd(), effectivePreset, { id });
+      store.create((ws && ws.path) || process.cwd(), effectivePreset, { id, source: 'aurabot' });
+      try {
+        store.append(id, FRAME.EVENT, {
+          kind: 'aurabot/session-managed',
+          managedBy: 'agentsoul',
+          origin: 'aurabot',
+          agentPreset: effectivePreset,
+        });
+      } catch {}
       if (workspaceRegistry && typeof workspaceRegistry.bindSession === 'function') {
-        workspaceRegistry.bindSession(workspaceId, id, { agentPreset: effectivePreset });
+        workspaceRegistry.bindSession(workspaceId, id, {
+          agentPreset: effectivePreset,
+          managedBy: 'agentsoul',
+          origin: 'aurabot',
+        });
       }
-      return { sessionId: id };
+      return { sessionId: id, managedBy: 'agentsoul', origin: 'aurabot' };
     },
     async rename({ sessionId, title } = {}) {
       const sid = String(sessionId || '').trim();
@@ -927,10 +963,97 @@ function redactSecretsFromToolResult(value, depth = 0) {
   return value;
 }
 
+export const OWNER_TOOL_PROFILES = Object.freeze({
+  FULL: 'full',
+  LEAN: 'lean',
+  MINIMAL: 'minimal',
+});
+
+export const OWNER_MINIMAL_BASE_TOOLS = Object.freeze(new Set([
+  ...SOCIAL_SAFE_BASE_TOOLS,
+]));
+
+export const OWNER_LEAN_BASE_TOOLS = Object.freeze(new Set([
+  ...SOCIAL_SAFE_BASE_TOOLS,
+  'soul_frame',
+  'soul_query',
+  'soul_status',
+  'soul_read',
+  'soul_list',
+  'soul_find',
+  'soul_search',
+  'soul_web_search',
+  'soul_web_fetch',
+  'read_file',
+  'list_dir',
+]));
+
+export function resolveOwnerToolProfile(body = null, config = null) {
+  const raw = (body && body.ownerToolProfile !== undefined && body.ownerToolProfile !== null && String(body.ownerToolProfile).trim())
+    ? String(body.ownerToolProfile).trim().toLowerCase()
+    : ((config && config.aurabot && typeof config.aurabot.ownerToolProfile === 'string' && config.aurabot.ownerToolProfile.trim())
+      ? config.aurabot.ownerToolProfile.trim().toLowerCase()
+      : '');
+  if (raw === OWNER_TOOL_PROFILES.LEAN) return OWNER_TOOL_PROFILES.LEAN;
+  if (raw === OWNER_TOOL_PROFILES.MINIMAL) return OWNER_TOOL_PROFILES.MINIMAL;
+  if (raw === OWNER_TOOL_PROFILES.FULL) return OWNER_TOOL_PROFILES.FULL;
+  return OWNER_TOOL_PROFILES.FULL;
+}
+
+export function classifyToolGroup(name) {
+  const n = String(name || '').trim().toLowerCase();
+  if (!n) return 'other';
+  if (n.startsWith('qq_')) return 'social_qq';
+  if (n.startsWith('soul_echo_') || n === 'soul_recall' || n === 'soul_frame' || n === 'soul_query') return 'memory_echo';
+  if (n.startsWith('soul_cua_')) return 'desktop_cua';
+  if (/(?:bash|shell|exec|cmd|run_command|powershell|terminal)/.test(n)) return 'shell_exec';
+  if (/(?:read|write|edit|patch|list|find|glob|grep|file|dir|search_files)/.test(n)) return 'filesystem';
+  if (/(?:web|http|fetch|browse|search)/.test(n)) return 'web';
+  return 'other';
+}
+
+export function summarizeToolViewStats(toolView, { profile = null, identityDomain = null } = {}) {
+  let specs = [];
+  if (toolView && typeof toolView.specs === 'function') {
+    try {
+      const s = toolView.specs();
+      if (Array.isArray(s)) specs = s;
+    } catch { specs = []; }
+  }
+  const byGroup = {};
+  for (const sp of specs) {
+    const name = (sp && sp.function && sp.function.name) || (sp && sp.name) || '';
+    const group = classifyToolGroup(name);
+    let spTok = 0;
+    try { spTok = estimateTokens(JSON.stringify(sp)); } catch { spTok = 0; }
+    if (!byGroup[group]) byGroup[group] = { count: 0, estimatedTokens: 0 };
+    byGroup[group].count += 1;
+    byGroup[group].estimatedTokens += spTok;
+  }
+  let serializedTotalTokens = 0;
+  if (specs.length > 0) {
+    try { serializedTotalTokens = estimateTokens(JSON.stringify(specs)); } catch { serializedTotalTokens = 0; }
+  }
+  const protocolOverheadTokens = specs.length > 0 ? 8 : 0;
+  const sumGroupTokens = Object.values(byGroup).reduce((acc, g) => acc + g.estimatedTokens, 0);
+  return {
+    profile: profile || (toolView && toolView.toolProfile) || null,
+    identityDomain: identityDomain || (toolView && toolView.identityDomain) || 'unknown',
+    toolCount: specs.length,
+    toolsTokens: serializedTotalTokens,
+    sumGroupTokens,
+    serializationDeltaTokens: serializedTotalTokens - sumGroupTokens,
+    protocolOverheadTokens,
+    totalEstimatedTokens: serializedTotalTokens + protocolOverheadTokens,
+    byGroup,
+  };
+}
+
 /**
  * 主人私聊全权工具视图（仅当 identityDomain === 'owner_private' 时启用）：
  *   - 二次 fail-closed 校验：若 identityDomain !== 'owner_private' 立刻退回 createSocialSafeToolView；
- *   - 暴露 baseTools 中除 CUA 桌面控制工具（soul_cua_*）外的全部已注册工具 + 获批扩展工具；
+ *   - 支持 toolProfile: 'full' | 'lean' | 'minimal'（默认 'full'，兼容全部既有调用方）；
+ *   - 暴露 baseTools 中除 CUA 桌面控制工具（soul_cua_*）外的已注册工具（受档位裁剪）+ 获批扩展工具；
  *   - 仍完整走 baseTools.execute() 单调守卫与超时，并对返回体执行凭据字段/密钥正则脱敏（保留正常文件路径方便查代码）。
  */
 export function createOwnerPrivateToolView(baseTools, extraSocialTools = null, opts = {}) {
@@ -941,6 +1064,13 @@ export function createOwnerPrivateToolView(baseTools, extraSocialTools = null, o
       identityDomain: 'social_isolated',
     });
   }
+
+  const rawProfile = opts && typeof opts === 'object' && typeof opts.toolProfile === 'string'
+    ? opts.toolProfile.trim().toLowerCase()
+    : OWNER_TOOL_PROFILES.FULL;
+  const toolProfile = (rawProfile === OWNER_TOOL_PROFILES.LEAN || rawProfile === OWNER_TOOL_PROFILES.MINIMAL)
+    ? rawProfile
+    : OWNER_TOOL_PROFILES.FULL;
 
   const approvedCaps = (opts && typeof opts === 'object' && opts.approvedExtraCapabilities && typeof opts.approvedExtraCapabilities === 'object')
     ? opts.approvedExtraCapabilities
@@ -975,11 +1105,14 @@ export function createOwnerPrivateToolView(baseTools, extraSocialTools = null, o
   const canExposeBase = (name) => {
     const n = String(name || '').trim();
     if (!n || isCuaTool(n) || deniedSet.has(n)) return false;
+    if (toolProfile === OWNER_TOOL_PROFILES.MINIMAL) return OWNER_MINIMAL_BASE_TOOLS.has(n);
+    if (toolProfile === OWNER_TOOL_PROFILES.LEAN) return OWNER_LEAN_BASE_TOOLS.has(n);
     return true;
   };
 
-  return {
+  const view = {
     identityDomain: 'owner_private',
+    toolProfile,
     get tools() {
       const m = new Map();
       if (baseTools && baseTools.tools) {
@@ -1046,6 +1179,14 @@ export function createOwnerPrivateToolView(baseTools, extraSocialTools = null, o
           error: `安全隔离：QQ 私聊分身禁止调用工具 ${n || '(empty)'}`,
         });
       }
+      if (!extraMap.has(n) && !canExposeBase(n)) {
+        return Promise.resolve({
+          ok: false,
+          code: 'TOOL_NOT_IN_OWNER_PROFILE',
+          profile: toolProfile,
+          error: `当前主人私聊工具档位（${toolProfile}）未启用工具 ${n}`,
+        });
+      }
 
       const ownerCtx = {
         ...(ctx && typeof ctx === 'object' ? ctx : {}),
@@ -1070,7 +1211,11 @@ export function createOwnerPrivateToolView(baseTools, extraSocialTools = null, o
 
       return Promise.resolve(baseTools.execute(n, safeArgs, ownerCtx)).then((r) => redactSecretsFromToolResult(r));
     },
+    getToolStats() {
+      return summarizeToolViewStats(view, { profile: toolProfile, identityDomain: 'owner_private' });
+    },
   };
+  return view;
 }
 
 /**
@@ -1310,6 +1455,115 @@ export const AURABOT_TURN_DEFAULTS = Object.freeze({
   postDrawFallbackReply: '画好啦，发你看看~',
 });
 
+/**
+ * 统一解析 AuraBot 会话上下文预算与换气参数（纳入 AgentSoul 全局配置体系）：
+ * 优先级：请求覆盖 → config.aurabot.{group,private}ContextMaxTokens → config.aurabot.contextMaxTokens
+ *         → config.context.maxTokens → AURABOT_TURN_DEFAULTS
+ */
+export function resolveAurabotContextBudget(body = null, config = null, { isGroupTurn = false } = {}) {
+  const b = (body && typeof body === 'object') ? body : {};
+  const abCfg = (config && config.aurabot && typeof config.aurabot === 'object') ? config.aurabot : {};
+  const ctxCfg = (config && config.context && typeof config.context === 'object') ? config.context : {};
+
+  const pickPositive = (v) => {
+    if (v === undefined || v === null || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+  };
+
+  let rawMax = null;
+  let contextBudgetSource = isGroupTurn ? 'default.group' : 'default.private';
+  if ((rawMax = pickPositive(b.contextMaxTokens)) !== null) {
+    contextBudgetSource = 'request.contextMaxTokens';
+  } else if (isGroupTurn && (rawMax = pickPositive(abCfg.groupContextMaxTokens)) !== null) {
+    contextBudgetSource = 'config.aurabot.groupContextMaxTokens';
+  } else if (!isGroupTurn && (rawMax = pickPositive(abCfg.privateContextMaxTokens)) !== null) {
+    contextBudgetSource = 'config.aurabot.privateContextMaxTokens';
+  } else if ((rawMax = pickPositive(abCfg.contextMaxTokens)) !== null) {
+    contextBudgetSource = 'config.aurabot.contextMaxTokens';
+  } else if ((rawMax = pickPositive(ctxCfg.maxTokens)) !== null) {
+    contextBudgetSource = 'config.context.maxTokens';
+  } else {
+    rawMax = isGroupTurn ? AURABOT_TURN_DEFAULTS.groupContextMaxTokens : AURABOT_TURN_DEFAULTS.privateContextMaxTokens;
+  }
+  const contextMaxTokens = Math.max(8000, rawMax);
+
+  const rawWatermark = Number(
+    b.compactWatermarkRatio
+    ?? abCfg.compactWatermarkRatio
+    ?? ctxCfg.compactWatermarkRatio
+    ?? AURABOT_TURN_DEFAULTS.compactWatermarkRatio,
+  );
+  const compactWatermarkRatio = Math.min(
+    0.9,
+    Math.max(0.4, Number.isFinite(rawWatermark) && rawWatermark > 0 ? rawWatermark : AURABOT_TURN_DEFAULTS.compactWatermarkRatio),
+  );
+
+  const rawKeepTail = pickPositive(b.keepTailFrames)
+    ?? pickPositive(isGroupTurn ? abCfg.groupKeepTailFrames : abCfg.privateKeepTailFrames)
+    ?? pickPositive(abCfg.keepTailFrames)
+    ?? pickPositive(ctxCfg.keepTailFrames)
+    ?? (isGroupTurn ? AURABOT_TURN_DEFAULTS.groupKeepTailFrames : AURABOT_TURN_DEFAULTS.privateKeepTailFrames);
+  const keepTailFrames = Math.max(2, rawKeepTail);
+
+  return {
+    contextMaxTokens,
+    contextBudgetSource,
+    compactWatermarkRatio,
+    keepTailFrames,
+  };
+}
+
+function ensureManagedAurabotSession(store, sid, { cwd, preset, identityDomain, ownerToolProfile } = {}) {
+  if (!store || typeof store.load !== 'function' || typeof store.create !== 'function') return null;
+  let loaded = null;
+  try { loaded = store.load(sid); } catch { loaded = null; }
+  if (!loaded) {
+    store.create(cwd, preset, { id: sid, source: 'aurabot' });
+    try { loaded = store.load(sid); } catch { loaded = null; }
+  } else if (typeof store.updateSessionMeta === 'function') {
+    try {
+      const curMeta = typeof store.getSessionMeta === 'function' ? store.getSessionMeta(sid) : null;
+      if (!curMeta || curMeta.source !== 'aurabot') {
+        store.updateSessionMeta(sid, { source: 'aurabot' });
+      }
+    } catch {}
+  }
+  const hasManagedFrame = Boolean(
+    loaded && Array.isArray(loaded.frames) && loaded.frames.some(
+      (f) => f && f.type === FRAME.EVENT && f.kind === 'aurabot/session-managed' && f.managedBy === 'agentsoul',
+    ),
+  );
+  if (!hasManagedFrame && typeof store.append === 'function') {
+    try {
+      store.append(sid, FRAME.EVENT, {
+        kind: 'aurabot/session-managed',
+        managedBy: 'agentsoul',
+        origin: 'aurabot',
+        identityDomain: identityDomain || 'social_isolated',
+        ...(ownerToolProfile ? { ownerToolProfile } : {}),
+      });
+    } catch {}
+  }
+  return loaded;
+}
+
+function persistPostDrawClosingFrame(store, sid, replyText, images, { reason = 'post_draw_deadline', fastFinish = false, degradedAfterDraw = false } = {}) {
+  if (!store || typeof store.append !== 'function' || !sid || !Array.isArray(images) || images.length === 0) return;
+  try {
+    store.append(sid, FRAME.ASSISTANT, {
+      text: String(replyText || '').trim() || AURABOT_TURN_DEFAULTS.postDrawFallbackReply,
+      generatedImages: images.slice(),
+      postDrawFastFinish: Boolean(fastFinish),
+      degradedAfterDraw: Boolean(degradedAfterDraw),
+      reason: String(reason || 'post_draw_deadline'),
+      source: 'aurabot-rust',
+      managedBy: 'agentsoul',
+      origin: 'aurabot',
+    });
+  } catch {}
+}
+
 const SAFE_ASCII_BASENAME_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
 // 按 chatKey 隔离的串行槽：不同群/私聊完全并发，同会话绝不并发踩踏帧序列
@@ -1517,10 +1771,12 @@ function sanitizeChatSessionId(chatKey) {
 
 /**
  * Pure-Rust AuraBot 内部核心回合回调实现（POST /api/internal/aurabot/turn）：
- *   1. 优先复用 AgentSoul Core 的 AgentLoop + ECHO v3.0 只读工具 + SocialToolGuard（严格封禁 LOCAL_EXEC_FORBIDDEN_TOOLS）；
- *   2. 若 AgentLoop 不可用、异常或无文本返回，优雅降级直调 Core LlmClient.chat（自动复用 DPAPI 加密凭据，绝不落明文）；
- *   3. 支持 `dynamicContext` 走 `<runtime_tail>` 保 Prefix-Cache、`visionMode (auto|on|off)` 与拒图自动去图重试；
- *   4. 统一返回 { ok, reply, model, usage: { promptTokens, completionTokens, totalTokens }, ms }。
+ *   1. 100% 优先收归 AgentSoul `harnessRuntime.runTurn()` 统一管辖（activeTurns、FIFO 排队、abort/steer/drain、SSE、遥测）；
+ *   2. 兼容未传入 harnessRuntime 但传入 loop 的旧调用方（走 AgentLoop.turn + SocialToolGuard）；
+ *   3. 仅当 harnessRuntime 与 loop 均不可用（纯降级离线测试场景）时才允许 fallback 直调 Core LlmClient.chat，
+ *      严禁在主引擎抛错时静默绕开 SessionStore 偷调 LlmClient 造成历史撕裂；
+ *   4. 支持 `dynamicContext` 走 `<runtime_tail>` 保 Prefix-Cache、`visionMode (auto|on|off)` 与拒图自动去图重试；
+ *   5. 统一返回 { ok, reply, model, usage, toolStats, contextMaxTokens, contextBudgetSource, managedBy, origin, ms }。
  */
 export async function executeInternalAurabotTurn(payload = {}, {
   llm = null,
@@ -1529,6 +1785,7 @@ export async function executeInternalAurabotTurn(payload = {}, {
   tools = null,
   config = null,
   kernel = null,
+  harnessRuntime = null,
   drawImage = null,
   signal = null,
   turnBudgetMs = null,
@@ -1544,6 +1801,7 @@ export async function executeInternalAurabotTurn(payload = {}, {
     tools,
     config,
     kernel,
+    harnessRuntime,
     drawImage,
     signal,
     turnBudgetMs,
@@ -1559,6 +1817,7 @@ async function executeInternalAurabotTurnCore(body = {}, {
   tools = null,
   config = null,
   kernel = null,
+  harnessRuntime = null,
   drawImage = null,
   signal = null,
   turnBudgetMs = null,
@@ -1923,10 +2182,18 @@ async function executeInternalAurabotTurnCore(body = {}, {
     };
   }
 
-  // 不可覆盖的权威身份域：群聊与非主人私聊一律锁定为 social_isolated；仅主人私聊启用提权工具视图（仍禁 CUA）
+  // 不可覆盖的权威身份域：群聊、非主人私聊或曾经处于 social_isolated 的会话一律锁定为 social_isolated（单调不降权）；
+  // 仅未曾隔离的主人私聊启用提权工具视图（仍禁 CUA）
+  const sid = sanitizeChatSessionId(chatKey);
   const isGroupTurn = Boolean(body.isGroup) || String(chatKey || '').startsWith('group:') || Boolean(body.groupId);
-  const turnIdentityDomain = (!isGroupTurn && body.isOwner === true) ? 'owner_private' : 'social_isolated';
+  const alreadyIsolatedInHarness = Boolean(
+    harnessRuntime && typeof harnessRuntime.isSessionIsolated === 'function' && harnessRuntime.isSessionIsolated(sid),
+  );
+  const turnIdentityDomain = (!isGroupTurn && body.isOwner === true && !alreadyIsolatedInHarness)
+    ? 'owner_private'
+    : 'social_isolated';
   const useOwnerFullTools = turnIdentityDomain === 'owner_private' && body.ownerFullTools !== false;
+  const ownerToolProfile = useOwnerFullTools ? resolveOwnerToolProfile(body, config) : 'social_safe';
   const drawCapabilityApproved = Boolean(
     body.imageGenEnabled === true
     && effectiveDraw
@@ -1941,12 +2208,17 @@ async function executeInternalAurabotTurnCore(body = {}, {
   const turnTools = useOwnerFullTools
     ? createOwnerPrivateToolView(tools, extraSocialTools, {
         identityDomain: 'owner_private',
+        toolProfile: ownerToolProfile,
         approvedExtraCapabilities: approvedExtraCaps,
       })
     : createSocialSafeToolView(tools, extraSocialTools, {
         identityDomain: turnIdentityDomain,
         approvedExtraCapabilities: approvedExtraCaps,
       });
+  const turnToolStats = summarizeToolViewStats(turnTools, {
+    profile: ownerToolProfile,
+    identityDomain: turnIdentityDomain,
+  });
 
   let visionRejectedByUpstream = false;
   const accumulatedUsage = {
@@ -1957,21 +2229,12 @@ async function executeInternalAurabotTurnCore(body = {}, {
   };
   let lastPartialText = '';
 
-  const contextMaxTokens = Math.max(
-    8000,
-    Number(
-      body.contextMaxTokens
-      ?? config?.aurabot?.contextMaxTokens
-      ?? (isGroupTurn ? AURABOT_TURN_DEFAULTS.groupContextMaxTokens : AURABOT_TURN_DEFAULTS.privateContextMaxTokens),
-    ) || (isGroupTurn ? AURABOT_TURN_DEFAULTS.groupContextMaxTokens : AURABOT_TURN_DEFAULTS.privateContextMaxTokens),
-  );
-  const compactWatermarkRatio = Math.min(
-    0.9,
-    Math.max(0.4, Number(body.compactWatermarkRatio ?? config?.aurabot?.compactWatermarkRatio ?? AURABOT_TURN_DEFAULTS.compactWatermarkRatio) || AURABOT_TURN_DEFAULTS.compactWatermarkRatio),
-  );
-  const keepTailFrames = isGroupTurn
-    ? AURABOT_TURN_DEFAULTS.groupKeepTailFrames
-    : AURABOT_TURN_DEFAULTS.privateKeepTailFrames;
+  const {
+    contextMaxTokens,
+    contextBudgetSource,
+    compactWatermarkRatio,
+    keepTailFrames,
+  } = resolveAurabotContextBudget(body, config, { isGroupTurn });
 
   const buildTurnSuccessWithImages = (replyText, usageObj, extra = {}) => ({
     ok: true,
@@ -1979,62 +2242,74 @@ async function executeInternalAurabotTurnCore(body = {}, {
     generatedImages: generatedImages.slice(),
     model: resolveModelName(),
     usage: normalizeTurnUsage(usageObj, accumulatedUsage),
+    toolStats: turnToolStats,
+    managedBy: 'agentsoul',
+    origin: 'aurabot',
+    contextMaxTokens,
+    contextBudgetSource,
     ms: Date.now() - t0,
     ...extra,
   });
 
-  const sid = sanitizeChatSessionId(chatKey);
   try {
-  // 1) 优先走单回合有界 AgentLoop（带 SocialToolGuard + ECHO 只读召回工具 + 社交上下文预算与自动换气压缩）
+  // 1) 统一收归 AgentSoul harnessRuntime.runTurn()（兼容未注入 harnessRuntime 的旧 loop 单测路径）
+  const canUseHarness = Boolean(harnessRuntime && typeof harnessRuntime.runTurn === 'function');
+  const hasStoreIo = Boolean(
+    store
+    && typeof store.load === 'function'
+    && typeof store.create === 'function'
+    && typeof store.append === 'function',
+  );
   const canUseLoop = Boolean(
     loop
     && typeof loop.turn === 'function'
-    && store
-    && typeof store.load === 'function'
-    && typeof store.create === 'function'
-    && typeof store.append === 'function'
+    && hasStoreIo,
   );
-  if (canUseLoop) {
+  const hasPrimaryEngine = canUseHarness || canUseLoop;
+
+  if (hasPrimaryEngine) {
+    let loaded = null;
     try {
-      let loaded = null;
-      try { loaded = store.load(sid); } catch { loaded = null; }
-      if (!loaded) {
-        const cwd = (config && config.workspace) || process.cwd();
-        store.create(cwd, 'aurabot-social', { id: sid });
+      if (hasStoreIo) {
+        loaded = ensureManagedAurabotSession(store, sid, {
+          cwd: (config && config.workspace) || process.cwd(),
+          preset: useOwnerFullTools ? 'aurabot-private' : 'aurabot-social',
+          identityDomain: turnIdentityDomain,
+          ownerToolProfile,
+        });
       }
       const existingDialogFrames = Array.isArray(loaded && loaded.frames)
-        ? loaded.frames.filter((f) => f && f.type !== FRAME.SESSION).length
+        ? loaded.frames.filter((f) => f && f.type !== FRAME.SESSION && f.type !== FRAME.EVENT).length
         : 0;
       const persistedImages = sanitizePersistedTurnImages(effectiveImages);
-      store.append(sid, FRAME.USER, {
-        text: formattedUserText || '[图片]',
-        ...(persistedImages.length ? { images: persistedImages } : {}),
-        source: {
-          kind: 'aurabot-rust',
-          chatKey,
-          isGroup: Boolean(body.isGroup),
-          isOwner: Boolean(body.isOwner),
-          personaId: String(body.personaId || 'default'),
-        },
-      });
+      if (hasStoreIo) {
+        store.append(sid, FRAME.USER, {
+          text: formattedUserText || '[图片]',
+          ...(persistedImages.length ? { images: persistedImages } : {}),
+          source: {
+            kind: 'aurabot-rust',
+            chatKey,
+            isGroup: Boolean(body.isGroup),
+            isOwner: Boolean(body.isOwner),
+            personaId: String(body.personaId || 'default'),
+            managedBy: 'agentsoul',
+            origin: 'aurabot',
+          },
+        });
+      }
 
-      // 当本地 SessionStore 已有连续对话帧时，不再全量重复把 16 条 history 塞进动态包尾，防止双倍历史膨胀拖慢推理
-      const recentStoredTexts = new Set(
-        Array.isArray(loaded && loaded.frames)
-          ? loaded.frames.slice(-12).map((f) => String((f && f.text) || '').trim()).filter(Boolean)
-          : [],
-      );
-      const historyWindow = existingDialogFrames >= 6 ? history.slice(-6) : history.slice(-16);
-      const filteredHistoryLines = historyWindow.map((h) => {
-        if (!h || typeof h !== 'object') return '';
-        const role = h.role === 'assistant' ? '助手' : (h.role === 'system' ? '系统' : '用户');
-        const content = typeof h.content === 'string' ? h.content.trim() : '';
-        if (!content) return '';
-        if (existingDialogFrames >= 6 && recentStoredTexts.has(content)) return '';
-        return `${role}: ${content}`;
-      }).filter(Boolean);
-      const historySummary = filteredHistoryLines.length
-        ? '【最近对话历史】\n' + filteredHistoryLines.join('\n')
+      // 消除双倍历史膨胀：本地 SessionStore 已有对话帧时，不再重复把 Rust 侧传来的 history 塞入动态包尾 runtimeContext
+      const shouldInjectHistory = existingDialogFrames === 0 || body.includeHistoryInRuntimeContext === true;
+      const historySummary = shouldInjectHistory
+        ? (() => {
+            const lines = history.slice(-16).map((h) => {
+              if (!h || typeof h !== 'object') return '';
+              const role = h.role === 'assistant' ? '助手' : (h.role === 'system' ? '系统' : '用户');
+              const content = typeof h.content === 'string' ? h.content.trim() : '';
+              return content ? `${role}: ${content}` : '';
+            }).filter(Boolean);
+            return lines.length ? '【最近对话历史】\n' + lines.join('\n') : '';
+          })()
         : '';
 
       const runtimeTailParts = [];
@@ -2068,17 +2343,20 @@ async function executeInternalAurabotTurnCore(body = {}, {
         }
       };
 
-      const invokeLoopTurn = (imgs, extraNotice = '', stripImages = false) => {
+      const invokePrimaryTurn = (imgs, extraNotice = '', stripImages = false) => {
         const rtText = extraNotice
           ? (baseRuntimeContext ? `${baseRuntimeContext}\n\n${extraNotice}` : extraNotice)
           : baseRuntimeContext;
-        return withRequestContext({ source: 'chat' }, () => loop.turn(sid, onTurnEvent, {
+        const turnCommonOpts = {
           tools: turnTools,
           channel: 'qq',
           sourceChannel: 'qq',
           origin: 'aurabot',
+          managedBy: 'agentsoul',
           identityDomain: turnIdentityDomain,
+          sourceTrust: useOwnerFullTools ? 'owner' : 'untrusted',
           isExternal: !useOwnerFullTools,
+          ...(useOwnerFullTools ? { ownerPrivateAuthorized: true } : {}),
           maxSteps: useOwnerFullTools ? 14 : 6,
           maxTokens: contextMaxTokens,
           compactWatermarkRatio,
@@ -2090,7 +2368,18 @@ async function executeInternalAurabotTurnCore(body = {}, {
           llmCall: Object.keys(callOpts).length ? callOpts : undefined,
           autoCompact: true,
           signal: turnAbortController.signal,
-        }));
+        };
+        if (canUseHarness) {
+          const inputArg = hasStoreIo ? null : (formattedUserText || '[图片]');
+          return withRequestContext({ source: 'chat' }, () => harnessRuntime.runTurn(sid, inputArg, {
+            ...turnCommonOpts,
+            queueWhenBusy: true,
+            persistModelConfig: false,
+            onEvent: onTurnEvent,
+            onTurnEvent,
+          }));
+        }
+        return withRequestContext({ source: 'chat' }, () => loop.turn(sid, onTurnEvent, turnCommonOpts));
       };
 
       let res = null;
@@ -2099,7 +2388,7 @@ async function executeInternalAurabotTurnCore(body = {}, {
         ? visionFallbackNotice
         : '';
       try {
-        res = await invokeLoopTurn(effectiveImages, preStrippedNotice);
+        res = await invokePrimaryTurn(effectiveImages, preStrippedNotice);
         if (effectiveImages.length > 0 && res && res.error && VISION_REJECT_RE.test(String(res.error))) {
           throw new Error(String(res.error));
         }
@@ -2108,7 +2397,7 @@ async function executeInternalAurabotTurnCore(body = {}, {
         if (effectiveImages.length > 0 && VISION_REJECT_RE.test(firstMsg)) {
           visionRejectedByUpstream = true;
           log('[aurabot-internal-turn] [warn] 上游模型拒绝图片输入，自动去图重试一次：' + formatSafeLlmError(firstMsg, 180));
-          res = await invokeLoopTurn([], visionFallbackNotice, true);
+          res = await invokePrimaryTurn([], visionFallbackNotice, true);
         } else {
           throw firstErr;
         }
@@ -2122,24 +2411,93 @@ async function executeInternalAurabotTurnCore(body = {}, {
           ...(generatedImages.length > 0 ? { generatedImages } : {}),
           model: resolveModelName(),
           usage: normalizeTurnUsage(res && res.usage, accumulatedUsage),
+          toolStats: turnToolStats,
+          via: canUseHarness ? 'harnessRuntime' : 'agentLoop',
+          managedBy: 'agentsoul',
+          origin: 'aurabot',
+          contextMaxTokens,
+          contextBudgetSource,
+          ...(res && res.turnId ? { turnId: res.turnId } : {}),
+          ...(res && res.runId ? { runId: res.runId } : {}),
           ms: Date.now() - t0,
         };
       }
-      // 生图已落盘但后续收尾步骤被预算看门狗中止或报错：立即带图返回，绝不静默丢图
+      // 生图已落盘但后续收尾步骤被预算看门狗中止或报错：同步落盘一致的 assistant/image 收尾帧，并带图返回，绝不静默丢图
       if (generatedImages.length > 0) {
+        const postDrawFastFinish = abortCause === 'post_draw_deadline' || Boolean(res && res.aborted);
+        const degradedAfterDraw = Boolean(res && res.error);
+        persistPostDrawClosingFrame(store, sid, reply, generatedImages, {
+          reason: abortCause || (res && res.reason) || (res && res.error ? 'error_after_draw' : 'post_draw_deadline'),
+          fastFinish: postDrawFastFinish,
+          degradedAfterDraw,
+        });
         return buildTurnSuccessWithImages(reply, res && res.usage, {
-          postDrawFastFinish: abortCause === 'post_draw_deadline' || Boolean(res && res.aborted),
-          degradedAfterDraw: Boolean(res && res.error),
+          via: canUseHarness ? 'harnessRuntime' : 'agentLoop',
+          postDrawFastFinish,
+          degradedAfterDraw,
         });
       }
+
+      // 生产路径严禁在 harnessRuntime / AgentLoop 失败后静默绕过 SessionStore 裸调 effectiveLlm.chat()
+      const failReason = String((res && (res.error || res.reason)) || (abortCause || 'empty-reply'));
+      if (!canUseHarness && hasStoreIo && !(res && res.aborted)) {
+        try {
+          store.append(sid, FRAME.ERROR, {
+            message: formatSafeLlmError(failReason, 240),
+            source: 'aurabot-internal-turn',
+          });
+        } catch {}
+      }
+      return {
+        ok: false,
+        httpStatus: (res && res.aborted) ? 504 : ((res && res.draining) ? 503 : 502),
+        error: formatSafeLlmError(failReason, 240),
+        ...(res && res.aborted ? { aborted: true, reason: res.reason || abortCause || 'aborted' } : {}),
+        ...(res && res.draining ? { draining: true, code: res.code || 'RUNTIME_DRAINING' } : {}),
+        via: canUseHarness ? 'harnessRuntime' : 'agentLoop',
+        managedBy: 'agentsoul',
+        origin: 'aurabot',
+        contextMaxTokens,
+        contextBudgetSource,
+        toolStats: turnToolStats,
+        ms: Date.now() - t0,
+      };
     } catch (e) {
-      log('[aurabot-internal-turn] AgentLoop 回合异常，降级直调 Core LlmClient：' + String((e && e.message) || e).slice(0, 180));
-      if (generatedImages.length > 0 && (abortCause === 'post_draw_deadline' || abortCause === 'turn_budget_exceeded' || remainingBudgetMs() < 10000)) {
+      const errMsg = formatSafeLlmError(String((e && e.message) || e), 240);
+      if (generatedImages.length > 0) {
+        const postDrawFastFinish = abortCause === 'post_draw_deadline' || abortCause === 'turn_budget_exceeded';
+        persistPostDrawClosingFrame(store, sid, lastPartialText, generatedImages, {
+          reason: abortCause || 'exception_after_draw',
+          fastFinish: postDrawFastFinish,
+          degradedAfterDraw: true,
+        });
         return buildTurnSuccessWithImages(lastPartialText, null, {
-          postDrawFastFinish: abortCause === 'post_draw_deadline',
+          via: canUseHarness ? 'harnessRuntime' : 'agentLoop',
+          postDrawFastFinish,
           degradedAfterDraw: true,
         });
       }
+      if (!canUseHarness && hasStoreIo) {
+        try {
+          store.append(sid, FRAME.ERROR, {
+            message: errMsg,
+            source: 'aurabot-internal-turn',
+          });
+        } catch {}
+      }
+      log(`[aurabot-internal-turn] ${canUseHarness ? 'harnessRuntime' : 'AgentLoop'} 回合异常（已阻断裸调 LlmClient 旁路）：${errMsg}`);
+      return {
+        ok: false,
+        httpStatus: 502,
+        error: errMsg,
+        via: canUseHarness ? 'harnessRuntime' : 'agentLoop',
+        managedBy: 'agentsoul',
+        origin: 'aurabot',
+        contextMaxTokens,
+        contextBudgetSource,
+        toolStats: turnToolStats,
+        ms: Date.now() - t0,
+      };
     }
   }
 
@@ -2285,16 +2643,28 @@ async function executeInternalAurabotTurnCore(body = {}, {
       ...(generatedImages.length > 0 ? { generatedImages } : {}),
       model: resolveModelName(),
       usage: normalizeTurnUsage(directRes && directRes.usage, accumulatedUsage),
+      toolStats: turnToolStats,
+      via: 'direct-llm-fallback',
+      managedBy: 'agentsoul',
+      origin: 'aurabot',
+      contextMaxTokens,
+      contextBudgetSource,
       ms: Date.now() - t0,
     };
   } catch (e) {
     if (generatedImages.length > 0) {
-      return buildTurnSuccessWithImages(lastPartialText, null, { degradedAfterDraw: true });
+      return buildTurnSuccessWithImages(lastPartialText, null, { degradedAfterDraw: true, via: 'direct-llm-fallback' });
     }
     return {
       ok: false,
       httpStatus: 502,
       error: formatSafeLlmError(String((e && e.message) || e), 240),
+      via: 'direct-llm-fallback',
+      managedBy: 'agentsoul',
+      origin: 'aurabot',
+      contextMaxTokens,
+      contextBudgetSource,
+      toolStats: turnToolStats,
       ms: Date.now() - t0,
     };
   }

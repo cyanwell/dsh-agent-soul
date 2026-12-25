@@ -28,7 +28,7 @@ use egui::{
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -2436,6 +2436,17 @@ static ACTIVE_CUSTOM_THEME_ID: OnceLock<RwLock<Option<String>>> = OnceLock::new(
 static ACTIVE_THEME_ICON_SVGS: OnceLock<
     RwLock<std::collections::HashMap<crate::ui_kit::IconKind, String>>,
 > = OnceLock::new();
+static ACTIVE_PALETTE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+std::thread_local! {
+    static CACHED_ACTIVE_PALETTE: std::cell::Cell<(u64, bool, ThemePalette)> =
+        std::cell::Cell::new((0, false, ThemeId::IonTide.palette()));
+}
+
+#[inline]
+fn bump_palette_epoch() {
+    ACTIVE_PALETTE_EPOCH.fetch_add(1, Ordering::Release);
+}
 
 fn overrides_lock() -> &'static RwLock<ThemeOverrides> {
     ACTIVE_THEME_OVERRIDES.get_or_init(|| RwLock::new(ThemeOverrides::default()))
@@ -2485,6 +2496,7 @@ pub fn set_custom_theme_runtime(id: Option<String>, palette: Option<ThemePalette
     if let Ok(mut g) = custom_theme_palette_lock().write() {
         *g = palette;
     }
+    bump_palette_epoch();
 }
 
 /// 若当前生效的是非内置社区动态主题，返回其 slug（如 `"sunset-custom"`）；内置主题返回 `None`。
@@ -2519,6 +2531,7 @@ pub fn is_low_power_lite_mode() -> bool {
 #[inline]
 pub fn set_low_power_lite_mode(enabled: bool) {
     ACTIVE_LOW_POWER_LITE_MODE.store(enabled, Ordering::Relaxed);
+    bump_palette_epoch();
 }
 
 #[cfg(test)]
@@ -2581,6 +2594,30 @@ pub fn set_render_palette_override(palette: Option<ThemePalette>) {
     if let Ok(mut g) = render_palette_lock().write() {
         *g = palette;
     }
+    bump_palette_epoch();
+}
+
+/// 零堆分配读取当前全局 `ThemeOverrides`（避免热路径反复克隆 `p3r_wallpaper_slug` / `p3r_cast_id`）。
+#[inline]
+pub fn with_active_theme_overrides<R>(f: impl FnOnce(&ThemeOverrides) -> R) -> R {
+    if let Ok(g) = overrides_lock().read() {
+        f(&g)
+    } else {
+        let default = ThemeOverrides::default();
+        f(&default)
+    }
+}
+
+/// 零堆分配读取当前生效的表面材质工艺覆盖枚举。
+#[inline]
+pub fn active_surface_style_override() -> Option<SurfaceStyleOverride> {
+    with_active_theme_overrides(|ov| ov.surface_style)
+}
+
+/// 零堆分配计算当前主题最终生效的表面材质工艺。
+#[inline]
+pub fn active_effective_surface_style(tp: &ThemePalette) -> SurfaceStyleOverride {
+    with_active_theme_overrides(|ov| effective_surface_style(tp, ov))
 }
 
 pub fn active_theme_overrides() -> ThemeOverrides {
@@ -2597,6 +2634,7 @@ pub fn set_active_theme_overrides(overrides: ThemeOverrides) {
     if let Ok(mut g) = overrides_lock().write() {
         *g = clean;
     }
+    bump_palette_epoch();
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -3534,13 +3572,13 @@ pub fn active_theme() -> ThemeId {
     ThemeId::from_slot_index(ACTIVE_THEME.load(Ordering::Relaxed))
 }
 
-pub fn active_palette() -> ThemePalette {
+fn compute_active_palette_uncached(lite: bool) -> ThemePalette {
     if let Ok(g) = render_palette_lock().read() {
         if let Some(blended) = *g {
             return blended;
         }
     }
-    if is_low_power_lite_mode() {
+    if lite {
         return minimal_white_lite_palette();
     }
     if let Ok(g) = custom_theme_palette_lock().read() {
@@ -3548,7 +3586,24 @@ pub fn active_palette() -> ThemePalette {
             return custom_pal;
         }
     }
-    effective_palette_for(active_theme(), &active_theme_overrides())
+    with_active_theme_overrides(|ov| effective_palette_for(active_theme(), ov))
+}
+
+pub fn active_palette() -> ThemePalette {
+    let epoch = ACTIVE_PALETTE_EPOCH.load(Ordering::Acquire);
+    let lite = is_low_power_lite_mode();
+    let cached = CACHED_ACTIVE_PALETTE.with(|cell| {
+        let (e, l, pal) = cell.get();
+        (e == epoch && l == lite).then_some(pal)
+    });
+    if let Some(pal) = cached {
+        return pal;
+    }
+    let pal = compute_active_palette_uncached(lite);
+    if ACTIVE_PALETTE_EPOCH.load(Ordering::Acquire) == epoch {
+        CACHED_ACTIVE_PALETTE.with(|cell| cell.set((epoch, lite, pal)));
+    }
+    pal
 }
 
 /// 基于 `theme_runtime_v11::ResolvedRuntimeTheme` 计算最终生效色板：
@@ -3711,6 +3766,7 @@ pub fn active_spec() -> ThemeSpec {
 
 pub fn set_active_theme(id: ThemeId) {
     ACTIVE_THEME.store(id.slot_index() as u8, Ordering::Relaxed);
+    bump_palette_epoch();
 }
 
 /// WCAG 2.1 相对亮度计算（sRGB 线性化）。
@@ -5573,5 +5629,48 @@ mod tests {
             ThemeId::IonTide.palette().surface_layer_stroke(0),
             expected_cobalt
         );
+    }
+
+    #[test]
+    fn active_palette_epoch_cache_invalidates_across_all_mutators_without_cloning() {
+        let _guard = TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_theme = active_theme();
+        let prev_ov = active_theme_overrides();
+
+        set_active_theme(ThemeId::IonTide);
+        let p_ion = active_palette();
+        assert_eq!(p_ion.id, ThemeId::IonTide);
+        assert_eq!(active_palette().accent_primary, p_ion.accent_primary);
+
+        set_active_theme(ThemeId::EndfieldIndustrial);
+        assert_eq!(active_palette().id, ThemeId::EndfieldIndustrial);
+
+        let mut ov = prev_ov.clone();
+        ov.surface_style = Some(SurfaceStyleOverride::Solid);
+        set_active_theme_overrides(ov);
+        assert_eq!(
+            active_surface_style_override(),
+            Some(SurfaceStyleOverride::Solid)
+        );
+        assert_eq!(
+            active_effective_surface_style(&active_palette()),
+            SurfaceStyleOverride::Solid
+        );
+
+        let custom = ThemeId::GoldenDuskStudy.palette();
+        set_render_palette_override(Some(custom));
+        assert_eq!(active_palette().id, ThemeId::GoldenDuskStudy);
+        set_render_palette_override(None);
+        assert_eq!(active_palette().id, ThemeId::EndfieldIndustrial);
+
+        with_test_low_power_lite_mode(true, || {
+            assert_eq!(active_palette().is_light, true);
+        });
+        assert_eq!(active_palette().id, ThemeId::EndfieldIndustrial);
+
+        set_active_theme(prev_theme);
+        set_active_theme_overrides(prev_ov);
     }
 }

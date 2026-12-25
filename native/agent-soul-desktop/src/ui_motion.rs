@@ -10,6 +10,7 @@
 
 use crate::theme::MotionMode;
 use std::collections::HashMap;
+use std::time::Instant;
 
 /// 弹簧静止收敛阈值（常规归一化位移）
 pub const SPRING_EPSILON_POS: f32 = 0.002;
@@ -19,7 +20,8 @@ pub const SPRING_EPSILON_VEL: f32 = 0.01;
 pub const RECT_SPRING_EPSILON_POS: f32 = 0.25;
 /// 矩形像素弹簧收敛阈值（速度 px/s）
 pub const RECT_SPRING_EPSILON_VEL: f32 = 0.80;
-/// 单帧最大允许积分步长（防止切后台唤醒后数值爆炸）
+/// 遗留常量：保留仅作向后兼容导出（闭式阻尼弹簧与单调 `Instant` 动画路径已不再使用该钳制上限，避免卡顿慢动作）
+#[allow(dead_code)]
 pub const SPRING_MAX_FRAME_DT: f32 = 0.05;
 /// `MotionMode::Reduced` 下透明度/色彩通道的标准 90ms 过渡时长
 pub const REDUCED_FADE_SEC: f32 = 0.09;
@@ -90,8 +92,52 @@ pub fn cubic_ion_ease(t: f32) -> f32 {
 #[derive(Debug, Clone, Copy, Default)]
 struct OneshotAnimState {
     last_seq: u64,
-    elapsed: f32,
+    start_instant: Option<Instant>,
+    start_time_s: Option<f64>,
+    max_elapsed: f32,
     done: bool,
+}
+
+/// Pure monotonic `Instant`-driven oneshot evaluator `(progress, active)`.
+/// Never clamps frame delta, so stalled frames immediately catch up without slow-motion.
+pub fn oneshot_progress_at(
+    start: Instant,
+    now: Instant,
+    duration_s: f32,
+    mode: MotionMode,
+    cap_concurrent: bool,
+) -> (f32, bool) {
+    if !duration_s.is_finite() || duration_s <= 0.0 || mode == MotionMode::Off {
+        return (1.0, false);
+    }
+    let eff_dur = match mode {
+        MotionMode::Full => {
+            if cap_concurrent {
+                duration_s.clamp(0.01, ION_CONCURRENT_CAP_SEC)
+            } else {
+                duration_s.max(0.01)
+            }
+        }
+        MotionMode::Reduced => duration_s.min(REDUCED_FADE_SEC).max(0.01),
+        MotionMode::Off => return (1.0, false),
+    };
+    let elapsed = now.saturating_duration_since(start).as_secs_f32();
+    if elapsed >= eff_dur {
+        return (1.0, false);
+    }
+    let raw = (elapsed / eff_dur).clamp(0.0, 1.0);
+    let eased = match mode {
+        MotionMode::Full => cubic_ion_ease(raw),
+        MotionMode::Reduced => raw,
+        MotionMode::Off => 1.0,
+    };
+    (eased, true)
+}
+
+/// Pure monotonic `Instant`-driven completion ring evaluator (`ION_RING_SEC = 0.64s`, never capped at `0.58s`).
+#[allow(dead_code)]
+pub fn oneshot_ring_progress_at(start: Instant, now: Instant, mode: MotionMode) -> (f32, bool) {
+    oneshot_progress_at(start, now, ION_RING_SEC, mode, false)
 }
 
 /// 一次性单拍动效进度驱动（`0.0..=1.0`，采用 `cubic_ion_ease`）：
@@ -158,7 +204,9 @@ fn oneshot_progress_inner(
                 id,
                 OneshotAnimState {
                     last_seq: trigger_seq,
-                    elapsed: duration_s.max(0.0),
+                    start_instant: None,
+                    start_time_s: None,
+                    max_elapsed: duration_s.max(0.0),
                     done: true,
                 },
             );
@@ -178,21 +226,17 @@ fn oneshot_progress_inner(
         MotionMode::Off => return 1.0,
     };
 
-    let dt = ctx
-        .input(|i| {
-            if i.unstable_dt.is_finite() && i.unstable_dt > 0.0 {
-                i.unstable_dt
-            } else {
-                i.predicted_dt
-            }
-        })
-        .clamp(0.0, SPRING_MAX_FRAME_DT);
+    let now = Instant::now();
+    let input_time = ctx.input(|i| i.time);
+    let valid_input_time = input_time.is_finite().then_some(input_time);
 
     let mut state = ctx.data_mut(|d| d.get_temp::<OneshotAnimState>(id).unwrap_or_default());
     if state.last_seq != trigger_seq {
         state = OneshotAnimState {
             last_seq: trigger_seq,
-            elapsed: 0.0,
+            start_instant: Some(now),
+            start_time_s: valid_input_time,
+            max_elapsed: 0.0,
             done: false,
         };
     }
@@ -201,13 +245,23 @@ fn oneshot_progress_inner(
         return 1.0;
     }
 
-    state.elapsed += dt;
-    let progress = if state.elapsed >= eff_dur {
+    // Strict monotonic elapsed time: never clamps frame dt (eliminates G-049/G-051 slow-motion).
+    let wall_elapsed = state
+        .start_instant
+        .map_or(0.0, |s| now.saturating_duration_since(s).as_secs_f32());
+    let egui_elapsed = match (state.start_time_s, valid_input_time) {
+        (Some(s), Some(t)) => (t - s).max(0.0) as f32,
+        _ => 0.0,
+    };
+    let elapsed = wall_elapsed.max(egui_elapsed).max(state.max_elapsed);
+    state.max_elapsed = elapsed;
+
+    let progress = if elapsed >= eff_dur {
         state.done = true;
-        state.elapsed = eff_dur;
+        state.max_elapsed = eff_dur;
         1.0
     } else {
-        let raw = (state.elapsed / eff_dur).clamp(0.0, 1.0);
+        let raw = (elapsed / eff_dur).clamp(0.0, 1.0);
         match mode {
             MotionMode::Full => cubic_ion_ease(raw),
             MotionMode::Reduced => raw,
@@ -218,7 +272,10 @@ fn oneshot_progress_inner(
     let still_running = !state.done;
     ctx.data_mut(|d| d.insert_temp(id, state));
     if still_running {
-        ctx.request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
+        crate::frame_scheduler::request_repaint_after_if_visible(
+            ctx,
+            crate::frame_scheduler::TARGET_FRAME_PERIOD,
+        );
     }
     progress
 }
@@ -230,7 +287,9 @@ pub fn oneshot_reset_instant(ctx: &egui::Context, id: egui::Id, seq: u64) {
             id,
             OneshotAnimState {
                 last_seq: seq,
-                elapsed: ION_CONCURRENT_CAP_SEC.max(ION_RING_SEC),
+                start_instant: None,
+                start_time_s: None,
+                max_elapsed: ION_CONCURRENT_CAP_SEC.max(ION_RING_SEC),
                 done: true,
             },
         );
@@ -277,7 +336,9 @@ pub fn motion_pulse(elapsed: f64, speed: f64) -> f32 {
 }
 
 /// Context-persisted scalar spring for small, local hover effects.
-/// Spatial effects snap outside Full mode and only request frames while moving.
+/// Spatial effects snap outside Full mode, advance via monotonic `Instant` without
+/// `dt` clamping slow-motion, preserve velocity on mid-flight reversals, and only
+/// request frames while moving (gated by the hidden-window visibility check).
 pub fn spring_value(
     ctx: &egui::Context,
     id: egui::Id,
@@ -286,6 +347,8 @@ pub fn spring_value(
     config: SpringConfig,
     mode: MotionMode,
 ) -> (f32, bool) {
+    let clock_id = id.with("_clock");
+    let now = Instant::now();
     let mut state = ctx.data_mut(|data| {
         data.get_temp::<SpringState>(id)
             .unwrap_or_else(|| SpringState::new(initial, target, config))
@@ -293,18 +356,50 @@ pub fn spring_value(
     state.config = config;
     if mode != MotionMode::Full {
         state.snap(target);
-        ctx.data_mut(|data| data.insert_temp(id, state));
+        ctx.data_mut(|data| {
+            data.insert_temp(id, state);
+            data.insert_temp(clock_id, Option::<Instant>::None);
+        });
         return (target, false);
     }
+    let was_settled = state.settled;
+    // Preserves position and velocity when reversing target mid-flight.
     state.set_target(target);
-    let dt = ctx
-        .input(|input| input.predicted_dt)
-        .clamp(0.0, SPRING_MAX_FRAME_DT);
+    let dt = if was_settled {
+        0.0
+    } else {
+        let wall_dt = ctx
+            .data(|data| data.get_temp::<Option<Instant>>(clock_id).flatten())
+            .map(|last| now.saturating_duration_since(last).as_secs_f32())
+            .unwrap_or(0.0);
+        if wall_dt >= 1.0e-4 {
+            wall_dt
+        } else {
+            ctx.input(|input| {
+                if input.unstable_dt.is_finite() && input.unstable_dt > 0.0 {
+                    input.unstable_dt
+                } else {
+                    input.predicted_dt
+                }
+            })
+            .max(0.0)
+        }
+    };
     let active = state.step(dt);
     let value = state.value;
-    ctx.data_mut(|data| data.insert_temp(id, state));
+    ctx.data_mut(|data| {
+        data.insert_temp(id, state);
+        if active {
+            data.insert_temp(clock_id, Some(now));
+        } else {
+            data.insert_temp(clock_id, Option::<Instant>::None);
+        }
+    });
     if active {
-        ctx.request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
+        crate::frame_scheduler::request_repaint_after_if_visible(
+            ctx,
+            crate::frame_scheduler::TARGET_FRAME_PERIOD,
+        );
     }
     (value, active)
 }
@@ -488,7 +583,7 @@ impl SpringState {
                     if self.settled {
                         return false;
                     }
-                    let dt = sanitize_f32(raw_dt, 0.0).clamp(0.0, SPRING_MAX_FRAME_DT);
+                    let dt = sanitize_f32(raw_dt, 0.0).max(0.0);
                     if dt <= 0.0 {
                         return self.is_active();
                     }
@@ -512,7 +607,9 @@ impl SpringState {
         if self.settled {
             return false;
         }
-        let dt = sanitize_f32(raw_dt, 0.0).clamp(0.0, SPRING_MAX_FRAME_DT);
+        // Closed-form damped spring solver is unconditionally stable for any dt >= 0,
+        // so never clamp dt to 50ms (prevents slow-motion under frame stalls).
+        let dt = sanitize_f32(raw_dt, 0.0).max(0.0);
         if dt <= 0.0 {
             return self.is_active_eps(eps_pos, eps_vel);
         }
@@ -916,7 +1013,7 @@ impl SpringPool {
 
     /// 按显式指定的 `MotionMode` 推进全部弹簧一帧（便于无全局状态依赖的单元测试）。
     pub fn tick_with_mode(&mut self, raw_dt: f32, mode: MotionMode) -> bool {
-        let dt = sanitize_f32(raw_dt, 0.0).clamp(0.0, SPRING_MAX_FRAME_DT);
+        let dt = sanitize_f32(raw_dt, 0.0).max(0.0);
         let mut index = 0usize;
         while index < self.active_keys.len() {
             let active = {
@@ -941,11 +1038,14 @@ impl SpringPool {
         !self.active_keys.is_empty()
     }
 
-    /// 推进弹簧并在且仅在仍有活跃弹簧时请求 `egui::Context` 重绘（静止或 `MotionMode::Off` 时 0% CPU 休眠）。
+    /// 推进弹簧并在且仅在仍有活跃弹簧时请求 `egui::Context` 重绘（静止或 `MotionMode::Off` 时 0% CPU 休眠，并尊重隐藏窗口门禁）。
     pub fn tick_and_request_repaint(&mut self, ctx: &egui::Context, raw_dt: f32) -> bool {
         let active = self.tick(raw_dt);
         if active {
-            ctx.request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
+            crate::frame_scheduler::request_repaint_after_if_visible(
+                ctx,
+                crate::frame_scheduler::TARGET_FRAME_PERIOD,
+            );
         }
         active
     }
@@ -1528,7 +1628,7 @@ mod v422_hover_spring_tests {
         let _ = ctx.run(make_raw(0.0), |_| {});
         let _ = ctx.run(make_raw(0.01), |_| {});
 
-        // 1. 对比测试：在 t_elapsed = 0.60s（12 * 0.05s）时：
+        // 1. 对比测试：在 trigger(t=0.01) 后 t_elapsed = 0.60s（t=0.61，12 * 0.05s）时：
         //    - oneshot_progress(ION_SCENE_SEC) 已受 0.58s 硬帽封顶完成 (1.0)
         //    - oneshot_ring_progress(0.64s) 仍未完成 (< 1.0)，且在 0.65s 时落稳到 1.0 并停帧 (0Hz)
         let cap_id = egui::Id::new("v453_cap_check");
@@ -1536,7 +1636,7 @@ mod v422_hover_spring_tests {
         let mut cap_at_600ms = 0.0_f32;
         let mut ring_at_600ms = 0.0_f32;
         let mut ring_repaint_at_600ms = std::time::Duration::MAX;
-        for step in 1..=12 {
+        for step in 0..=12 {
             let t = 0.01 + step as f64 * 0.05;
             let out = ctx.run(make_raw(t), |ctx| {
                 cap_at_600ms =
@@ -1581,10 +1681,15 @@ mod v422_hover_spring_tests {
             "oneshot_ring_progress must stop repainting (0Hz) once done == true"
         );
 
-        // 2. Reduced 模式遵守 REDUCED_FADE_SEC (0.09s)
+        // 2. Reduced 模式遵守 REDUCED_FADE_SEC (0.09s)：首帧 0.0 起步，+45ms 在途中，+100ms 收敛 0Hz
         let red_id = egui::Id::new("v453_ring_reduced");
-        let mut red_mid = 0.0_f32;
+        let mut red_start = -1.0_f32;
         let _ = ctx.run(make_raw(1.00), |ctx| {
+            red_start = oneshot_ring_progress_with_mode(ctx, red_id, 1, MotionMode::Reduced);
+        });
+        assert_eq!(red_start, 0.0, "fresh monotonic trigger must start at 0.0");
+        let mut red_mid = 0.0_f32;
+        let _ = ctx.run(make_raw(1.045), |ctx| {
             red_mid = oneshot_ring_progress_with_mode(ctx, red_id, 1, MotionMode::Reduced);
         });
         assert!(red_mid > 0.0 && red_mid < 1.0, "red_mid={red_mid}");
@@ -1651,5 +1756,92 @@ mod v422_hover_spring_tests {
             std::time::Duration::MAX
         );
         crate::theme::set_active_theme_overrides(prev);
+    }
+
+    #[test]
+    fn v462_monotonic_instant_progress_stall_parity_and_interruptible_reversal() {
+        use std::time::Duration;
+
+        // 1. Pure Instant-driven oneshot: simulated frame stalls jump straight to exact progress
+        //    (zero 50ms dt clamping slow-motion), 580ms cap honored, 640ms ring runs full length.
+        let t0 = Instant::now();
+        let (p0, a0) = oneshot_progress_at(t0, t0, ION_COMMIT_SEC, MotionMode::Full, true);
+        assert_eq!(p0, 0.0);
+        assert!(a0);
+
+        let (p_stall, a_stall) = oneshot_progress_at(
+            t0,
+            t0 + Duration::from_millis(210),
+            ION_COMMIT_SEC,
+            MotionMode::Full,
+            true,
+        );
+        assert!(a_stall);
+        assert!(
+            (p_stall - cubic_ion_ease(0.5)).abs() < 1e-4,
+            "stalled 210ms jump on 420ms commit must match exact eased(0.5), got {p_stall}"
+        );
+
+        let (p_cap, a_cap) = oneshot_progress_at(
+            t0,
+            t0 + Duration::from_millis(580),
+            ION_SCENE_SEC,
+            MotionMode::Full,
+            true,
+        );
+        assert_eq!(p_cap, 1.0);
+        assert!(!a_cap);
+
+        let (r_mid, r_active) =
+            oneshot_ring_progress_at(t0, t0 + Duration::from_millis(600), MotionMode::Full);
+        assert!(r_mid < 1.0 && r_active);
+        let (r_done, r_active_end) =
+            oneshot_ring_progress_at(t0, t0 + Duration::from_millis(640), MotionMode::Full);
+        assert_eq!(r_done, 1.0);
+        assert!(!r_active_end);
+
+        // Off mode = 0ms instant dismiss
+        let (off_p, off_a) = oneshot_progress_at(t0, t0, ION_SCENE_SEC, MotionMode::Off, true);
+        assert_eq!(off_p, 1.0);
+        assert!(!off_a);
+
+        // 2. Closed-form SpringState stall parity: one 200ms stalled step == 12x 16.667ms steps
+        let mut stalled = SpringState::new(0.0, 1.0, SpringConfig::DRAWER_SLIDE);
+        let mut smooth = stalled;
+        stalled.step(0.20);
+        for _ in 0..12 {
+            smooth.step(0.20 / 12.0);
+        }
+        assert!(
+            (stalled.value - smooth.value).abs() < 1e-4,
+            "stalled 200ms spring must not slow-motion: stalled={} smooth={}",
+            stalled.value,
+            smooth.value
+        );
+
+        // 3. Interruptible mid-flight reversal preserves position & velocity without snapping
+        let mut rev = SpringState::new(0.0, 1.0, SpringConfig::SNAPPY_TAB);
+        assert!(rev.step(0.06));
+        let pos_before = rev.value;
+        let vel_before = rev.velocity;
+        assert!(pos_before > 0.1 && pos_before < 0.9);
+        assert!(vel_before > 0.0);
+
+        rev.set_target(0.0);
+        assert_eq!(rev.value, pos_before, "reversal must not snap position");
+        assert_eq!(rev.velocity, vel_before, "reversal must preserve momentum");
+        assert!(rev.is_active());
+
+        let mut settled = false;
+        for _ in 0..180 {
+            if !rev.step(1.0 / 60.0) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "reversed spring must converge to 0Hz idle");
+        assert_eq!(rev.value, 0.0);
+        assert_eq!(rev.velocity, 0.0);
+        assert!(!rev.step(1.0 / 60.0));
     }
 }

@@ -118,7 +118,7 @@ function buildV9EraCodeCopy() {
     fs.copyFileSync(src, dst);
     copied.push({ name, src, dst });
   }
-  for (const name of ['src/native/kernel-client.mjs','src/security/audience-policy.mjs','src/security/write-manifest.mjs','src/util/redact-home.mjs','src/vctx/corpus-ptr.mjs']) {
+  for (const name of ['src/native/kernel-client.mjs','src/runtime/cpu-worker-pool.mjs','src/runtime/cpu-worker-task.mjs','src/security/audience-policy.mjs','src/security/write-manifest.mjs','src/util/redact-home.mjs','src/vctx/corpus-ptr.mjs']) {
     const src=path.join(REPO,name),dst=path.join(dir,name);
     fs.mkdirSync(path.dirname(dst),{recursive:true});
     fs.copyFileSync(src,dst);

@@ -311,3 +311,78 @@ fn jouska_echo_panel_v452_lenses_headless_render_and_ring_progress() {
     assert!(!out_handoff.shapes.is_empty());
     crate::theme::set_active_theme(prev);
 }
+
+#[test]
+fn v462_starmap_zero_alloc_case_insensitive_search_and_throughput() {
+    assert!(contains_case_insensitive("AgentSoul-ECHO", "echo"));
+    assert!(contains_case_insensitive("Antigravity-Hub", "antigravity"));
+    assert!(contains_case_insensitive("墨:记忆锚点_V3", "记忆锚点_v3"));
+    assert!(contains_case_insensitive("İstanbul_Node", "i\u{307}stanbul"));
+    assert!(!contains_case_insensitive("short", "longer_needle"));
+    assert!(contains_case_insensitive("anything", ""));
+
+    let nodes: Vec<GraphTopologyNode> = (0..180)
+        .map(|i| GraphTopologyNode {
+            id: format!("node_{i:03}_Antigravity"),
+            label: format!("记忆星点 #{i} · ECHO Graph"),
+            kind: if i % 9 == 0 {
+                "MO_ANCHOR".to_string()
+            } else {
+                "topic".to_string()
+            },
+            source: if i % 3 == 0 {
+                "DSH-Core".to_string()
+            } else if i % 3 == 1 {
+                "Antigravity".to_string()
+            } else {
+                "native".to_string()
+            },
+            ptr: format!("墨:star/{i:04}"),
+            ..Default::default()
+        })
+        .collect();
+
+    let needle = "echo";
+    let iters = 200usize;
+
+    let t0 = std::time::Instant::now();
+    let mut hits_alloc = 0usize;
+    for _ in 0..iters {
+        for n in &nodes {
+            if n.label.to_lowercase().contains(needle)
+                || n.id.to_lowercase().contains(needle)
+                || n.ptr.to_lowercase().contains(needle)
+                || n.source.to_lowercase().contains(needle)
+            {
+                hits_alloc += 1;
+            }
+        }
+    }
+    let d_alloc = t0.elapsed();
+
+    let t1 = std::time::Instant::now();
+    let mut hits_zero = 0usize;
+    for _ in 0..iters {
+        for n in &nodes {
+            if contains_case_insensitive(&n.label, needle)
+                || contains_case_insensitive(&n.id, needle)
+                || contains_case_insensitive(&n.ptr, needle)
+                || contains_case_insensitive(&n.source, needle)
+            {
+                hits_zero += 1;
+            }
+        }
+    }
+    let d_zero = t1.elapsed();
+
+    assert_eq!(hits_alloc, hits_zero);
+    assert_eq!(classify_star_node(&nodes[0]), StarNodeClass::MoAnchor);
+    assert_eq!(classify_star_node(&nodes[1]), StarNodeClass::MoAnchor);
+    eprintln!(
+        "starmap search bench ({} frames x {} nodes): to_lowercase={:?}, zero_alloc={:?}",
+        iters,
+        nodes.len(),
+        d_alloc,
+        d_zero
+    );
+}

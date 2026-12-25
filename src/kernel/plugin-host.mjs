@@ -287,10 +287,50 @@ function normalizeDeclaredUi(metaObj, sourceObj = null) {
   return { nativePanel, webUrl, navLabel };
 }
 
+function resolvePluginManifestPath(pluginDir) {
+  const primary = path.join(pluginDir, 'plugin.json');
+  if (fs.existsSync(primary)) return { path: primary, name: 'plugin.json' };
+  const fallback = path.join(pluginDir, 'manifest.json');
+  if (fs.existsSync(fallback)) return { path: fallback, name: 'manifest.json' };
+  return null;
+}
+
+function normalizeManifestContract(mf) {
+  const obj = (mf && typeof mf === 'object') ? mf : {};
+  const spc = obj.spc !== undefined && obj.spc !== null && String(obj.spc).trim() !== ''
+    ? String(obj.spc).trim()
+    : null;
+  const ns = obj.ns !== undefined && obj.ns !== null && String(obj.ns).trim() !== ''
+    ? String(obj.ns).trim()
+    : null;
+  const rawIsolation = obj.isolation !== undefined && obj.isolation !== null && String(obj.isolation).trim() !== ''
+    ? String(obj.isolation).trim().toLowerCase()
+    : 'inline';
+  const isolationNote = rawIsolation === 'inline'
+    ? '当前仅支持 inline 隔离'
+    : `当前仅支持 inline 隔离（请求的 isolation="${rawIsolation}" 已透传记录，运行时仍按 inline 隔离执行）`;
+  const optional = obj.optional === true;
+  return { spc, ns, isolation: rawIsolation, isolationNote, optional };
+}
+
 function mergeManifestMeta(rawMeta, manifestOrDesc) {
   const base = (rawMeta && typeof rawMeta === 'object') ? { ...rawMeta } : {};
   const ui = normalizeDeclaredUi(base, manifestOrDesc);
   if (ui) base.ui = ui;
+  if (manifestOrDesc && typeof manifestOrDesc === 'object') {
+    const hasContract = manifestOrDesc.spc !== undefined
+      || manifestOrDesc.ns !== undefined
+      || manifestOrDesc.isolation !== undefined
+      || manifestOrDesc.optional !== undefined;
+    if (hasContract) {
+      const c = normalizeManifestContract(manifestOrDesc);
+      if (c.spc !== null) base.spc = c.spc;
+      if (c.ns !== null) base.ns = c.ns;
+      base.isolation = c.isolation;
+      base.isolationNote = c.isolationNote;
+      base.optional = c.optional;
+    }
+  }
   return base;
 }
 
@@ -1226,28 +1266,31 @@ export class PluginHost {
         continue;
       }
       const pluginDir = path.join(rootDir, dirName);
-      const manifestPath = path.join(pluginDir, 'plugin.json');
-      if (!fs.existsSync(manifestPath)) continue;
+      const manifestInfo = resolvePluginManifestPath(pluginDir);
+      if (!manifestInfo) continue;
+      const manifestPath = manifestInfo.path;
+      const manifestName = manifestInfo.name;
 
       let mf;
       try {
         mf = JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, ''));
       } catch (e) {
-        errors.push({ id: dirName, error: 'plugin.json 解析失败: ' + sanitizePluginText(e && e.message) });
+        errors.push({ id: dirName, error: `${manifestName} 解析失败: ` + sanitizePluginText(e && e.message) });
         continue;
       }
 
       if (!mf || typeof mf !== 'object') {
-        errors.push({ id: dirName, error: 'plugin.json 必须是 JSON 对象' });
+        errors.push({ id: dirName, error: `${manifestName} 必须是 JSON 对象` });
         continue;
       }
 
       const id = mf.id != null ? String(mf.id).trim() : dirName;
       if (!PLUGIN_ID_RE.test(id) || id !== dirName) {
-        errors.push({ id: dirName, error: 'plugin.json 中 id 非法或与目录名不一致' });
+        errors.push({ id: dirName, error: `${manifestName} 中 id 非法或与目录名不一致` });
         continue;
       }
 
+      const contract = normalizeManifestContract(mf);
       const sandbox = normalizeSandboxMode(mf.sandbox);
       const wasmConfig = normalizeWasmConfig(mf.wasm);
       const mainRel = String(mf.main || (sandbox === 'wasm' ? 'index.wasm' : 'index.mjs')).trim();
@@ -1283,6 +1326,12 @@ export class PluginHost {
         existing.capabilities = capabilities;
         existing.requires = requires;
         existing.meta = manifestMeta;
+        existing.manifestName = manifestName;
+        existing.spc = contract.spc;
+        existing.ns = contract.ns;
+        existing.isolation = contract.isolation;
+        existing.isolationNote = contract.isolationNote;
+        existing.optional = contract.optional;
         existing.dirPath = pluginDir;
         existing.main = mainRel;
         existing.entryPath = absEntry;
@@ -1302,6 +1351,12 @@ export class PluginHost {
           capabilities,
           requires,
           meta: manifestMeta,
+          manifestName,
+          spc: contract.spc,
+          ns: contract.ns,
+          isolation: contract.isolation,
+          isolationNote: contract.isolationNote,
+          optional: contract.optional,
           entryPath: absEntry,
           dirPath: pluginDir,
           main: mainRel,
@@ -1414,7 +1469,9 @@ export class PluginHost {
       // Only copy a dedicated plugin root whose manifest owns this entry.
       const dedicated = !record.dirPath && (() => {
         try {
-          const mfPath = path.join(srcRootAbs, 'plugin.json');
+          const manifestInfo = resolvePluginManifestPath(srcRootAbs);
+          if (!manifestInfo) return false;
+          const mfPath = manifestInfo.path;
           if (!fs.lstatSync(mfPath).isFile()) return false;
           const mf = JSON.parse(fs.readFileSync(mfPath, 'utf8').replace(/^\uFEFF/, ''));
           return mf.id === record.id &&
@@ -1453,12 +1510,14 @@ export class PluginHost {
   async #loadModuleFromDisk(record) {
     let absEntry = record.entryPath;
     if (record.source === 'user' && record.dirPath) {
-      // 热重载时顺带重读 plugin.json（更新版本号/入口并二次防穿越）
-      const manifestPath = path.join(record.dirPath, 'plugin.json');
-      if (fs.existsSync(manifestPath)) {
+      // 热重载时顺带重读 plugin.json（优先）或 manifest.json（回退）
+      const manifestInfo = resolvePluginManifestPath(record.dirPath);
+      if (manifestInfo) {
+        const manifestPath = manifestInfo.path;
+        const manifestName = manifestInfo.name;
         const mf = JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, ''));
         const nextSandbox = normalizeSandboxMode(mf && mf.sandbox);
-        // 已激活过的插件，热重载时不许借改 plugin.json 提权：
+        // 已激活过的插件，热重载时不许借改清单文件提权：
         //   隔离档位从 wasm 降到 none，或新增能力声明，一律拒绝，插件留在旧版本，等人工确认。
         //   能写插件目录的程序（插件更新包、本机其他程序）都能改这个文件；wasm 插件自己没有宿主 I/O，改不了。
         //   收紧隔离（none → wasm）或减少能力不受影响。
@@ -1471,7 +1530,7 @@ export class PluginHost {
             const what = [];
             if (downgraded) what.push('隔离档位 ' + record.sandbox + ' → ' + nextSandbox);
             if (addedCaps.length) what.push('新增能力 ' + addedCaps.join(', '));
-            const err = new Error('插件 ' + record.id + ' 的 plugin.json 要求提权（' + what.join('；') + '），热重载已拒绝，需要人工确认');
+            const err = new Error('插件 ' + record.id + ' 的 ' + manifestName + ' 要求提权（' + what.join('；') + '），热重载已拒绝，需要人工确认');
             err.code = 'PLUGIN_ISOLATION_CHANGED';
             throw err;
           }
@@ -1483,6 +1542,7 @@ export class PluginHost {
         absEntry = resolveSafeEntry(record.dirPath, mainRel, { requireWasm: nextSandbox === 'wasm' });
         record.entryPath = absEntry;
         record.main = mainRel;
+        record.manifestName = manifestName;
         if (mf && mf.name) record.name = String(mf.name);
         if (mf && mf.version) record.version = String(mf.version);
         if (mf && mf.description !== undefined) record.description = String(mf.description || '');
@@ -1490,6 +1550,12 @@ export class PluginHost {
         if (mf && Array.isArray(mf.capabilities)) record.capabilities = mf.capabilities.map(String);
         if (mf && Array.isArray(mf.requires)) record.requires = mf.requires.map(String);
         if (mf && typeof mf === 'object') {
+          const nextContract = normalizeManifestContract(mf);
+          record.spc = nextContract.spc;
+          record.ns = nextContract.ns;
+          record.isolation = nextContract.isolation;
+          record.isolationNote = nextContract.isolationNote;
+          record.optional = nextContract.optional;
           const nextMeta = mergeManifestMeta(mf.meta, mf);
           if (Object.keys(nextMeta).length > 0) record.meta = nextMeta;
         }
@@ -2868,6 +2934,12 @@ export class PluginHost {
       diskBacked: Boolean(rec.entryPath),
       capabilities: [...(rec.capabilities || [])],
       requires: [...(rec.requires || [])],
+      manifestName: rec.manifestName || null,
+      spc: rec.spc ?? null,
+      ns: rec.ns ?? null,
+      isolation: rec.isolation || 'inline',
+      isolationNote: rec.isolationNote || '当前仅支持 inline 隔离',
+      optional: Boolean(rec.optional),
       ui,
       activatedAt: rec.activatedAt,
       lastReloadAt: rec.lastReloadAt,

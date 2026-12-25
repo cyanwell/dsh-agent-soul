@@ -2513,6 +2513,19 @@ export function createHuanqiAuditor(originalText, opts = {}) {
   };
 }
 
+function countAnonymousByType(items) {
+  const counts = {};
+  if (!Array.isArray(items)) return counts;
+  for (const item of items) {
+    const rawType = item && typeof item === 'object' ? String(item.type || 'unknown') : 'unknown';
+    const typeKey = rawType.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48) || 'unknown';
+    counts[typeKey] = (counts[typeKey] || 0) + 1;
+  }
+  const sorted = {};
+  for (const k of Object.keys(counts).sort()) sorted[k] = counts[k];
+  return sorted;
+}
+
 function evaluateCompressionResult(result, options) {
   const criticalWeightThreshold = boundedOption(options, 'criticalWeightThreshold', DEFAULT_OPTIONS.criticalWeightThreshold, 0, MAX_UNIT_WEIGHT);
   const minRetention = boundedOption(options, 'minRetention', DEFAULT_OPTIONS.minRetention);
@@ -2572,13 +2585,22 @@ function evaluateCompressionResult(result, options) {
 
   const pass = reasons.length === 0;
 
+  const missingCriticalCount = result.missingCritical.length;
+  const exactRestoreRequiredCount = restoreRequired.length;
+  const missingCriticalByType = countAnonymousByType(result.missingCritical);
+  const conflictByType = countAnonymousByType(result.conflicts);
+
   return {
     pass,
     reasons,
     retention,
     criticalRetention,
-    hardPinnedPassed: restoreRequired.length === 0,
+    hardPinnedPassed: exactRestoreRequiredCount === 0,
     restoreRequired,
+    exactRestoreRequiredCount,
+    missingCriticalCount,
+    missingCriticalByType,
+    conflictByType,
     densityBefore,
     densityAfter,
     densityGain,

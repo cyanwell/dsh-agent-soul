@@ -576,8 +576,10 @@ pub fn render_group_title_filter(
                 }
             });
             if let Some(i) = remove_idx {
-                state.draft_config.title_filter.groups.remove(i);
-                state.mark_dirty();
+                if i < state.draft_config.title_filter.groups.len() {
+                    state.draft_config.title_filter.groups.remove(i);
+                    state.mark_dirty();
+                }
             }
         }
     });
@@ -865,8 +867,10 @@ pub fn render_group_title_filter(
             }
         });
         if let Some(i) = rm_wake {
-            state.draft_config.group.wake_words.remove(i);
-            state.mark_dirty();
+            if i < state.draft_config.group.wake_words.len() {
+                state.draft_config.group.wake_words.remove(i);
+                state.mark_dirty();
+            }
         }
 
         ui.add_space(8.0);
@@ -919,8 +923,10 @@ pub fn render_group_title_filter(
             }
         });
         if let Some(i) = rm_interest {
-            state.draft_config.group.interests.remove(i);
-            state.mark_dirty();
+            if i < state.draft_config.group.interests.len() {
+                state.draft_config.group.interests.remove(i);
+                state.mark_dirty();
+            }
         }
 
         ui.add_space(10.0);
@@ -1094,8 +1100,10 @@ pub fn render_access_commands(
             }
         });
         if let Some(i) = rm_group {
-            state.draft_config.allow.groups.remove(i);
-            state.mark_dirty();
+            if i < state.draft_config.allow.groups.len() {
+                state.draft_config.allow.groups.remove(i);
+                state.mark_dirty();
+            }
         }
 
         ui.add_space(10.0);
@@ -1152,8 +1160,10 @@ pub fn render_access_commands(
             }
         });
         if let Some(i) = rm_priv {
-            state.draft_config.allow.private.remove(i);
-            state.mark_dirty();
+            if i < state.draft_config.allow.private.len() {
+                state.draft_config.allow.private.remove(i);
+                state.mark_dirty();
+            }
         }
     });
 

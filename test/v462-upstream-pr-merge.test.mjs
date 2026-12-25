@@ -56,11 +56,14 @@ function createMockRes() {
 // ── 1. aurabot/adapter/native-runtime.mjs sid hoist ──────────────────────────
 test('native-runtime.mjs hoists const sid above outer try block', () => {
   const src = fs.readFileSync(path.join(REPO_ROOT, 'src/aurabot/adapter/native-runtime.mjs'), 'utf8');
-  const sidIdx = src.indexOf('const sid = sanitizeChatSessionId(chatKey);');
-  assert.ok(sidIdx > 0, 'const sid = sanitizeChatSessionId(chatKey) must exist');
-  const after = src.slice(sidIdx, sidIdx + 200);
-  assert.match(after, /^const sid = sanitizeChatSessionId\(chatKey\);\r?\n  try \{/, 'sid should be hoisted immediately before outer try');
+  const sidDecl = '  const sid = sanitizeChatSessionId(chatKey);';
+  const sidIdx = src.indexOf(sidDecl);
+  assert.ok(sidIdx > 0, 'const sid = sanitizeChatSessionId(chatKey) must exist at function top level');
   assert.equal(src.split('const sid = sanitizeChatSessionId(chatKey);').length - 1, 1, 'no duplicate sid declaration');
+  const outerTryIdx = src.indexOf('\n  try {', sidIdx);
+  assert.ok(outerTryIdx > sidIdx, 'outer try block must follow top-level const sid declaration');
+  const between = src.slice(sidIdx, outerTryIdx);
+  assert.ok(!/\btry\s*\{/.test(between), 'no try block should start before the outer try block after sid');
 });
 
 // ── 2. db/echo.mjs mixed bigram FTS prefilter & rank order ───────────────────

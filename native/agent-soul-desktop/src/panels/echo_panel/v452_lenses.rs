@@ -300,15 +300,14 @@ pub(in crate::panels) fn extract_jouska_round_receipt(state: &PanelsState) -> Jo
 
     let (search_badge, search_verified) = if !search_hits.is_empty() {
         (format!("命中 {} 条", search_hits.len()), true)
-    } else if let Some(arr) = state
+    } else if let Some(latest) = state
         .echo_v3
         .snapshot
         .as_ref()
         .and_then(|v| v.pointer("/traces/traces"))
         .and_then(serde_json::Value::as_array)
-        .filter(|a| !a.is_empty())
+        .and_then(|a| a.first())
     {
-        let latest = &arr[0];
         let rc = latest
             .get("returnedCount")
             .and_then(serde_json::Value::as_u64)
@@ -338,13 +337,12 @@ pub(in crate::panels) fn extract_jouska_round_receipt(state: &PanelsState) -> Jo
         })
         .collect();
 
-    let (context_badge, context_verified, context_detail) = if !active_loaded_windows.is_empty() {
+    let (context_badge, context_verified, context_detail) = if let Some(first) = active_loaded_windows.first().copied() {
         let total_nodes: usize = active_loaded_windows
             .iter()
             .map(|w| w.active_node_count)
             .sum();
         let total_pushes: u32 = active_loaded_windows.iter().map(|w| w.total_pushes).sum();
-        let first = active_loaded_windows[0];
         (
             format!("已注入 {} 窗 / {} 节点", active_loaded_windows.len(), total_nodes),
             true,
@@ -1205,7 +1203,9 @@ pub(super) fn paint_jouska_vertical_weave(
         return;
     }
     if node_ys.len() >= 2 {
-        let top_y = node_ys[0];
+        let Some(&top_y) = node_ys.first() else {
+            return;
+        };
         let bot_y = *node_ys.last().unwrap_or(&top_y);
         let dash = 4.5_f32;
         let gap = 3.5_f32;

@@ -189,8 +189,8 @@ describe('通用外部 TurnBackend 注册协议与会话权限透传', () => {
       const cfg = runtime.getSessionModelConfig(sid);
       assert.equal(cfg.provider, 'acp:mock');
       assert.equal(cfg.model, 'mock-reasoner-1');
-      // xhigh 统一归一为标准五档 max，由 ACP 适配器按后端实际选项再精确映射回 xhigh
-      assert.equal(cfg.reasoningEffort, 'max');
+      // providers.mjs 已将 xhigh 纳入 6 档标准推理等级（CUSTOM_REASONING_EFFORT_LEVELS），全链路原样透传 xhigh
+      assert.equal(cfg.reasoningEffort, 'xhigh');
       assert.equal(cfg.permissionMode, 'plan');
 
       const seen = [];
@@ -202,7 +202,7 @@ describe('通用外部 TurnBackend 注册协议与会话权限透传', () => {
       assert.equal(res.text, 'mock-acp-ok');
       assert.equal(capturedCtx.provider, 'acp:mock');
       assert.equal(capturedCtx.model, 'mock-reasoner-1');
-      assert.equal(capturedCtx.reasoningEffort, 'max');
+      assert.equal(capturedCtx.reasoningEffort, 'xhigh');
       assert.equal(capturedCtx.permissionMode, 'plan');
       assert.equal(seen.some((e) => e.kind === 'text_delta' && e.text === 'mock-acp-ok'), true);
 

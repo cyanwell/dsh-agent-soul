@@ -274,13 +274,15 @@ try {
   const mismatchSid = 'echo-authority-mismatch';
   insertEmptyCommittedSource(db, mismatchSid, 2);
   const mismatch = searchEcho(db, { terms: ['解耦'], surface: 'both', limit: 100, sources: [sid, mismatchSid] });
-  expectedContract('surface=both rejects mixed generations without delivering mixed hits', () => {
-    assert.equal(mismatch.ok, false);
-    assert.equal(mismatch.inconsistent, true);
-    assert.equal(mismatch.reason, 'generation-mismatch');
-    assert.equal(mismatch.words.results.length, 0);
-    assert.equal(mismatch.summaries.results.length, 0);
+  expectedContract('surface=both reports per-source generationsBySource while keeping committed authority per face', () => {
+    assert.equal(mismatch.ok, true);
+    assert.equal(mismatch.sharedGeneration, null);
+    assert.deepEqual(
+      mismatch.generationsBySource,
+      Object.fromEntries([[sid, 1], [mismatchSid, 2]]),
+    );
     assert.deepEqual(mismatch.words.authorities.map((a) => a.generation).sort(), [1, 2]);
+    assert.ok(mismatch.words.authorities.every((a) => a.state === 'committed'));
     return digestResponse(mismatch);
   });
   db.prepare('DELETE FROM echo_index_sources WHERE echo_source_id=?').run(mismatchSid);

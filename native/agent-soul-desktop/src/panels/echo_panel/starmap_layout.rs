@@ -40,15 +40,58 @@ pub(crate) struct ProjectedStar {
     pub radius: f32,
 }
 
-/// 分类星图节点平台/锚点归属（用于平台拓扑视图分层与星点主色）。
+/// 零分配大小写不敏感子串匹配（`needle_lower` 必须已预先转小写）。
+/// - 当 `needle_lower` 为纯 ASCII 时，利用 UTF-8 自同步特性直接走字节窗口快路径（对含 CJK 文本同样 100% 合法，全程 0 堆分配）；
+/// - 当 `needle_lower` 含非 ASCII 字符时，流式 Unicode 折叠比较，全程 0 堆分配。
+pub(crate) fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nlen = nb.len();
+        if nlen > hb.len() {
+            return false;
+        }
+        return hb.windows(nlen).any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    let Some(first_nc) = needle_lower.chars().next() else {
+        return true;
+    };
+    let rest_needle = needle_lower.chars().skip(1);
+    for (start, ch) in haystack.char_indices() {
+        let mut ch_lower = ch.to_lowercase();
+        let Some(first_hc) = ch_lower.next() else {
+            continue;
+        };
+        if first_hc != first_nc {
+            continue;
+        }
+        let Some(after) = haystack.get(start + ch.len_utf8()..) else {
+            return rest_needle.clone().next().is_none() && ch_lower.next().is_none();
+        };
+        let mut h_iter = ch_lower.chain(after.chars().flat_map(|c| c.to_lowercase()));
+        if rest_needle.clone().all(|nc| h_iter.next() == Some(nc)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 分类星图节点平台/锚点归属（用于平台拓扑视图分层与星点主色，零堆分配）。
 pub(crate) fn classify_star_node(node: &GraphTopologyNode) -> StarNodeClass {
-    let k = node.kind.trim().to_ascii_lowercase();
-    let s = node.source.trim().to_ascii_lowercase();
-    if k == "mo" || k == "mo_anchor" || s == "mo" || node.ptr.starts_with("墨:") {
+    let k = node.kind.trim();
+    let s = node.source.trim();
+    if k.eq_ignore_ascii_case("mo")
+        || k.eq_ignore_ascii_case("mo_anchor")
+        || s.eq_ignore_ascii_case("mo")
+        || node.ptr.starts_with("墨:")
+    {
         StarNodeClass::MoAnchor
-    } else if s.contains("dsh") {
+    } else if contains_case_insensitive(s, "dsh") {
         StarNodeClass::Dsh
-    } else if s.contains("antigravity") || s.contains("agy") {
+    } else if contains_case_insensitive(s, "antigravity") || contains_case_insensitive(s, "agy") {
         StarNodeClass::Antigravity
     } else {
         StarNodeClass::NativeOther

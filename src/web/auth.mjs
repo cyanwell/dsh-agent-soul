@@ -286,8 +286,25 @@ export function needsAuth(pathname, method, req) {
   if ((p === '/api/harnesses' || p.indexOf('/api/harnesses/') === 0) && isWriteMethod(m)) return true;
   if ((p === '/api/dsh-turbo' || p.indexOf('/api/dsh-turbo/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   if ((p === '/api/ledger' || p.indexOf('/api/ledger/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
-  // ★ v4.5.0 全链路外层鉴权闭合：覆盖 /api/echo/* 全部写面（v31 / embedder / kernel / darwin / vault / reranker / hmm / graph / pulse-review / event-diagnose）与 /api/memory/pulse
+  // ★ v4.5.0 全链路外层鉴权闭合：覆盖 /api/echo/* 全部写面与观测状态 GET，以及 /api/memory/pulse
   if ((p === '/api/echo' || p.indexOf('/api/echo/') === 0) && isWriteMethod(m)) return true;
+  const ECHO_STATUS_AUTH_PATHS = [
+    '/api/echo/kernel/status',
+    '/api/echo/darwin/status',
+    '/api/echo/hmm/state',
+    '/api/echo/v31/overview',
+    '/api/echo/embedder/status',
+    '/api/echo/last-turn-receipt',
+    '/api/echo/topic-card',
+    '/api/echo/vault/status',
+    '/api/echo/vault/history',
+    '/api/echo/vault/proposals',
+    '/api/echo/isotropy/status',
+  ];
+  if (ECHO_STATUS_AUTH_PATHS.includes(p)) return true;
+  // ★ v4.6.2：/api/model/* 与 /api/cognitive/overview 纳入外层全局鉴权兜底
+  if (p === '/api/model' || p.indexOf('/api/model/') === 0) return true;
+  if (p === '/api/cognitive/overview') return true;
   if (p === '/api/memory/pulse' && isWriteMethod(m)) return true;
   if ((p === '/api/coding' || p.indexOf('/api/coding/') === 0) && isWriteMethod(m)) return true;
   // ★ 灵犀（Presence）写面统一要求宿主鉴权；仅 /api/presence/webhook/* 例外（外部 Webhook 强制 HMAC-SHA256 + 时间窗 + 防重放验签）

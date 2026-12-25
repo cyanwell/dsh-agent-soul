@@ -170,7 +170,13 @@ body .wcard {
   color: var(--as-ink);
 }
 
-.as-num {
+.as-num,
+.as-pill,
+.stat,
+.card .v,
+.mcard .v,
+.ocard .v,
+td {
   font-variant-numeric: tabular-nums;
   font-feature-settings: 'tnum' 1;
 }
@@ -200,10 +206,10 @@ body .wcard {
   flex: none;
   display: inline-block;
 }
-.as-dot.ok { background: var(--as-ok); box-shadow: 0 0 8px rgba(61, 217, 179, 0.72); }
-.as-dot.warn { background: var(--as-warn); box-shadow: 0 0 8px rgba(245, 184, 65, 0.72); }
-.as-dot.error, .as-dot.bad { background: var(--as-err); box-shadow: 0 0 9px rgba(248, 113, 113, 0.8); }
-.as-dot.pending, .as-dot.info { background: var(--as-pend); box-shadow: 0 0 8px rgba(118, 169, 250, 0.72); }
+.as-dot.ok { background: var(--as-ok); box-shadow: 0 0 0 2px rgba(61, 217, 179, 0.22); }
+.as-dot.warn { background: var(--as-warn); box-shadow: 0 0 0 2px rgba(245, 184, 65, 0.22); }
+.as-dot.error, .as-dot.bad { background: var(--as-err); box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.24); }
+.as-dot.pending, .as-dot.info { background: var(--as-pend); box-shadow: 0 0 0 2px rgba(118, 169, 250, 0.22); }
 
 .as-pill {
   display: inline-flex;
@@ -276,7 +282,9 @@ body.as-enter .page {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 

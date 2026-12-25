@@ -85,22 +85,31 @@ pub fn parse_loopback_http_url(raw: &str) -> Result<LoopbackUrl, String> {
     {
         return Err("invalid loopback url: illegal characters".to_string());
     }
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("http://") {
+    if !trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
         return Err(
             "invalid loopback url: only http://127.0.0.1, http://localhost, http://[::1] allowed"
                 .to_string(),
         );
     }
 
-    let without_scheme = &trimmed[7..];
+    let without_scheme = trimmed
+        .get(7..)
+        .ok_or_else(|| "invalid loopback url: missing authority".to_string())?;
     // Strip URL fragment (#...) if any.
     let without_frag = match without_scheme.find('#') {
-        Some(idx) => &without_scheme[..idx],
+        Some(idx) => without_scheme.get(..idx).unwrap_or(without_scheme),
         None => without_scheme,
     };
 
     let (authority, rest) = match without_frag.find(['/', '?']) {
-        Some(idx) => (&without_frag[..idx], &without_frag[idx..]),
+        Some(idx) => (
+            without_frag.get(..idx).unwrap_or(without_frag),
+            without_frag.get(idx..).unwrap_or(""),
+        ),
         None => (without_frag, ""),
     };
 
@@ -112,11 +121,13 @@ pub fn parse_loopback_http_url(raw: &str) -> Result<LoopbackUrl, String> {
         let Some(close_idx) = after_open.find(']') else {
             return Err("invalid loopback url: unclosed IPv6 bracket".to_string());
         };
-        let ipv6_host = &after_open[..close_idx];
+        let ipv6_host = after_open
+            .get(..close_idx)
+            .ok_or_else(|| "invalid loopback url: invalid IPv6 host".to_string())?;
         if ipv6_host != "::1" {
             return Err("invalid loopback url: only [::1] IPv6 loopback is allowed".to_string());
         }
-        let remainder = &after_open[close_idx + 1..];
+        let remainder = after_open.get(close_idx + 1..).unwrap_or("");
         let port = if remainder.is_empty() {
             80u16
         } else if let Some(port_str) = remainder.strip_prefix(':') {
@@ -220,7 +231,7 @@ pub async fn connect_loopback(url: &LoopbackUrl, timeout: Duration) -> Result<Tc
                     return match first_err {
                         Ok(Err(e)) => Err(format!("connect failed: {}", e)),
                         Err(_) => Err("connect timeout".to_string()),
-                        Ok(Ok(_)) => unreachable!(),
+                        Ok(Ok(s)) => Ok(s),
                     };
                 }
                 let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, url.port));
@@ -230,7 +241,7 @@ pub async fn connect_loopback(url: &LoopbackUrl, timeout: Duration) -> Result<Tc
                         return match first_err {
                             Ok(Err(e)) => Err(format!("connect failed: {}", e)),
                             Err(_) => Err("connect timeout".to_string()),
-                            Ok(Ok(_)) => unreachable!(),
+                            Ok(Ok(s)) => Ok(s),
                         };
                     }
                 }
@@ -571,5 +582,22 @@ mod tests {
         assert_eq!(offline_res.consecutive_failures, 1);
         assert!(offline_res.last_ok_at_ms.is_some());
         assert!(offline_res.last_error.is_some());
+    }
+
+    #[test]
+    fn parse_loopback_http_url_handles_multibyte_utf8_without_panic() {
+        for raw in [
+            "你好世界http://127.0.0.1:7310",
+            "🚀✨🔥http://localhost",
+            "中文",
+            "http://[::1]:80/你",
+            "http://[::1]你好",
+            "",
+        ] {
+            let _ = parse_loopback_http_url(raw);
+        }
+        assert!(parse_loopback_http_url("你好世界http://127.0.0.1:7310").is_err());
+        assert!(parse_loopback_http_url("🚀✨🔥http://localhost").is_err());
+        assert!(parse_loopback_http_url("http://127.0.0.1:7310/ok").is_ok());
     }
 }

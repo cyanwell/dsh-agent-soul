@@ -193,6 +193,15 @@ pub struct PrevIndexSnapshot {
 }
 
 impl KernelIndex {
+    /// Clones only lightweight `Arc` handles so HTTP handlers can release the `RwLock`
+    /// read guard immediately before running search on `spawn_blocking`.
+    pub fn search_snapshot(&self) -> Vec<(String, Arc<Vec<IndexRow>>)> {
+        self.rows_by_sid
+            .iter()
+            .map(|(sid, rows)| (sid.clone(), Arc::clone(rows)))
+            .collect()
+    }
+
     pub fn snapshot_for_refresh(&self) -> Option<PrevIndexSnapshot> {
         if !self.built {
             return None;
@@ -790,12 +799,44 @@ pub fn build_or_refresh_index(
         rows_by_sid.insert(sid, Arc::new(rows));
     }
 
+    let mut to_load: Vec<(String, PathBuf)> = Vec::new();
     for m in &metas {
         if loaded_from_cache.contains(&m.id) || rows_by_sid.contains_key(&m.id) {
             continue;
         }
-        let idx_path = sessions_root.join(&m.id).join("index.jsonl");
-        rows_by_sid.insert(m.id.clone(), Arc::new(read_index_jsonl(&idx_path)));
+        to_load.push((m.id.clone(), sessions_root.join(&m.id).join("index.jsonl")));
+    }
+
+    const INDEX_BUILD_PARALLEL_MIN_SESSIONS: usize = 4;
+    let max_threads = crate::kernel_max_threads();
+    if to_load.len() >= INDEX_BUILD_PARALLEL_MIN_SESSIONS && max_threads > 1 {
+        let threads = max_threads.min(to_load.len());
+        let chunk_size = (to_load.len() + threads - 1) / threads;
+        let loaded_chunks: Vec<Vec<(String, Arc<Vec<IndexRow>>)>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(threads);
+            for chunk in to_load.chunks(chunk_size) {
+                handles.push(s.spawn(move || {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for (sid, idx_path) in chunk {
+                        out.push((sid.clone(), Arc::new(read_index_jsonl(idx_path))));
+                    }
+                    out
+                }));
+            }
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
+        for chunk in loaded_chunks {
+            for (sid, rows) in chunk {
+                rows_by_sid.insert(sid, rows);
+            }
+        }
+    } else {
+        for (sid, idx_path) in to_load {
+            rows_by_sid.insert(sid, Arc::new(read_index_jsonl(&idx_path)));
+        }
     }
 
     let total_rows = rows_by_sid.values().map(|v| v.len()).sum();
@@ -894,6 +935,7 @@ pub fn search_rows(sid: &str, rows: &[IndexRow], q: &str, limit: usize) -> Vec<S
     hits
 }
 
+#[cfg(test)]
 pub fn search_session(idx: &KernelIndex, sid: &str, q: &str, limit: usize) -> Vec<SearchHit> {
     let Some(rows) = idx.rows_by_sid.get(sid) else {
         return Vec::new();
@@ -901,34 +943,142 @@ pub fn search_session(idx: &KernelIndex, sid: &str, q: &str, limit: usize) -> Ve
     search_rows(sid, rows.as_slice(), q, limit)
 }
 
-pub fn search_all(idx: &KernelIndex, q: &str, limit: usize) -> Vec<SearchHit> {
+const SEARCH_ALL_PARALLEL_THRESHOLD: usize = 4096;
+
+pub fn search_all_from_snapshot(
+    snapshot: &[(String, Arc<Vec<IndexRow>>)],
+    total_rows: usize,
+    q: &str,
+    limit: usize,
+) -> Vec<SearchHit> {
+    search_all_from_snapshot_inner(snapshot, total_rows, q, limit, false)
+}
+
+fn search_all_from_snapshot_inner(
+    snapshot: &[(String, Arc<Vec<IndexRow>>)],
+    total_rows: usize,
+    q: &str,
+    limit: usize,
+    force_serial: bool,
+) -> Vec<SearchHit> {
     let ql = q.trim().to_lowercase();
-    if ql.is_empty() || limit == 0 {
+    if ql.is_empty() || limit == 0 || snapshot.is_empty() {
         return Vec::new();
     }
     let terms = tokenize(&ql);
     if terms.is_empty() {
         return Vec::new();
     }
-    let matcher = QueryMatcher::new(&ql, &terms);
-    let mut hits = Vec::new();
 
-    for (sid, rows) in &idx.rows_by_sid {
-        for r in rows.iter() {
-            if let Some(score) = matcher.score(r.lower_str()) {
-                hits.push(SearchHit {
-                    session_id: sid.clone(),
-                    seq: r.seq,
-                    t: r.t,
-                    kind: r.kind.clone(),
-                    text: r.text.clone(),
-                    score,
-                });
+    let max_threads = crate::kernel_max_threads();
+    let threads = if !force_serial
+        && total_rows >= SEARCH_ALL_PARALLEL_THRESHOLD
+        && snapshot.len() >= 2
+        && max_threads > 1
+    {
+        max_threads.min(snapshot.len())
+    } else {
+        1
+    };
+
+    if threads <= 1 {
+        let matcher = QueryMatcher::new(&ql, &terms);
+        let mut hits = Vec::new();
+        for (sid, rows) in snapshot {
+            for r in rows.iter() {
+                if let Some(score) = matcher.score(r.lower_str()) {
+                    hits.push(SearchHit {
+                        session_id: sid.clone(),
+                        seq: r.seq,
+                        t: r.t,
+                        kind: r.kind.clone(),
+                        text: r.text.clone(),
+                        score,
+                    });
+                }
             }
         }
+        sort_and_truncate_hits(&mut hits, limit);
+        return hits;
     }
-    sort_and_truncate_hits(&mut hits, limit);
-    hits
+
+    let chunk_size = (snapshot.len() + threads - 1) / threads;
+    let partial_hits: Vec<Vec<SearchHit>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for chunk in snapshot.chunks(chunk_size) {
+            let ql_ref = ql.as_str();
+            let terms_ref = terms.as_slice();
+            handles.push(s.spawn(move || {
+                let matcher = QueryMatcher::new(ql_ref, terms_ref);
+                let mut local = Vec::new();
+                for (sid, rows) in chunk {
+                    for r in rows.iter() {
+                        if let Some(score) = matcher.score(r.lower_str()) {
+                            local.push(SearchHit {
+                                session_id: sid.clone(),
+                                seq: r.seq,
+                                t: r.t,
+                                kind: r.kind.clone(),
+                                text: r.text.clone(),
+                                score,
+                            });
+                        }
+                    }
+                }
+                sort_and_truncate_hits(&mut local, limit);
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
+
+    let mut merged = Vec::with_capacity(partial_hits.iter().map(|v| v.len()).sum());
+    for part in partial_hits {
+        merged.extend(part);
+    }
+    sort_and_truncate_hits(&mut merged, limit);
+    merged
+}
+
+#[cfg(test)]
+pub fn search_all(idx: &KernelIndex, q: &str, limit: usize) -> Vec<SearchHit> {
+    let ql = q.trim().to_lowercase();
+    if ql.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let max_threads = crate::kernel_max_threads();
+    if idx.total_rows < SEARCH_ALL_PARALLEL_THRESHOLD
+        || idx.rows_by_sid.len() < 2
+        || max_threads <= 1
+    {
+        let terms = tokenize(&ql);
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        let matcher = QueryMatcher::new(&ql, &terms);
+        let mut hits = Vec::new();
+        for (sid, rows) in &idx.rows_by_sid {
+            for r in rows.iter() {
+                if let Some(score) = matcher.score(r.lower_str()) {
+                    hits.push(SearchHit {
+                        session_id: sid.clone(),
+                        seq: r.seq,
+                        t: r.t,
+                        kind: r.kind.clone(),
+                        text: r.text.clone(),
+                        score,
+                    });
+                }
+            }
+        }
+        sort_and_truncate_hits(&mut hits, limit);
+        return hits;
+    }
+    let snapshot = idx.search_snapshot();
+    search_all_from_snapshot_inner(&snapshot, idx.total_rows, q, limit, false)
 }
 
 pub fn read_frames(
@@ -1000,7 +1150,9 @@ pub fn read_frames(
     let mut text = String::from_utf8_lossy(&buf).into_owned();
     if start_pos > 0 {
         if let Some(pos) = text.find('\n') {
-            text = text[pos + 1..].to_string();
+            if let Some(rest) = text.get(pos + 1..) {
+                text = rest.to_string();
+            }
         }
     }
     let mut frames = Vec::new();
@@ -1015,6 +1167,529 @@ pub fn read_frames(
     }
     let start = frames.len().saturating_sub(limit);
     Some((header, frames.split_off(start)))
+}
+
+pub const BATCH_OPEN_MAX_ITEMS: usize = 128;
+pub const BATCH_OPEN_DEFAULT_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub const BATCH_OPEN_HARD_MAX_BYTES: usize = 8 * 1024 * 1024;
+const BATCH_OPEN_MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SESSION_ID_LEN: usize = 256;
+
+/// Validates a session ID against path traversal, Windows drive/ADS prefixes,
+/// separators, `.`/`..`, NULs, control chars, and excessive length.
+pub fn is_valid_session_id(sid: &str) -> bool {
+    if sid.is_empty()
+        || sid.len() > MAX_SESSION_ID_LEN
+        || sid == "."
+        || sid.contains("..")
+        || sid.contains('/')
+        || sid.contains('\\')
+        || sid.contains(':')
+        || sid.contains('\0')
+        || sid.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let mut comps = Path::new(sid).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct BatchOpenItem {
+    #[serde(default, alias = "sessionId")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub seq: Option<i64>,
+    #[serde(default)]
+    pub ptr: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct BatchOpenRequest {
+    #[serde(default)]
+    pub items: Vec<BatchOpenItem>,
+    #[serde(default, alias = "maxBytes")]
+    pub max_bytes: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchOpenResultItem {
+    pub index: usize,
+    pub session_id: String,
+    pub seq: i64,
+    pub ok: bool,
+    pub found: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchOpenResponse {
+    pub ok: bool,
+    pub engine: &'static str,
+    pub requested: usize,
+    pub found: usize,
+    pub missing: usize,
+    pub truncated: bool,
+    #[serde(rename = "totalBytes")]
+    pub total_bytes: usize,
+    pub results: Vec<BatchOpenResultItem>,
+    #[serde(rename = "tookMs")]
+    pub took_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct FrameSeqProbe {
+    seq: Option<i64>,
+}
+
+/// Parses a frame pointer of the form `<session_id>#<seq>` or `<session_id>:<seq>`.
+pub fn parse_frame_ptr(raw: &str) -> Result<(String, i64), &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("INVALID_PTR");
+    }
+    let (sid, seq_str) = trimmed
+        .rsplit_once('#')
+        .or_else(|| trimmed.rsplit_once(':'))
+        .ok_or("INVALID_PTR")?;
+    let sid = sid.trim();
+    if !is_valid_session_id(sid) {
+        return Err("INVALID_SESSION_ID");
+    }
+    let seq = seq_str.trim().parse::<i64>().map_err(|_| "INVALID_SEQ")?;
+    if seq < 0 {
+        return Err("INVALID_SEQ");
+    }
+    Ok((sid.to_string(), seq))
+}
+
+/// Reads a single line up to `max_bytes`; returns `Ok(None)` on EOF or `Ok(Some(Some(buf)))`
+/// for a complete bounded line, or `Ok(Some(None))` when a line exceeded `max_bytes` (drained safely).
+fn read_bounded_line(
+    reader: &mut BufReader<File>,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<Option<()>>> {
+    buf.clear();
+    let mut overflowed = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return if buf.is_empty() && !overflowed {
+                Ok(None)
+            } else if overflowed {
+                Ok(Some(None))
+            } else {
+                Ok(Some(Some(())))
+            };
+        }
+        if let Some(pos) = memchr::memchr(b'\n', avail) {
+            let take = pos + 1;
+            if !overflowed {
+                if buf.len().saturating_add(take) <= max_bytes {
+                    if let Some(chunk) = avail.get(..take) {
+                        buf.extend_from_slice(chunk);
+                    }
+                } else {
+                    overflowed = true;
+                    buf.clear();
+                }
+            }
+            reader.consume(take);
+            return if overflowed {
+                Ok(Some(None))
+            } else {
+                Ok(Some(Some(())))
+            };
+        } else {
+            let take = avail.len();
+            if !overflowed {
+                if buf.len().saturating_add(take) <= max_bytes {
+                    buf.extend_from_slice(avail);
+                } else {
+                    overflowed = true;
+                    buf.clear();
+                }
+            }
+            reader.consume(take);
+        }
+    }
+}
+
+const BATCH_OPEN_PARALLEL_MIN_SESSIONS: usize = 4;
+
+struct SessionBatchScanResult {
+    fetched: Vec<((String, i64), (Value, usize))>,
+    missing_sessions: Vec<String>,
+    oversized: Vec<(String, i64)>,
+    budget_hit: Vec<(String, i64)>,
+    truncated: bool,
+}
+
+fn scan_batch_sessions(
+    sessions_root: &Path,
+    jobs: Vec<(String, HashSet<i64>)>,
+    max_bytes: usize,
+    enforce_running_budget: bool,
+) -> SessionBatchScanResult {
+    let seq_finder = Finder::new(b"\"seq\"");
+    let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut fetched = Vec::new();
+    let mut missing_sessions = Vec::new();
+    let mut oversized = Vec::new();
+    let mut budget_hit = Vec::new();
+    let mut fetched_bytes: usize = 0;
+    let mut truncated = false;
+
+    for (sid, mut needed) in jobs {
+        let fp = sessions_root.join(&sid).join("frames.jsonl");
+        let Ok(file) = File::open(&fp) else {
+            missing_sessions.push(sid);
+            continue;
+        };
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        while !needed.is_empty() {
+            match read_bounded_line(&mut reader, &mut line_buf, BATCH_OPEN_MAX_LINE_BYTES) {
+                Ok(None) => break,
+                Ok(Some(None)) => continue,
+                Err(_) => break,
+                Ok(Some(Some(()))) => {}
+            }
+            // Fast-reject lines that do not contain `"seq"` before running JSON probe parse.
+            if seq_finder.find(&line_buf).is_none() {
+                continue;
+            }
+            let Ok(raw_line) = std::str::from_utf8(&line_buf) else {
+                continue;
+            };
+            let t = raw_line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let Ok(probe) = serde_json::from_str::<FrameSeqProbe>(t) else {
+                continue;
+            };
+            let Some(seq) = probe.seq else {
+                continue;
+            };
+            if !needed.contains(&seq) {
+                continue;
+            }
+            needed.remove(&seq);
+            let frame_bytes = t.len();
+            if frame_bytes > max_bytes {
+                oversized.push((sid.clone(), seq));
+                truncated = true;
+                continue;
+            }
+            if enforce_running_budget && fetched_bytes.saturating_add(frame_bytes) > max_bytes {
+                budget_hit.push((sid.clone(), seq));
+                truncated = true;
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(t) {
+                fetched_bytes = fetched_bytes.saturating_add(frame_bytes);
+                fetched.push(((sid.clone(), seq), (val, frame_bytes)));
+            }
+        }
+    }
+
+    SessionBatchScanResult {
+        fetched,
+        missing_sessions,
+        oversized,
+        budget_hit,
+        truncated,
+    }
+}
+
+/// 3FS-USRBIO-inspired batched read-only frame open:
+/// deduplicates file opens by `session_id`, performs one bounded sequential pass per session
+/// with early exit when all requested `seq`s are found, runs multi-session batches in parallel
+/// (bounded by `kernel_max_threads()`), and enforces strict item/byte limits.
+pub fn batch_open_frames(
+    data_dir: &Path,
+    items: &[BatchOpenItem],
+    requested_max_bytes: Option<usize>,
+) -> Result<BatchOpenResponse, (&'static str, String)> {
+    batch_open_frames_inner(data_dir, items, requested_max_bytes, false)
+}
+
+fn batch_open_frames_inner(
+    data_dir: &Path,
+    items: &[BatchOpenItem],
+    requested_max_bytes: Option<usize>,
+    force_serial: bool,
+) -> Result<BatchOpenResponse, (&'static str, String)> {
+    let t0 = Instant::now();
+    if items.len() > BATCH_OPEN_MAX_ITEMS {
+        return Err((
+            "BATCH_TOO_LARGE",
+            format!(
+                "batch size {} exceeds limit {}",
+                items.len(),
+                BATCH_OPEN_MAX_ITEMS
+            ),
+        ));
+    }
+    if items.is_empty() {
+        return Ok(BatchOpenResponse {
+            ok: true,
+            engine: "rust",
+            requested: 0,
+            found: 0,
+            missing: 0,
+            truncated: false,
+            total_bytes: 0,
+            results: Vec::new(),
+            took_ms: t0.elapsed().as_millis() as u64,
+        });
+    }
+
+    let max_bytes = requested_max_bytes
+        .unwrap_or(BATCH_OPEN_DEFAULT_MAX_BYTES)
+        .clamp(1024, BATCH_OPEN_HARD_MAX_BYTES);
+
+    enum ResolvedTarget {
+        Valid { sid: String, seq: i64 },
+        Invalid { sid: String, seq: i64, err: &'static str },
+    }
+
+    let mut resolved: Vec<ResolvedTarget> = Vec::with_capacity(items.len());
+    let mut needed_by_sid: HashMap<String, HashSet<i64>> = HashMap::new();
+    let mut sid_order: Vec<String> = Vec::new();
+
+    for item in items {
+        let ptr_res = item.ptr.as_deref().map(parse_frame_ptr);
+        let explicit_sid = item.session_id.as_deref().map(str::trim);
+        let explicit_seq = item.seq;
+
+        let target = match (ptr_res, explicit_sid, explicit_seq) {
+            (Some(Ok((psid, pseq))), Some(esid), Some(eseq))
+                if psid != esid || pseq != eseq =>
+            {
+                ResolvedTarget::Invalid {
+                    sid: psid,
+                    seq: pseq,
+                    err: "PTR_FIELD_MISMATCH",
+                }
+            }
+            (Some(Ok((psid, pseq))), Some(esid), None) if psid != esid => ResolvedTarget::Invalid {
+                sid: psid,
+                seq: pseq,
+                err: "PTR_FIELD_MISMATCH",
+            },
+            (Some(Ok((psid, pseq))), None, Some(eseq)) if pseq != eseq => ResolvedTarget::Invalid {
+                sid: psid,
+                seq: pseq,
+                err: "PTR_FIELD_MISMATCH",
+            },
+            (Some(Ok((sid, seq))), _, _) => ResolvedTarget::Valid { sid, seq },
+            (Some(Err(err)), esid, eseq) => ResolvedTarget::Invalid {
+                sid: esid.unwrap_or("").to_string(),
+                seq: eseq.unwrap_or(-1),
+                err,
+            },
+            (None, Some(sid), Some(seq)) => {
+                if !is_valid_session_id(sid) {
+                    ResolvedTarget::Invalid {
+                        sid: sid.to_string(),
+                        seq,
+                        err: "INVALID_SESSION_ID",
+                    }
+                } else if seq < 0 {
+                    ResolvedTarget::Invalid {
+                        sid: sid.to_string(),
+                        seq,
+                        err: "INVALID_SEQ",
+                    }
+                } else {
+                    ResolvedTarget::Valid {
+                        sid: sid.to_string(),
+                        seq,
+                    }
+                }
+            }
+            (None, sid_opt, seq_opt) => ResolvedTarget::Invalid {
+                sid: sid_opt.unwrap_or("").to_string(),
+                seq: seq_opt.unwrap_or(-1),
+                err: "MISSING_SESSION_OR_SEQ",
+            },
+        };
+
+        if let ResolvedTarget::Valid { ref sid, seq } = target {
+            if !needed_by_sid.contains_key(sid) {
+                sid_order.push(sid.clone());
+            }
+            needed_by_sid.entry(sid.clone()).or_default().insert(seq);
+        }
+        resolved.push(target);
+    }
+
+    let mut ordered_jobs: Vec<(String, HashSet<i64>)> = Vec::with_capacity(sid_order.len());
+    for sid in sid_order {
+        if let Some(seqs) = needed_by_sid.remove(&sid) {
+            ordered_jobs.push((sid, seqs));
+        }
+    }
+
+    let mut fetched: HashMap<(String, i64), (Value, usize)> = HashMap::new();
+    let mut session_missing: HashSet<String> = HashSet::new();
+    let mut budget_hit_keys: HashSet<(String, i64)> = HashSet::new();
+    let mut oversized_keys: HashSet<(String, i64)> = HashSet::new();
+    let mut truncated = false;
+
+    let sessions_root = data_dir.join("sessions");
+    let max_threads = crate::kernel_max_threads();
+    let use_parallel =
+        !force_serial && ordered_jobs.len() >= BATCH_OPEN_PARALLEL_MIN_SESSIONS && max_threads > 1;
+
+    if use_parallel {
+        let threads = max_threads.min(ordered_jobs.len());
+        let mut buckets: Vec<Vec<(String, HashSet<i64>)>> =
+            (0..threads).map(|_| Vec::new()).collect();
+        for (idx, job) in ordered_jobs.into_iter().enumerate() {
+            buckets[idx % threads].push(job);
+        }
+        let outcomes: Vec<SessionBatchScanResult> = std::thread::scope(|s| {
+            let root_ref = sessions_root.as_path();
+            let mut handles = Vec::with_capacity(buckets.len());
+            for bucket in buckets {
+                handles.push(s.spawn(move || {
+                    scan_batch_sessions(root_ref, bucket, max_bytes, false)
+                }));
+            }
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
+        for out in outcomes {
+            if out.truncated {
+                truncated = true;
+            }
+            for sid in out.missing_sessions {
+                session_missing.insert(sid);
+            }
+            for k in out.oversized {
+                oversized_keys.insert(k);
+            }
+            for k in out.budget_hit {
+                budget_hit_keys.insert(k);
+            }
+            for (k, v) in out.fetched {
+                fetched.insert(k, v);
+            }
+        }
+    } else {
+        let out = scan_batch_sessions(&sessions_root, ordered_jobs, max_bytes, true);
+        if out.truncated {
+            truncated = true;
+        }
+        for sid in out.missing_sessions {
+            session_missing.insert(sid);
+        }
+        for k in out.oversized {
+            oversized_keys.insert(k);
+        }
+        for k in out.budget_hit {
+            budget_hit_keys.insert(k);
+        }
+        for (k, v) in out.fetched {
+            fetched.insert(k, v);
+        }
+    }
+
+    let mut results = Vec::with_capacity(resolved.len());
+    let mut found_count = 0usize;
+    let mut missing_count = 0usize;
+    let mut emitted_bytes: usize = 0;
+    for (index, target) in resolved.into_iter().enumerate() {
+        match target {
+            ResolvedTarget::Invalid { sid, seq, err } => {
+                missing_count += 1;
+                results.push(BatchOpenResultItem {
+                    index,
+                    session_id: sid,
+                    seq,
+                    ok: false,
+                    found: false,
+                    frame: None,
+                    error: Some(err.to_string()),
+                    bytes: None,
+                });
+            }
+            ResolvedTarget::Valid { sid, seq } => {
+                if let Some((frame, frame_bytes)) = fetched.get(&(sid.clone(), seq)) {
+                    if emitted_bytes.saturating_add(*frame_bytes) > max_bytes {
+                        truncated = true;
+                        missing_count += 1;
+                        results.push(BatchOpenResultItem {
+                            index,
+                            session_id: sid,
+                            seq,
+                            ok: false,
+                            found: false,
+                            frame: None,
+                            error: Some("BATCH_BYTE_BUDGET_EXCEEDED".to_string()),
+                            bytes: None,
+                        });
+                    } else {
+                        emitted_bytes = emitted_bytes.saturating_add(*frame_bytes);
+                        found_count += 1;
+                        results.push(BatchOpenResultItem {
+                            index,
+                            session_id: sid,
+                            seq,
+                            ok: true,
+                            found: true,
+                            frame: Some(frame.clone()),
+                            error: None,
+                            bytes: Some(*frame_bytes),
+                        });
+                    }
+                } else {
+                    missing_count += 1;
+                    let err_code = if session_missing.contains(&sid) {
+                        "SESSION_NOT_FOUND"
+                    } else if oversized_keys.contains(&(sid.clone(), seq)) {
+                        "FRAME_TOO_LARGE"
+                    } else if budget_hit_keys.contains(&(sid.clone(), seq)) {
+                        "BATCH_BYTE_BUDGET_EXCEEDED"
+                    } else {
+                        "FRAME_NOT_FOUND"
+                    };
+                    results.push(BatchOpenResultItem {
+                        index,
+                        session_id: sid,
+                        seq,
+                        ok: false,
+                        found: false,
+                        frame: None,
+                        error: Some(err_code.to_string()),
+                        bytes: None,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(BatchOpenResponse {
+        ok: true,
+        engine: "rust",
+        requested: results.len(),
+        found: found_count,
+        missing: missing_count,
+        truncated,
+        total_bytes: emitted_bytes,
+        results,
+        took_ms: t0.elapsed().as_millis() as u64,
+    })
 }
 
 #[cfg(test)]
@@ -1371,5 +2046,447 @@ mod tests {
         assert_eq!(m137_after.lines, 138);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_open_frames_handles_mixed_ptrs_missing_corrupt_and_limits() {
+        let dir = make_temp_dir("batch_open_edges");
+        let s1 = dir.join("sessions").join("s_alpha");
+        fs::create_dir_all(&s1).expect("mkdir s_alpha");
+        let mut f = File::create(s1.join("frames.jsonl")).expect("create frames");
+        writeln!(f, "{{\"type\":\"session\",\"id\":\"s_alpha\",\"t\":1000}}").unwrap();
+        writeln!(f, "{{not valid json at all").unwrap();
+        writeln!(f, "{{\"seq\":1,\"type\":\"u\",\"text\":\"hello 中文🚀\"}}").unwrap();
+        writeln!(f, "{{\"seq\":2,\"type\":\"a\",\"text\":\"world\"}}").unwrap();
+        writeln!(f, "{{\"seq\":5,\"type\":\"u\",\"text\":\"fifth\"}}").unwrap();
+        drop(f);
+
+        // Oversized batch rejected strictly
+        let oversized: Vec<BatchOpenItem> = (0..=BATCH_OPEN_MAX_ITEMS)
+            .map(|i| BatchOpenItem {
+                session_id: Some("s_alpha".into()),
+                seq: Some(i as i64),
+                ptr: None,
+            })
+            .collect();
+        let err = batch_open_frames(&dir, &oversized, None).unwrap_err();
+        assert_eq!(err.0, "BATCH_TOO_LARGE");
+
+        // Empty batch returns 200-equivalent empty response
+        let empty = batch_open_frames(&dir, &[], None).expect("empty ok");
+        assert_eq!(empty.requested, 0);
+        assert_eq!(empty.found, 0);
+        assert_eq!(empty.missing, 0);
+
+        // Mixed valid, duplicate, ptr, missing frame, missing session, traversal, negative seq, mismatch
+        let items = vec![
+            BatchOpenItem {
+                session_id: Some("s_alpha".into()),
+                seq: Some(1),
+                ptr: None,
+            },
+            BatchOpenItem {
+                session_id: None,
+                seq: None,
+                ptr: Some("s_alpha#5".into()),
+            },
+            BatchOpenItem {
+                session_id: None,
+                seq: None,
+                ptr: Some("s_alpha:1".into()),
+            },
+            BatchOpenItem {
+                session_id: Some("s_alpha".into()),
+                seq: Some(999),
+                ptr: None,
+            },
+            BatchOpenItem {
+                session_id: Some("s_missing".into()),
+                seq: Some(0),
+                ptr: None,
+            },
+            BatchOpenItem {
+                session_id: Some("../escape".into()),
+                seq: Some(0),
+                ptr: None,
+            },
+            BatchOpenItem {
+                session_id: Some("s_alpha".into()),
+                seq: Some(-3),
+                ptr: None,
+            },
+            BatchOpenItem {
+                session_id: Some("s_alpha".into()),
+                seq: Some(2),
+                ptr: Some("s_alpha#5".into()),
+            },
+        ];
+        let resp = batch_open_frames(&dir, &items, None).expect("batch ok");
+        assert_eq!(resp.requested, 8);
+        assert_eq!(resp.found, 3);
+        assert_eq!(resp.missing, 5);
+        assert!(!resp.truncated);
+        assert_eq!(
+            resp.results[0].frame.as_ref().unwrap()["text"],
+            "hello 中文🚀"
+        );
+        assert_eq!(resp.results[1].frame.as_ref().unwrap()["seq"], 5);
+        assert_eq!(resp.results[2].frame.as_ref().unwrap()["seq"], 1);
+        assert_eq!(resp.results[3].error.as_deref(), Some("FRAME_NOT_FOUND"));
+        assert_eq!(resp.results[4].error.as_deref(), Some("SESSION_NOT_FOUND"));
+        assert_eq!(resp.results[5].error.as_deref(), Some("INVALID_SESSION_ID"));
+        assert_eq!(resp.results[6].error.as_deref(), Some("INVALID_SEQ"));
+        assert_eq!(resp.results[7].error.as_deref(), Some("PTR_FIELD_MISMATCH"));
+
+        // Tight byte budget marks truncation cleanly without panicking
+        let big_dir = dir.join("sessions").join("s_big");
+        fs::create_dir_all(&big_dir).expect("mkdir s_big");
+        let mut fb = File::create(big_dir.join("frames.jsonl")).expect("create big frames");
+        let pad = "a".repeat(900);
+        writeln!(fb, "{{\"seq\":1,\"type\":\"u\",\"text\":\"{}\"}}", pad).unwrap();
+        writeln!(fb, "{{\"seq\":2,\"type\":\"u\",\"text\":\"{}\"}}", pad).unwrap();
+        drop(fb);
+
+        let budget_items = vec![
+            BatchOpenItem {
+                session_id: Some("s_big".into()),
+                seq: Some(1),
+                ptr: None,
+            },
+            BatchOpenItem {
+                session_id: Some("s_big".into()),
+                seq: Some(2),
+                ptr: None,
+            },
+        ];
+        let budget_resp = batch_open_frames(&dir, &budget_items, Some(1024)).expect("budget ok");
+        assert!(budget_resp.truncated);
+        assert_eq!(budget_resp.found, 1);
+        assert_eq!(budget_resp.missing, 1);
+        assert!(budget_resp
+            .results
+            .iter()
+            .any(|r| r.error.as_deref() == Some("BATCH_BYTE_BUDGET_EXCEEDED")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_open_concurrent_reads_and_bounded_line_recovery() {
+        let dir = make_temp_dir("batch_open_concurrent");
+        let s1 = dir.join("sessions").join("s_conc");
+        fs::create_dir_all(&s1).expect("mkdir s_conc");
+        let mut f = File::create(s1.join("frames.jsonl")).expect("create frames");
+        writeln!(f, "{{\"seq\":1,\"type\":\"u\",\"text\":\"first\"}}").unwrap();
+        // Oversized single line (> BATCH_OPEN_MAX_LINE_BYTES) skipped cleanly without OOM
+        write!(f, "{{\"seq\":2,\"type\":\"u\",\"text\":\"").unwrap();
+        let huge_chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..34 {
+            f.write_all(&huge_chunk).unwrap();
+        }
+        writeln!(f, "\"}}").unwrap();
+        writeln!(f, "{{\"seq\":3,\"type\":\"a\",\"text\":\"after_huge\"}}").unwrap();
+        drop(f);
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let d = dir.clone();
+                std::thread::spawn(move || {
+                    let items = vec![
+                        BatchOpenItem {
+                            session_id: Some("s_conc".into()),
+                            seq: Some(1),
+                            ptr: None,
+                        },
+                        BatchOpenItem {
+                            session_id: Some("s_conc".into()),
+                            seq: Some(2),
+                            ptr: None,
+                        },
+                        BatchOpenItem {
+                            session_id: Some("s_conc".into()),
+                            seq: Some(3),
+                            ptr: None,
+                        },
+                    ];
+                    let r = batch_open_frames(&d, &items, None).expect("concurrent batch ok");
+                    assert_eq!(r.found, 2);
+                    assert_eq!(r.results[0].found, true);
+                    assert_eq!(r.results[1].found, false);
+                    assert_eq!(r.results[2].frame.as_ref().unwrap()["text"], "after_huge");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("thread finished without panic");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn line_count_cache_recovers_safely_under_concurrent_access() {
+        let dir = make_temp_dir("line_cache_conc");
+        let fp = dir.join("sample.jsonl");
+        fs::write(&fp, "{\"seq\":1}\n{\"seq\":2}\n").unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let p = fp.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        assert_eq!(count_exact_lines_cached(&p, 20, 1234.0), 2);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("ok");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_valid_session_id_and_batch_open_reject_windows_drive_ads_and_dot() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "C:",
+            "C:foo",
+            "foo:stream",
+            "foo\0bar",
+            "foo\nbar",
+        ] {
+            assert!(!is_valid_session_id(bad), "expected reject for {:?}", bad);
+        }
+        assert!(is_valid_session_id("s_alpha-1.2"));
+
+        let dir = make_temp_dir("batch_open_win_escape");
+        let items = vec![
+            BatchOpenItem {
+                session_id: Some("C:".into()),
+                seq: Some(1),
+                ptr: None,
+            },
+            BatchOpenItem {
+                session_id: None,
+                seq: None,
+                ptr: Some("C:foo#1".into()),
+            },
+            BatchOpenItem {
+                session_id: Some(".".into()),
+                seq: Some(1),
+                ptr: None,
+            },
+        ];
+        let resp = batch_open_frames(&dir, &items, None).expect("rejects cleanly");
+        assert_eq!(resp.found, 0);
+        assert_eq!(resp.missing, 3);
+        for r in &resp.results {
+            assert_eq!(r.error.as_deref(), Some("INVALID_SESSION_ID"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_open_duplicate_ptrs_respect_emitted_byte_budget() {
+        let dir = make_temp_dir("batch_open_dup_budget");
+        let sdir = dir.join("sessions").join("s_dup");
+        fs::create_dir_all(&sdir).expect("mkdir s_dup");
+        let pad = "z".repeat(900);
+        fs::write(
+            sdir.join("frames.jsonl"),
+            format!("{{\"seq\":7,\"type\":\"u\",\"text\":\"{}\"}}\n", pad),
+        )
+        .expect("write frame");
+
+        // Request the same ~935-byte frame 4 times with max_bytes=1024 -> only 1 emitted, 3 rejected
+        let items: Vec<BatchOpenItem> = (0..4)
+            .map(|_| BatchOpenItem {
+                session_id: Some("s_dup".into()),
+                seq: Some(7),
+                ptr: None,
+            })
+            .collect();
+        let resp = batch_open_frames(&dir, &items, Some(1024)).expect("dup budget ok");
+        assert!(resp.truncated);
+        assert_eq!(resp.requested, 4);
+        assert_eq!(resp.found, 1);
+        assert_eq!(resp.missing, 3);
+        assert!(resp.total_bytes <= 1024);
+        assert!(resp.results[0].found);
+        for r in &resp.results[1..] {
+            assert!(!r.found);
+            assert_eq!(r.error.as_deref(), Some("BATCH_BYTE_BUDGET_EXCEEDED"));
+            assert!(r.frame.is_none());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bench_batch_open_serial_vs_parallel_and_parity() {
+        let dir = make_temp_dir("bench-batch-open");
+        let sessions_dir = dir.join("sessions");
+        let num_sessions = 16usize;
+        let frames_per_session = 3000usize;
+        let mut items = Vec::with_capacity(num_sessions * 2);
+
+        for s in 0..num_sessions {
+            let sid = format!("bench_s{:02}", s);
+            let sdir = sessions_dir.join(&sid);
+            fs::create_dir_all(&sdir).expect("mkdir session");
+            let mut body = String::with_capacity(frames_per_session * 120);
+            // Non-frame header line without "seq" exercises fast-reject path
+            body.push_str(
+                r#"{"type":"session","id":"hdr","createdAt":1700000000,"cwd":"/mock"}"#,
+            );
+            body.push('\n');
+            for seq in 0..frames_per_session {
+                body.push_str(&format!(
+                    "{{\"seq\":{},\"t\":{},\"type\":\"msg\",\"text\":\"payload_{}_{}_alpha_beta_gamma_delta_0123456789\"}}\n",
+                    seq,
+                    1700000000 + seq,
+                    s,
+                    seq
+                ));
+            }
+            fs::write(sdir.join("frames.jsonl"), body).expect("write frames");
+            items.push(BatchOpenItem {
+                session_id: Some(sid.clone()),
+                seq: Some((frames_per_session - 5) as i64),
+                ptr: None,
+            });
+            items.push(BatchOpenItem {
+                session_id: Some(sid),
+                seq: Some((frames_per_session / 2) as i64),
+                ptr: None,
+            });
+        }
+
+        // Parity check
+        let ser_check = batch_open_frames_inner(&dir, &items, None, true).expect("serial");
+        let par_check = batch_open_frames_inner(&dir, &items, None, false).expect("parallel");
+        assert_eq!(ser_check.found, par_check.found);
+        assert_eq!(ser_check.missing, par_check.missing);
+        assert_eq!(ser_check.total_bytes, par_check.total_bytes);
+        assert_eq!(ser_check.truncated, par_check.truncated);
+        assert_eq!(ser_check.found, items.len());
+        for (a, b) in ser_check.results.iter().zip(par_check.results.iter()) {
+            assert_eq!(a.session_id, b.session_id);
+            assert_eq!(a.seq, b.seq);
+            assert_eq!(a.bytes, b.bytes);
+            assert_eq!(a.frame, b.frame);
+        }
+
+        let iters = 5;
+        let t_ser = Instant::now();
+        for _ in 0..iters {
+            let r = batch_open_frames_inner(&dir, &items, None, true).expect("ser iter");
+            assert_eq!(r.found, items.len());
+        }
+        let ser_ms = t_ser.elapsed().as_secs_f64() * 1000.0;
+
+        let t_par = Instant::now();
+        for _ in 0..iters {
+            let r = batch_open_frames_inner(&dir, &items, None, false).expect("par iter");
+            assert_eq!(r.found, items.len());
+        }
+        let par_ms = t_par.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "[BENCH batch_open_frames] sessions={} frames/sess={} req_items={} max_threads={} iters={} serial_ms={:.2} parallel_ms={:.2} speedup={:.2}x",
+            num_sessions,
+            frames_per_session,
+            items.len(),
+            crate::kernel_max_threads(),
+            iters,
+            ser_ms,
+            par_ms,
+            ser_ms / par_ms.max(1e-6),
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bench_search_all_serial_vs_parallel_and_parity() {
+        let mut idx = KernelIndex {
+            built: true,
+            ..KernelIndex::default()
+        };
+        let num_sessions = 16usize;
+        let rows_per_session = 2000usize;
+        for s in 0..num_sessions {
+            let sid = format!("s_bench_{:02}", s);
+            let mut rows = Vec::with_capacity(rows_per_session);
+            for r in 0..rows_per_session {
+                let text = if r % 137 == 0 {
+                    format!("这里是内核多线程优化记忆检索命中点 session={} row={}", s, r)
+                } else {
+                    format!("普通记录文本用于测量全文扫描吞吐与并行加速效果 {} {}", s, r)
+                };
+                rows.push(IndexRow::new(
+                    r as i64,
+                    (1700000000 + s * 10_000 + r) as i64,
+                    "user".to_string(),
+                    text,
+                ));
+            }
+            idx.total_rows += rows.len();
+            idx.rows_by_sid.insert(sid, Arc::new(rows));
+        }
+
+        let snapshot = idx.search_snapshot();
+        let ser_hits =
+            search_all_from_snapshot_inner(&snapshot, idx.total_rows, "多线程优化记忆检索", 25, true);
+        let par_hits =
+            search_all_from_snapshot_inner(&snapshot, idx.total_rows, "多线程优化记忆检索", 25, false);
+        assert_eq!(ser_hits.len(), par_hits.len());
+        assert_eq!(ser_hits.len(), 25);
+        for (a, b) in ser_hits.iter().zip(par_hits.iter()) {
+            assert_eq!(a.session_id, b.session_id);
+            assert_eq!(a.seq, b.seq);
+            assert!((a.score - b.score).abs() < 1e-12);
+        }
+
+        let iters = 10;
+        let t_ser = Instant::now();
+        for _ in 0..iters {
+            let h = search_all_from_snapshot_inner(
+                &snapshot,
+                idx.total_rows,
+                "多线程优化记忆检索",
+                25,
+                true,
+            );
+            assert_eq!(h.len(), 25);
+        }
+        let ser_ms = t_ser.elapsed().as_secs_f64() * 1000.0;
+
+        let t_par = Instant::now();
+        for _ in 0..iters {
+            let h = search_all_from_snapshot_inner(
+                &snapshot,
+                idx.total_rows,
+                "多线程优化记忆检索",
+                25,
+                false,
+            );
+            assert_eq!(h.len(), 25);
+        }
+        let par_ms = t_par.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "[BENCH search_all] sessions={} total_rows={} max_threads={} iters={} serial_ms={:.2} parallel_ms={:.2} speedup={:.2}x",
+            num_sessions,
+            idx.total_rows,
+            crate::kernel_max_threads(),
+            iters,
+            ser_ms,
+            par_ms,
+            ser_ms / par_ms.max(1e-6),
+        );
     }
 }

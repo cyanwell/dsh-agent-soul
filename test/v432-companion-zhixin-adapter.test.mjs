@@ -533,8 +533,13 @@ test('Zhixin Model Preset: enable_thinking=false、256K上下文、调优采样�
   for (const m of ZHIXIN_MODELS) {
     assert.equal(m.contextWindow, 262144);
     assert.equal(m.enable_thinking, false);
-    assert.equal(m.supportsReasoning, false);
     assert.equal(m.defaultReasoningEffort, 'off');
+    if (m.id === 'Qwen4-A-KF-zhixin-v3') {
+      assert.equal(m.supportsReasoning, true);
+      assert.deepEqual(m.reasoningEfforts, ['low', 'medium', 'high', 'xhigh']);
+    } else {
+      assert.equal(m.supportsReasoning, false);
+    }
   }
 
   const payload = buildZhixinChatCompletionPayload({

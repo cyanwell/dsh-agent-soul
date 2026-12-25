@@ -101,13 +101,13 @@ test('最小描述符归一化后带齐 HPA 默认值', () => {
 
 /* ── 5. 新旧并存：旧归一化器不能吞掉 HPA 字段 ── */
 
-test('createBuiltinPluginDescriptors 装载三个插件且保留 HPA 字段', () => {
+test('createBuiltinPluginDescriptors 装载四个内置插件且保留 HPA 字段', () => {
   const list = createBuiltinPluginDescriptors({
     dshHarnessPlugin: dshHarness(),
     peerWatchdogPlugin: peerWatchdog(),
   });
   const ids = list.map((d) => d.id).sort();
-  assert.deepStrictEqual(ids, ['dsh-external-harness', 'peer-watchdog', 'soul-echo-telemetry']);
+  assert.deepStrictEqual(ids, ['companion-what-to-eat', 'dsh-external-harness', 'peer-watchdog', 'soul-echo-telemetry']);
   for (const d of list) {
     assert.strictEqual(d.spc, '1.0', d.id + ' 丢失 spc');
     assert.strictEqual(d.ns, 'standard', d.id + ' 丢失 ns');

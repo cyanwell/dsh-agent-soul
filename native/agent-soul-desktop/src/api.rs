@@ -32,7 +32,8 @@ use crate::models::{
     Live2dPetConfigResponse, LlmModelsResponse, LlmProvidersResponse, McpHubActionResponse,
     McpHubStatusResponse, MicroRigValidateResponse, OrgansResponse, OutboxResponse,
     PairingCodeResponse, PairingRevokeResponse, PairingStatusResponse, PluginSnapshotsResponse,
-    PluginsViewResponse, PresenceStatusResponse, PromptPreviewResponse, QqConnectResponse,
+    PluginsViewResponse, PrefsEnvelope, PresenceStatusResponse, PromptPreviewResponse,
+    QqConnectResponse,
     QqProbeResponse, QuestionsResponse, RewindResult, SearchResponse, SelectableModelsResponse,
     SessionCheckpoints, SessionCreateResponse, SessionEngineSnapshot, SessionFramesResponse,
     SessionPresetResponse, SessionsListResponse, SetSessionModelRequest, SetSessionModelResponse,
@@ -49,6 +50,11 @@ use crate::models::{
     UpdateApplyResponse, UpdateCheckResponse, UpdateDownloadStatus, VitalsResponse,
     WakerDecideRequest, WakerDecideResponse, WakerResponse,
 };
+#[allow(unused_imports)]
+pub use crate::models::{
+    RerankerActionResponse, RerankerDownloadProgress, RerankerHardwareProfile,
+    RerankerRecommendation, RerankerStatusResponse, RerankerTierInfo,
+};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -57,7 +63,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -163,115 +169,6 @@ impl EchoSurface {
             Self::Summaries => "压缩摘要",
         }
     }
-}
-
-/// 本机 Cross-Encoder 精排硬件画像（脱敏，对齐 `GET /api/echo/reranker/status` 的 `hardware` 字段）。
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct RerankerHardwareProfile {
-    pub platform: String,
-    pub arch: String,
-    pub cpu_cores: u32,
-    pub total_ram_gb: f64,
-    pub has_discrete_gpu: bool,
-    pub gpu_name: Option<String>,
-    pub gpu_vram_mb: u64,
-    pub gpu_vendor: Option<String>,
-    pub probe_source: Option<String>,
-    pub summary: String,
-    pub detected_at: Option<String>,
-}
-
-/// 硬件感知精排推荐结论（对齐 `recommendation` 字段）。
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct RerankerRecommendation {
-    pub recommended_tier: String,
-    pub tier: String,
-    pub model_id: Option<String>,
-    pub execution_mode: String,
-    pub headline: String,
-    pub reason: String,
-    pub summary: String,
-}
-
-/// 三档精排模型规格与本机安装态（对齐 `tiers[]` 字段）。
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct RerankerTierInfo {
-    pub tier: String,
-    pub model_id: Option<String>,
-    pub display_name: String,
-    pub short_name: String,
-    pub approx_size_mb: u64,
-    pub latency_hint: String,
-    pub recommended_for: String,
-    pub strengths: String,
-    pub recommended: bool,
-    pub installed: bool,
-    pub installed_bytes: u64,
-    pub missing_files: Vec<String>,
-    pub installed_at: Option<String>,
-}
-
-/// 受控按需下载实时进度快照（对齐 `download` 字段）。
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct RerankerDownloadProgress {
-    pub state: String,
-    pub active_tier: Option<String>,
-    pub use_mirror: bool,
-    pub current_file: Option<String>,
-    pub files_completed: u32,
-    pub files_total: u32,
-    pub bytes_downloaded: u64,
-    pub bytes_total: u64,
-    pub pct: u32,
-    pub started_at: Option<String>,
-    pub finished_at: Option<String>,
-    pub error: Option<String>,
-}
-
-/// `GET /api/echo/reranker/status` 响应体。
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct RerankerStatusResponse {
-    pub ok: bool,
-    pub hardware: Option<RerankerHardwareProfile>,
-    pub recommendation: Option<RerankerRecommendation>,
-    pub tiers: Vec<RerankerTierInfo>,
-    pub installed_tiers: Vec<String>,
-    pub active_installed_tier: Option<String>,
-    pub download: Option<RerankerDownloadProgress>,
-    pub mirror_default: Option<bool>,
-    pub code: Option<String>,
-    pub error: Option<String>,
-    pub ms: Option<u64>,
-}
-
-/// `POST /api/echo/reranker/{install,cancel,uninstall}` 通用业务回执。
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct RerankerActionResponse {
-    pub ok: bool,
-    pub accepted: bool,
-    pub busy: bool,
-    pub cancelled: bool,
-    pub removed: bool,
-    pub tier: Option<String>,
-    pub use_mirror: Option<bool>,
-    pub reason: Option<String>,
-    pub code: Option<String>,
-    pub error: Option<String>,
-    pub installed_tiers: Option<Vec<String>>,
-    pub download: Option<RerankerDownloadProgress>,
-    pub ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1022,6 +919,62 @@ fn send_swarm_v2(
     notify_repaint(repaint);
 }
 
+/// 已在后台 `spawn_blocking` 线程安全解码的 Soul VM 屏幕帧 RGBA 像素缓冲（零 UI 线程图像解码阻塞）。
+#[derive(Debug, Clone)]
+pub struct DecodedVmFrame {
+    pub rgba: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+}
+
+const MAX_VM_SCREEN_BYTES: usize = 16 * 1024 * 1024;
+const MAX_VM_SCREEN_DIM: u32 = 4096;
+const MAX_VM_SCREEN_PIXELS: u64 = 4096 * 2160;
+
+/// 安全解码 VM 实时屏幕帧（带尺寸与分配上限，防压缩炸弹），供 `spawn_blocking` 调用。
+pub fn decode_vm_screen_bytes_safe(bytes: &[u8]) -> Result<DecodedVmFrame, String> {
+    if bytes.is_empty() || bytes.len() > MAX_VM_SCREEN_BYTES {
+        return Err("屏幕帧字节数异常或超出上限".to_string());
+    }
+    let dim_reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("无法识别屏幕帧格式: {e}"))?;
+    let (w, h) = dim_reader
+        .into_dimensions()
+        .map_err(|e| format!("无法解析屏幕帧尺寸: {e}"))?;
+    let pixels = (w as u64).saturating_mul(h as u64);
+    if w == 0
+        || h == 0
+        || w > MAX_VM_SCREEN_DIM
+        || h > MAX_VM_SCREEN_DIM
+        || pixels == 0
+        || pixels > MAX_VM_SCREEN_PIXELS
+    {
+        return Err("屏幕帧分辨率超出安全上限".to_string());
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("无法识别屏幕帧格式: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_VM_SCREEN_DIM);
+    limits.max_image_height = Some(MAX_VM_SCREEN_DIM);
+    limits.max_alloc = Some(MAX_VM_SCREEN_PIXELS.saturating_mul(4));
+    reader.limits(limits);
+    let img = reader
+        .decode()
+        .map_err(|e| format!("屏幕帧解码失败: {e}"))?;
+    let rgba_img = img.to_rgba8();
+    let (rw, rh) = (rgba_img.width() as usize, rgba_img.height() as usize);
+    if rw == 0 || rh == 0 {
+        return Err("解码后屏幕帧为空".to_string());
+    }
+    Ok(DecodedVmFrame {
+        rgba: rgba_img.into_raw(),
+        width: rw,
+        height: rh,
+    })
+}
+
 /// Soul VM 原生面板专用异步回传事件（彻底替代旧裸 `TcpStream` 与 `thread::spawn`）。
 #[derive(Debug, Clone)]
 pub enum VmEvent {
@@ -1036,7 +989,7 @@ pub enum VmEvent {
     },
     ScreenFrame {
         vm_id: String,
-        result: Result<Vec<u8>, String>,
+        result: Result<DecodedVmFrame, String>,
     },
     InputError(String),
     PickedFile {
@@ -1102,6 +1055,7 @@ pub struct ApiHub {
     tx_vm: Sender<VmEvent>,
     rx_vm: Mutex<Receiver<VmEvent>>,
     vm_input_tx: tokio::sync::mpsc::Sender<(String, Value)>,
+    vm_screen_gen: Arc<AtomicU64>,
     tx_harness_projects: Sender<HarnessProjectsEvent>,
     rx_harness_projects: Mutex<Receiver<HarnessProjectsEvent>>,
     tx_vault_proposals: Sender<VaultProposalsEvent>,
@@ -1181,6 +1135,7 @@ impl ApiHub {
             tx_vm,
             rx_vm: Mutex::new(rx_vm),
             vm_input_tx,
+            vm_screen_gen: Arc::new(AtomicU64::new(0)),
             tx_harness_projects,
             rx_harness_projects: Mutex::new(rx_harness_projects),
             tx_vault_proposals,
@@ -1679,7 +1634,7 @@ impl ApiHub {
                 _ => vec![format!("/api/search?{encoded}")],
             };
 
-            let mut used_ep = candidates[0].clone();
+            let mut used_ep = candidates.first().cloned().unwrap_or_default();
             let mut last_err = String::from("无可用检索端点");
             let mut final_res: Option<SearchResponse> = None;
 
@@ -2467,16 +2422,22 @@ impl ApiHub {
         });
     }
 
-    /// 获取会话列表（`GET /api/sessions`）。
+    /// 获取会话列表（`GET /api/sessions`）。大库（3,000+ 会话）下使用有界 20s 超时，避免 6s 过早超时误报空屏。
+    pub(crate) const SESSIONS_LIST_TIMEOUT: Duration = Duration::from_secs(20);
+    pub(crate) const ARCHIVED_SESSIONS_TIMEOUT: Duration = Duration::from_secs(20);
+
     #[allow(dead_code)]
     pub fn fetch_sessions(&self) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let res =
-                get_json::<SessionsListResponse>(&cfg, "/api/sessions", Duration::from_secs(6))
-                    .await;
+            let res = get_json::<SessionsListResponse>(
+                &cfg,
+                "/api/sessions",
+                Self::SESSIONS_LIST_TIMEOUT,
+            )
+            .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::Sessions(res));
         });
     }
@@ -2514,7 +2475,7 @@ impl ApiHub {
             let res = get_json::<SessionsListResponse>(
                 &cfg,
                 "/api/sessions?archived=1",
-                Duration::from_secs(8),
+                Self::ARCHIVED_SESSIONS_TIMEOUT,
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::SessionsArchived(res));
@@ -6900,17 +6861,6 @@ impl ApiHub {
 
     /// 拉取持久化双轨更新偏好（`GET /api/update/prefs`）。
     pub fn fetch_dual_update_prefs(&self) {
-        #[derive(Debug, Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct PrefsEnvelope {
-            #[serde(default)]
-            ok: bool,
-            #[serde(default)]
-            prefs: Option<crate::updater_ui::DualChannelUpdatePrefs>,
-            #[serde(default)]
-            error: Option<String>,
-        }
-
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
@@ -6938,17 +6888,6 @@ impl ApiHub {
 
     /// 原子保存双轨更新偏好（`POST /api/update/prefs`）。
     pub fn save_dual_update_prefs(&self, prefs: crate::updater_ui::DualChannelUpdatePrefs) {
-        #[derive(Debug, Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct PrefsEnvelope {
-            #[serde(default)]
-            ok: bool,
-            #[serde(default)]
-            prefs: Option<crate::updater_ui::DualChannelUpdatePrefs>,
-            #[serde(default)]
-            error: Option<String>,
-        }
-
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
@@ -7638,27 +7577,7 @@ impl ApiHub {
                 Duration::from_secs(6),
             )
             .await;
-            let vhist = match request_json_lenient::<EchoVaultHistoryResponse>(
-                &cfg,
-                Method::GET,
-                "/api/echo/vault/history?limit=20",
-                None,
-                Duration::from_secs(6),
-            )
-            .await
-            {
-                Ok(h) => Ok(h),
-                Err(_) => {
-                    request_json_lenient::<EchoVaultHistoryResponse>(
-                        &cfg,
-                        Method::GET,
-                        "/api/echo/vault/versions",
-                        None,
-                        Duration::from_secs(6),
-                    )
-                    .await
-                }
-            };
+            let vhist = fetch_echo_vault_history_with_404_fallback(&cfg).await;
 
             let mut bundle = EchoV4GovernanceBundle::default();
             match iso {
@@ -8528,20 +8447,43 @@ impl ApiHub {
         });
     }
 
-    /// 拉取 Soul VM 实时 PNG 帧（`GET /api/vms/:id/screen.png`，严格校验 2xx 状态码）。
+    /// 拉取 Soul VM 实时 PNG 帧（`GET /api/vms/:id/screen.png`，严格校验 2xx 状态码，并在 Tokio `spawn_blocking` 线程池中完成图像解码）。
     pub fn vm_fetch_screen(&self, vm_id: String) {
         let cfg = Arc::clone(&self.cfg);
         let tx = self.tx_vm.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
+        let screen_gen_ref = Arc::clone(&self.vm_screen_gen);
+        let req_gen = screen_gen_ref.fetch_add(1, Ordering::AcqRel) + 1;
         self.rt.spawn(async move {
             let ep = format!("/api/vms/{}/screen.png", encode_segment(&vm_id));
             let result = match http_request(&cfg, Method::GET, &ep, None, Duration::from_secs(5))
                 .await
             {
-                Ok((status, body)) if status.is_success() => Ok(body.to_vec()),
+                Ok((status, body)) if status.is_success() => {
+                    if req_gen != screen_gen_ref.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let raw = body.to_vec();
+                    let gen_check = Arc::clone(&screen_gen_ref);
+                    match tokio::task::spawn_blocking(move || {
+                        if req_gen != gen_check.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        Some(decode_vm_screen_bytes_safe(&raw))
+                    })
+                    .await
+                    {
+                        Ok(Some(decoded)) => decoded,
+                        Ok(None) => return,
+                        Err(e) => Err(format!("屏幕帧后台解码任务异常: {e}")),
+                    }
+                }
                 Ok((status, body)) => Err(extract_error_text(status, &body)),
                 Err(e) => Err(e),
             };
+            if req_gen != screen_gen_ref.load(Ordering::Acquire) {
+                return;
+            }
             send_typed(&tx, &repaint, VmEvent::ScreenFrame { vm_id, result });
         });
     }
@@ -9048,14 +8990,17 @@ impl SseStreamParser {
         let mut scan = self.scan_from.saturating_sub(3).min(self.buf.len());
         let mut frame_start = 0usize;
         while let Some((split_at, delim_len)) = find_sse_block_boundary_from(&self.buf, scan) {
-            if let Some(ev) = parse_sse_block_bytes(&self.buf[frame_start..split_at]) {
-                out.push(ev);
+            if let Some(slice) = self.buf.get(frame_start..split_at) {
+                if let Some(ev) = parse_sse_block_bytes(slice) {
+                    out.push(ev);
+                }
             }
-            frame_start = split_at + delim_len;
+            frame_start = split_at.saturating_add(delim_len).min(self.buf.len());
             scan = frame_start;
         }
         if frame_start > 0 {
-            self.buf.drain(..frame_start);
+            let drain_end = frame_start.min(self.buf.len());
+            self.buf.drain(..drain_end);
         }
         self.scan_from = self.buf.len().saturating_sub(3);
 
@@ -9085,16 +9030,11 @@ impl SseStreamParser {
 #[allow(dead_code)]
 fn find_sse_block_boundary_from(buf: &[u8], start: usize) -> Option<(usize, usize)> {
     let mut i = start;
-    while i + 1 < buf.len() {
-        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
+    while i.saturating_add(1) < buf.len() {
+        if buf.get(i..i + 2) == Some(b"\n\n") {
             return Some((i, 2));
         }
-        if i + 3 < buf.len()
-            && buf[i] == b'\r'
-            && buf[i + 1] == b'\n'
-            && buf[i + 2] == b'\r'
-            && buf[i + 3] == b'\n'
-        {
+        if buf.get(i..i + 4) == Some(b"\r\n\r\n") {
             return Some((i, 4));
         }
         i += 1;
@@ -9422,6 +9362,29 @@ async fn request_json_lenient<T: serde::de::DeserializeOwned>(
     parse_lenient_response(status, &resp_body, path_and_query)
 }
 
+/// 仅在 `/api/echo/vault/history?limit=20` 返回 `HTTP 404` 时才兼容回退 `/api/echo/vault/versions`，
+/// 绝不掩盖 401/403/500、超时或网络异常。
+async fn fetch_echo_vault_history_with_404_fallback(
+    cfg: &ApiClientConfig,
+) -> Result<EchoVaultHistoryResponse, String> {
+    const PRIMARY: &str = "/api/echo/vault/history?limit=20";
+    const LEGACY: &str = "/api/echo/vault/versions";
+    match http_request(cfg, Method::GET, PRIMARY, None, Duration::from_secs(6)).await {
+        Ok((status, _body)) if status == StatusCode::NOT_FOUND => {
+            request_json_lenient::<EchoVaultHistoryResponse>(
+                cfg,
+                Method::GET,
+                LEGACY,
+                None,
+                Duration::from_secs(6),
+            )
+            .await
+        }
+        Ok((status, body)) => parse_lenient_response::<EchoVaultHistoryResponse>(status, &body, PRIMARY),
+        Err(e) => Err(e),
+    }
+}
+
 fn encode_segment(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
@@ -9507,7 +9470,11 @@ fn take_pooled_conn(addr: &str) -> Option<hyper::client::conn::http1::SendReques
         now.duration_since(c.last_used).as_secs() < MAX_CONN_IDLE_SECS && !c.sender.is_closed()
     });
     let idx = pool.iter().rposition(|c| c.addr == addr)?;
-    Some(pool.swap_remove(idx).sender)
+    if idx < pool.len() {
+        Some(pool.swap_remove(idx).sender)
+    } else {
+        None
+    }
 }
 
 fn return_pooled_conn(addr: String, sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>) {
@@ -9515,7 +9482,7 @@ fn return_pooled_conn(addr: String, sender: hyper::client::conn::http1::SendRequ
         return;
     }
     if let Ok(mut pool) = loopback_conn_pool().lock() {
-        if pool.len() >= MAX_POOLED_LOOPBACK_CONNS {
+        if pool.len() >= MAX_POOLED_LOOPBACK_CONNS && !pool.is_empty() {
             pool.remove(0);
         }
         pool.push(PooledHttpConn {
@@ -10881,5 +10848,157 @@ mod ion_wire_tests {
         payload["results"][0]["supersededBy"]=json!(42);
         let migrated:EchoSearchResponse=serde_json::from_value(payload).unwrap();
         assert_eq!(migrated.results[0].superseded_by.as_deref(),Some("42"));
+    }
+
+    #[test]
+    fn sse_stream_parser_handles_empty_malformed_and_cjk_split_chunks() {
+        use super::SseStreamParser;
+        use crate::models::TurnStreamEvent;
+
+        let mut parser = SseStreamParser::new();
+        // Empty chunks, bare delimiters, heartbeat comments, malformed JSON, [DONE]
+        assert!(parser.push_bytes(b"").is_empty());
+        assert!(parser.push_bytes(b"\n\n\r\n\r\n: keepalive\n\n").is_empty());
+        assert!(parser.push_bytes(b"data: {not-valid-json\n\n").is_empty());
+        assert!(parser.push_bytes(b"data: \n\n").is_empty());
+        assert!(parser.push_bytes(b"data: [DONE]\n\n").is_empty());
+
+        // CJK multi-byte UTF-8 split mid-character across chunks
+        let payload = "data: {\"kind\":\"delta\",\"type\":\"text\",\"delta\":\"你好世界\"}\r\n\r\n".as_bytes();
+        let mut events = Vec::new();
+        for b in payload {
+            events.extend(parser.push_bytes(std::slice::from_ref(b)));
+        }
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            TurnStreamEvent::Delta { delta_type, delta } => {
+                assert_eq!(delta_type, "text");
+                assert_eq!(delta, "你好世界");
+            }
+            other => panic!("expected Delta, got {other:?}"),
+        }
+
+        // Invalid UTF-8 bytes in SSE frame do not panic
+        assert!(parser.push_bytes(&[0xff, 0xfe, b'\n', b'\n']).is_empty());
+        assert!(parser.finish().is_empty());
+
+        // Oversized pending frame triggers safe truncation error event
+        let mut big = SseStreamParser::new();
+        let chunk = vec![b'a'; 8 * 1024 * 1024 + 16];
+        let big_events = big.push_bytes(&chunk);
+        assert_eq!(big_events.len(), 1);
+        assert!(matches!(big_events[0], TurnStreamEvent::Error { .. }));
+
+        // Malformed JSON payloads into TurnStreamEvent::parse_sse_json
+        assert!(TurnStreamEvent::parse_sse_json(&json!({})).is_none());
+        assert!(TurnStreamEvent::parse_sse_json(&json!(null)).is_none());
+        assert!(TurnStreamEvent::parse_sse_json(&json!({"type": 123, "delta": []})).is_none());
+    }
+
+    #[test]
+    fn v462_decode_vm_screen_bytes_safe_and_limits() {
+        // 1. Valid 2x2 PNG decodes off-thread cleanly into exact RGBA dimensions
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_fn(2, 2, |x, y| {
+            image::Rgba([(x * 100) as u8, (y * 100) as u8, 200, 255])
+        });
+        let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
+        image::ImageEncoder::write_image(
+            encoder,
+            img.as_raw(),
+            2,
+            2,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+        let frame = super::decode_vm_screen_bytes_safe(&png_bytes).unwrap();
+        assert_eq!(frame.width, 2);
+        assert_eq!(frame.height, 2);
+        assert_eq!(frame.rgba.len(), 16);
+        assert_eq!(&frame.rgba[0..4], &[0, 0, 200, 255]);
+
+        // 2. Empty and corrupt bytes rejected safely
+        assert!(super::decode_vm_screen_bytes_safe(b"").is_err());
+        assert!(super::decode_vm_screen_bytes_safe(b"not a png").is_err());
+
+        // 3. Oversized dimensions (> MAX_VM_SCREEN_DIM) rejected before pixel alloc
+        let mut bomb_png = png_bytes.clone();
+        // PNG IHDR width starts at byte 16, height at byte 20 (big-endian)
+        bomb_png[16..20].copy_from_slice(&8192u32.to_be_bytes());
+        bomb_png[20..24].copy_from_slice(&8192u32.to_be_bytes());
+        assert!(super::decode_vm_screen_bytes_safe(&bomb_png).is_err());
+    }
+
+    #[test]
+    fn echo_vault_history_falls_back_only_on_404() {
+        use super::ApiClientConfig;
+        use crate::models::EchoVaultHistoryResponse;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        fn run_case(primary_status: &str, primary_body: &str) -> (Result<EchoVaultHistoryResponse, String>, Vec<String>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let seen_bg = Arc::clone(&seen_paths);
+            let status_owned = primary_status.to_string();
+            let body_owned = primary_body.to_string();
+            let expect_second = primary_status.starts_with("404");
+
+            let handle = std::thread::spawn(move || {
+                let max_reqs = if expect_second { 2 } else { 1 };
+                for _ in 0..max_reqs {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    seen_bg.lock().unwrap().push(path.clone());
+                    let (st, resp_body) = if path.starts_with("/api/echo/vault/history") {
+                        (status_owned.as_str(), body_owned.as_str())
+                    } else {
+                        ("200 OK", r#"{"ok":true,"versions":[]}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {st}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                }
+            });
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let cfg = ApiClientConfig::new(format!("http://{addr}"), None, None);
+            let res = rt.block_on(super::fetch_echo_vault_history_with_404_fallback(&cfg));
+            handle.join().unwrap();
+            let paths = seen_paths.lock().unwrap().clone();
+            (res, paths)
+        }
+
+        // 404 falls back to legacy /api/echo/vault/versions
+        let (res_404, paths_404) = run_case("404 Not Found", r#"{"error":"not found"}"#);
+        assert!(res_404.is_ok(), "404 should fall back cleanly, got {res_404:?}");
+        assert_eq!(paths_404, vec!["/api/echo/vault/history?limit=20", "/api/echo/vault/versions"]);
+
+        // 401 must NOT fall back and must surface HTTP 401
+        let (res_401, paths_401) = run_case("401 Unauthorized", "unauthorized");
+        assert!(res_401.is_err(), "401 must fail");
+        assert!(res_401.unwrap_err().contains("401"));
+        assert_eq!(paths_401, vec!["/api/echo/vault/history?limit=20"]);
+
+        // 500 must NOT fall back and must surface HTTP 500
+        let (res_500, paths_500) = run_case("500 Internal Server Error", "boom");
+        assert!(res_500.is_err(), "500 must fail");
+        assert!(res_500.unwrap_err().contains("500"));
+        assert_eq!(paths_500, vec!["/api/echo/vault/history?limit=20"]);
     }
 }

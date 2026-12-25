@@ -26,7 +26,65 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_VISIBLE_LIMIT: usize = 10;
+/// 大列表（3,000+ 会话）保护：单分区展开态最多同时绘制 120 行，防止 egui 单帧卡顿。
+pub(crate) const MAX_EXPANDED_VISIBLE_ROWS: usize = 120;
 pub const TEMP_WORKSPACE_SENTINEL: &str = "__temporary__";
+
+/// 左栏会话列表诚实异步状态（对齐宪法 Rule 9：禁止把断连/超时误渲染为空列表）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeftRailAsyncState {
+    Loading,
+    Disconnected,
+    CachedSnapshot,
+    Empty,
+    Ready,
+}
+
+pub(crate) fn compute_left_rail_async_state(
+    loading: bool,
+    error: Option<&str>,
+    session_count: usize,
+) -> LeftRailAsyncState {
+    if loading && session_count == 0 {
+        LeftRailAsyncState::Loading
+    } else if error.is_some() && session_count == 0 {
+        LeftRailAsyncState::Disconnected
+    } else if error.is_some() && session_count > 0 {
+        LeftRailAsyncState::CachedSnapshot
+    } else if session_count == 0 {
+        LeftRailAsyncState::Empty
+    } else {
+        LeftRailAsyncState::Ready
+    }
+}
+
+/// 计算大列表渲染条数上限（兼顾折叠态、搜索态与 3,000+ 会话防卡顿上限）。
+pub(crate) fn capped_session_render_limit(
+    total: usize,
+    expanded: bool,
+    has_query: bool,
+    collapsed_limit: usize,
+) -> usize {
+    if expanded || has_query {
+        total.min(MAX_EXPANDED_VISIBLE_ROWS)
+    } else {
+        total.min(collapsed_limit)
+    }
+}
+
+/// 宪法 Rule 9：`1px` 虚线零态基线（禁止在加载/断连/空态画装饰性起伏曲线）。
+fn paint_dashed_baseline(ui: &mut Ui, color: Color32) {
+    let width = ui.available_width().max(24.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
+    let y = rect.center().y;
+    let mut x = rect.left();
+    while x < rect.right() {
+        let seg_end = (x + 4.0).min(rect.right());
+        ui.painter()
+            .line_segment([pos2(x, y), pos2(seg_end, y)], Stroke::new(1.0_f32, color));
+        x += 8.0;
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceFolder {
@@ -387,8 +445,10 @@ fn strip_external_prefix(id: &str) -> &str {
         "gemini-",
         "ext-",
     ] {
-        if trimmed.len() > p.len() && trimmed[..p.len()].eq_ignore_ascii_case(p) {
-            return &trimmed[p.len()..];
+        if let Some((head, tail)) = trimmed.get(..p.len()).zip(trimmed.get(p.len()..)) {
+            if !tail.is_empty() && head.eq_ignore_ascii_case(p) {
+                return tail;
+            }
         }
     }
     trimmed
@@ -769,12 +829,54 @@ pub fn render_left_rail(
         ui.add_space(5.0);
     }
 
+    let rail_async_state = compute_left_rail_async_state(
+        sessions_loading,
+        sessions_error,
+        if show_archived {
+            archived_sessions.len()
+        } else {
+            sessions.len()
+        },
+    );
+
     if let Some(err) = sessions_error {
-        ui.label(
-            RichText::new(format!("加载异常: {err}"))
-                .size(type_scale::MICRO)
-                .color(tp.semantic_err),
-        );
+        let banner_col = if rail_async_state == LeftRailAsyncState::CachedSnapshot {
+            tp.semantic_warn
+        } else {
+            tp.semantic_err
+        };
+        let header_lbl = if rail_async_state == LeftRailAsyncState::CachedSnapshot {
+            format!("已断连 · 保留缓存快照 ({} 条)", if show_archived { archived_sessions.len() } else { sessions.len() })
+        } else {
+            "会话服务未连通或超时".to_string()
+        };
+        Frame::NONE
+            .fill(palette::mix_color(tp.surface_1, banner_col, 0.08, 226))
+            .stroke(Stroke::new(0.9_f32, palette::with_alpha(banner_col, 155)))
+            .corner_radius(CornerRadius::same(if tp.use_chamfer { 2 } else { 8 }))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(bold_text(&header_lbl, type_scale::MICRO, banner_col));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if micro_pill_button(ui, "重试", tp.accent_primary, true)
+                            .on_hover_text("重新请求会话列表")
+                            .clicked()
+                        {
+                            if show_archived {
+                                api.fetch_archived_sessions();
+                            } else {
+                                api.fetch_sessions();
+                            }
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(err)
+                        .size(type_scale::MICRO)
+                        .color(tp.text_muted),
+                );
+            });
         ui.add_space(4.0);
     }
 
@@ -833,6 +935,16 @@ pub fn render_left_rail(
                             .size(type_scale::CAPTION)
                             .color(tp.text_muted),
                     );
+                    paint_dashed_baseline(ui, palette::with_alpha(tp.text_muted, 130));
+                    return;
+                }
+                if rail_async_state == LeftRailAsyncState::Disconnected {
+                    ui.label(
+                        RichText::new("暂未获取到归档会话（非空归档箱），请检查 Core 后重试。")
+                            .size(type_scale::CAPTION)
+                            .color(tp.text_muted),
+                    );
+                    paint_dashed_baseline(ui, palette::with_alpha(tp.semantic_err, 145));
                     return;
                 }
                 if arch_vis.is_empty() {
@@ -841,9 +953,16 @@ pub fn render_left_rail(
                             .size(type_scale::CAPTION)
                             .color(tp.text_muted),
                     );
+                    paint_dashed_baseline(ui, palette::with_alpha(tp.text_muted, 110));
                     return;
                 }
-                for meta in arch_vis {
+                let arch_limit = capped_session_render_limit(
+                    arch_vis.len(),
+                    true,
+                    !q.is_empty(),
+                    DEFAULT_VISIBLE_LIMIT,
+                );
+                for meta in arch_vis.iter().take(arch_limit) {
                     render_session_row(
                         ui,
                         meta,
@@ -858,6 +977,17 @@ pub fn render_left_rail(
                         elapsed,
                         &mut actions,
                     );
+                }
+                if arch_vis.len() > MAX_EXPANDED_VISIBLE_ROWS {
+                    ui.label(mono_meta(
+                        format!(
+                            "已显示前 {} / {} 条，请输入关键词筛选",
+                            MAX_EXPANDED_VISIBLE_ROWS,
+                            arch_vis.len()
+                        ),
+                        type_scale::MICRO,
+                        tp.text_muted,
+                    ));
                 }
                 return;
             }
@@ -888,6 +1018,17 @@ pub fn render_left_rail(
                         .size(type_scale::CAPTION)
                         .color(tp.text_muted),
                 );
+                paint_dashed_baseline(ui, palette::with_alpha(tp.text_muted, 130));
+                return;
+            }
+
+            if rail_async_state == LeftRailAsyncState::Disconnected {
+                ui.label(
+                    RichText::new("暂未获取到会话列表（非空列表），请检查 Core 状态后点击重试。")
+                        .size(type_scale::CAPTION)
+                        .color(tp.text_muted),
+                );
+                paint_dashed_baseline(ui, palette::with_alpha(tp.semantic_err, 145));
                 return;
             }
 
@@ -1405,7 +1546,9 @@ pub fn render_left_rail(
                         .on_hover_text(workspace.path.as_deref().unwrap_or("工作区"))
                         .clicked()
                     {
-                        rail_state.workspaces[index].expanded = !workspace.expanded;
+                        if let Some(ws) = rail_state.workspaces.get_mut(index) {
+                            ws.expanded = !workspace.expanded;
+                        }
                         rail_state.active_workspace_id = Some(workspace_id.clone());
                         rail_state.active_temp_workspace = false;
                         workspace_state_dirty = true;
@@ -1431,7 +1574,9 @@ pub fn render_left_rail(
                         {
                             rail_state.active_workspace_id = Some(workspace_id.clone());
                             rail_state.active_temp_workspace = false;
-                            rail_state.workspaces[index].expanded = true;
+                            if let Some(ws) = rail_state.workspaces.get_mut(index) {
+                                ws.expanded = true;
+                            }
                             rail_state.pending_draft_ws = Some(Some(workspace_id.clone()));
                             actions.push(LeftRailAction::CreateSession);
                             workspace_state_dirty = true;
@@ -1447,11 +1592,12 @@ pub fn render_left_rail(
                     })
                     .collect();
                 if workspace.expanded || !q.is_empty() {
-                    let limit = if workspace.show_all || !q.is_empty() {
-                        workspace_sessions.len()
-                    } else {
-                        5.min(workspace_sessions.len())
-                    };
+                    let limit = capped_session_render_limit(
+                        workspace_sessions.len(),
+                        workspace.show_all,
+                        !q.is_empty(),
+                        5,
+                    );
                     for meta in workspace_sessions.iter().take(limit) {
                         render_session_row(
                             ui,
@@ -1468,6 +1614,19 @@ pub fn render_left_rail(
                             &mut actions,
                         );
                     }
+                    if workspace_sessions.len() > MAX_EXPANDED_VISIBLE_ROWS
+                        && (workspace.show_all || !q.is_empty())
+                    {
+                        ui.label(mono_meta(
+                            format!(
+                                "已显示前 {} / {} 条，请输入关键词筛选",
+                                MAX_EXPANDED_VISIBLE_ROWS,
+                                workspace_sessions.len()
+                            ),
+                            type_scale::MICRO,
+                            tp.text_muted,
+                        ));
+                    }
                     if q.is_empty() && workspace_sessions.len() > 5 {
                         let label = if workspace.show_all {
                             "收起会话列表".to_string()
@@ -1475,7 +1634,9 @@ pub fn render_left_rail(
                             format!("展开其余 {} 个会话", workspace_sessions.len() - 5)
                         };
                         if render_expand_more_button(ui, &tp, &label) {
-                            rail_state.workspaces[index].show_all = !workspace.show_all;
+                            if let Some(ws) = rail_state.workspaces.get_mut(index) {
+                                ws.show_all = !workspace.show_all;
+                            }
                             workspace_state_dirty = true;
                         }
                     }
@@ -1508,11 +1669,12 @@ pub fn render_left_rail(
                 }
             });
             if rail_state.temp_expanded || !q.is_empty() {
-                let limit = if rail_state.native_expanded || !q.is_empty() {
-                    temp_sessions.len()
-                } else {
-                    5.min(temp_sessions.len())
-                };
+                let limit = capped_session_render_limit(
+                    temp_sessions.len(),
+                    rail_state.native_expanded,
+                    !q.is_empty(),
+                    5,
+                );
                 for meta in temp_sessions.iter().take(limit) {
                     render_session_row(
                         ui,
@@ -1529,6 +1691,19 @@ pub fn render_left_rail(
                         &mut actions,
                     );
                 }
+                if temp_sessions.len() > MAX_EXPANDED_VISIBLE_ROWS
+                    && (rail_state.native_expanded || !q.is_empty())
+                {
+                    ui.label(mono_meta(
+                        format!(
+                            "已显示前 {} / {} 条，请输入关键词筛选",
+                            MAX_EXPANDED_VISIBLE_ROWS,
+                            temp_sessions.len()
+                        ),
+                        type_scale::MICRO,
+                        tp.text_muted,
+                    ));
+                }
                 if q.is_empty() && temp_sessions.len() > 5 {
                     let label = if rail_state.native_expanded {
                         "收起临时会话".to_string()
@@ -1542,15 +1717,17 @@ pub fn render_left_rail(
                 }
             }
             if let Some(index) = remove_workspace {
-                let removed = rail_state.workspaces.remove(index);
-                rail_state
-                    .session_workspace
-                    .retain(|_, workspace_id| workspace_id != &removed.id);
-                if rail_state.active_workspace_id.as_deref() == Some(removed.id.as_str()) {
-                    rail_state.active_workspace_id = None;
-                    rail_state.active_temp_workspace = false;
+                if index < rail_state.workspaces.len() {
+                    let removed = rail_state.workspaces.remove(index);
+                    rail_state
+                        .session_workspace
+                        .retain(|_, workspace_id| workspace_id != &removed.id);
+                    if rail_state.active_workspace_id.as_deref() == Some(removed.id.as_str()) {
+                        rail_state.active_workspace_id = None;
+                        rail_state.active_temp_workspace = false;
+                    }
+                    workspace_state_dirty = true;
                 }
-                workspace_state_dirty = true;
             }
             if workspace_state_dirty {
                 rail_state.save_workspaces();
@@ -1596,12 +1773,13 @@ pub fn render_left_rail(
                                 .color(tp.text_muted),
                         );
                     } else {
-                        let ext_limit = if rail_state.external_expanded || !q.is_empty() {
-                            external_vis.len()
-                        } else {
-                            DEFAULT_VISIBLE_LIMIT.min(external_vis.len())
-                        };
-                        for meta in &external_vis[..ext_limit] {
+                        let ext_limit = capped_session_render_limit(
+                            external_vis.len(),
+                            rail_state.external_expanded,
+                            !q.is_empty(),
+                            DEFAULT_VISIBLE_LIMIT,
+                        );
+                        for meta in external_vis.iter().take(ext_limit) {
                             render_session_row(
                                 ui,
                                 meta,
@@ -1616,6 +1794,19 @@ pub fn render_left_rail(
                                 elapsed,
                                 &mut actions,
                             );
+                        }
+                        if external_vis.len() > MAX_EXPANDED_VISIBLE_ROWS
+                            && (rail_state.external_expanded || !q.is_empty())
+                        {
+                            ui.label(mono_meta(
+                                format!(
+                                    "已显示前 {} / {} 条，请输入关键词筛选",
+                                    MAX_EXPANDED_VISIBLE_ROWS,
+                                    external_vis.len()
+                                ),
+                                type_scale::MICRO,
+                                tp.text_muted,
+                            ));
                         }
                         if q.is_empty() && external_vis.len() > DEFAULT_VISIBLE_LIMIT {
                             let ext_hidden = external_vis.len() - DEFAULT_VISIBLE_LIMIT;

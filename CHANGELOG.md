@@ -1,3 +1,14 @@
+## [4.6.2] — 预发 / 待提交（Pre-release · Pending Commit）
+
+AgentSoul v4.6.2（预发 / 待提交状态，汇总 Wave 1–5 已落地改动与实测战果；未 `git commit` / `push`）：
+
+- **稳定性与安全加固（Wave 1–2）**：Rust 内核路径校验/重复指针字节预算/`busy_timeout`/16MiB 限制；Node `echo-query-worker` 非丢弃与阶段耗时遥测、`echo-vector-cache` 双检、只读 `audit-meta-sqlite-bloat.mjs`；Rust 桌面端 CJK/UTF-8 切片 panic 清零与零 prod unwrap/expect/panic。
+- **多线程性能加速与统一管辖（Wave 3）**：Node 有界 `CpuWorkerPool`（`SharedArrayBuffer` 零拷贝，DOT/NORM 提速 **3.3×–4.9×**）；Rust 内核 `spawn_blocking` + 零自旋 `ComputePool` 并行化（提速 **1.64×–3.70×**）；桌面端有界缩略图/聊天图片解码池、VM 实时画面 `spawn_blocking` 与星图零分配搜索；AuraBot 统一收归 `harnessRuntime.runTurn()` 并接通 ECHO/Huanqi 研究算子与脱敏守恒。
+- **工程闭环与回归清零（Wave 4）**：`loop.mjs` 失败工具透传 `stderr`/`stdout`/`output`、实测 `providerInputTokens` 回填（缺失保 `null`）、`tiered` 分层按需工具路由与 `tool_activate_group`（146 工具开局 schema token `30,011 → 3,146`，直降 **`-89.52%`**）；假开关清零与字段级 `hotReload` 单源同步；Rust `api.rs` 仅 `404` 回退、跨语言契约对齐与 kernel `0w/0e`；恢复 `src/acp-server/extensions.mjs` 加固实现与 `deriveAutoTitle` 导出。
+- **150 轮极端模糊 ECHO 大库实验 & 6 维 Harness 极限压测**：2,590 条记忆 × 35 天 × 150 轮（`errors=0`，`totalMs P50=47ms / P95=84ms`，`cacheHitRatio avg=87.6% / peak=94.14%`，有效记忆/对抗探针 `26/33 = 78.8%`、`staleTrap=0`、七大高难对抗组 `19/19`）；6 维 Harness 极限压测 **`6/6 PASS`**。
+- **5 项 P0–P1 收口修复（复测 `5/5 PASS`）**：新增 `src/memory/v4-self-echo-sync.mjs` 原生 `v4-self` 会话开箱自动同步 `echo_words`/`echo_words_fts`；`stripPromptWrappers` 查询端元指令前缀剥离（消除闲聊误推与 `blindspotTopic` 污染）；HuanQi 负净释放硬拦截（`skippedReason: 'no-net-savings'`）；`maxSteps` 触顶无工具强制收尾（杜绝空回复）；`providerInputTokens` 三处同步实时回填（4 轮实测 `27649 / 28893 / 29058 / 27618`）。
+- 完整预发说明见 [docs/releases/release-notes-4.6.2.md](docs/releases/release-notes-4.6.2.md)。
+
 ## [4.6.1] — 2026-12-24
 
 AgentSoul v4.6.1（干净 UI 全面打磨 + 双显卡独显 PE 导出与闪退根治 + Web 25 页门禁加固版）：

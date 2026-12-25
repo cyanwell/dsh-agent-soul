@@ -113,7 +113,7 @@
       "text": {
         "primary": "#EFF8FF",
         "secondary": "#B5CCE5",
-        "muted": "#8FAFCC",
+        "muted": "#A8BACB",
         "code": "#DCF6FF"
       },
       "accent": {
@@ -853,7 +853,7 @@
         "strokeStrong": "#4E7290",
         "textPrimary": "#EFF8FF",
         "textSecondary": "#B5CCE5",
-        "textMuted": "#8FAFCC",
+        "textMuted": "#A8BACB",
         "accentPrimary": "#55F4F1",
         "accentSecondary": "#8FAEFF",
         "accentHighlight": "#ADFFFC",
