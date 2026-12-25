@@ -26,6 +26,13 @@
 ### 第 1 步：下载安装或源码启动
 
 - **Windows 发行版（推荐）**：前往 [GitHub Releases](https://github.com/cyanwell/dsh-agent-soul/releases/latest) 下载 `AgentSoul-Setup-<ver>.exe`（无需管理员权限，升级与卸载均保留 `config.json` 与 `data/`），或解压便携包以当前登录用户身份运行 `AgentSoulNative.exe`。
+
+  | `v4.6.2` 制品 | 大小（bytes） | SHA-256 |
+  | --- | ---: | --- |
+  | `AgentSoul-Setup-4.6.2.exe` | `186301844` | `58019c394cb28320c55f5ea71bec9436dfb6acbe30894f519d7180029c5cff7d` |
+  | `AgentSoul-4.6.2-portable.zip` | `186118014` | `7e199ddc4ce4af87c6ad2965e2462ec55426e2d22363b4273510344dfdc1d28c` |
+  | `AgentSoul-4.6.2-htmlpatch.zip` | `1934400` | `ce2792c3e7728c4d204dbb1379bd78df375a076cbb1d3677754146b180e209a0` |
+  | `SHA256SUMS-4.6.2.txt` | `453` | `56e8af9d892778b3786cbe1fb3f0b7919eee6103ad5bd0b35aaf8e10db14dab8` |
 - **开发者源码运行**（需 Node.js `>= 22.23.4` 或 `24.x`）：
   ```bash
   git checkout v4main

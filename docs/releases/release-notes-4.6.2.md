@@ -91,9 +91,11 @@
 
 ## 六、发行制品与 SHA-256 校验表
 
+> 注：本版制品未配置 Authenticode 代码签名证书（`AGENT_SOUL_SIGN_THUMBPRINT` / `AGENT_SOUL_SIGN_PFX`），请下载后核对下方 SHA-256 校验值及同发行页 `SHA256SUMS-4.6.2.txt`。
+
 | 文件 | 大小（bytes） | SHA-256 |
 | --- | ---: | --- |
-| `AgentSoul-Setup-4.6.2.exe` | _待回填_ | _待回填_ |
-| `AgentSoul-4.6.2-portable.zip` | _待回填_ | _待回填_ |
-| `AgentSoul-4.6.2-htmlpatch.zip` | _待回填_ | _待回填_ |
-| `SHA256SUMS-4.6.2.txt` | _待回填_ | _待回填_ |
+| `AgentSoul-Setup-4.6.2.exe` | `186301844` | `58019c394cb28320c55f5ea71bec9436dfb6acbe30894f519d7180029c5cff7d` |
+| `AgentSoul-4.6.2-portable.zip` | `186118014` | `7e199ddc4ce4af87c6ad2965e2462ec55426e2d22363b4273510344dfdc1d28c` |
+| `AgentSoul-4.6.2-htmlpatch.zip` | `1934400` | `ce2792c3e7728c4d204dbb1379bd78df375a076cbb1d3677754146b180e209a0` |
+| `SHA256SUMS-4.6.2.txt` | `453` | `56e8af9d892778b3786cbe1fb3f0b7919eee6103ad5bd0b35aaf8e10db14dab8` |
