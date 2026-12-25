@@ -12,3 +12,4 @@ function read(req){return new Promise((resolve,reject)=>{let s='';req.on('data',
 const server=http.createServer(async(req,res)=>{try{if(req.method==='GET'&&req.url==='/health')return json(res,200,{ok:true,peer,context:context.length});if(req.method==='GET'&&req.url==='/context')return json(res,200,{ok:true,peer,messages:context.slice(-50)});if(req.method==='POST'&&req.url==='/reply'){const body=await read(req);if(!body.text)return json(res,400,{ok:false,error:'text is required'});return json(res,200,await call('/api/federation/send',{method:'POST',body:JSON.stringify({fromPeer:peer,toPeer:body.toPeer||'native',kind:'reply',body:body.text,correlationId:body.correlationId,metadata:{source:'codex-bridge'}})}));}json(res,404,{ok:false,error:'not found'});}catch(e){json(res,502,{ok:false,error:e.message});}});
 server.listen(port,'127.0.0.1',()=>{console.log(`Codex Soul bridge listening on http://127.0.0.1:${port}`);poll();setInterval(poll,1000).unref();});
 
+
