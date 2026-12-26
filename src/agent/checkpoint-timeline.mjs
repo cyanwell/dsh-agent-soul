@@ -1257,6 +1257,7 @@ export function renderTimelineCheckpoint(state, opts = {}) {
 // Checkpoint controls live in frames.jsonl as ordinary append-only event frames.
 // They move the active view while leaving every original conversation frame intact.
 function checkpointFrames(store, sessionId) {
+  if (store && typeof store.exists === 'function' && !store.exists(sessionId)) return null;
   const entry = store && typeof store.load === 'function' ? store.load(sessionId) : null;
   if (!entry || !Array.isArray(entry.frames)) return null;
   const frames = entry.frames;

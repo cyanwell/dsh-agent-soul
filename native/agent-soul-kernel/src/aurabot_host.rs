@@ -79,8 +79,44 @@ const LOGIN_REPROBE_INTERVAL_MS: u64 = 10_000;
 const LEASE_CORE_TIMEOUT: Duration = Duration::from_secs(10);
 const LEASE_RELEASE_NOTIFY_TIMEOUT: Duration = Duration::from_secs(3);
 const LEASE_RENEW_RETRY_DELAY: Duration = Duration::from_millis(800);
+const LEASE_RENEW_GRACEFUL_MIN_REMAINING_MS: u64 = 3_000;
 const WS_ENDPOINT_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const WS_CONSECUTIVE_FAIL_RELEASE_THRESHOLD: u32 = 2;
+
+/// 优雅续约返回结果：区分「已续约成功」与「瞬态抖动但剩余 TTL 仍充足，暂缓撤销并退避重试」。
+#[derive(Debug, Clone)]
+pub enum LeaseRenewOutcome {
+    Renewed(PresenceLeaseState),
+    DeferredTransient {
+        err: String,
+        remaining_ms: u64,
+    },
+}
+
+/// 判定 Core 租约续约错误是否属于瞬态网络/超时/5xx 抖动（明确排除 4xx 权威拒绝/冲突）。
+pub fn is_transient_lease_renew_error(err: &str) -> bool {
+    let e = err.trim();
+    if e.is_empty() {
+        return false;
+    }
+    // 明确排除 4xx 权威拒绝（如 400/401/403/404/409）
+    if e.contains(":http_4") || e.contains("core_http_4") {
+        return false;
+    }
+    if e == "core_request_timeout"
+        || e == "core_body_timeout"
+        || e.contains("tcp_connect_timeout")
+        || e.starts_with("core_connect_err:")
+        || e.starts_with("core_handshake_err:")
+        || e.starts_with("core_send_err:")
+        || e.starts_with("core_body_err:")
+        || e.contains("core_http_5")
+        || e.contains(":http_5")
+    {
+        return true;
+    }
+    false
+}
 pub const RECENT_TURN_REF_TTL_MS: u64 = 15 * 60 * 1000;
 pub const MAX_RECENT_TURN_REFS_PER_CHAT: usize = 4;
 const REPLY_GET_MSG_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1100,6 +1136,150 @@ impl AurabotRuntimeState {
         Err("lease_renew_exhausted".to_string())
     }
 
+    /// 优雅剩余 TTL 退避续约（供 WS 监督循环使用）：
+    /// - 遇到瞬态超时/网络/5xx 错误且当前本地租约仍剩余超过 `min_remaining_ms`（默认 3s）TTL 时，
+    ///   绝不提前撤销本地租约或断开 OneBot WS，而是返回 `DeferredTransient` 让下一轮 tick 退避重试；
+    /// - 遇到 Core 4xx 权威拒绝，或剩余 TTL <= `min_remaining_ms`（含已过期）时，严格 fail-closed：
+    ///   尽力通知 Core `/release` 并撤销本地租约。
+    #[allow(dead_code)]
+    pub async fn renew_lease_with_core_graceful(
+        &self,
+        ttl_ms: u64,
+        min_remaining_ms: u64,
+    ) -> Result<LeaseRenewOutcome, String> {
+        self.renew_lease_with_core_graceful_with_timeout(
+            ttl_ms,
+            min_remaining_ms,
+            LEASE_CORE_TIMEOUT,
+            LEASE_RENEW_RETRY_DELAY,
+        )
+        .await
+    }
+
+    async fn renew_lease_with_core_graceful_with_timeout(
+        &self,
+        ttl_ms: u64,
+        min_remaining_ms: u64,
+        request_timeout: Duration,
+        retry_delay: Duration,
+    ) -> Result<LeaseRenewOutcome, String> {
+        let _op_guard = self.lease_op_lock.lock().await;
+        let clamped_ttl = ttl_ms.clamp(5_000, 300_000);
+
+        for attempt in 0..2 {
+            let cur = self.presence_lease.read().clone();
+            let Some(handle) = cur.lease_handle.clone() else {
+                return Err("missing_lease_handle".to_string());
+            };
+            let payload = json!({
+                "channelId": cur.channel_id,
+                "runtime": PRESENCE_OWNER_RUST_CONNECTOR,
+                "instanceId": if cur.instance_id.is_empty() { self.instance_id.clone() } else { cur.instance_id.clone() },
+                "leaseEpoch": cur.lease_epoch,
+                "leaseHandle": handle,
+                "ttlMs": clamped_ttl,
+                "transportConnected": self.ws_online.load(Ordering::Acquire),
+            });
+            let res = self
+                .post_core_presence_json_with_timeout(
+                    "/api/presence/leases/renew",
+                    &payload,
+                    request_timeout,
+                )
+                .await;
+            match res {
+                Ok((status, body))
+                    if (200..300).contains(&status)
+                        && body.get("ok").and_then(Value::as_bool) == Some(true) =>
+                {
+                    let mut updated = PresenceLeaseState::from_core_lease_response(&body)
+                        .map_err(|e| format!("invalid_core_renew_response:{e}"))?;
+                    if updated.instance_id.trim().is_empty() {
+                        updated.instance_id = if cur.instance_id.trim().is_empty() {
+                            self.instance_id.clone()
+                        } else {
+                            cur.instance_id.clone()
+                        };
+                    }
+                    if updated.lease_handle.is_none() {
+                        updated.lease_handle = Some(handle.clone());
+                    }
+                    let now = now_millis();
+                    if !updated.can_rust_consume_channel(&cur.channel_id, now) {
+                        self.try_release_lease_on_core(&cur, &handle).await;
+                        self.release_presence_lease();
+                        return Err("renewed_lease_invalid".to_string());
+                    }
+                    *self.presence_lease.write() = updated.clone();
+                    return Ok(LeaseRenewOutcome::Renewed(updated));
+                }
+                Ok((status, body)) if status >= 500 => {
+                    let code = body
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("LEASE_RENEW_SERVER_ERR");
+                    if attempt == 0 {
+                        tokio::time::sleep(retry_delay).await;
+                        continue;
+                    }
+                    let err_str = format!("{code}:http_{status}");
+                    let now = now_millis();
+                    if is_transient_lease_renew_error(&err_str)
+                        && cur.can_rust_consume(now)
+                        && now.saturating_add(min_remaining_ms) < cur.expires_at_ms
+                    {
+                        return Ok(LeaseRenewOutcome::DeferredTransient {
+                            err: err_str,
+                            remaining_ms: cur.expires_at_ms.saturating_sub(now),
+                        });
+                    }
+                    self.try_release_lease_on_core(&cur, &handle).await;
+                    self.release_presence_lease();
+                    return Err(err_str);
+                }
+                Ok((status, body)) => {
+                    // Core 4xx 权威拒绝：立即 fail-closed，绝不 defer
+                    if let Some(active) = body.get("activeLease") {
+                        if let Ok(peer) = PresenceLeaseState::from_core_lease_response(active) {
+                            *self.presence_lease.write() = peer;
+                            let next_gen = self.reload_tx.borrow().wrapping_add(1);
+                            let _ = self.reload_tx.send(next_gen);
+                        } else {
+                            self.release_presence_lease();
+                        }
+                    } else {
+                        self.release_presence_lease();
+                    }
+                    let code = body
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("LEASE_RENEW_REJECTED");
+                    return Err(format!("{code}:http_{status}"));
+                }
+                Err(err) => {
+                    if attempt == 0 {
+                        tokio::time::sleep(retry_delay).await;
+                        continue;
+                    }
+                    let now = now_millis();
+                    if is_transient_lease_renew_error(&err)
+                        && cur.can_rust_consume(now)
+                        && now.saturating_add(min_remaining_ms) < cur.expires_at_ms
+                    {
+                        return Ok(LeaseRenewOutcome::DeferredTransient {
+                            err,
+                            remaining_ms: cur.expires_at_ms.saturating_sub(now),
+                        });
+                    }
+                    self.try_release_lease_on_core(&cur, &handle).await;
+                    self.release_presence_lease();
+                    return Err(err);
+                }
+            }
+        }
+        Err("lease_renew_exhausted".to_string())
+    }
+
     /// 向 Node Core 发起 `/api/presence/leases/release` 显式归还租约并撤销本地持仓。
     #[allow(dead_code)]
     pub async fn release_lease_with_core(&self) {
@@ -1734,6 +1914,7 @@ impl AurabotRuntimeState {
                             .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                         let reprobe_in_flight = Arc::new(AtomicBool::new(false));
                         let mut last_login_reprobe_ms = now_millis();
+                        let mut next_renew_retry_at_ms: u64 = 0;
 
                         loop {
                             tokio::select! {
@@ -1760,24 +1941,59 @@ impl AurabotRuntimeState {
                                         break;
                                     }
                                     // 若持有 Core 签发句柄且距到期不足 18 秒，主动向 Core 事务续约（45s TTL 留足抗瞬态抖动余量）
+                                    // 遇瞬态超时/5xx 且剩余 TTL > 3s 时保留有效租约并退避重试，避免单次事件循环卡顿引发 WS 断线风暴。
                                     if lease_now.lease_handle.is_some()
                                         && lease_now.expires_at_ms.saturating_sub(now) <= 18_000
+                                        && now >= next_renew_retry_at_ms
                                     {
-                                        if let Err(err) = rt.renew_lease_with_core(45_000).await {
-                                            rt.api_state.log_event(
-                                                "warn",
-                                                "ws",
-                                                "WS_LEASE_RENEW_ERR",
-                                                &format!(
-                                                    "Core 权威租约续约失败 (channel={}, err={err})，立即断开退回 standby",
-                                                    spec.channel_id
-                                                ),
-                                                None,
-                                            );
-                                            let _ = client.close(1000, "presence-lease-renew-failed").await;
-                                            lease_invalidated = true;
-                                            reload_triggered = true;
-                                            break;
+                                        match rt
+                                            .renew_lease_with_core_graceful(
+                                                45_000,
+                                                LEASE_RENEW_GRACEFUL_MIN_REMAINING_MS,
+                                            )
+                                            .await
+                                        {
+                                            Ok(LeaseRenewOutcome::Renewed(_)) => {
+                                                next_renew_retry_at_ms = 0;
+                                            }
+                                            Ok(LeaseRenewOutcome::DeferredTransient {
+                                                err,
+                                                remaining_ms,
+                                            }) => {
+                                                let backoff_ms = remaining_ms
+                                                    .saturating_sub(
+                                                        LEASE_RENEW_GRACEFUL_MIN_REMAINING_MS,
+                                                    )
+                                                    .clamp(1_000, 4_000);
+                                                next_renew_retry_at_ms =
+                                                    now_millis().saturating_add(backoff_ms);
+                                                rt.api_state.log_event(
+                                                    "warn",
+                                                    "ws",
+                                                    "WS_LEASE_RENEW_TRANSIENT_DEFER",
+                                                    &format!(
+                                                        "Core 租约续约遇瞬态抖动但剩余 TTL 仍充足，保留租约与 WS 并退避重试 (channel={}, err={err}, remaining_ms={remaining_ms}, retry_after_ms={backoff_ms})",
+                                                        spec.channel_id
+                                                    ),
+                                                    None,
+                                                );
+                                            }
+                                            Err(err) => {
+                                                rt.api_state.log_event(
+                                                    "warn",
+                                                    "ws",
+                                                    "WS_LEASE_RENEW_ERR",
+                                                    &format!(
+                                                        "Core 权威租约续约失败 (channel={}, err={err})，立即断开退回 standby",
+                                                        spec.channel_id
+                                                    ),
+                                                    None,
+                                                );
+                                                let _ = client.close(1000, "presence-lease-renew-failed").await;
+                                                lease_invalidated = true;
+                                                reload_triggered = true;
+                                                break;
+                                            }
                                         }
                                     }
                                     // F-06：若 WS 已连通但 ws_online 仍为 false（如首探失败或网关晚就绪），
@@ -4491,6 +4707,210 @@ mod presence_lease_tests {
         );
         assert!(turns[0].prompt_text.contains("[引用消息: 旧参考图在这里[图片]]"));
         assert!(turns[0].prompt_text.contains("按这张图画个水彩版"));
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_is_transient_lease_renew_error_classification() {
+        assert!(is_transient_lease_renew_error("core_request_timeout"));
+        assert!(is_transient_lease_renew_error("core_body_timeout"));
+        assert!(is_transient_lease_renew_error(
+            "core_connect_err:tcp_connect_timeout"
+        ));
+        assert!(is_transient_lease_renew_error("tcp_connect_timeout"));
+        assert!(is_transient_lease_renew_error("core_http_5xx"));
+        assert!(is_transient_lease_renew_error("LEASE_LOCK_FAILED:http_503"));
+        assert!(is_transient_lease_renew_error("core_send_err:broken pipe"));
+
+        // 4xx 权威冲突/撤销与本地状态错误绝不可归类为瞬态错误
+        assert!(!is_transient_lease_renew_error(
+            "CHANNEL_LEASE_CONFLICT:http_409"
+        ));
+        assert!(!is_transient_lease_renew_error(
+            "LEASE_RENEW_REJECTED:http_403"
+        ));
+        assert!(!is_transient_lease_renew_error("core_http_409"));
+        assert!(!is_transient_lease_renew_error("missing_lease_handle"));
+        assert!(!is_transient_lease_renew_error("renewed_lease_invalid"));
+        assert!(!is_transient_lease_renew_error(""));
+    }
+
+    #[tokio::test]
+    async fn test_graceful_lease_renew_defers_on_transient_timeout_and_fails_closed_on_4xx_or_near_expiry() {
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        // mode: 0 = ok, 1 = sleep (timeout), 2 = authoritative 409 conflict
+        let renew_mode = Arc::new(AtomicU64::new(1));
+        let renew_mode_c = renew_mode.clone();
+        let release_count = Arc::new(AtomicU64::new(0));
+        let release_c = release_count.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/presence/leases/renew",
+                post(move |Json(body): Json<Value>| {
+                    let renew_mode_c = renew_mode_c.clone();
+                    async move {
+                        let ch = body
+                            .get("channelId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("qq_onebot")
+                            .to_string();
+                        let mode = renew_mode_c.load(Ordering::Acquire);
+                        if mode == 1 {
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                        } else if mode == 2 {
+                            return (
+                                http::StatusCode::CONFLICT,
+                                Json(json!({
+                                    "ok": false,
+                                    "code": "CHANNEL_LEASE_CONFLICT"
+                                })),
+                            );
+                        }
+                        (
+                            http::StatusCode::OK,
+                            Json(json!({
+                                "ok": true,
+                                "leaseEpoch": 10,
+                                "lease": {
+                                    "channelId": ch,
+                                    "state": "active",
+                                    "runtime": "rust_connector",
+                                    "leaseEpoch": 10,
+                                    "expiresAtMs": now_millis() + 45_000
+                                }
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/api/presence/leases/release",
+                post(move || {
+                    let release_c = release_c.clone();
+                    async move {
+                        release_c.fetch_add(1, Ordering::AcqRel);
+                        (http::StatusCode::OK, Json(json!({ "ok": true })))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock core");
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "as-kernel-graceful-renew-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir tmp");
+        let core_url = format!("http://127.0.0.1:{port}");
+        let rt = AurabotRuntimeState::init_with_core_url(&dir, Some(&core_url));
+
+        let make_lease = |ttl_ms: u64| PresenceLeaseState {
+            channel_id: "qq_onebot".into(),
+            owner: PRESENCE_OWNER_RUST_CONNECTOR.into(),
+            runtime: PRESENCE_OWNER_RUST_CONNECTOR.into(),
+            instance_id: rt.instance_id.clone(),
+            config_version: 1,
+            lease_epoch: 10,
+            expires_at_ms: now_millis() + ttl_ms,
+            state: "active".into(),
+            active: true,
+            lease_handle: Some("handle-graceful-10".into()),
+        };
+
+        // (a) 瞬态超时 + 剩余 TTL > 3s：必须保留本地租约且不发 /release
+        rt.set_presence_lease(make_lease(15_000));
+        renew_mode.store(1, Ordering::Release);
+        let outcome = rt
+            .renew_lease_with_core_graceful_with_timeout(
+                45_000,
+                LEASE_RENEW_GRACEFUL_MIN_REMAINING_MS,
+                Duration::from_millis(80),
+                Duration::from_millis(20),
+            )
+            .await
+            .expect("transient timeout with >3s remaining TTL must defer, not fail-closed");
+        match outcome {
+            LeaseRenewOutcome::DeferredTransient { err, remaining_ms } => {
+                assert_eq!(err, "core_request_timeout");
+                assert!(remaining_ms > LEASE_RENEW_GRACEFUL_MIN_REMAINING_MS);
+            }
+            other => panic!("expected DeferredTransient, got {other:?}"),
+        }
+        assert!(
+            rt.presence_lease_snapshot().can_rust_consume(now_millis()),
+            "local lease must remain valid during transient defer"
+        );
+        assert_eq!(
+            release_count.load(Ordering::Acquire),
+            0,
+            "transient defer must NOT call /release"
+        );
+
+        // Core 恢复后，下一次续约应平滑续期成功
+        renew_mode.store(0, Ordering::Release);
+        let renewed = rt
+            .renew_lease_with_core_graceful_with_timeout(
+                45_000,
+                LEASE_RENEW_GRACEFUL_MIN_REMAINING_MS,
+                Duration::from_millis(500),
+                Duration::from_millis(20),
+            )
+            .await
+            .expect("renew should succeed once core recovers");
+        assert!(matches!(renewed, LeaseRenewOutcome::Renewed(_)));
+
+        // (b) 瞬态超时但剩余 TTL <= 3s：必须严格 fail-closed 并通知 Core /release
+        rt.set_presence_lease(make_lease(1_500));
+        renew_mode.store(1, Ordering::Release);
+        let err_near_expiry = rt
+            .renew_lease_with_core_graceful_with_timeout(
+                45_000,
+                LEASE_RENEW_GRACEFUL_MIN_REMAINING_MS,
+                Duration::from_millis(80),
+                Duration::from_millis(20),
+            )
+            .await
+            .expect_err("near-expiry timeout must fail-closed");
+        assert_eq!(err_near_expiry, "core_request_timeout");
+        assert!(
+            !rt.presence_lease_snapshot().can_rust_consume(now_millis()),
+            "local lease must be revoked when near expiry"
+        );
+        assert_eq!(
+            release_count.load(Ordering::Acquire),
+            1,
+            "fail-closed near expiry must notify Core /release"
+        );
+
+        // (c) 权威 4xx 冲突（即使剩余 TTL > 3s）：必须立即 fail-closed，绝不 defer
+        rt.set_presence_lease(make_lease(20_000));
+        renew_mode.store(2, Ordering::Release);
+        let err_409 = rt
+            .renew_lease_with_core_graceful_with_timeout(
+                45_000,
+                LEASE_RENEW_GRACEFUL_MIN_REMAINING_MS,
+                Duration::from_millis(500),
+                Duration::from_millis(20),
+            )
+            .await
+            .expect_err("authoritative 409 must fail-closed immediately");
+        assert!(err_409.contains("CHANNEL_LEASE_CONFLICT:http_409"));
+        assert!(
+            !rt.presence_lease_snapshot().can_rust_consume(now_millis()),
+            "authoritative 409 must revoke local lease immediately"
+        );
 
         srv.abort();
         let _ = fs::remove_dir_all(&dir);
