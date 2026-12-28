@@ -27,8 +27,8 @@
 
 ### 第 1 步：下载安装或源码启动
 
-- **Windows 安装与校验**　从 [v4.6.4 发行页](https://github.com/cyanwell/dsh-agent-soul/releases/tag/v4.6.4) 获取安装器或便携包。逐个比对 [SHA256SUMS-4.6.4.txt](https://github.com/cyanwell/dsh-agent-soul/releases/download/v4.6.4/SHA256SUMS-4.6.4.txt) 中的摘要（正式签名打包前 `artifactsPending: true`，校验值待回填）。签名使用项目的[公开证书](certs/AgentSoul-CodeSigning.cer)。换版本前先保存当前任务并正常退出。
-  - 安装器 `AgentSoul-Setup-4.6.4.exe` 和便携包 `AgentSoul-4.6.4-portable.zip` 包含匹配的 Windows 核心。仅使用网页补丁无法更新旧核心。
+- **Windows 安装与校验**　从 [v4.6.4 发行页](https://github.com/cyanwell/dsh-agent-soul/releases/tag/v4.6.4) 获取安装器或便携包。逐个比对 [SHA256SUMS-4.6.4.txt](https://github.com/cyanwell/dsh-agent-soul/releases/download/v4.6.4/SHA256SUMS-4.6.4.txt) 中的摘要（已通过 Authenticode SHA-256 签名与 DigiCert RFC3161 时间戳，`artifactsPending: false`）。签名使用项目的[公开证书](certs/AgentSoul-CodeSigning.cer)。换版本前先保存当前任务并正常退出。
+  - 安装器 `AgentSoul-Setup-4.6.4.exe`（`186,536,648` B，`7a0633569ee24a7af5bd4be2d6e2eff58ed2047cf6111831e7b40a3483443b49`）和便携包 `AgentSoul-4.6.4-portable.zip`（`186,344,152` B，`f19eef2311c665e37c1edefb18d17472fbfb0d95109bd6825b54fb1affe8a31b`）包含匹配的 Windows 核心。网页补丁 `AgentSoul-4.6.4-htmlpatch.zip`（`2,009,207` B，`c2690714730db58c65925a7ec82d251e5c3ab640269fa734f25e0ecbbc1a3d81`）仅适用于版本匹配的核心，无法更新旧核心。
   - 查阅 [4.6.2 的原始签名与基准记录](docs/releases/release-notes-4.6.2.md) 时，请使用该版本对应的校验文件。
 - **开发者源码运行**（需 Node.js `>= 22.23.4` 或 `24.x`）：
   ```bash

@@ -34,9 +34,18 @@
 - **S1「回声湾」冻结原生题库**：新编酒馆剧情分三次对话，共 150 轮。90 道计分题中，66 道同时满足答复与证据规则，跨会话接续为 4/10。论文项目在入库后关闭原文读取，保留来源标签时找回 36/36 段（98.0638/100），段落顺序和字符仍有误差。首季加权得分 76.53 为单一冻结配置单次运行结果，不作跨系统排名；完整答卷保留规则误判和复核标记。
 - **v4.0 3,000 题分类扩充轨**：将既有冻结 v4.0 基准（T1–T6）全部 3,000 道题按确定性规则归类至十项维度（Core `2,554` 题 + LoCoMo Cat-5 对抗题 `446` 题严格分列；与 S1 `90` 题合计 **3,090 道结构化题 + 独立论文端到端题**），用于零 LLM 确定性核查与分维度对照（`benchmarks/decathlon/decathlon-3000-summary.json`，SHA-256 `51d711727fed655affbd5aedde524e6c2385e0628254785114880ab9087790a8`）。Shared-BGE 与 Elastic-Public 分列；严禁跨赛道做算术平均，独立论文题不与旧六赛道分数相加。
 
-## 制品状态（发布前占位）
+## 已签名制品校验清单（Authenticode SHA-256 + DigiCert RFC3161 时间戳）
 
-- 当前源码阶段：`artifactsPending: true`（已签名 Windows 安装包、便携包、网页补丁与 `SHA256SUMS-4.6.4.txt` 的最终字节数与 SHA-256 待正式签名打包后回填）。
+- 签名证书指纹（公开）：`31F562333814BF13DED3E41AA02887DE62874DE9`（`Status=Valid` × 5 个自家二进制：`AgentSoulNative.exe`、`AgentSoul.exe`、`SecretStore.exe`、`agent-soul-kernel.exe`、`AgentSoul-Setup-4.6.4.exe`）
+- 时间戳：`CN=DigiCert SHA256 RSA4096 Timestamp Responder 2026 1, O="DigiCert, Inc.", C=US`
+- 发布状态：`artifactsPending: false`
+
+| 制品 | 字节数 | SHA-256 |
+|---|---|---|
+| `AgentSoul-Setup-4.6.4.exe` | `186536648` | `7a0633569ee24a7af5bd4be2d6e2eff58ed2047cf6111831e7b40a3483443b49` |
+| `AgentSoul-4.6.4-portable.zip` | `186344152` | `f19eef2311c665e37c1edefb18d17472fbfb0d95109bd6825b54fb1affe8a31b` |
+| `AgentSoul-4.6.4-htmlpatch.zip` | `2009207` | `c2690714730db58c65925a7ec82d251e5c3ab640269fa734f25e0ecbbc1a3d81` |
+| `SHA256SUMS-4.6.4.txt` | `429` | `83be9443fe1a00e5efd16d268efd67d9dfc78eddef6d2c77827ddcc2c3639984` |
 
 ## 兼容边界
 
