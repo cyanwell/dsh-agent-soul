@@ -557,9 +557,14 @@ export function createUpdateChecker(opts = {}) {
     return url;
   }
 
+  function isPrereleaseTagName(tagOrName) {
+    return /-(?:preview|pre|alpha|beta|rc)(?:\.\d+)?$/i.test(String(tagOrName || '').trim());
+  }
+
   function isStableFormalRelease(release) {
     if (!release || release.draft === true) return false;
     if (release.prerelease === true) return false;
+    if (isPrereleaseTagName(release.tag_name || release.name || '')) return false;
     return release.prerelease === false || typeof release.prerelease !== 'boolean';
   }
 
@@ -576,10 +581,11 @@ export function createUpdateChecker(opts = {}) {
       return release.prerelease === true && (target === 'v4main' || isCommitShaTarget(target));
     }
     if (!isStableFormalRelease(release)) return false;
-    // stable 轨正式版允许 target_commitish 为 ASstable、空字符串或 7~40 位 commit SHA（如 gh release create --target <sha>），
-    // 同时仍排除 target_commitish === 'v4main' 等显式开发分支，防止预览/开发分支误混入稳定轨。
+    // stable 轨正式版（draft=false、prerelease=false 且非预发布标签）允许 target_commitish 为
+    // ASstable、v4main（v4.5.0+ 正式版发版主分支）、空字符串或 7~40 位 commit SHA。
     if (strictTarget) {
       return target === 'asstable'
+        || target === 'v4main'
         || (!target && release.prerelease === false)
         || (release.prerelease === false && isCommitShaTarget(target));
     }
