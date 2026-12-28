@@ -4,3 +4,6 @@
 
 # 测试夹具字节保真：防止 Git core.autocrlf 改写 CRLF / 无尾换行 / BOM / 非法 UTF-8 夹具字节
 tools/fixtures/** -text
+
+# 记忆十项全能冻结文件字节保真：防止 Git core.autocrlf 改写换行导致 SHA-256 校验失配
+benchmarks/decathlon/** -text
