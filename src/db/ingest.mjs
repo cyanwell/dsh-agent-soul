@@ -177,8 +177,8 @@ const UPSERT_CURSOR_SQL = [
   '  updated_at = excluded.updated_at',
 ].join(' ');
 
-function touchSourceMeta(db, source) {
-  const row = db.prepare('select kind, namespace, authority from sources where source_id = ?').get(source.sourceId);
+function touchSourceMeta(prepare, source) {
+  const row = prepare('select kind, namespace, authority from sources where source_id = ?').get(source.sourceId);
   if (row && (row.kind !== source.kind || row.namespace !== source.namespace || row.authority !== source.authority)) {
     fail(CODES.SOURCE_CONFLICT, 'source_id ' + source.sourceId + ' already exists with different kind/namespace/authority', {
       sourceId: source.sourceId,
@@ -190,9 +190,9 @@ function touchSourceMeta(db, source) {
 
 // 游标换文件护栏：指纹变了却没显式 reset → 整笔拒绝（C3）。
 // 两条都非空才判定；NULL 表示"上一次没记录文件身份"，不存在旧偏移属于哪个文件的问题。
-function assertFingerprintCompatible(db, source, cursor) {
+function assertFingerprintCompatible(prepare, source, cursor) {
   if (!cursor || cursor.reset) return;
-  const prev = db.prepare('select file_fingerprint, tail_offset, frame_ordinal from sync_cursors where source_id = ? and stream_key = ?')
+  const prev = prepare('select file_fingerprint, tail_offset, frame_ordinal from sync_cursors where source_id = ? and stream_key = ?')
     .get(source.sourceId, cursor.streamKey);
   if (!prev || !prev.file_fingerprint || !cursor.fileFingerprint) return;
   if (prev.file_fingerprint === cursor.fileFingerprint) return;
@@ -208,6 +208,18 @@ function assertFingerprintCompatible(db, source, cursor) {
 
 export function ingestRecord(db, record, options) {
   const o = options || {};
+  // Only the dedicated sync writer supplies a connection-scoped statement
+  // map. No document, result, permission or prior binding is reused.
+  const compiled = o.frameStatements?.db === db ? o.frameStatements.statements : null;
+  const prepare = sql => {
+    if (!compiled) return db.prepare(sql);
+    let statement = compiled.get(sql);
+    if (!statement) {
+      statement = db.prepare(sql);
+      compiled.set(sql, statement);
+    }
+    return statement;
+  };
   const now = o.now || new Date().toISOString();
 
   // 全部校验在事务之外完成：非法输入不会留下任何痕迹。
@@ -245,11 +257,11 @@ export function ingestRecord(db, record, options) {
   }
   try {
     // 先判指纹，再动任何表 —— 换文件却没 reset 的整笔请求不该留下 source/session 的 touch。
-    assertFingerprintCompatible(db, source, cursor);
+    assertFingerprintCompatible(prepare, source, cursor);
 
-    touchSourceMeta(db, source);
+    touchSourceMeta(prepare, source);
     try {
-      db.prepare(UPSERT_SOURCE_SQL).run(
+      prepare(UPSERT_SOURCE_SQL).run(
         source.sourceId, source.kind, source.namespace, source.authority,
         source.rawPath, source.pathKind, now, now,
       );
@@ -260,9 +272,9 @@ export function ingestRecord(db, record, options) {
       throw err;
     }
 
-    db.prepare(UPSERT_SESSION_SQL).run(source.sourceId, session.sessionId, session.containerId, now, now);
+    prepare(UPSERT_SESSION_SQL).run(source.sourceId, session.sessionId, session.containerId, now, now);
 
-    const existing = db.prepare(
+    const existing = prepare(
       'select content_hash, raw_path, raw_rel_path, frame_ordinal, ptr from frame_index where source_id = ? and session_id = ? and seq = ?',
     ).get(source.sourceId, session.sessionId, frame.seq);
 
@@ -296,7 +308,7 @@ export function ingestRecord(db, record, options) {
       });
     }
 
-    db.prepare([
+    prepare([
       'INSERT INTO frame_index (source_id, session_id, seq, raw_path, raw_rel_path, frame_ordinal, authority, ptr, snippet, snippet_truncated, content_hash, type, event_at, indexed_at)',
       'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     ].join(' ')).run(
@@ -309,7 +321,7 @@ export function ingestRecord(db, record, options) {
     //   last_insert_rowid() 必须紧跟帧插入取（游标写入之后就不再有意义）。
     //   先删后插是幂等保护：万一同一 rowid 残留了旧 FTS 行（重建过索引、或历史库补建），
     //   直接 INSERT 会撞 rowid 约束、把整笔 ingest 打回 —— 删除再插才是「这一行现在的内容」。
-    const frameRowId = db.prepare('select last_insert_rowid() as rid').get().rid;
+    const frameRowId = prepare('select last_insert_rowid() as rid').get().rid;
     const fts = ftsRowFor({
       rowid: frameRowId,
       ptr,
@@ -318,15 +330,15 @@ export function ingestRecord(db, record, options) {
       seq: frame.seq,
       snippet: frame.snippet,
     });
-    db.prepare('delete from frame_fts where rowid = ?').run(fts.rowid);
-    db.prepare([
+    prepare('delete from frame_fts where rowid = ?').run(fts.rowid);
+    prepare([
       'INSERT INTO frame_fts (rowid, search_text, raw_text, ptr, source_id, session_id, seq)',
       'VALUES (?, ?, ?, ?, ?, ?, ?)',
     ].join(' ')).run(fts.rowid, fts.searchText, fts.rawText, fts.ptr, fts.sourceId, fts.sessionId, fts.seq);
 
     // 游标放在最后写：它的任何校验失败都会把上面那帧一起回滚（见自测 T6）。
     if (cursor) {
-      db.prepare(UPSERT_CURSOR_SQL).run(
+      prepare(UPSERT_CURSOR_SQL).run(
         source.sourceId, cursor.streamKey, session.sessionId, cursor.nextSeq,
         cursor.frameOrdinal, cursor.tailOffset, cursor.fileFingerprint, cursor.tailState, now,
         cursor.reset ? 1 : 0, cursor.reset ? 1 : 0, cursor.reset ? 1 : 0,

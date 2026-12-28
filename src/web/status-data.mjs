@@ -18,7 +18,7 @@
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
-import { openExternalReadonly } from '../db/engine.mjs';
+import { Worker } from 'node:worker_threads';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { normId } from '../organs/ledger.mjs';
@@ -28,12 +28,12 @@ import {
 } from '../config.mjs';
 import { readHuanqi } from '../organs/huanqi-read.mjs';
 import { resolveEchoDb, resolveMetaDbPath } from '../db/meta-path.mjs';
+import { ledgerReadSource } from '../organs/ledger-read.mjs';
 import { readWakerLedger, readWakerDelivered } from '../organs/waker-read.mjs';
 // ★ 2026-11-10（F 切片）：回声哨兵的真实结果 / 定点清理的回执 —— 都只读文件，**不在这里触发探测**。
 import { readEchoSentinel } from '../organs/echo-sentinel.mjs';
 import { readCleanupState } from '../organs/cleanup.mjs';
 import { Diary } from './diary.mjs';
-import { openMetaStore } from '../db/index.mjs';
 import { getActiveKernel } from '../native/kernel-client.mjs';
 
 // ── 0 · 常量与路径 ────────────────────────────────────────────────────
@@ -70,11 +70,24 @@ function soulRootOf(config) {
   //   devPathOr 的判据是「目录存在才用」—— 开发机行为一字不变，装到别人机器上也不会瞎读。
   return devPathOr('soulRoot', null);
 }
-function ledgerFileOf(config) {
-  const r = soulRootOf(config);
-  if (r) return path.join(r, '02-墨.jsonl');
-  if (config && config.ledger && config.ledger.file) return config.ledger.file;
-  return null;
+// Keep the status counter and lead fallback on the same snapshot. Reuse
+// the existing read-only worker to avoid opening large stores on the UI thread.
+async function readAuthoritativeLedger(config, opts = {}) {
+  if (opts.ledgerSnapshot) return opts.ledgerSnapshot;
+  const src = ledgerReadSource(config, opts);
+  if (src.backend === 'jsonl') {
+    return { ...(await readLedgerSummaryAsync(src.file, opts)), backend:'jsonl' };
+  }
+  if (src.backend !== 'sqlite') return {ok:false,backend:src.backend,why:src.why};
+  try {
+    const st = src.dbPath && src.dbPath !== ':memory:' && !opts.ledgerService
+      ? await querySqliteStatsWorker('mo-ledger', src.dbPath)
+      : src.service.stats();
+    return {ok:true,backend:'sqlite',nonEmptyLines:st.total,
+      lastLead:st.latestLead || null,leadCount:st.byType?.lead || 0};
+  } catch (e) {
+    return {ok:false,backend:'sqlite',why:'SQLite 《墨》不可用，未读取归档：'+String(e?.code || 'LEDGER_READ_FAILED')};
+  }
 }
 function configFileOf(opts) {
   return (opts && opts.configFile) || path.join(appRoot(), 'config.json');
@@ -96,8 +109,206 @@ const archiveIdxInflightByDir = new Map();
 const sweepCacheByDir = new Map();
 const sweepInflightByDir = new Map();
 const artifactLedgerCacheByDb = new Map();
+const artifactLedgerInflightByDb = new Map();
 const echoAuthorityQuickCacheByDb = new Map();
+const echoAuthorityQuickInflightByDb = new Map();
 const echoGraphQuickCacheByDb = new Map();
+const echoGraphQuickInflightByDb = new Map();
+const echoIntegrityInflightByDb = new Map();
+
+// ── 轻量可复用只读 SQLite Worker（30 秒空闲 .unref() 自动退出，主线程 0ms DatabaseSync 阻塞）──
+const SQLITE_WORKER_IDLE_MS = 30 * 1000;
+const DB_ENGINE_URL = new URL('../db/engine.mjs', import.meta.url).href;
+const DB_INDEX_URL = new URL('../db/index.mjs', import.meta.url).href;
+
+const SQLITE_READONLY_WORKER_CODE = [
+  'import { parentPort, workerData } from "node:worker_threads";',
+  'const { openExternalReadonly } = await import(workerData.dbEngineUrl);',
+  'const { openMetaStore } = await import(workerData.dbIndexUrl);',
+  'const { createLedgerService } = await import(workerData.ledgerUrl);',
+  'function runOp(op, dbPath) {',
+  '  if (op === "mo-ledger") {',
+  '    const service = createLedgerService({dbPath,readonly:true});',
+  '    try { const s=service.stats(); return {total:s.total,byType:s.byType,latestLead:s.latestLead}; }',
+  '    finally { service.close(); }',
+  '  }',
+  '  if (op === "echo-authority") {',
+  '    let db = null;',
+  '    try {',
+  '      db = openExternalReadonly(dbPath);',
+  '      const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = \'table\' AND name = \'echo_index_sources\'").get();',
+  '      if (!tbl) return { ok: false, reason: "no-table", dbPath };',
+  '      const agg = db.prepare("SELECT COUNT(*) AS sources, COALESCE(SUM(words_count), 0) AS words, COALESCE(SUM(summaries_count), 0) AS summaries FROM echo_index_sources").get();',
+  '      return {',
+  '        ok: true,',
+  '        sources: Number(agg && agg.sources) || 0,',
+  '        words: Number(agg && agg.words) || 0,',
+  '        summaries: Number(agg && agg.summaries) || 0,',
+  '        dbPath,',
+  '      };',
+  '    } catch (e) {',
+  '      return { ok: false, reason: "error", error: String((e && e.message) || e).slice(0, 120), dbPath };',
+  '    } finally {',
+  '      if (db) try { db.close(); } catch {}',
+  '    }',
+  '  }',
+  '  if (op === "echo-graph") {',
+  '    let db = null;',
+  '    try {',
+  '      db = openExternalReadonly(dbPath);',
+  '      const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = \'table\' AND name IN (\'gn\', \'ge\')").all().map((r) => String(r.name)));',
+  '      if (!tables.has("gn") || !tables.has("ge")) return { ok: false, reason: "no-table", dbPath };',
+  '      const nRow = db.prepare("SELECT COUNT(*) AS n FROM gn").get();',
+  '      const eRow = db.prepare("SELECT COUNT(*) AS n FROM ge").get();',
+  '      return {',
+  '        ok: true,',
+  '        nodes: Number(nRow && nRow.n) || 0,',
+  '        edges: Number(eRow && eRow.n) || 0,',
+  '        dbPath,',
+  '      };',
+  '    } catch (e) {',
+  '      return { ok: false, reason: "error", error: String((e && e.message) || e).slice(0, 120), dbPath };',
+  '    } finally {',
+  '      if (db) try { db.close(); } catch {}',
+  '    }',
+  '  }',
+  '  if (op === "artifact-ledger") {',
+  '    let meta = null;',
+  '    try {',
+  '      meta = openMetaStore({ path: dbPath, mode: "readonly" });',
+  '      const counts = meta.countArtifacts();',
+  '      return {',
+  '        ok: true,',
+  '        state: "wired",',
+  '        artifacts: Number(counts && counts.artifacts) || 0,',
+  '        events: Number(counts && counts.events) || 0,',
+  '        byStatus: Array.isArray(counts && counts.byStatus) ? counts.byStatus : [],',
+  '      };',
+  '    } catch (e) {',
+  '      return {',
+  '        ok: false,',
+  '        state: "unreadable",',
+  '        artifacts: null,',
+  '        events: null,',
+  '        byStatus: [],',
+  '        error: String((e && e.message) || e).slice(0, 120),',
+  '      };',
+  '    } finally {',
+  '      if (meta) try { meta.close(); } catch {}',
+  '    }',
+  '  }',
+  '  if (op === "echo-integrity") {',
+  '    let store = null;',
+  '    try {',
+  '      store = openMetaStore({ path: dbPath, mode: "readonly" });',
+  '      const stats = store.echoStats();',
+  '      return { ok: true, stats };',
+  '    } catch (e) {',
+  '      return { ok: false, error: String((e && e.message) || e).slice(0, 180) };',
+  '    } finally {',
+  '      if (store && typeof store.close === "function") try { store.close(); } catch {}',
+  '    }',
+  '  }',
+  '  return { ok: false, error: "unknown-op" };',
+  '}',
+  'parentPort.on("message", (msg) => {',
+  '  if (!msg || typeof msg.id !== "number") return;',
+  '  try {',
+  '    const value = runOp(msg.op, msg.dbPath);',
+  '    parentPort.postMessage({ id: msg.id, ok: true, value });',
+  '  } catch (e) {',
+  '    parentPort.postMessage({ id: msg.id, ok: false, error: String((e && e.message) || e).slice(0, 180) });',
+  '  }',
+  '});',
+].join('\n');
+
+let sqliteStatsWorker = null;
+let sqliteStatsIdleTimer = null;
+let sqliteStatsReqSeq = 0;
+const sqliteStatsPending = new Map();
+
+function resetSqliteWorkerIdleTimer() {
+  if (sqliteStatsIdleTimer) {
+    clearTimeout(sqliteStatsIdleTimer);
+    sqliteStatsIdleTimer = null;
+  }
+  if (!sqliteStatsWorker || sqliteStatsPending.size > 0) return;
+  sqliteStatsIdleTimer = setTimeout(() => {
+    sqliteStatsIdleTimer = null;
+    if (sqliteStatsWorker && sqliteStatsPending.size === 0) {
+      const w = sqliteStatsWorker;
+      sqliteStatsWorker = null;
+      try { w.terminate(); } catch {}
+    }
+  }, SQLITE_WORKER_IDLE_MS);
+  sqliteStatsIdleTimer.unref?.();
+}
+
+function rejectAllPendingSqliteWorker(reason) {
+  const err = new Error(reason || 'sqlite stats worker exited');
+  for (const [, p] of sqliteStatsPending) {
+    try { p.reject(err); } catch {}
+  }
+  sqliteStatsPending.clear();
+}
+
+function ensureSqliteStatsWorker() {
+  if (sqliteStatsWorker) return sqliteStatsWorker;
+  const w = new Worker(SQLITE_READONLY_WORKER_CODE, {
+    eval: true,
+    workerData: { dbEngineUrl: DB_ENGINE_URL, dbIndexUrl: DB_INDEX_URL,
+      ledgerUrl: new URL('../organs/ledger-service.mjs', import.meta.url).href },
+  });
+  w.unref?.();
+  w.on('message', (msg) => {
+    if (!msg || typeof msg.id !== 'number') return;
+    const p = sqliteStatsPending.get(msg.id);
+    if (!p) return;
+    sqliteStatsPending.delete(msg.id);
+    resetSqliteWorkerIdleTimer();
+    if (msg.ok) p.resolve(msg.value);
+    else p.reject(new Error(msg.error || 'worker query failed'));
+  });
+  w.on('error', (e) => {
+    if (sqliteStatsWorker === w) sqliteStatsWorker = null;
+    if (sqliteStatsIdleTimer) { clearTimeout(sqliteStatsIdleTimer); sqliteStatsIdleTimer = null; }
+    rejectAllPendingSqliteWorker(String((e && e.message) || e));
+  });
+  w.on('exit', () => {
+    if (sqliteStatsWorker === w) sqliteStatsWorker = null;
+    if (sqliteStatsIdleTimer) { clearTimeout(sqliteStatsIdleTimer); sqliteStatsIdleTimer = null; }
+    if (sqliteStatsPending.size > 0) {
+      rejectAllPendingSqliteWorker('sqlite stats worker exited unexpectedly');
+    }
+  });
+  sqliteStatsWorker = w;
+  return w;
+}
+
+function querySqliteStatsWorker(op, dbPath) {
+  return new Promise((resolve, reject) => {
+    let w;
+    try {
+      w = ensureSqliteStatsWorker();
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    if (sqliteStatsIdleTimer) {
+      clearTimeout(sqliteStatsIdleTimer);
+      sqliteStatsIdleTimer = null;
+    }
+    const id = ++sqliteStatsReqSeq;
+    sqliteStatsPending.set(id, { resolve, reject });
+    try {
+      w.postMessage({ id, op, dbPath });
+    } catch (e) {
+      sqliteStatsPending.delete(id);
+      resetSqliteWorkerIdleTimer();
+      reject(e);
+    }
+  });
+}
 
 export function clearStatusDataCaches() {
   ledgerCacheByFile.clear();
@@ -107,12 +318,42 @@ export function clearStatusDataCaches() {
   sweepCacheByDir.clear();
   sweepInflightByDir.clear();
   artifactLedgerCacheByDb.clear();
+  artifactLedgerInflightByDb.clear();
   echoAuthorityQuickCacheByDb.clear();
+  echoAuthorityQuickInflightByDb.clear();
   echoGraphQuickCacheByDb.clear();
+  echoGraphQuickInflightByDb.clear();
+  echoIntegrityInflightByDb.clear();
   soulCache = null;
 }
 
-function readEchoAuthorityQuickStats(config, opts = {}) {
+function refreshEchoAuthorityQuickStatsAsync(key) {
+  const job = (async () => {
+    const st = await safeStatAsync(key);
+    if (!st || !st.isFile()) {
+      const miss = { ok: false, reason: 'db-missing', dbPath: key };
+      echoAuthorityQuickCacheByDb.set(key, { at: Date.now(), value: miss });
+      return miss;
+    }
+    try {
+      const val = await querySqliteStatsWorker('echo-authority', key);
+      echoAuthorityQuickCacheByDb.set(key, { at: Date.now(), value: val });
+      return val;
+    } catch (e) {
+      const errVal = { ok: false, reason: 'error', error: String((e && e.message) || e).slice(0, 120), dbPath: key };
+      echoAuthorityQuickCacheByDb.set(key, { at: Date.now(), value: errVal });
+      return errVal;
+    }
+  })().finally(() => {
+    if (echoAuthorityQuickInflightByDb.get(key) === job) {
+      echoAuthorityQuickInflightByDb.delete(key);
+    }
+  });
+  echoAuthorityQuickInflightByDb.set(key, job);
+  return job;
+}
+
+async function readEchoAuthorityQuickStats(config, opts = {}) {
   const o = opts || {};
   if (o.echoStore && typeof o.echoStore.echoSourceStatus === 'function') {
     try {
@@ -134,45 +375,49 @@ function readEchoAuthorityQuickStats(config, opts = {}) {
   const key = path.resolve(dbPath);
   const now = Date.now();
   const cached = echoAuthorityQuickCacheByDb.get(key);
-  if (o.fresh !== true && cached && (now - cached.at) < ARCHIVE_TTL_MS) {
+  if (o.fresh !== true && cached) {
+    if ((now - cached.at) < ARCHIVE_TTL_MS) {
+      return cached.value;
+    }
+    // SWR：缓存过期但有旧值，0ms 立即返回旧值并在后台 Worker 单飞行刷新
+    if (!echoAuthorityQuickInflightByDb.has(key)) {
+      refreshEchoAuthorityQuickStatsAsync(key).catch(() => {});
+    }
     return cached.value;
   }
-  if (!fs.existsSync(key)) {
-    const miss = { ok: false, reason: 'db-missing', dbPath: key };
-    echoAuthorityQuickCacheByDb.set(key, { at: now, value: miss });
-    return miss;
+  if (o.fresh !== true && echoAuthorityQuickInflightByDb.has(key)) {
+    return echoAuthorityQuickInflightByDb.get(key);
   }
-  let db = null;
-  try {
-    db = openExternalReadonly(key);
-    const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'echo_index_sources'").get();
-    if (!tbl) {
-      const noTbl = { ok: false, reason: 'no-table', dbPath: key };
-      echoAuthorityQuickCacheByDb.set(key, { at: now, value: noTbl });
-      return noTbl;
-    }
-    const agg = db.prepare(
-      'SELECT COUNT(*) AS sources, COALESCE(SUM(words_count), 0) AS words, COALESCE(SUM(summaries_count), 0) AS summaries FROM echo_index_sources'
-    ).get();
-    const val = {
-      ok: true,
-      sources: Number(agg && agg.sources) || 0,
-      words: Number(agg && agg.words) || 0,
-      summaries: Number(agg && agg.summaries) || 0,
-      dbPath: key,
-    };
-    echoAuthorityQuickCacheByDb.set(key, { at: now, value: val });
-    return val;
-  } catch (e) {
-    const errVal = { ok: false, reason: 'error', error: String((e && e.message) || e).slice(0, 120), dbPath: key };
-    echoAuthorityQuickCacheByDb.set(key, { at: now, value: errVal });
-    return errVal;
-  } finally {
-    if (db) try { db.close(); } catch {}
-  }
+  return refreshEchoAuthorityQuickStatsAsync(key);
 }
 
-function readEchoGraphQuickStats(config, opts = {}) {
+function refreshEchoGraphQuickStatsAsync(key) {
+  const job = (async () => {
+    const st = await safeStatAsync(key);
+    if (!st || !st.isFile()) {
+      const miss = { ok: false, reason: 'db-missing', dbPath: key };
+      echoGraphQuickCacheByDb.set(key, { at: Date.now(), value: miss });
+      return miss;
+    }
+    try {
+      const val = await querySqliteStatsWorker('echo-graph', key);
+      echoGraphQuickCacheByDb.set(key, { at: Date.now(), value: val });
+      return val;
+    } catch (e) {
+      const errVal = { ok: false, reason: 'error', error: String((e && e.message) || e).slice(0, 120), dbPath: key };
+      echoGraphQuickCacheByDb.set(key, { at: Date.now(), value: errVal });
+      return errVal;
+    }
+  })().finally(() => {
+    if (echoGraphQuickInflightByDb.get(key) === job) {
+      echoGraphQuickInflightByDb.delete(key);
+    }
+  });
+  echoGraphQuickInflightByDb.set(key, job);
+  return job;
+}
+
+async function readEchoGraphQuickStats(config, opts = {}) {
   const o = opts || {};
   const metaDb = o.echoDbPath || resolveEchoDb(config, config && config.dataDir);
   const graphPath = o.echoGraphDbPath
@@ -183,45 +428,56 @@ function readEchoGraphQuickStats(config, opts = {}) {
   const key = path.resolve(graphPath);
   const now = Date.now();
   const cached = echoGraphQuickCacheByDb.get(key);
-  if (o.fresh !== true && cached && (now - cached.at) < ARCHIVE_TTL_MS) {
+  if (o.fresh !== true && cached) {
+    if ((now - cached.at) < ARCHIVE_TTL_MS) {
+      return cached.value;
+    }
+    // SWR：缓存过期但有旧值，0ms 立即返回旧值并在后台 Worker 单飞行刷新
+    if (!echoGraphQuickInflightByDb.has(key)) {
+      refreshEchoGraphQuickStatsAsync(key).catch(() => {});
+    }
     return cached.value;
   }
-  if (!fs.existsSync(key)) {
-    const miss = { ok: false, reason: 'db-missing', dbPath: key };
-    echoGraphQuickCacheByDb.set(key, { at: now, value: miss });
-    return miss;
+  if (o.fresh !== true && echoGraphQuickInflightByDb.has(key)) {
+    return echoGraphQuickInflightByDb.get(key);
   }
-  let db = null;
-  try {
-    db = openExternalReadonly(key);
-    const tables = new Set(
-      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gn', 'ge')").all().map((r) => String(r.name))
-    );
-    if (!tables.has('gn') || !tables.has('ge')) {
-      const noTbl = { ok: false, reason: 'no-table', dbPath: key };
-      echoGraphQuickCacheByDb.set(key, { at: now, value: noTbl });
-      return noTbl;
-    }
-    const nRow = db.prepare('SELECT COUNT(*) AS n FROM gn').get();
-    const eRow = db.prepare('SELECT COUNT(*) AS n FROM ge').get();
-    const val = {
-      ok: true,
-      nodes: Number(nRow && nRow.n) || 0,
-      edges: Number(eRow && eRow.n) || 0,
-      dbPath: key,
-    };
-    echoGraphQuickCacheByDb.set(key, { at: now, value: val });
-    return val;
-  } catch (e) {
-    const errVal = { ok: false, reason: 'error', error: String((e && e.message) || e).slice(0, 120), dbPath: key };
-    echoGraphQuickCacheByDb.set(key, { at: now, value: errVal });
-    return errVal;
-  } finally {
-    if (db) try { db.close(); } catch {}
-  }
+  return refreshEchoGraphQuickStatsAsync(key);
 }
 
-function readArtifactLedgerStats(config, opts = {}) {
+function refreshArtifactLedgerStatsAsync(key) {
+  const job = (async () => {
+    const st = await safeStatAsync(key);
+    if (!st || !st.isFile()) {
+      const miss = { ok: false, state: 'db-missing', artifacts: 0, events: 0, byStatus: [] };
+      artifactLedgerCacheByDb.set(key, { at: Date.now(), value: miss });
+      return miss;
+    }
+    try {
+      const val = await querySqliteStatsWorker('artifact-ledger', key);
+      artifactLedgerCacheByDb.set(key, { at: Date.now(), value: val });
+      return val;
+    } catch (e) {
+      const errVal = {
+        ok: false,
+        state: 'unreadable',
+        artifacts: null,
+        events: null,
+        byStatus: [],
+        error: String((e && e.message) || e).slice(0, 120),
+      };
+      artifactLedgerCacheByDb.set(key, { at: Date.now(), value: errVal });
+      return errVal;
+    }
+  })().finally(() => {
+    if (artifactLedgerInflightByDb.get(key) === job) {
+      artifactLedgerInflightByDb.delete(key);
+    }
+  });
+  artifactLedgerInflightByDb.set(key, job);
+  return job;
+}
+
+async function readArtifactLedgerStats(config, opts = {}) {
   let dbPath = null;
   try {
     const info = resolveMetaDbPath(config);
@@ -231,41 +487,20 @@ function readArtifactLedgerStats(config, opts = {}) {
   const key = path.resolve(dbPath);
   const now = Date.now();
   const cached = artifactLedgerCacheByDb.get(key);
-  if (opts.fresh !== true && cached && (now - cached.at) < ARCHIVE_TTL_MS) {
+  if (opts.fresh !== true && cached) {
+    if ((now - cached.at) < ARCHIVE_TTL_MS) {
+      return cached.value;
+    }
+    // SWR：缓存过期但有旧值，0ms 立即返回旧值并在后台 Worker 单飞行刷新
+    if (!artifactLedgerInflightByDb.has(key)) {
+      refreshArtifactLedgerStatsAsync(key).catch(() => {});
+    }
     return cached.value;
   }
-  if (!fs.existsSync(key)) {
-    const miss = { ok: false, state: 'db-missing', artifacts: 0, events: 0, byStatus: [] };
-    artifactLedgerCacheByDb.set(key, { at: now, value: miss });
-    return miss;
+  if (opts.fresh !== true && artifactLedgerInflightByDb.has(key)) {
+    return artifactLedgerInflightByDb.get(key);
   }
-  let meta = null;
-  try {
-    meta = openMetaStore({ path: key, mode: 'readonly' });
-    const counts = meta.countArtifacts();
-    const val = {
-      ok: true,
-      state: 'wired',
-      artifacts: Number(counts && counts.artifacts) || 0,
-      events: Number(counts && counts.events) || 0,
-      byStatus: Array.isArray(counts && counts.byStatus) ? counts.byStatus : [],
-    };
-    artifactLedgerCacheByDb.set(key, { at: now, value: val });
-    return val;
-  } catch (e) {
-    const errVal = {
-      ok: false,
-      state: 'unreadable',
-      artifacts: null,
-      events: null,
-      byStatus: [],
-      error: String((e && e.message) || e).slice(0, 120),
-    };
-    artifactLedgerCacheByDb.set(key, { at: now, value: errVal });
-    return errVal;
-  } finally {
-    if (meta) try { meta.close(); } catch {}
-  }
+  return refreshArtifactLedgerStatsAsync(key);
 }
 
 async function readLedgerSummaryAsync(filePath, opts = {}) {
@@ -483,12 +718,8 @@ export async function readLeadWater(config, opts) {
   }
 
   // ── ② 兜底：账本最后一条 lead 的 8 位签名（静态判据，保留给「心跳读不到」的情况） ──
-  const ledger = ledgerFileOf(config);
-  if (!ledger) {
-    out.why = [out.why, '没有账本路径（config.soul.root 未配）'].filter(Boolean).join('；');
-    return out;
-  }
-  const ledgerSummary = await readLedgerSummaryAsync(ledger, o);
+  const ledgerSummary = await readAuthoritativeLedger(config, o);
+  out.ledgerBackend = ledgerSummary.backend;
   if (!ledgerSummary.ok) {
     out.why = ledgerSummary.why || '读不到《墨》';
     return out;
@@ -840,7 +1071,9 @@ export async function readMirrorWater(ctx) {
   if (!store) return { pct: null, used: null, window: null, note: '无读数：进程里没有 store', why: 'no-store' };
   try {
     const { readWater } = await import('../yantai/panel.mjs');
-    const w = readWater({ config, store, persona });
+    // The status poll displays only the recent-window estimate. Never
+    // synchronously parse an entire session for an unused comparison.
+    const w = readWater({ config, store, persona, includeFullComparison:false });
     return {
       pct: Number.isFinite(w.pct) ? Math.round(w.pct * 1000) / 10 : null,
       used: w.used, window: w.window,
@@ -1028,9 +1261,11 @@ export async function readEchoLayer(ctx) {
 
   const soulRoot = soulRootOf(config) || o.soulRoot;
   const cacheDir = (config && config.dataDir) || undefined;
-  const soul = await fillSoulStats(soulRoot, { cacheDir, kernel });
-  const echoAuth = readEchoAuthorityQuickStats(config, o);
-  const echoGraph = readEchoGraphQuickStats(config, o);
+  const [soul, echoAuth, echoGraph] = await Promise.all([
+    fillSoulStats(soulRoot, { cacheDir, kernel }),
+    readEchoAuthorityQuickStats(config, o),
+    readEchoGraphQuickStats(config, o),
+  ]);
 
   items.push(row('会话容器', sessions, '个'));
   if (indexRows !== null) {
@@ -1493,12 +1728,12 @@ export async function readArchiveLayer(ctx) {
     sub: pr.dropped && pr.dropped.length ? '裁掉 ' + pr.dropped.join('、') : '未裁剪',
   }) : na('人格层', '进程里没有 persona 层'));
 
-  // 产物：目录 vs 表（异步 + 15 秒 TTL + in-flight 并发合并，且与《墨》并行读盘）
+  // 产物：目录 vs 表（异步 + 60 秒 TTL + SWR + Worker 零阻塞，且与《墨》并行读盘）
   const idxDir = soulRootOf(config) ? path.join(soulRootOf(config), '40-产物索引') : null;
-  const lf = ledgerFileOf(config);
-  const [artStats, ledgerSummary] = await Promise.all([
+  const [artStats, ledgerSummary, artLedger] = await Promise.all([
     idxDir ? readArtifactIndexStatsAsync(idxDir, opts) : Promise.resolve({ ok: false, artFiles: null, artDirs: null, recent: [] }),
-    lf ? readLedgerSummaryAsync(lf, opts) : Promise.resolve({ ok: false, nonEmptyLines: null }),
+    readAuthoritativeLedger(config, opts),
+    readArtifactLedgerStats(config, opts),
   ]);
 
   const artFiles = artStats.ok ? artStats.artFiles : null;
@@ -1515,7 +1750,6 @@ export async function readArchiveLayer(ctx) {
       ? row('最近产物', recent.map((x) => x.n).join(' · '), '', { sub: '按 mtime 取前三 · 只是文件名，没有登记进表' })
       : na('最近产物', '目录读得到，但里面没有文件'));
   }
-  const artLedger = readArtifactLedgerStats(config, opts);
   if (artLedger.ok) {
     const statusParts = (artLedger.byStatus || [])
       .map((s) => `${s.status} ${s.n}`)
@@ -1533,7 +1767,8 @@ export async function readArchiveLayer(ctx) {
 
   // 《墨》条数（异步读盘 + 15s TTL + in-flight 并发合并，彻底避免 readFileSync 阻塞主线程）
   const moN = ledgerSummary && ledgerSummary.ok ? ledgerSummary.nonEmptyLines : null;
-  items.push(moN === null ? na('《墨》', '读不到账本') : row('《墨》', moN, '条'));
+  items.push(moN === null ? na('《墨》', ledgerSummary?.why || '读不到账本')
+    : row('《墨》', moN, '条', {backend:ledgerSummary.backend, sub:ledgerSummary.backend==='sqlite' ? 'SQLite · mo_ledger' : 'JSONL'}));
 
   const archiveLevel = artFiles === null && !artLedger.ok ? 'error' : (artLedger.ok ? 'ok' : 'warn');
   const archiveNote = artLedger.ok
@@ -1737,6 +1972,63 @@ function echoItemFromProbe(rec, ageMs) {
   return item;
 }
 
+function formatEchoIntegrityFromStats(stats) {
+  if (!stats || stats.available !== true) {
+    return na('ECHO v9 索引', (stats && stats.why) || 'ECHO v9 表不可用（UNKNOWN）');
+  }
+  const problems = Array.isArray(stats.problems) ? stats.problems : [];
+  const kinds = Array.from(new Set(problems.map((x) => x && x.kind).filter(Boolean))).sort();
+  // ★ 2026-11-15：aligned 是**三态**，不是布尔。缺失（undefined / Store 根本没报这一列）
+  //   不能被压成 false —— 压了就等于替 Store 宣布「结构歪了」，那是**谎报故障**，
+  //   severity 会落到 error；如实保留 undefined 才是「不知道对没对齐」，severity 落 warn。
+  const alignedKnown = stats.aligned === true ? true : (stats.aligned === false ? false : undefined);
+  const healthy = alignedKnown === true && stats.ok === true;
+  const sub = [
+    'words ' + (Number.isFinite(stats.words) ? stats.words : '?'),
+    'summaries ' + (Number.isFinite(stats.summaries) ? stats.summaries : '?'),
+    'problems ' + problems.length + (kinds.length ? ' [' + kinds.join(', ') + ']' : ''),
+    'search ' + (stats.searchable === true ? '可用' : '已闸住')
+  ].join(' · ');
+  return {
+    label: 'ECHO v9 索引', value: healthy ? 'OK' : 'DEGRADED', unit: '', bad: !healthy,
+    sub, available: true,
+    aligned: alignedKnown, ok: stats.ok === true, searchable: stats.searchable === true,
+    problemKinds: kinds,
+    counts: { words: Number.isFinite(stats.words) ? stats.words : null, summaries: Number.isFinite(stats.summaries) ? stats.summaries : null, problems: problems.length }
+  };
+}
+
+function refreshEchoIntegrityWorkerAsync(echoDb) {
+  const key = path.resolve(echoDb);
+  if (echoIntegrityInflightByDb.has(key)) return echoIntegrityInflightByDb.get(key);
+  const job = (async () => {
+    const st = await safeStatAsync(key);
+    if (!st || !st.isFile()) {
+      const miss = na('ECHO v9 索引', 'meta.sqlite 不存在（UNKNOWN；未检查）');
+      echoIntegrityCache = { at: Date.now(), item: miss };
+      return miss;
+    }
+    try {
+      const res = await querySqliteStatsWorker('echo-integrity', key);
+      const item = (res && res.ok)
+        ? formatEchoIntegrityFromStats(res.stats)
+        : na('ECHO v9 索引', '读取失败（UNKNOWN）：' + String((res && res.error) || 'worker-error').slice(0, 180));
+      echoIntegrityCache = { at: Date.now(), item };
+      return item;
+    } catch (e) {
+      const errItem = na('ECHO v9 索引', '读取失败（UNKNOWN）：' + String((e && e.message) || e).slice(0, 180));
+      echoIntegrityCache = { at: Date.now(), item: errItem };
+      return errItem;
+    }
+  })().finally(() => {
+    if (echoIntegrityInflightByDb.get(key) === job) {
+      echoIntegrityInflightByDb.delete(key);
+    }
+  });
+  echoIntegrityInflightByDb.set(key, job);
+  return job;
+}
+
 function computeEchoIntegrityItem(config, opts) {
   const o = opts || {};
   const dataDir = config && config.dataDir;
@@ -1745,44 +2037,51 @@ function computeEchoIntegrityItem(config, opts) {
   if (!injectedStore && !echoDb) return na('ECHO v9 索引', '没有 meta.sqlite 路径（UNKNOWN；未检查）');
   if (!injectedStore && !fs.existsSync(echoDb)) return na('ECHO v9 索引', 'meta.sqlite 不存在（UNKNOWN；未检查）');
 
-  let store = injectedStore;
-  let owned = false;
-  try {
-    if (!store) {
-      store = openMetaStore({ path: echoDb, mode: 'readonly' });
-      owned = true;
-    }
-    const stats = store.echoStats();
-    if (!stats || stats.available !== true) {
-      return na('ECHO v9 索引', (stats && stats.why) || 'ECHO v9 表不可用（UNKNOWN）');
-    }
-    const problems = Array.isArray(stats.problems) ? stats.problems : [];
-    const kinds = Array.from(new Set(problems.map((x) => x && x.kind).filter(Boolean))).sort();
-    // ★ 2026-11-15：aligned 是**三态**，不是布尔。缺失（undefined / Store 根本没报这一列）
-    //   不能被压成 false —— 压了就等于替 Store 宣布「结构歪了」，那是**谎报故障**，
-    //   severity 会落到 error；如实保留 undefined 才是「不知道对没对齐」，severity 落 warn。
-    const alignedKnown = stats.aligned === true ? true : (stats.aligned === false ? false : undefined);
-    const healthy = alignedKnown === true && stats.ok === true;
-    const sub = [
-      'words ' + (Number.isFinite(stats.words) ? stats.words : '?'),
-      'summaries ' + (Number.isFinite(stats.summaries) ? stats.summaries : '?'),
-      'problems ' + problems.length + (kinds.length ? ' [' + kinds.join(', ') + ']' : ''),
-      'search ' + (stats.searchable === true ? '可用' : '已闸住')
-    ].join(' · ');
-    return {
-      label: 'ECHO v9 索引', value: healthy ? 'OK' : 'DEGRADED', unit: '', bad: !healthy,
-      sub, available: true,
-      aligned: alignedKnown, ok: stats.ok === true, searchable: stats.searchable === true,
-      problemKinds: kinds,
-      counts: { words: Number.isFinite(stats.words) ? stats.words : null, summaries: Number.isFinite(stats.summaries) ? stats.summaries : null, problems: problems.length }
-    };
-  } catch (e) {
-    return na('ECHO v9 索引', '读取失败（UNKNOWN）：' + String((e && e.message) || e).slice(0, 180));
-  } finally {
-    if (owned && store && typeof store.close === 'function') {
-      try { store.close(); } catch { /* read result must survive close errors */ }
+  if (injectedStore) {
+    try {
+      return formatEchoIntegrityFromStats(injectedStore.echoStats());
+    } catch (e) {
+      return na('ECHO v9 索引', '读取失败（UNKNOWN）：' + String((e && e.message) || e).slice(0, 180));
     }
   }
+
+  // 主线程零阻塞：同步导出路径绝不直接 openMetaStore，触发后台 Worker 预热并返回缓存或降级占位
+  refreshEchoIntegrityWorkerAsync(echoDb).catch(() => {});
+  if (echoIntegrityCache && echoIntegrityCache.item) {
+    return Object.assign({}, echoIntegrityCache.item, {
+      cached: true,
+      stale: true,
+      ageMs: Date.now() - echoIntegrityCache.at,
+    });
+  }
+  return Object.assign(
+    na('ECHO v9 索引', '后台 Worker 正在异步检查 meta.sqlite（零阻塞）'),
+    { warming: true },
+  );
+}
+
+export async function readEchoIntegrityItemAsync(config, opts) {
+  const o = opts || {};
+  if (o.echoStore) return readEchoIntegrityItem(config, o);
+  const dataDir = config && config.dataDir;
+  const echoDb = o.echoDbPath || resolveEchoDb(config, dataDir);
+  if (o.fresh === true) {
+    if (!echoDb) return na('ECHO v9 索引', '没有 meta.sqlite 路径（UNKNOWN；未检查）');
+    return refreshEchoIntegrityWorkerAsync(echoDb);
+  }
+  if (dataDir) {
+    return readEchoIntegrityItem(config, o);
+  }
+  const now = Date.now();
+  if (echoIntegrityCache) {
+    if (now - echoIntegrityCache.at < ECHO_INTEGRITY_TTL_MS) {
+      return Object.assign({}, echoIntegrityCache.item, { cached: true, ageMs: now - echoIntegrityCache.at });
+    }
+    if (echoDb) refreshEchoIntegrityWorkerAsync(echoDb).catch(() => {});
+    return Object.assign({}, echoIntegrityCache.item, { cached: true, stale: true, ageMs: now - echoIntegrityCache.at });
+  }
+  if (!echoDb) return na('ECHO v9 索引', '没有 meta.sqlite 路径（UNKNOWN；未检查）');
+  return refreshEchoIntegrityWorkerAsync(echoDb);
 }
 
 export function readOpsLayer(ctx) {
@@ -1791,8 +2090,8 @@ export function readOpsLayer(ctx) {
   const items = [];
   const dataDir = (config && config.dataDir) || null;
 
-  // ECHO v9 integrity uses the sole meta.sqlite through the readonly Store facade.
-  const echoIntegrity = readEchoIntegrityItem(config, opts);
+  // ECHO v9 integrity uses the sole meta.sqlite through the readonly Store facade (or worker precomputed).
+  const echoIntegrity = (opts && opts._precomputedEchoIntegrity) || readEchoIntegrityItem(config, opts);
   items.push(echoIntegrity);
 
   // ★ 2026-11-15：严重度按「能不能用」分级。旧式 `na ? warn : aligned===false ? error : warn`
@@ -2034,6 +2333,7 @@ export async function gatherStatus(opts) {
   const config = o.config || {};
   const core = readCore(config, o);
   const opts2 = Object.assign({}, o, { core });
+  opts2.ledgerSnapshot = readAuthoritativeLedger(config, opts2).catch(() => ({ok:false,why:'读不到账本'}));
   const tag = coreTag(core);
 
   const safe = async (fn, fallback) => {
@@ -2076,7 +2376,10 @@ export async function gatherStatus(opts) {
     timed(() => readVitalLayer({ autonomy: o.autonomy, loop: o.loop, config, opts: opts2 }), { key: 'vital', items: [], level: 'error' })(),
     timed(() => readCapabilityLayer({ tools: o.tools, config, opts: opts2 }), { key: 'capability', items: [], level: 'error' })(),
     timed(() => readArchiveLayer({ config, persona: o.persona, opts: opts2 }), { key: 'archive', items: [], level: 'error' })(),
-    timed(() => readOpsLayer({ config, core, opts: opts2 }), { key: 'ops', items: [], level: 'error' })(),
+    timed(async () => {
+      const precomputedEchoIntegrity = await readEchoIntegrityItemAsync(config, opts2);
+      return readOpsLayer({ config, core, opts: Object.assign({}, opts2, { _precomputedEchoIntegrity: precomputedEchoIntegrity }) });
+    }, { key: 'ops', items: [], level: 'error' })(),
     timed(() => readEventsLayer({ config, opts: opts2 }), { key: 'events', items: [], level: 'error' })(),
   ]);
 

@@ -35,6 +35,11 @@ export function frameTokens(f, opts) {
     try { total += estimateSegmentedTokens(JSON.stringify(f.args), opts); } catch { /* 循环引用之类，忽略 */ }
   }
   if (f.content) total += estimateSegmentedTokens(f.content, opts);
+  if (f.type==='tool_result' && !f.content && !f.text) {
+    // New lightweight receipts store just the visible body or its locator.
+    // Never charge the external blob as if it were sent with the message.
+    total += estimateSegmentedTokens(f.inlineContent || f.pointerText || '',opts);
+  }
   if (f.message) total += estimateSegmentedTokens(f.message, opts);
   return total;
 }

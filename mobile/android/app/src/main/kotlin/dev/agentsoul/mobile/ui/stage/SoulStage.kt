@@ -472,6 +472,7 @@ fun stageAssetFor(themeId: String): String = stageAssetFor(StageTaps.themeOf(the
 /** 同上，按主题。 */
 fun stageAssetFor(theme: SoulThemeId): String = when (theme) {
     SoulThemeId.Starcat -> STARCAT_ASSET
+    SoulThemeId.IonTide -> "stage/agentsoul-ion.webp"
     // P3R：电脑端找不到专属立绘，落到 Web 头像 avatars/deepseek-whale/base.png（ui_assets.rs:1316-1325，avatar_id 见 theme.rs:655）
     SoulThemeId.P3rReload -> P3R_ASSET
     else -> ABYSSAL_ASSET

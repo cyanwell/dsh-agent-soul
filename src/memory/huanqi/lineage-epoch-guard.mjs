@@ -297,12 +297,22 @@ function normalizeEntry(entry, label) {
   if (typeof entry.ptr !== 'string' || !entry.ptr.trim()) {
     throw new RangeError(`INVALID_PTR: ${label} requires non-empty string ptr`);
   }
-  return { sourceId: entry.sourceId.trim(), ptr: entry.ptr.trim() };
+  const normalized={sourceId:entry.sourceId.trim(),ptr:entry.ptr.trim()};
+  // Preserve revision and access scope when provided. A legacy pointer by
+  // itself can never establish that this exact new revision has been seen.
+  for (const field of ['revision','scope','grantEpoch']) {
+    if (!Object.hasOwn(entry,field)) continue;
+    const value=entry[field];
+    if (typeof value==='string' && value.trim()) normalized[field]=value.trim();
+    else if (Number.isSafeInteger(value) && value>=0) normalized[field]=value;
+    else throw new TypeError('INVALID_EPOCH_ENTRY: '+label+' '+field);
+  }
+  return normalized;
 }
 
 function entryKey(entry, label = 'entry') {
   const norm = normalizeEntry(entry, label);
-  return JSON.stringify([norm.sourceId, norm.ptr]);
+  return JSON.stringify([norm.sourceId,norm.ptr,norm.revision??null,norm.scope??null,norm.grantEpoch??null]);
 }
 
 function setFromEntries(list, label) {
@@ -310,11 +320,15 @@ function setFromEntries(list, label) {
   const map = new Map();
   for (const raw of list) {
     const norm = normalizeEntry(raw, label);
-    map.set(JSON.stringify([norm.sourceId, norm.ptr]), norm);
+    map.set(entryKey(norm),norm);
   }
   return map;
 }
 
+// Denial stays conservative across a re-index or permission epoch. A new
+// revision alone cannot revive access. Only an explicit new access decision
+// outside this monotone transition can do so.
+const originKey = e => JSON.stringify([e.sourceId,e.ptr]);
 /**
  * Theorem 6: Necessary-and-sufficient Huanqi Compaction Epoch Transition:
  *   D_{e+1} = D_e ∪ D_new
@@ -333,8 +347,9 @@ export function transitionCompactionEpoch({
 
   const dNext = new Map([...dPrev, ...dNew]);
   const pNext = new Map();
+  const blocked=new Set([...dNext.values()].map(originKey));
   for (const [k, norm] of pPrev.entries()) {
-    if (hot.has(k) && !dNext.has(k)) {
+    if (hot.has(k) && !blocked.has(originKey(norm))) {
       pNext.set(k, norm);
     }
   }
@@ -363,7 +378,8 @@ export function verifyCompactionTransition({
   const dNext = setFromEntries(nextDenied, 'nextDenied');
 
   const expectedD = new Set([...dPrev.keys(), ...dNew.keys()]);
-  const expectedP = new Set([...pPrev.keys()].filter((k) => hot.has(k) && !expectedD.has(k)));
+  const blocked=new Set([...dPrev.values(),...dNew.values()].map(originKey));
+  const expectedP = new Set([...pPrev.keys()].filter((k) => hot.has(k) && !blocked.has(originKey(pPrev.get(k)))));
 
   for (const k of expectedD) {
     if (!dNext.has(k)) throw new Error(`DENIED_DROPPED_OR_MISSING: ${k}`);
@@ -372,7 +388,7 @@ export function verifyCompactionTransition({
     if (!expectedD.has(k)) throw new Error(`FABRICATED_DENIED: ${k}`);
   }
   for (const k of pNext.keys()) {
-    if (dNext.has(k)) throw new Error(`PRESENTED_DENIED_OVERLAP: ${k}`);
+    if (blocked.has(originKey(pNext.get(k)))) throw new Error(`PRESENTED_DENIED_OVERLAP: ${k}`);
     if (!hot.has(k)) throw new Error(`COMPACTION_BLACK_HOLE: ${k}`);
     if (!pPrev.has(k)) throw new Error(`FABRICATED_PRESENTED: ${k}`);
   }

@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN" data-scheme="deep">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark light">
+<meta name="description" content="AgentSoul 记忆十项全能双轨报告：第一季回声湾 150 轮冻结实测（76.53 / 100）+ v4.0 全量 3,000 题十维分类与零 LLM 确定性核验（合计 3,090 + Whole-Paper E2E）。">
+<title>回声湾 01 &amp; v4.0 3,000 · 记忆十项全能 | AgentSoul</title>
+<style>/*@style*/</style>
+</head>
+<body>
+<a class="jump" href="#questions">跳到逐题记录</a>
+<header><div class="rail">
+<a href="#top" class="wordmark" aria-label="回到 AgentSoul 页首"><svg viewBox="0 0 40 40" aria-hidden="true"><path d="M20 2 36 31 20 38 4 31Z M20 2v36m-16-7 16-10 16 10M9 21l11 6 11-6" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>AgentSoul</a>
+<nav aria-label="报告目录"><a href="#profile">十项成绩</a><a href="#questions">逐题记录</a><a href="#paper">论文重拼</a><a href="#corpus3000">3,000 题库</a><a href="#method">方法与数据</a></nav>
+<button class="switch" id="scheme" aria-label="切换明暗" title="切换明暗" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor"/></svg><span>浅色</span></button>
+</div></header>
+<main id="top">
+<section class="hero">
+<div class="hero-art" aria-hidden="true"><svg viewBox="0 0 840 440" preserveAspectRatio="xMidYMid slice" id="sea"></svg></div>
+<div class="hero-info"><p class="overline"><i></i> ECHO &nbsp; / &nbsp; MEMORY DECATHLON &nbsp; · &nbsp; DUAL-TRACK</p>
+<h1>记忆十项全能</h1>
+<p class="lead">回声湾的第三个营业日，掌柜又问起了那条船。<br class="wide">双轨独立呈现：S1 冻结实测（90 题 + 论文）与 v4.0 全量 3,000 题分类核验。</p>
+<div class="actions"><a class="prime" href="#corpus3000">探索 3,000 题十维 <span aria-hidden="true">↘</span></a><a href="#questions" id="case" class="more">看 S1 第 150 轮</a></div>
+</div>
+<div class="hero-result"><div class="phase">S01 &nbsp;/&nbsp; 回声湾（冻结单配置）</div><div class="number"><strong id="score">—</strong><span>/ 100</span></div><p>十项加权分 · 暂不做多系统排名</p><div class="model">AgentSoul 4.6.4 候选版 × GPT-6 Luna</div></div>
+</section>
+<noscript>请启用 JavaScript 以查看本地报告。此页面无需联网。</noscript>
+<section class="stats" id="summary" aria-label="关键指标"></section>
+<section id="profile">
+<div class="title"><div><span class="overline">01 &nbsp;/&nbsp; S01 PROFILE</span><h2>记住，和用对</h2></div><p>前九项各有 10 道计分题，需同时答中要求并找齐依据。<br>第十项按论文重拼的五项指标计分。S1 仅此一组提交，严禁与 v4.0 分数平均。</p></div>
+<div class="duo">
+<article class="panel chart"><div class="panelcap"><span>S1 能力分布</span><span>满分 100</span></div><svg id="radar" viewBox="0 0 420 370" role="img" aria-label="十项能力图，分值与旁边明细一致"></svg>
+<div class="callout" id="callout" aria-live="polite"></div></article>
+<article class="panel tracks"><div class="barhead"><span>项目</span><span>权重</span><span>得分</span></div><div id="bars"></div><p class="hint">选中一项查看得分来源，再打开对应记录。</p></article>
+</div>
+</section>
+<section id="evidence">
+<div class="title"><div><span class="overline">02 &nbsp;/&nbsp; S01 RETRIEVAL</span><h2>原话找齐了吗</h2></div><p>88 道有依据的问题单独统计。另有 2 道问题在故事里从未交代，答「不知道」才符合预期。</p></div>
+<div class="duo panel proof">
+<div id="gain"></div><div><h3>找到证据以后</h3><p id="funnel"></p><a href="#questions" id="miss">检查原话齐全但没答对的题 ↘</a></div>
+</div>
+</section>
+<section id="questions">
+<div class="title"><div><span class="overline">03 &nbsp;/&nbsp; S01 CASEBOOK</span><h2>逐题记录</h2></div><p>点开任意一题，对照本轮实际送达的旧话。带复核提示的题目仍保留最初的机器判分。</p></div>
+<div class="panel filters"><label>项目<select id="track"><option value="">全部项目</option></select></label>
+<label>判定<select id="verdict"><option value="">全部结果</option><option value="bad">全部未通过</option><option value="lack">依据不全</option><option value="answer">原话齐仍答错</option><option value="ok">规则通过</option><option value="review">有复核标记</option></select></label>
+<label class="find">查内容或轮次<input id="query" type="search" placeholder="试试「码头」或 150" autocomplete="off" maxlength="80"></label>
+<button type="button" id="reset">重置</button></div>
+<div class="row"><p id="found" role="status" aria-live="polite"></p><div class="pages"><button type="button" id="prev" aria-label="上一页">←</button><span id="page"></span><button type="button" id="next" aria-label="下一页">→</button></div></div>
+<div class="panel" id="cases"></div>
+</section>
+<section id="paper">
+<div class="title"><div><span class="overline">04 &nbsp;/&nbsp; RECONSTRUCTION</span><h2>零回读，重拼一篇论文</h2></div><p>入库后隔离原文件与答案。作答进程只能从记忆里找片段，独立评分进程才读取标准原文。</p></div>
+<article class="panel paper"><div class="paperTop"><div><p class="overline">V4 &nbsp;/&nbsp; T6 &nbsp; · &nbsp; 记忆独立作答</p><h3><a href="https://arxiv.org/abs/2410.10813" rel="noopener noreferrer" target="_blank">LongMemEval ↗</a></h3><p>1 篇目标论文，36 段原文，15 段同领域干扰。固定材料与单次混排，未检验换论文后的泛化。</p></div><div id="paperScore"></div></div>
+<div class="paperRows" id="paperRows"></div><details><summary>隔离检查与分段摘要</summary><div id="paperAudit"></div></details></article>
+</section>
+<section id="corpus3000" hidden>
+<div class="title"><div><span class="overline">05 &nbsp;/&nbsp; V4.0 · 3,000 DUAL-TRACK</span><h2>全量 3,000 题十维总览</h2></div><p>纯元数据确定性映射（0 丢失 · 0 重复），与 S1「回声湾」双轨独立并列。<br>LoCoMo Cat-5（446 对抗题）严格隔离于 Dim 07，绝不并入 Core。</p></div>
+<div class="disclosure" role="note">
+<strong>分轨红线声明：</strong>
+<span>严禁跨赛道算术平均；严禁将 LoCoMo Cat-5（446）并入 Core；Shared-BGE（512d）与 ECHO-Qwen3-Elastic-Public 严格分轨；v4.0 题库分类为 <code>catalog_distribution</code>，不等同于 3,000 题全量 LLM 跑分。</span>
+</div>
+<section class="stats stats-compact" id="d3000Stats" aria-label="3,000 题库守恒统计"></section>
+<div class="tabs" role="tablist" aria-label="3,000 题库视图">
+<button type="button" role="tab" aria-selected="true" data-tab="taxonomy">十维分布与规则</button>
+<button type="button" role="tab" aria-selected="false" data-tab="zeroLlm">零 LLM 确定性实测</button>
+<button type="button" role="tab" aria-selected="false" data-tab="tracks">参考轨道与隔离声明</button>
+</div>
+<div class="panel tab-panel" id="tab-taxonomy" role="tabpanel">
+<div class="d3000-legend">
+<span><i class="sw sw-core"></i>v4.0 Core（2,554）</span>
+<span><i class="sw sw-s1"></i>S1「回声湾」（90）</span>
+<span><i class="sw sw-cat5"></i>LoCoMo Cat-5 隔离（446 · 仅限 Dim 07）</span>
+</div>
+<div id="d3000Rows"></div>
+</div>
+<div class="panel tab-panel" id="tab-zeroLlm" role="tabpanel" hidden>
+<div id="zeroLlmGrid"></div>
+</div>
+<div class="panel tab-panel" id="tab-tracks" role="tabpanel" hidden>
+<div id="refTracksGrid"></div>
+</div>
+</section>
+<section id="method">
+<div class="title"><div><span class="overline">06 &nbsp;/&nbsp; NOTES</span><h2>把分数放回条件里</h2></div><p>同一剧情、答题预算、评分键与来源约束才能横向比较。本季只有一份完整提交，暂不排名。</p></div>
+<div class="notes"><article class="panel"><h3>一场连续的虚构对话</h3><p>三个会话各 50 轮。先写入 35 天合计 2,590 条同域干扰，再将 60 次交代与 90 道计分题交错进行。每轮先检索、后落库。同一会话仅保留最近三轮，并补入至多 6 条基础检索和 3 条补查。</p><p>本季保留 AGS 原有的默认模型。使用 GPT-6 Luna 逐轮生成，未启用工具。该实验对照 ECHO 数据路径，不覆盖完整客户端、长任务或真实用户环境。</p></article>
+<article class="panel"><h3>百分制怎样计算</h3><p>每项分数乘以该项权重后相加。前九项按预设词组与依据核对。漏答按失败记，缺项不出总分。论文由独立的 v4 评分器计算，未调用 Luna 重写。</p><p>关键词能命中自相矛盾的句子。比如第 125 轮答「能」，又把两样东西放在不同层。第 134 轮混用了茶炉与壁炉。复核意见随卷保留。</p></article>
+<article class="panel"><h3>资源开销</h3><div id="runtime"></div><p>本地备料时间含检索、补查和组装。P95 表示约 95% 的轮次不超过此时间。单机顺序执行，未做并发测量。</p></article>
+<article class="panel"><h3>导出与复测</h3><p>下载的 JSON 含 S1 十项得分、依据、判定条件、全程虚构对话、复核记录以及 v4.0 3,000 题分类汇总。CSV 便于在表格中筛选 S1 90 道题。</p><div class="actions"><button type="button" class="prime" id="json">下载 JSON ↓</button><button type="button" id="csv">S1 逐题 CSV ↓</button></div><details><summary>查看文件指纹</summary><div id="hashes"></div></details></article></div>
+<p class="credits">测评组织参考 <a href="https://octathlon.wendystars.com/decathlon/" rel="noopener noreferrer">AI 十项全能</a> 与 <a href="https://github.com/Wendystar0628/AI-All-Round-Bench" rel="noopener noreferrer">AI All-Round Bench</a>。题材、剧情、评测与图表由 AgentSoul 独立制作。</p>
+</section>
+</main>
+<footer><span>AgentSoul &nbsp; / &nbsp; ION &nbsp; · &nbsp; Dual-Track S01 + v4.0 3,000</span><a href="#top">回到顶部 ↑</a></footer>
+<script type="application/json" id="data">/*@payload*/</script>
+<script>/*@client*/</script>
+</body></html>

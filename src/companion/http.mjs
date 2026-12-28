@@ -35,7 +35,6 @@ import {
   transcribeCompanionAudio,
 } from './asr.mjs';
 import {
-  configureGlobalSessionWatcher,
   ensureGlobalDesktopContextWatcher,
   getGlobalDesktopContextWatcher,
   getGlobalSessionWatcher,
@@ -271,7 +270,9 @@ export async function handleCompanionHttp(
     );
   };
 
-  const activeWatcher = watcher || configureGlobalSessionWatcher({ config, llm, store, control });
+  // The runtime owns watcher lifecycle. Merely inspecting health or
+  // preferences must not start media probes, OS subprocesses or host polls.
+  const activeWatcher = watcher || getGlobalSessionWatcher();
   const resolveActiveBus = async () => {
     if (companionBus && typeof companionBus.status === 'function') return companionBus;
     const worker = await resolveDelegationWorker({

@@ -294,26 +294,102 @@ test('a rebuild killed half-way does not let the old cursors come back (all fram
     const oldKeys = Object.keys(JSON.parse(fs.readFileSync(cursorsFile, 'utf8'))).filter((k) => !k.startsWith('__'));
     assert.equal(oldKeys.length, 40);
     for (const f of fs.readdirSync(path.dirname(dbPath))) if (f.startsWith('meta.sqlite')) fs.rmSync(path.join(path.dirname(dbPath), f), { force: true });
-    const child = spawn(process.execPath, [path.join(ROOT, 'tools', 'db-sync.mjs'), '--incr'], { cwd: ROOT, env: dbSyncEnv(dataDir, dbPath), stdio: 'ignore' });
-    let sawReset = false;
-    for (let i = 0; i < 2000 && !sawReset; i++) {
-      await new Promise((r) => setTimeout(r, 5));
-      try {
-        const keys = Object.keys(JSON.parse(fs.readFileSync(cursorsFile, 'utf8'))).filter((k) => !k.startsWith('__'));
-        if (keys.length < oldKeys.length) sawReset = true;
-      } catch { /* 正在写 */ }
-      if (child.exitCode !== null) break;
+    // Observe two real boundaries rather than hoping to catch a short
+    // rename between two timer ticks. Only the disposable child sees this
+    // preload. No database operation, return value or cursor is mocked.
+    const pause=path.join(tmp,'observe-rebuild.cjs');
+    fs.writeFileSync(pause,`
+      const fs=require('node:fs'),path=require('node:path');
+      const db=process.env.AGENT_SOUL_META_DB;
+      const marker=path.join(path.dirname(db),'index-cursors.json');
+      const read=fs.readFileSync,rename=fs.renameSync;
+      let cleared=false,scans=0;
+      const keys=()=>Object.keys(JSON.parse(read(marker,'utf8'))).filter(k=>!k.startsWith('__'));
+      fs.renameSync=function(from,to){
+        const result=rename.call(this,from,to);
+        if(to===marker && !fs.existsSync(db) && !keys().length)cleared=true;
+        return result;
+      };
+      fs.readFileSync=function(file,...args){
+        if(typeof file==='string' && path.basename(file)==='frames.jsonl' && ++scans===2){
+          fs.writeSync(1,'SYNC_CHECK '+JSON.stringify({cleared,sessionKeys:keys().length})+'\\n');
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,120000);
+        }
+        return read.call(this,file,...args);
+      };
+    `);
+    const child = spawn(process.execPath, ['--require',pause,path.join(ROOT, 'tools', 'db-sync.mjs'), '--incr'],
+      { cwd:ROOT, env:dbSyncEnv(dataDir,dbPath), stdio:['ignore','pipe','ignore'], windowsHide:true });
+    const exited = new Promise(resolve=>child.once('exit',resolve).once('error',resolve));
+    let signal;
+    try {
+      const checkpoint=await new Promise((resolve,reject)=>{
+        let text='';
+        signal=setTimeout(()=>reject(new Error('no observable first committed session')),120000);
+        child.stdout.setEncoding('utf8');
+        child.stdout.on('data',chunk=>{
+          text+=chunk;
+          const match=/SYNC_CHECK (\{[^\n]+\})\n/.exec(text);
+          if(match)resolve(JSON.parse(match[1]));
+        });
+        child.once('error',reject);
+        child.once('exit',code=>reject(new Error('rebuild exited before interruption: '+code)));
+      });
+      assert.equal(checkpoint.cleared,true,'新库打开之前，旧游标必须已经作废');
+      assert.ok(checkpoint.sessionKeys<oldKeys.length,'游标不应超前于已提交批次');
+    } finally {
+      clearTimeout(signal);
+      if(child.exitCode===null && child.signalCode===null)child.kill();
+      await exited;
     }
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill();
-      await new Promise((r) => child.once('exit', r).once('error', r));
-    }
-    assert.ok(sawReset, '游标作废必须在入库之前就落盘');
+    const partial=countFrames(dbPath);
+    assert.ok(partial>0&&partial<full,'确实在导入中途退出');
     // 下一次启动：被杀子进程的死锁自动回收，全部帧完整入库
     const r = runDbSync(dataDir, dbPath, ['--incr']);
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.equal(countFrames(dbPath), full, '一帧不少');
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('db-sync rolls back a failed batch and its FTS rows before publishing the restart position',()=>{
+  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'as-index-batch-'));
+  const dataDir=path.join(tmp,'data'),dbPath=path.join(tmp,'meta.sqlite');
+  const sid='s_batch_io';
+  const texts=Array.from({length:240},(_,i)=>'按批写入的合成记录 '+i);
+  try {
+    writeSession(dataDir,sid,texts);
+    const store=openMetaStore({path:dbPath,mode:'readwrite'});
+    let transactions;
+    try {
+      store.migrate();
+      transactions=typeof store.db.isTransaction==='boolean';
+      store.db.exec("CREATE TRIGGER fail_row BEFORE INSERT ON frame_index WHEN NEW.seq=154 BEGIN SELECT RAISE(ABORT,'simulated write failure'); END");
+    } finally {store.close()}
+    const failed=runDbSync(dataDir,dbPath,['--incr']);
+    assert.equal(failed.status,3,failed.stdout+failed.stderr);
+    const file=path.join(tmp,'index-cursors.json');
+    const cursor=JSON.parse(fs.readFileSync(file,'utf8'))[sid];
+    assert.equal(cursor.mtime,0);
+    const count=countFrames(dbPath);
+    assert.equal(count,transactions?127:153);
+    assert.equal(cursor.lines,count+1); // session header at physical line zero
+    const repair=openMetaStore({path:dbPath,mode:'readwrite'});
+    try{
+      assert.equal(repair.db.prepare('SELECT COUNT(*) n FROM frame_fts').get().n,count);
+      repair.db.exec('DROP TRIGGER fail_row');
+    }finally{repair.close()}
+    for(let i=0;i<2;i++){
+      const r=runDbSync(dataDir,dbPath,['--incr']);
+      assert.equal(r.status,0,r.stdout+r.stderr);
+      assert.equal(countFrames(dbPath),texts.length);
+    }
+    const done=openMetaStore({path:dbPath,mode:'readonly'});
+    try {
+      assert.equal(done.db.prepare('SELECT COUNT(*) n FROM frame_fts').get().n,texts.length);
+      assert.equal(done.db.prepare('SELECT COUNT(*) n FROM frame_index f JOIN frame_fts t ON f.rowid=t.rowid AND f.ptr=t.ptr').get().n,texts.length);
+    } finally {done.close()}
+    assert.ok(!fs.readdirSync(tmp).some(n=>n.startsWith('index-cursors.json.tmp-')));
+  } finally { fs.rmSync(tmp,{recursive:true,force:true,maxRetries:4}); }
 });
 
 test('db-sync stops (non-zero, cursor kept) on store-level write errors instead of skipping frames', () => {

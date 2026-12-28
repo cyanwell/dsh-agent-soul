@@ -9,7 +9,8 @@ use crate::models::{
     CodexReportResponse, CodexSessionsResponse, CognitiveFeedbackResponse,
     CognitiveOverviewResponse,
     CognitiveQueryResponse, CognitiveTimelineResponse, CommitteeGraphResponse,
-    CommitteeOverviewResponse, ConfigSaveResponse, ConfigViewResponse, ContextHuanqiResponse,
+    CommitteeOverviewResponse, ComposerEnhanceResponse, ComposerPredictResponse,
+    ConfigSaveResponse, ConfigViewResponse, ContextHuanqiResponse,
     ContextVitalsResponse, CoreRestartResponse, DejaVuActionResponse, DejaVuCardsResponse,
     DejaVuContinuityPreviewResponse, DejaVuContinuityStatusResponse, DejaVuEventsResponse,
     DejaVuRecallResponse, DejaVuSeedsResponse, DejaVuStatusResponse, DiagnoseResponse,
@@ -550,6 +551,17 @@ pub enum ApiExtEvent {
     ContextVitals(Result<ContextVitalsResponse, String>),
     ContextHuanqi(Result<ContextHuanqiResponse, String>),
 
+    // ── 11c. Wave 9：输入框意图预测 & 提示词增强 Beta (/api/composer/*) ──
+    ComposerPredicted {
+        req_id: u64,
+        session_id: String,
+        result: Result<ComposerPredictResponse, String>,
+    },
+    ComposerEnhanced {
+        req_id: u64,
+        result: Result<ComposerEnhanceResponse, String>,
+    },
+
     // ── 12. v2.5 无痛检测更新 (/api/update/*) ──
     UpdateChecked {
         force: bool,
@@ -1056,6 +1068,8 @@ pub struct ApiHub {
     rx_vm: Mutex<Receiver<VmEvent>>,
     vm_input_tx: tokio::sync::mpsc::Sender<(String, Value)>,
     vm_screen_gen: Arc<AtomicU64>,
+    models_read: Arc<AtomicU64>,
+    sessions_read: Arc<AtomicU64>,
     tx_harness_projects: Sender<HarnessProjectsEvent>,
     rx_harness_projects: Mutex<Receiver<HarnessProjectsEvent>>,
     tx_vault_proposals: Sender<VaultProposalsEvent>,
@@ -1136,6 +1150,8 @@ impl ApiHub {
             rx_vm: Mutex::new(rx_vm),
             vm_input_tx,
             vm_screen_gen: Arc::new(AtomicU64::new(0)),
+            models_read: Arc::new(AtomicU64::new(0)),
+            sessions_read: Arc::new(AtomicU64::new(0)),
             tx_harness_projects,
             rx_harness_projects: Mutex::new(rx_harness_projects),
             tx_vault_proposals,
@@ -2431,14 +2447,25 @@ impl ApiHub {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
+        let request = Arc::clone(&self.sessions_read);
+        let mine = request.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         self.rt.spawn(async move {
-            let res = get_json::<SessionsListResponse>(
-                &cfg,
-                "/api/sessions",
-                Self::SESSIONS_LIST_TIMEOUT,
+            let reply = read_catalogue(
+                &request,
+                mine,
+                &[Duration::from_secs(2)],
+                || {
+                    get_json::<SessionsListResponse>(
+                        &cfg,
+                        "/api/sessions",
+                        Self::SESSIONS_LIST_TIMEOUT,
+                    )
+                },
             )
             .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::Sessions(res));
+            if let Some(res) = reply {
+                send_ext(&tx_ext, &repaint, ApiExtEvent::Sessions(res));
+            }
         });
     }
 
@@ -2471,14 +2498,25 @@ impl ApiHub {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
+        let request = Arc::clone(&self.sessions_read);
+        let mine = request.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         self.rt.spawn(async move {
-            let res = get_json::<SessionsListResponse>(
-                &cfg,
-                "/api/sessions?archived=1",
-                Self::ARCHIVED_SESSIONS_TIMEOUT,
+            let reply = read_catalogue(
+                &request,
+                mine,
+                &[Duration::from_secs(2)],
+                || {
+                    get_json::<SessionsListResponse>(
+                        &cfg,
+                        "/api/sessions?archived=1",
+                        Self::ARCHIVED_SESSIONS_TIMEOUT,
+                    )
+                },
             )
             .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::SessionsArchived(res));
+            if let Some(res) = reply {
+                send_ext(&tx_ext, &repaint, ApiExtEvent::SessionsArchived(res));
+            }
         });
     }
 
@@ -4686,16 +4724,27 @@ impl ApiHub {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
+        let request = Arc::clone(&self.models_read);
+        let mine = request.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         self.rt.spawn(async move {
-            let res = request_json_lenient::<SelectableModelsResponse>(
-                &cfg,
-                Method::GET,
-                "/api/models",
-                None,
-                Duration::from_secs(6),
+            let reply = read_catalogue(
+                &request,
+                mine,
+                &[Duration::from_millis(900), Duration::from_millis(2700)],
+                || {
+                    request_json_lenient::<SelectableModelsResponse>(
+                        &cfg,
+                        Method::GET,
+                        "/api/models",
+                        None,
+                        Duration::from_secs(6),
+                    )
+                },
             )
             .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::SelectableModels(res));
+            if let Some(res) = reply {
+                send_ext(&tx_ext, &repaint, ApiExtEvent::SelectableModels(res));
+            }
         });
     }
 
@@ -7040,6 +7089,84 @@ impl ApiHub {
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::ContextHuanqi(res));
+        });
+    }
+
+    /// Wave 9：输入框意图预测 (Beta) (`POST /api/composer/predict`，6s 超时，带 `req_id` 去重防过期)。
+    pub fn predict_composer_intent(
+        &self,
+        req_id: u64,
+        session_id: String,
+        workspace_hint: String,
+        provider: String,
+        model: String,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "sessionId": session_id,
+                "workspaceHint": workspace_hint,
+                "provider": provider,
+                "model": model,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<ComposerPredictResponse>(
+                &cfg,
+                Method::POST,
+                "/api/composer/predict",
+                Some(body),
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ComposerPredicted {
+                    req_id,
+                    session_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// Wave 9：输入框提示词增强 (Beta) (`POST /api/composer/enhance`，18s 超时，带 `req_id` 防过期)。
+    pub fn enhance_composer_prompt(
+        &self,
+        req_id: u64,
+        text: String,
+        session_id: String,
+        workspace_hint: String,
+        provider: String,
+        model: String,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "text": text,
+                "sessionId": session_id,
+                "workspaceHint": workspace_hint,
+                "provider": provider,
+                "model": model,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<ComposerEnhanceResponse>(
+                &cfg,
+                Method::POST,
+                "/api/composer/enhance",
+                Some(body),
+                Duration::from_secs(18),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ComposerEnhanced { req_id, result: res },
+            );
         });
     }
 
@@ -9413,6 +9540,45 @@ fn extract_error_text(status: StatusCode, body: &[u8]) -> String {
     format!("HTTP {}", status.as_u16())
 }
 
+/// Only local, idempotent catalogue reads use this recovery path. Do not
+/// replay a turn, a model switch, or a tool action after a transport failure.
+fn catalogue_transport_error(error: &str) -> bool {
+    ["请求超时 (", "连接 ", "HTTP 握手失败:", "读取响应体失败:", "请求发送失败:"]
+        .iter()
+        .any(|prefix| error.starts_with(prefix))
+}
+
+async fn read_catalogue<T, Fetch, Fut>(
+    request: &AtomicU64,
+    mine: u64,
+    delays: &[Duration],
+    fetch: Fetch,
+) -> Option<Result<T, String>>
+where
+    Fetch: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let current = || request.load(Ordering::Acquire) == mine;
+    for pass in 0..=delays.len() {
+        if pass != 0 {
+            tokio::time::sleep(delays[pass - 1]).await;
+        }
+        if !current() {
+            return None;
+        }
+        let reply = fetch().await;
+        if !current() {
+            return None;
+        }
+        if pass == delays.len()
+            || !matches!(&reply, Err(error) if catalogue_transport_error(error))
+        {
+            return Some(reply);
+        }
+    }
+    None
+}
+
 async fn get_json<T: serde::de::DeserializeOwned>(
     cfg: &ApiClientConfig,
     path_and_query: &str,
@@ -9670,6 +9836,48 @@ pub async fn http_request(
 #[cfg(test)]
 mod v160_api_tests {
     use super::*;
+    #[test]
+    fn startup_catalogues_recover_without_retrying_business_errors_or_superseded_reads() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let epoch = AtomicU64::new(1);
+            let delay = [Duration::ZERO; 2];
+            let calls = AtomicUsize::new(0);
+            let out = read_catalogue(&epoch, 1, &delay, || async {
+                match calls.fetch_add(1, Ordering::Relaxed) {
+                    0 => Err("请求超时 (6000ms): /api/models".to_owned()),
+                    1 => Err("连接 127.0.0.1:7310 失败: cold core".to_owned()),
+                    _ => Ok(73),
+                }
+            }).await;
+            assert_eq!(out, Some(Ok(73)));
+            assert_eq!(calls.load(Ordering::Relaxed), 3);
+            for error in ["HTTP 401", "HTTP 403", "HTTP 500", "JSON 反序列化失败", "HTTP 400 · 请求超时 ("] {
+                calls.store(0, Ordering::Relaxed);
+                let reply = read_catalogue(&epoch, 1, &delay, || async {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Err::<(), _>(error.to_owned())
+                }).await;
+                assert_eq!(reply, Some(Err(error.to_owned())));
+                assert_eq!(calls.load(Ordering::Relaxed), 1);
+            }
+            calls.store(0, Ordering::Relaxed);
+            let fail = read_catalogue(&epoch, 1, &delay, || async {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Err::<(), _>("请求超时 (6000ms): /api/models".to_owned())
+            }).await;
+            assert!(matches!(fail, Some(Err(_))));
+            assert_eq!(calls.load(Ordering::Relaxed), 3);
+            let old = read_catalogue(&epoch, 1, &delay, || async {
+                epoch.store(2, Ordering::Release);
+                Ok("stale")
+            }).await;
+            assert_eq!(old, None);
+            assert_eq!(read_catalogue(&epoch, 1, &delay, || async { panic!("obsolete read") })
+                .await, None::<Result<(), String>>);
+        });
+    }
+
     use std::io::{Read, Write};
     use std::net::{Shutdown, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
 

@@ -50,7 +50,7 @@ import {
   sanitizeErrorMessage,
 } from '../db/model-downloader.mjs';
 import { resolveVectorsDbForMetaDb, openVectorsStore } from '../db/vectors-store.mjs';
-import { openMetaStore } from '../db/index.mjs';
+import { openMetaStore, MODEL_ONLY_WINDOW_INDEX_NAME } from '../db/index.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_WINDOW_VECTORIZE_SCRIPT = path.resolve(HERE, '..', '..', 'tools', 'echo-window-vectorize.mjs');
@@ -395,8 +395,130 @@ export function resolveElasticDownloadPlan(
 // ── 索引快速统计：每个 tier 的句窗向量数量与覆盖率（纯覆盖索引，绝不扫正文）──
 
 const WINDOW_TIERS = Object.freeze([...EMBEDDER_TIER_IDS, ELASTIC_EMBEDDER_TIER_ID]);
+const WINDOW_STATS_CACHE_TTL_MS = 15_000;
+const WINDOW_STATS_CACHE_MAX = 128;
+const _windowStatsCache = new Map();
+const _memoryDbIds = new WeakMap();
+let _nextMemoryDbId = 1;
 
-function collectWindowStatsFromSingleDb(targetDb, committedSourceIds) {
+export function clearWindowStatsCache() {
+  _windowStatsCache.clear();
+}
+
+function getDbCacheIdentity(db) {
+  if (!db || typeof db.prepare !== 'function') return 'none';
+  let loc = '';
+  try {
+    const rows = db.prepare('PRAGMA database_list').all();
+    const main = rows.find((r) => r.name === 'main') || rows[0];
+    const file = main && main.file ? String(main.file).trim() : '';
+    if (file) loc = path.resolve(file);
+  } catch { /* ignore */ }
+  if (!loc) {
+    let memId = _memoryDbIds.get(db);
+    if (!memId) {
+      memId = _nextMemoryDbId++;
+      _memoryDbIds.set(db, memId);
+    }
+    loc = `:memory:${memId}`;
+  }
+  let dv = 0;
+  let tc = 0;
+  try {
+    const row = db.prepare('PRAGMA data_version').get();
+    dv = Number(row && (row.data_version ?? Object.values(row)[0])) || 0;
+  } catch { /* ignore */ }
+  try {
+    const row = db.prepare('SELECT total_changes() AS c').get();
+    tc = Number(row && row.c) || 0;
+  } catch { /* ignore */ }
+  return `${loc}#dv=${dv}:tc=${tc}`;
+}
+
+function readWindowStatsCache(key) {
+  const entry = _windowStatsCache.get(key);
+  if (!entry) return undefined;
+  if (Date.now() - entry.at >= WINDOW_STATS_CACHE_TTL_MS) {
+    _windowStatsCache.delete(key);
+    return undefined;
+  }
+  return entry.value;
+}
+
+function writeWindowStatsCache(key, value) {
+  if (_windowStatsCache.has(key)) _windowStatsCache.delete(key);
+  _windowStatsCache.set(key, { at: Date.now(), value });
+  if (_windowStatsCache.size > WINDOW_STATS_CACHE_MAX) {
+    const oldest = _windowStatsCache.keys().next().value;
+    if (oldest !== undefined) _windowStatsCache.delete(oldest);
+  }
+}
+
+function cloneTierWindowStats(stats) {
+  if (!stats || typeof stats !== 'object') return stats;
+  const tiers = {};
+  for (const [k, v] of Object.entries(stats.tiers || {})) {
+    tiers[k] = { ...v };
+  }
+  return { totalWords: stats.totalWords, tiers };
+}
+
+function hasModelLeadingWindowIndex(db) {
+  if (!db || typeof db.prepare !== 'function') return false;
+  try {
+    const row = db
+      .prepare(
+        `SELECT name FROM sqlite_master
+         WHERE type = 'index'
+           AND tbl_name = 'echo_word_windows'
+           AND name IN (?, 'idx_vec_windows_model_source')
+         LIMIT 1`,
+      )
+      .get(MODEL_ONLY_WINDOW_INDEX_NAME);
+    return Boolean(row && row.name);
+  } catch {
+    return false;
+  }
+}
+
+function resolveFallbackWindowSourceIds(targetDb, metaDb = null) {
+  const seen = new Set();
+  const out = [];
+  const addId = (raw) => {
+    const s = String(raw || '').trim();
+    if (s && !seen.has(s)) {
+      seen.add(s);
+      out.push(s);
+    }
+  };
+  if (targetDb && tableExists(targetDb, 'echo_window_state')) {
+    try {
+      const rows = targetDb.prepare('SELECT DISTINCT echo_source_id FROM echo_window_state').all();
+      for (const r of rows) addId(r && r.echo_source_id);
+    } catch { /* ignore */ }
+  }
+  if (out.length === 0 && metaDb && metaDb !== targetDb && tableExists(metaDb, 'echo_window_state')) {
+    try {
+      const rows = metaDb.prepare('SELECT DISTINCT echo_source_id FROM echo_window_state').all();
+      for (const r of rows) addId(r && r.echo_source_id);
+    } catch { /* ignore */ }
+  }
+  if (out.length === 0 && metaDb && tableExists(metaDb, 'echo_index_sources')) {
+    try {
+      const rows = metaDb.prepare('SELECT echo_source_id FROM echo_index_sources').all();
+      for (const r of rows) addId(r && r.echo_source_id);
+    } catch { /* ignore */ }
+  }
+  if (out.length === 0 && targetDb && targetDb !== metaDb && tableExists(targetDb, 'echo_index_sources')) {
+    try {
+      const rows = targetDb.prepare('SELECT echo_source_id FROM echo_index_sources').all();
+      for (const r of rows) addId(r && r.echo_source_id);
+    } catch { /* ignore */ }
+  }
+  return out;
+}
+
+function collectWindowStatsFromSingleDb(targetDb, committedSourceIds, metaDb = null) {
   const perTier = {
     'bge-small-zh': { windowCount: 0, coveredWords: 0, modelKeys: [] },
     'qwen3-0.6b': { windowCount: 0, coveredWords: 0, modelKeys: [] },
@@ -415,12 +537,20 @@ function collectWindowStatsFromSingleDb(targetDb, committedSourceIds) {
   }
   if (!models.length) return perTier;
 
-  const hasSources = Array.isArray(committedSourceIds) && committedSourceIds.length > 0;
+  const effectiveSourceIds = Array.isArray(committedSourceIds) && committedSourceIds.length > 0
+    ? committedSourceIds
+    : resolveFallbackWindowSourceIds(targetDb, metaDb);
+  const hasSources = effectiveSourceIds.length > 0;
+  const canQueryModelOnly = !hasSources && hasModelLeadingWindowIndex(targetDb);
+
   const countBySourceStmt = hasSources
     ? targetDb.prepare('SELECT COUNT(*) AS n, COUNT(DISTINCT word_ord) AS w FROM echo_word_windows WHERE echo_source_id = ? AND model_key = ?')
     : null;
-  const countAllStmt = !hasSources
+  const countAllStmt = canQueryModelOnly
     ? targetDb.prepare('SELECT COUNT(*) AS n, COUNT(DISTINCT word_ord) AS w FROM echo_word_windows WHERE model_key = ?')
+    : null;
+  const fallbackStateStmt = (!hasSources && !canQueryModelOnly && tableExists(targetDb, 'echo_window_state'))
+    ? targetDb.prepare('SELECT COUNT(*) AS n FROM echo_window_state WHERE model_key = ? AND (revision > 0 OR rebuild_revision > 0)')
     : null;
 
   for (const m of models) {
@@ -433,15 +563,20 @@ function collectWindowStatsFromSingleDb(targetDb, committedSourceIds) {
     let wordCount = 0;
     try {
       if (hasSources) {
-        for (const sid of committedSourceIds) {
+        for (const sid of effectiveSourceIds) {
           const r = countBySourceStmt.get(sid, mk);
           winCount += Number(r && r.n) || 0;
           wordCount += Number(r && r.w) || 0;
         }
-      } else {
+      } else if (countAllStmt) {
         const r = countAllStmt.get(mk);
         winCount = Number(r && r.n) || 0;
         wordCount = Number(r && r.w) || 0;
+      } else if (fallbackStateStmt) {
+        // Legacy unmigrated DB without idx_echo_word_windows_model_only: never full-scan echo_word_windows!
+        const r = fallbackStateStmt.get(mk);
+        winCount = Number(r && r.n) || 0;
+        wordCount = winCount;
       }
     } catch { /* ignore */ }
     // 同 tier 若存在多个历史 model_key，取覆盖最大的那个活跃模型统计（避免重复叠加）
@@ -460,6 +595,7 @@ export function hasWindowVectorsForTier(dbOrStore, tier, { vectorDb = null, dime
   const metaDb = unwrapDb(dbOrStore);
   if (!metaDb && !vectorDb) return false;
   const profile = getEmbedderProfile(tier);
+  const effectiveDim = profile.tier === ELASTIC_EMBEDDER_TIER_ID ? (dimension || profile.dimension) : profile.dimension;
 
   const probeDbs = [];
   let ownedExt = null;
@@ -477,6 +613,16 @@ export function hasWindowVectorsForTier(dbOrStore, tier, { vectorDb = null, dime
     }
     if (metaDb) probeDbs.push(metaDb);
 
+    const cacheKey = [
+      'hasVec',
+      probeDbs.map(getDbCacheIdentity).join('|'),
+      profile.tier,
+      String(effectiveDim || ''),
+      String(subtier || ''),
+    ].join('::');
+    const cached = readWindowStatsCache(cacheKey);
+    if (cached !== undefined) return cached;
+
     let sourceIds = [];
     if (metaDb && tableExists(metaDb, 'echo_index_sources')) {
       try {
@@ -490,6 +636,7 @@ export function hasWindowVectorsForTier(dbOrStore, tier, { vectorDb = null, dime
       }
     }
 
+    let found = false;
     for (const pdb of probeDbs) {
       if (!tableExists(pdb, 'echo_vector_models') || !tableExists(pdb, 'echo_word_windows')) continue;
       let models = [];
@@ -498,29 +645,54 @@ export function hasWindowVectorsForTier(dbOrStore, tier, { vectorDb = null, dime
           .prepare(
             "SELECT model_key, model_id, model_revision, dimension FROM echo_vector_models WHERE dimension = ? AND preprocess_spec LIKE '%sentence-window%' ORDER BY created_at DESC",
           )
-          .all(profile.tier===ELASTIC_EMBEDDER_TIER_ID ? (dimension || profile.dimension) : profile.dimension)
-          .filter(m=>tierForWindowModel(m)===profile.tier && (profile.tier!==ELASTIC_EMBEDDER_TIER_ID || !subtier
-            || String(m.model_revision||'').endsWith(':'+subtier)));
+          .all(effectiveDim)
+          .filter((m) => tierForWindowModel(m) === profile.tier && (profile.tier !== ELASTIC_EMBEDDER_TIER_ID || !subtier
+            || String(m.model_revision || '').endsWith(':' + subtier)));
       } catch {
         continue;
       }
+      if (!models.length) continue;
+
+      const effectiveSourceIds = sourceIds.length > 0
+        ? sourceIds
+        : resolveFallbackWindowSourceIds(pdb, metaDb);
+      const hasSources = effectiveSourceIds.length > 0;
+      const canQueryModelOnly = !hasSources && hasModelLeadingWindowIndex(pdb);
+      const bySourceStmt = hasSources
+        ? pdb.prepare('SELECT 1 AS x FROM echo_word_windows WHERE echo_source_id = ? AND model_key = ? LIMIT 1')
+        : null;
+      const byModelOnlyStmt = canQueryModelOnly
+        ? pdb.prepare('SELECT 1 AS x FROM echo_word_windows WHERE model_key = ? LIMIT 1')
+        : null;
+      const byWindowStateStmt = (!hasSources && !canQueryModelOnly && tableExists(pdb, 'echo_window_state'))
+        ? pdb.prepare('SELECT 1 AS x FROM echo_window_state WHERE model_key = ? AND (revision > 0 OR rebuild_revision > 0) LIMIT 1')
+        : null;
+
       for (const m of models) {
         const mk = String(m.model_key || '');
         if (!mk) continue;
         try {
-          if (sourceIds.length > 0) {
-            const stmt = pdb.prepare('SELECT 1 AS x FROM echo_word_windows WHERE echo_source_id = ? AND model_key = ? LIMIT 1');
-            for (const sid of sourceIds) {
-              if (stmt.get(sid, mk)) return true;
+          if (bySourceStmt) {
+            for (const sid of effectiveSourceIds) {
+              if (bySourceStmt.get(sid, mk)) {
+                found = true;
+                break;
+              }
             }
-          } else {
-            const hit = pdb.prepare('SELECT 1 AS x FROM echo_word_windows WHERE model_key = ? LIMIT 1').get(mk);
-            if (hit) return true;
+          } else if (byModelOnlyStmt) {
+            if (byModelOnlyStmt.get(mk)) found = true;
+          } else if (byWindowStateStmt) {
+            // Legacy unmigrated DB without idx_echo_word_windows_model_only: check echo_window_state metadata instead of scanning echo_word_windows
+            if (byWindowStateStmt.get(mk)) found = true;
           }
         } catch { /* ignore */ }
+        if (found) break;
       }
+      if (found) break;
     }
-    return false;
+
+    writeWindowStatsCache(cacheKey, found);
+    return found;
   } finally {
     if (ownedExt) {
       try { ownedExt.close(); } catch {}
@@ -540,20 +712,6 @@ export function collectTierWindowStats(dbOrStore, { vectorDb = null } = {}) {
   };
   if (!metaDb && !vectorDb) return empty;
 
-  let committedSourceIds = [];
-  let totalWords = 0;
-  if (metaDb && tableExists(metaDb, 'echo_index_sources')) {
-    try {
-      const rows = metaDb
-        .prepare("SELECT echo_source_id, words_count FROM echo_index_sources WHERE state = 'committed'")
-        .all();
-      for (const r of rows) {
-        if (r.echo_source_id) committedSourceIds.push(String(r.echo_source_id));
-        totalWords += Number(r.words_count) || 0;
-      }
-    } catch { /* ignore */ }
-  }
-
   const probeDbs = [];
   let ownedExt = null;
   try {
@@ -570,13 +728,31 @@ export function collectTierWindowStats(dbOrStore, { vectorDb = null } = {}) {
     }
     if (metaDb) probeDbs.push(metaDb);
 
+    const cacheKey = `tierStats::${probeDbs.map(getDbCacheIdentity).join('|')}`;
+    const cached = readWindowStatsCache(cacheKey);
+    if (cached !== undefined) return cloneTierWindowStats(cached);
+
+    let committedSourceIds = [];
+    let totalWords = 0;
+    if (metaDb && tableExists(metaDb, 'echo_index_sources')) {
+      try {
+        const rows = metaDb
+          .prepare("SELECT echo_source_id, words_count FROM echo_index_sources WHERE state = 'committed'")
+          .all();
+        for (const r of rows) {
+          if (r.echo_source_id) committedSourceIds.push(String(r.echo_source_id));
+          totalWords += Number(r.words_count) || 0;
+        }
+      } catch { /* ignore */ }
+    }
+
     const best = {
       'bge-small-zh': { windowCount: 0, coveredWords: 0 },
       'qwen3-0.6b': { windowCount: 0, coveredWords: 0 },
       [ELASTIC_EMBEDDER_TIER_ID]: { windowCount: 0, coveredWords: 0 },
     };
     for (const pdb of probeDbs) {
-      const part = collectWindowStatsFromSingleDb(pdb, committedSourceIds);
+      const part = collectWindowStatsFromSingleDb(pdb, committedSourceIds, metaDb);
       for (const tier of WINDOW_TIERS) {
         if (part[tier].windowCount > best[tier].windowCount) {
           best[tier].windowCount = part[tier].windowCount;
@@ -605,7 +781,9 @@ export function collectTierWindowStats(dbOrStore, { vectorDb = null } = {}) {
       };
     }
 
-    return { totalWords, tiers };
+    const result = { totalWords, tiers };
+    writeWindowStatsCache(cacheKey, result);
+    return cloneTierWindowStats(result);
   } finally {
     if (ownedExt) {
       try { ownedExt.close(); } catch {}
@@ -1299,6 +1477,7 @@ export default {
   resolveElasticDownloadPlan,
   hasWindowVectorsForTier,
   collectTierWindowStats,
+  clearWindowStatsCache,
   createEchoEmbedderManager,
   getDefaultEmbedderManager,
 };

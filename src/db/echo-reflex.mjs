@@ -676,8 +676,8 @@ export function createReflexArcEngine(options = {}) {
               oldRowId: rowId,
               oldPtr: ptr,
               oldText: text,
-              newRowId: newRow ? Number(newRow.row_id) : (supRec.newMoId ?? null),
-              newPtr: newRow ? ('墨:' + Number(newRow.row_id)) : (supRec.newMoId ? ('墨:' + supRec.newMoId) : null),
+              newRowId: newRow ? Number(newRow.row_id) : null,
+              newPtr: newRow ? ('墨:' + Number(newRow.row_id)) : null,
               newText: newRow ? String(newRow.text || '') : null,
               newT: newRow ? (newRow.t || null) : null,
               validUntil: supRec.validUntil || null,
@@ -1364,6 +1364,7 @@ export function createReflexArcEngine(options = {}) {
           intent: hybrid.intent,
           channels: hybrid.channels,
           counts: hybrid.counts,
+          ledgerChanged: Boolean(hybrid?.meta?.ledgerChanged),
         },
       };
     }
@@ -1391,6 +1392,7 @@ export function createReflexArcEngine(options = {}) {
         intent: hybrid.intent,
         channels: hybrid.channels,
         counts: hybrid.counts,
+        ledgerChanged: Boolean(hybrid?.meta?.ledgerChanged),
       },
     };
   }
@@ -1535,6 +1537,7 @@ export function createReflexArcEngine(options = {}) {
         intent: hybrid.intent,
         channels: hybrid.channels,
         counts: hybrid.counts,
+        ledgerChanged: Boolean(hybrid?.meta?.ledgerChanged),
       },
     };
   }

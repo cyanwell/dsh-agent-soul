@@ -27,7 +27,10 @@ pub(super) fn localize_fidelity_reason_code(code: &str) -> String {
         "withdrawal_missing" => "缺少撤回/更正记录".to_string(),
         "origin_unavailable" => "原话帧不可读取".to_string(),
         "origin_changed" => "原话帧摘要校验不一致".to_string(),
-        "origin_budget" => "原话引用超出安全预算".to_string(),
+        "origin_budget" => "原话引用超出安全预算，已保留原文".to_string(),
+        "source-changed" | "source_changed" => "核查期间会话已更新，本轮不写入旧检查点".to_string(),
+        "archive_unavailable" => "历史工具原件不可核验，保留当前窗口".to_string(),
+        "row_budget_exhausted" => "本批包含过多独立证据，未降低保留标准".to_string(),
         "empty_summary" => "候选摘要为空".to_string(),
         _ => code.trim().to_string(),
     }

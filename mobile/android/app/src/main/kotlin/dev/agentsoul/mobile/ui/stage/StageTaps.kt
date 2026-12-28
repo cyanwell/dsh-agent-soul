@@ -160,7 +160,10 @@ object StageTaps {
         "gemini_starcat", "starcat" -> SoulThemeId.Starcat
         "p3r_reload", "p3r" -> SoulThemeId.P3rReload
         "tide_letter_r2", "tide-r2" -> SoulThemeId.TideLetterR2
-        else -> SoulThemeId.fromSlug(s) ?: SoulThemeId.DEFAULT
+        "ion", "ion-tide", "agentsoul_ion" -> SoulThemeId.IonTide
+        // Unknown avatar ids keep the original fallback rig. A fresh
+        // theme preference resolves to the registered ION slug earlier.
+        else -> SoulThemeId.fromSlug(s) ?: SoulThemeId.Abyssal
     }
 
     /**
@@ -464,6 +467,15 @@ object StageLines {
             "深空归于静谧……切入低功耗轨道巡航模式。",
         )
         // v4.2.3：live2d.rs:239-247 @v4.2.4-preview.1
+        SoulThemeId.IonTide -> listOf(
+            "今晚的海面很亮。想从哪一页读起？",
+            "等你开口，我就把那一页翻回来。",
+            "我在核对这段话的来处。",
+            "先把眼前这一件事做完吧。",
+            "稍等，我把两边的记录对一对。",
+            "有一处需要你看一眼，时间和原话好像对不上。",
+            "我把灯调暗一点。回来的时候再接着聊。",
+        )
         SoulThemeId.TideLetterR2 -> listOf(
             "海岸邮局信笺已铺好，克莱因蓝刻度线静候来信。",
             "今天的潮汐与航线都恰到好处，邮戳落印清朗。",

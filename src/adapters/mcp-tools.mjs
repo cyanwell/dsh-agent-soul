@@ -19,7 +19,8 @@ import { getDefaultEmbedderManager } from '../memory/echo-embedder-manager.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
 import { openDatabase } from '../db/engine.mjs';
 import { resolveVectorsDbForMetaDb, openVectorsStore } from '../db/vectors-store.mjs';
-import { queryFtsInWorker } from '../db/echo-query-worker.mjs';
+import { queryFtsInWorker, awaitEchoAbortable } from '../db/echo-query-worker.mjs';
+import { Worker } from 'node:worker_threads';
 import { getActiveKernel } from '../native/kernel-client.mjs';
 import { createHash } from 'node:crypto';
 import { diagnoseEventSidecar } from '../memory/echo-event-sidecar.mjs';
@@ -305,7 +306,55 @@ function echoFailText(e) {
 // Read-only ECHO stores are service-lived so Store-local exact-alignment proofs can be
 // reused across calls. Keep the pool bounded for config changes/tests; transports close
 // it explicitly at shutdown.
+// SQLite's FTS group-by is synchronous and can read several GiB. Only
+// explicit deep audits use this worker. Share an in-flight scan for the same
+// database and cursor policy, never completed results or reader handles.
+const deepStatsJobs = new Map();
+function deepStatsInWorker(dbPath, includeCursorJson, signal) {
+  signal?.throwIfAborted();
+  const key = JSON.stringify([path.resolve(dbPath),includeCursorJson]);
+  let job = deepStatsJobs.get(key);
+  if (!job) {
+    const worker = new Worker(new URL('../db/echo-status-worker.mjs',import.meta.url),{
+      workerData:{dbPath,op:'deep-stats',includeCursorJson},execArgv:[],
+    });
+    let finish;
+    const promise=new Promise((resolve,reject)=>{
+      let settled=false;
+      finish=(error,value)=>{
+        if(settled)return;
+        settled=true;
+        if(deepStatsJobs.get(key)?.worker===worker)deepStatsJobs.delete(key);
+        if(error)reject(error);
+        else resolve(value);
+      };
+    });
+    const fail=(code='ECHO_QUERY_WORKER_UNAVAILABLE')=>finish(Object.assign(
+      new Error('ECHO 深度检查未完成'),{code}));
+    worker.once('error',()=>fail());
+    worker.once('exit',()=>fail());
+    worker.once('message',msg=>{
+      if(msg?.kind==='stats'&&msg.data)finish(null,msg.data);
+      else fail(msg?.code==='MIGRATION_REQUIRED'?'MIGRATION_REQUIRED':'ECHO_QUERY_FAILED');
+    });
+    job={worker,promise,waiters:0,close(){
+      fail('ECHO_QUERY_ABORTED');
+      worker.unref();
+      worker.terminate().catch(()=>{});
+    }};
+    deepStatsJobs.set(key,job);
+  }
+  job.waiters++;
+  job.worker.ref();
+  return awaitEchoAbortable(job.promise,signal).finally(()=>{
+    job.waiters--;
+    if(!job.waiters)job.worker.unref();
+  });
+}
+
 export function closeEchoReaders() {
+  for (const job of deepStatsJobs.values()) job.close();
+  deepStatsJobs.clear();
   for (const reader of echoReaderStores.values()) { try { reader.close(); } catch {} }
   echoReaderStores.clear();
 }
@@ -624,7 +673,16 @@ async function runEchoTool(name, args, ctx = {}) {
     if (name === 'soul_echo_stats') {
       const deep = args && args.deep === true;
       const includeCursorJson = Boolean(args && args.includeCursorJson === true);
-      const r = st.echoStats({ fast: !deep, deep, includeCursorJson });
+      let r;
+      try {
+        r = deep
+          ? await deepStatsInWorker(dbPath,includeCursorJson,ctx?.signal)
+          : st.echoStats({ fast:true,deep:false,includeCursorJson });
+      } catch (err) {
+        if (deep && ctx?.signal?.aborted)
+          return JSON.stringify({ok:false,code:'ECHO_QUERY_ABORTED',readonly:true});
+        throw err;
+      }
       return JSON.stringify(Object.assign({ ok: r.ok === true, db: dbPath, readonly: true }, r), null, 2);
     }
 
@@ -1165,6 +1223,7 @@ export const TOOLS = [
       session: { type: 'string' },
       seq: { type: 'integer' },
       expandToolLog: { type: 'boolean', description: '单帧读取带 toolPtr 的工具帧时是否从 Domain 5 透明水合原文（默认 true）' },
+      pretty: { type: 'boolean', description: '需要展开 JSON 缩进时设为 true。默认大回执省略结构缩进，正文和字段保持完整。' },
     }, required: ['session', 'seq'] },
   },
   {
@@ -1195,15 +1254,16 @@ export const TOOLS = [
   {
     name: 'soul_query',
     description: '一扇门：按关键词查记忆（账本 + 会话 + 可选书房），只回**指针 + 逐字片段**，不做转述。'
-      + '指针三种：墨:<行号> / log:<会话>#seq=<n> / file:<路径>:<行号>。拿指针用 soul_query 的 open 取回原文。',
+      + '指针三种：墨:<SQL row_id 或纯文件行号> / log:<会话>#seq=<n> / file:<路径>:<行号>。拿指针用 soul_query 的 open 取回原文。',
     inputSchema: {
       type: 'object',
       properties: {
         terms: { type: 'array', items: { type: 'string' }, description: '关键词，多个 = AND' },
         limit: { type: 'integer' },
         open: { type: 'string', description: '给一个指针，直接取回原文' },
+        now: { type: 'boolean', description: '查看当前账本来源、最新记录和待办概览' },
       },
-      required: ['terms'],
+      anyOf: [{required:['terms']},{required:['open']},{required:['now']}],
     },
   },
   {
@@ -1677,7 +1737,7 @@ function ledgerLockedReply(action) {
     action,
     why: 'soul_ledger.action=write 被关死在账本层与 MCP 边界上（fail-closed）',
     note: '这不是参数错误，也不是「换个身份就能过」的提示：type / by / sessionId / ctx.sessionId 都不能授权。' +
-      '原始 JSONL 账本（02-墨.jsonl / ledger.jsonl）已永久只读；受控写入请改用 SQLite 工具 soul_ledger_append（mo_ledger 唯一权威真源）。',
+      '原始 JSONL 账本（02-墨.jsonl / ledger.jsonl）已永久只读；受控写入由 SQLite LedgerService 的 soul_ledger_append 单独校验（mo_ledger 唯一权威真源）。',
     allowed: [...LEDGER_MCP_READ_ACTIONS],
   }, null, 2);
 }
@@ -1691,8 +1751,11 @@ function actionEcho(raw) {
 
 /** 账本文件在哪 —— **读**时选源（写不选源了：write 在选源之前就拒）。返回值就是 pickLedger 的结论，这里不做二次判断。 */
 export async function resolveLedgerPath(config) {
-  const { pickLedger } = await import('../yantai/panel.mjs');
-  return pickLedger(config);
+  const { ledgerReadSource } = await import('../organs/ledger-read.mjs');
+  const sel = ledgerReadSource(config);
+  if (sel.backend === 'jsonl') return { ...sel, source: 'JSONL', exists: fs.existsSync(sel.file), tried: [sel.file] };
+  if (sel.backend === 'sqlite') return { source:'SQLite mo_ledger',backend:'sqlite',exists:true,file:sel.dbPath || null };
+  return {source:sel.why, backend:sel.backend, exists:false, file:null};
 }
 
 /**
@@ -1704,7 +1767,7 @@ export async function resolveLedgerPath(config) {
  * ★ 签名里的 sessionId 留着只为不打断调用方（callSoulLedger 仍在传 ctx.sessionId）——
  *   拒绝分支不看它，读分支也不用它：身份参数从来不是授权证明。
  */
-export async function runLedger(args, cfg, sessionId) {
+export async function runLedger(args, cfg, sessionId, opts = {}) {
   const a = (args && typeof args === 'object' && !Array.isArray(args)) ? args : {};
   const rawAction = a.action;
   const action = (rawAction === undefined || rawAction === null || rawAction === '')
@@ -1725,49 +1788,42 @@ export async function runLedger(args, cfg, sessionId) {
 
   const { LedgerBase, LABEL, TYPES, normId } = await import('../organs/ledger.mjs');
 
-  // ★ v1.5.0：若 SQLite mo_ledger 已启用且有记录（或旧 JSONL 已退役），优先读 SQLite 唯一权威真源；
-  //   若处于未迁移的旧测试临时目录（仅存在 JSONL 且 SQLite 无记录），平滑保持旧 JSONL 读取兼容。
-  try {
-    const { isJsonlRetired } = await import('../db/ledger-migration.mjs');
-    const pickedProbe = await resolveLedgerPath(cfg).catch(() => null);
-    const retiredFlag = Boolean(pickedProbe && pickedProbe.file && isJsonlRetired(pickedProbe.file));
-    let svc = globalThis.__ledgerService || null;
-    let tempSvc = null;
-    if (!svc && cfg) {
-      const dbPath = metaDbPath(cfg);
-      if (dbPath && fs.existsSync(dbPath)) {
-        const { createLedgerService } = await import('../organs/ledger-service.mjs');
-        tempSvc = createLedgerService({ dbPath, readonly: true });
-        svc = tempSvc;
-      }
-    }
-    try {
-      if (svc && typeof svc.stats === 'function') {
-        const st = svc.stats();
-        if (st.total > 0 || retiredFlag) {
-          if (action === 'stats') {
-            const lines = ['账本 SQLite mo_ledger（' + (svc.dbPath || 'meta.sqlite') + (retiredFlag ? ' · 旧 JSONL 已只读退役' : '') + '）', '', '共 ' + st.total + ' 条（本机 ' + (st.liveCount || 0) + ' / 迁移 ' + (st.importedCount || 0) + '）'];
-            for (const t of TYPES) if (st.byType[t]) lines.push('  ' + (LABEL[t] || t).padEnd(4) + ' ' + st.byType[t]);
-            lines.push('');
-            lines.push('当前主导：' + (st.lead || '（还没有人写过 lead）'));
-            if (st.first) lines.push('最早 ' + st.first + ' · 最近 ' + st.last);
-            return lines.join('\n');
-          }
-          const rows = svc.list({ type: a.type || null, limit: a.limit || 20 });
-          if (!rows.length) return '账本里没有符合条件的记录（SQLite mo_ledger）';
-          return rows.map((r) =>
-            String(r.t || '').slice(11, 16) + '  [' + (LABEL[r.type] || r.type) + ']  #' + (r.rowId ?? '?') + '  ' + r.text +
-            (r.by ? '\n          └ by ' + normId(r.by) : '') +
-            (r.ref ? '\n          └ ' + r.ref : '')
-          ).join('\n');
-        }
-      }
-    } finally {
-      if (tempSvc && typeof tempSvc.close === 'function') tempSvc.close();
-    }
-  } catch { /* SQLite 不可用时平滑退回旧 JSONL 选源路径 */ }
-
+  const { openLedgerRead } = await import('../organs/ledger-read.mjs');
   const picked = await resolveLedgerPath(cfg);
+  const viewer = opts.viewer === undefined ? undefined : resolveViewerOrDefault(opts.viewer);
+  if (viewer !== undefined && !isPrivilegedViewer(viewer) && (action === 'stats' || picked.backend !== 'sqlite')) {
+    return '✗ LEDGER_VISIBILITY_REQUIRED：当前场景不能读取全局账本或旧文件';
+  }
+  if (picked.backend === 'sqlite') {
+    let source;
+    try {
+      source = openLedgerRead(cfg);
+      if (!source.service) return '✗ LEDGER_SOURCE_CHANGED：账本读源已变化，请重新查询';
+      const svc = source.service;
+      const st = svc.stats();
+      const retiredFlag = source.retired === true;
+      if (action === 'stats') {
+        const lines = ['账本 SQLite mo_ledger（' + (svc.dbPath || 'meta.sqlite') + (retiredFlag ? ' · 旧 JSONL 已只读退役' : '') + '）', '', '共 ' + st.total + ' 条（本机 ' + (st.liveCount || 0) + ' / 迁移 ' + (st.importedCount || 0) + '）'];
+        for (const t of TYPES) if (st.byType[t]) lines.push('  ' + (LABEL[t] || t).padEnd(4) + ' ' + st.byType[t]);
+        lines.push('');
+        lines.push('当前主导：' + (st.lead || '（还没有人写过 lead）'));
+        if (st.first) lines.push('最早 ' + st.first + ' · 最近 ' + st.last);
+        return lines.join('\n');
+      }
+      const rows = svc.list({ type: a.type || null, limit: a.limit || 20, viewer });
+      if (!rows.length) return '账本里没有符合条件的记录（SQLite mo_ledger）';
+      return rows.map((r) =>
+        String(r.t || '').slice(11, 16) + '  [' + (LABEL[r.type] || r.type) + ']  #' + (r.rowId ?? '?') + (r.superseded?'  [已废止·仅供溯源]  ':'  ') + r.text +
+        (r.by ? '\n          └ by ' + normId(r.by) : '') +
+        (r.ref ? '\n          └ ' + r.ref : '')
+      ).join('\n');
+    } catch (err) {
+      return '✗ LEDGER_SQL_UNAVAILABLE：' + (err?.code || 'READ_ERROR') + '，未回退旧文件';
+    } finally {
+      source?.close?.();
+    }
+  }
+  if (picked.backend !== 'jsonl') return '✗ LEDGER_UNAVAILABLE：' + picked.source;
   const lf = (picked && picked.file) || '';
   const tried = ((picked && picked.tried) || []).join(' / ');
 
@@ -2117,7 +2173,7 @@ async function callToolCore(name, args, ctx = {}) {
       return runLedger(la, null);
     }
     const ls = store();
-    return runLedger(la, ls.__cfg);
+    return runLedger(la, ls.__cfg, undefined, {viewer:ctx?.viewer});
   }
   if (typeof name === 'string' && isFederationMcpTool(name)) {
     return handleFederationMcpTool(name, args || {}, { mesh: globalThis.__federationMesh });
@@ -2332,21 +2388,35 @@ async function callToolCore(name, args, ctx = {}) {
 
   if (name === 'soul_recall') {
     const q = String(a.query || '');
-    const lim = Math.min(Number(a.limit) || 20, 200);
+    const lim = Math.max(1, Math.min(Math.floor(Number(a.limit) || 20), 200));
     const hits = a.session ? s.search(String(a.session), q).map(r => ({ sessionId: String(a.session), ...r })) : s.searchAll(q, lim);
     if (!hits.length) return '没有命中「' + q + '」';
 
     // ★ 名字从 ctx 改成 radius（2026-11-09 顺手）：ctx 现在是 callTool 的**调用者上下文**参数，
     //   同一个函数里再有个叫 ctx 的数字，读者 —— 以及当初写下 470 行那个裸 ctx.sessionId 的人 ——
     //   分不清它指哪个。这个 bug 的一半就长在这种同名上。
-    const radius = Math.max(0, Math.min(Number(a.context) || 0, 10));
+    const radius = Math.max(0, Math.min(Math.floor(Number(a.context) || 0), 10));
+    const chosen = hits.slice(0, lim);
+    const windows = new Map();
+    if (radius) {
+      const bySession = new Map();
+      for (const hit of chosen) {
+        const seqs = bySession.get(hit.sessionId) || new Set();
+        for (let delta=-radius;delta<=radius;delta++) if (delta) seqs.add(hit.seq+delta);
+        bySession.set(hit.sessionId, seqs);
+      }
+      for (const [id, seqs] of bySession) {
+        const selected = await s.selectFrames(id,[...seqs],{preview:true});
+        windows.set(id,selected?.frames || []);
+      }
+    }
     const lines = [];
-    for (const h of hits.slice(0, lim)) {
+    for (const h of chosen) {
       lines.push('[' + h.sessionId + '#' + h.seq + '] (' + h.type + ') ' + String(h.text || '').slice(0, 300));
       if (radius > 0) {
-        const st = s.load(h.sessionId);
-        if (st) {
-          for (const f of st.frames) {
+        const nearby = windows.get(h.sessionId);
+        if (nearby) {
+          for (const f of nearby) {
             if (f.seq < h.seq - radius || f.seq > h.seq + radius || f.seq === h.seq) continue;
             const mark = f.seq < h.seq ? '  ↑' : '  ↓';
             lines.push(mark + ' #' + f.seq + ' (' + f.type + ') ' + String(f.content || f.text || f.name || f.message || '').slice(0, 160));
@@ -2358,10 +2428,15 @@ async function callToolCore(name, args, ctx = {}) {
   }
 
   if (name === 'soul_frame') {
-    const st = s.load(String(a.session));
+    const st = await s.selectFrames(String(a.session),[Number(a.seq)]);
     if (!st) throw new Error('没有这个会话: ' + a.session);
-    const f = st.frames.find(x => x.seq === Number(a.seq));
-    if (!f) throw new Error('没有 seq=' + a.seq + ' 的帧（共 ' + st.frames.length + ' 帧）');
+    const f = st.frames[0];
+    if (!f) throw new Error('没有 seq=' + a.seq + ' 的帧（共 ' + st.count + ' 帧）');
+    const serialize = frame => {
+      const compact = JSON.stringify(frame);
+      return a.pretty === true || (a.pretty !== false && compact.length <= 4096)
+        ? JSON.stringify(frame, null, 2) : compact;
+    };
     if (f.toolPtr && a.expandToolLog !== false) {
       try {
         const { getActiveToolLogClient } = await import('../tools/digest-protocol.mjs');
@@ -2375,10 +2450,10 @@ async function callToolCore(name, args, ctx = {}) {
           } else if (f.type === 'tool_call') {
             try { hydrated.args = JSON.parse(rec.rawArgsJson || '{}'); } catch { hydrated.args = rec.rawArgsJson; }
           }
-          return JSON.stringify(hydrated, null, 2);
+          return serialize(hydrated);
         }
         if (res && (res.code === 'TOOL_SHARD_PRUNED' || res.code === 'TOOL_SHARD_ARCHIVED')) {
-          return JSON.stringify({
+          return serialize({
             ...f,
             content: f.inlineContent ?? f.pointerText ?? f.content ?? '',
             _toolLogUnavailable: {
@@ -2387,11 +2462,11 @@ async function callToolCore(name, args, ctx = {}) {
               ...(res.archivePath ? { archivePath: res.archivePath } : {}),
               note: res.note || '该分卷已超期清理，请以对话内折叠摘要为准',
             },
-          }, null, 2);
+          });
         }
       } catch { /* 水合失败时诚实回原始帧，绝不崩溃 */ }
     }
-    return JSON.stringify(f, null, 2);
+    return serialize(f);
   }
 
   if (name === 'soul_persona') {
@@ -2414,7 +2489,8 @@ async function callToolCore(name, args, ctx = {}) {
       return raw.includes(ECHO_ASIDE_MARKER) || /^\s*\[ECHO\s+(?:L[012]|ASIDE)\b/i.test(raw);
     };
     // ★ 直接用宿主给的 id 建容器 —— 不复制、不改名，失败时不会留垃圾目录
-    if (!s.load(sid)) s.create(cfg.dataDir, null, { id: sid });
+    // Presence is a stat, not a reason to decode every tool receipt.
+    if (!s.exists(sid)) s.create(cfg.dataDir, null, { id: sid });
 
     // 批量模式
     if (Array.isArray(a.frames)) {
@@ -2445,13 +2521,22 @@ async function callToolCore(name, args, ctx = {}) {
   }
 
   if (name === 'soul_sessions') {
-    const lim = Math.min(Number(a.limit) || 30, 200);
+    const lim = Math.max(1,Math.min(Math.floor(Number(a.limit) || 30), 200));
     const list = s.list().slice(0, lim);
     if (!list.length) return '还没有任何会话';
-    return list.map(x => {
-      const st = s.load(x.id);
-      return x.id + '  ' + (st ? st.frames.length : 0) + ' 帧  ' + new Date(x.createdAt).toISOString().slice(0, 19) + '  ' + (x.cwd || '');
-    }).join('\n');
+    const lines = [];
+    for (const x of list) {
+      let count = '帧数不可用';
+      try {
+        const st = await s.selectFrames(x.id);
+        if(st) count = st.count + ' 帧';
+      } catch (err) {
+        if(err.code !== 'SESSION_CHANGED') throw err;
+        count = '帧数更新中';
+      }
+      lines.push(x.id + '  ' + count + '  ' + new Date(x.createdAt).toISOString().slice(0, 19) + '  ' + (x.cwd || ''));
+    }
+    return lines.join('\n');
   }
 
   if (name === 'soul_autonomy') {
@@ -2550,7 +2635,7 @@ async function callToolCore(name, args, ctx = {}) {
     let basis = '';
     let hostNote = '';
     if (sid) {
-      const sess = s.load(sid);
+      const sess = s.tailFrames(sid, 1);
       if (sess && sess.frames.length) {
         const last = sess.frames[sess.frames.length - 1];
         idleMs = Date.now() - last.t;
@@ -2764,23 +2849,15 @@ async function callToolCore(name, args, ctx = {}) {
 
   if (name === 'soul_query') {
     const { Query } = await import('../tools/query.mjs');
-    // 账本是**文件路径**（Query 只认这个 —— 数组没有稳定行号，指针就只能编）。
-    // ★ 三级优先，和砚台的 pickLedger 同一套：
-    //   ① config.ledger.file（显式配的）
-    //   ② soul.root/02-墨.jsonl（真正的《墨》—— 通常是这个）
-    //   ③ dataDir/ledger.jsonl（本软件自己的空账本，最后兜底）
-    //   2026-11-07 踩过：原来只走 ③，于是一查「账本」就报「读不到」——
-    //   而**账本明明在**，只是我没去找它。那比「没有账本」更误导。
-    const { pickLedger } = await import('../yantai/panel.mjs');
-    const picked = pickLedger(cfg);
-    const lf = picked && picked.file ? picked.file
-      : ((cfg.ledger && cfg.ledger.file) || path.join(cfg.dataDir, 'ledger.jsonl'));
+    const { openLedgerRead } = await import('../organs/ledger-read.mjs');
+    const viewer = ctx?.viewer === undefined ? undefined : resolveViewerOrDefault(ctx.viewer);
+    const restricted = viewer !== undefined && !isPrivilegedViewer(viewer);
     // ★ 书房层：一个「适配器」把 soul_file 那个检索包成 Query 要的形状。
     //   为什么包一层而不是让 Query 直接读盘：Query 是通用库，它不该知道
     //   「书房长什么样、缓存在哪」。那一层知识留在 mcp-tools 里。
     const soulRoot = cfg.soul && cfg.soul.root;
     let soulAdapter = null;
-    if (soulRoot) {
+    if (soulRoot && !restricted) {
       const { SoulIndex } = await import('../organs/soul-scan.mjs');
       let idx = soulIdxCache.get(soulRoot);
       if (!idx) { idx = new SoulIndex(soulRoot, { ttl: (cfg.soul && cfg.soul.ttl) || 5000 }); soulIdxCache.set(soulRoot, idx); }
@@ -2798,31 +2875,44 @@ async function callToolCore(name, args, ctx = {}) {
         open: (ptr) => idx.open(String(ptr)),
       };
     }
-    const q = new Query(s, lf, { soul: soulAdapter });
-    if (a.open) {
-      const r = q.open(String(a.open));
-      return r && r.ok ? (r.ptr + '\n' + r.text) : ('打不开 ' + a.open + '：' + (r && r.hint || '未知'));
+    let source;
+    try {
+      source = openLedgerRead(cfg);
+      if (restricted && source.backend === 'jsonl') return 'LEDGER_UNAVAILABLE：旧账本没有可核验的受众范围';
+      const q = new Query(restricted ? null : s, source, { soul: soulAdapter, viewer });
+      const backend = source.backend === 'sqlite' ? 'SQLite mo_ledger' :
+        source.backend === 'jsonl' ? 'JSONL' : (source.why || '未连接');
+      if (a.now === true) return JSON.stringify(q.now());
+      if (a.open) {
+        const r = q.open(String(a.open));
+        return r && r.ok ? (r.ptr + (r.superseded?' [已废止·仅供溯源]':'') + '\n' + r.text + (r.kind === 'ledger' ? '\n《墨》来源：' + backend : '')) : ('打不开 ' + a.open + '：' + (r && r.hint || '未知'));
+      }
+      const terms = Array.isArray(a.terms) ? a.terms : [String(a.terms || '')];
+      const r = q.search(terms, { limit: Math.min(Number(a.limit) || 8, 50) });
+      if (r.code && r.code !== 'OK') return '[' + r.code + '] ' + (r.hint || '') + (r.scope ? '\n范围：' + r.scope : '');
+      if (!r.hits || !r.hits.length) return '没有命中「' + terms.join(' + ') + '」\n★ 这是「搜了、没有」，不是「搜不到」——' + (r.scope || '') + '\n《墨》来源：' + backend;
+      // ★ 层名要标出来 —— 三条命中的形状对，但「这条是会话里的」和
+      //   「这条是我写在书房里的」不一样：一个是过程，一个是写下来的东西。
+      const LAYER = { ledger: '账本', log: '会话', soul: '书房' };
+      const counts = {};
+      for (const h of r.hits) counts[h.layer] = (counts[h.layer] || 0) + 1;
+      const spread = Object.keys(counts).map(k => (LAYER[k] || k) + ' ' + counts[k]).join(' · ');
+      const lines = [r.hits.length + ' 条（' + spread + (r.total > r.hits.length ? ' / 共 ' + r.total : '') + '）'];
+      for (const h of r.hits) {
+        lines.push('  ' + '[' + (LAYER[h.layer] || h.layer) + ']'.padEnd(2) + ' ' + h.ptr + (h.superseded?'  [已废止·仅供溯源]  ':'  ') + String(h.snippet || '').slice(0, 120));
+      }
+      // ★ 没接上哪层要说 —— 「搜了没有」和「那层没接」是两件事。
+      lines.push('《墨》来源：' + backend);
+      const miss = [];
+      if (!r.connected.ledger) miss.push('账本（' + (r.connected.ledgerError || '没接') + '）');
+      if (!r.connected.soul) miss.push('书房（' + (r.connected.soulNote || '没配 soul.root') + '）');
+      if (miss.length) lines.push('  ⚠ 这两层是盲区：' + miss.join(' · '));
+      return lines.join('\n');
+    } catch (err) {
+      return '[QUERY_READ_UNAVAILABLE] ' + (err?.code || 'READ_ERROR') + '，没有回退旧账本';
+    } finally {
+      source?.close?.();
     }
-    const terms = Array.isArray(a.terms) ? a.terms : [String(a.terms || '')];
-    const r = q.search(terms, { limit: Math.min(Number(a.limit) || 8, 50) });
-    if (r.code && r.code !== 'OK') return '[' + r.code + '] ' + (r.hint || '') + (r.scope ? '\n范围：' + r.scope : '');
-    if (!r.hits || !r.hits.length) return '没有命中「' + terms.join(' + ') + '」\n★ 这是「搜了、没有」，不是「搜不到」——' + (r.scope || '');
-    // ★ 层名要标出来 —— 三条命中的形状对，但「这条是会话里的」和
-    //   「这条是我写在书房里的」不一样：一个是过程，一个是写下来的东西。
-    const LAYER = { ledger: '账本', log: '会话', soul: '书房' };
-    const counts = {};
-    for (const h of r.hits) counts[h.layer] = (counts[h.layer] || 0) + 1;
-    const spread = Object.keys(counts).map(k => (LAYER[k] || k) + ' ' + counts[k]).join(' · ');
-    const lines = [r.hits.length + ' 条（' + spread + (r.total > r.hits.length ? ' / 共 ' + r.total : '') + '）'];
-    for (const h of r.hits) {
-      lines.push('  ' + '[' + (LAYER[h.layer] || h.layer) + ']'.padEnd(2) + ' ' + h.ptr + '  ' + String(h.snippet || '').slice(0, 120));
-    }
-    // ★ 没接上哪层要说 —— 「搜了没有」和「那层没接」是两件事。
-    const miss = [];
-    if (!r.connected.ledger) miss.push('账本（' + (r.connected.ledgerError || '没接') + '）');
-    if (!r.connected.soul) miss.push('书房（' + (r.connected.soulNote || '没配 soul.root') + '）');
-    if (miss.length) lines.push('  ⚠ 这两层是盲区：' + miss.join(' · '));
-    return lines.join('\n');
   }
   if (name === 'soul_grep') {
     // ★ 懒加载 + 常驻：openMetaStore(只读) 实测 30ms，第一次用时开、之后复用。

@@ -487,6 +487,13 @@ export class WorktreeManager {
       throw new WorktreeError('WORKTREE_MISSING', `worktree directory missing: ${rec.worktreePath}`);
     }
 
+    // Bind the authority before any asynchronous Git work. A later lease
+    // with the same owner is not the authorization for this review.
+    const authority = this._ownership && rec.writeScopes.length > 0 ? Object.freeze({
+      owner:rec.agentId, repoId:rec.repoId, workspaceId:rec.workspaceId,
+      workspaceRoot:rec.worktreePath, leaseId:rec.leaseId,
+      leaseEpoch:opts.leaseEpoch ?? rec.leaseEpoch,
+    }) : null;
     const mainInfo = await this._git.inspect(rec.repoRoot);
     const targetBranch = opts.targetBranch
       ? assertSafeRefName(opts.targetBranch, 'targetBranch')
@@ -550,22 +557,27 @@ export class WorktreeManager {
     }
 
     // 4. 所有权越权硬门禁：所有实际变更文件必须位于已授权写域内
-    if (this._ownership && rec.writeScopes.length > 0) {
+    const reviewedPaths = [...diffInfo.changedPaths];
+    const enforceOwnership = () => {
+      if (!authority) return null;
       try {
-        this._ownership.assertCanWrite(rec.agentId, diffInfo.changedPaths, {
-          repoId: rec.repoId,
-          workspaceId: rec.workspaceId,
-          workspaceRoot: rec.worktreePath,
-          leaseEpoch: opts.leaseEpoch !== undefined ? opts.leaseEpoch : rec.leaseEpoch,
-          leaseId: rec.leaseId,
-        });
+        if (!authority.leaseId || authority.leaseEpoch == null) {
+          throw new WorktreeError('NO_ACTIVE_LEASE','missing task write lease');
+        }
+        if (rec.leaseId !== authority.leaseId || rec.leaseEpoch !== authority.leaseEpoch ||
+            rec.repoId !== authority.repoId || rec.agentId !== authority.owner ||
+            rec.workspaceId !== authority.workspaceId || rec.worktreePath !== authority.workspaceRoot) {
+          throw new WorktreeError('STALE_LEASE_EPOCH','task authority changed during verification');
+        }
+        this._ownership.assertCanWrite(authority.owner,reviewedPaths,authority);
+        return null;
       } catch (err) {
         rec.status = 'blocked';
         rec.conflictEvidence = {
           kind: 'ownership_violation',
           code: err.code || 'WRITE_SCOPE_VIOLATION',
           message: err.message,
-          changedPaths: diffInfo.changedPaths,
+          changedPaths: reviewedPaths,
           recordedAt: new Date().toISOString(),
         };
         rec.updatedAt = new Date().toISOString();
@@ -578,7 +590,9 @@ export class WorktreeManager {
           conflictEvidence: rec.conflictEvidence,
         };
       }
-    }
+    };
+    const denied = enforceOwnership();
+    if (denied) return denied;
 
     // 5. 在独立临时整合 Worktree 上演练合并与最终验证（绝不触碰主工作区！）
     const integDir = path.join(
@@ -609,7 +623,7 @@ export class WorktreeManager {
 
       if (wtClean) {
         const mergeRes = await this._git.exec(integDir, [
-          'merge', '--no-ff', '--no-commit', rec.branch,
+          'merge', '--no-ff', '--no-commit', diffInfo.headSha,
         ]);
         if (!mergeRes.ok) {
           const st = await this._git.status(integDir);
@@ -665,7 +679,7 @@ export class WorktreeManager {
             branch: rec.branch,
             targetBranch,
             targetHead,
-            changedPaths: diffInfo.changedPaths,
+            changedPaths: [...reviewedPaths],
             files: diffInfo.files,
             snapshotId: diffInfo.snapshotId,
           });
@@ -706,7 +720,19 @@ export class WorktreeManager {
       });
 
       // 8. 再次确认目标分支 HEAD 未发生竞态漂移
-      const latestTargetHead = await this._git.revParse(rec.repoRoot, targetRef);
+      const [latestTargetHead, changed] = await Promise.all([
+        this._git.revParse(rec.repoRoot,targetRef),
+        this._git.exec(integDir,['diff','--name-only','-z','--no-renames',targetHead,committed.sha,'--']),
+      ]);
+      const allowedPaths=new Set(reviewedPaths);
+      if (!changed.ok || typeof changed.stdout!=='string' ||
+          changed.stdout.split('\0').some(name=>name&&!allowedPaths.has(name))) {
+        rec.status='blocked';
+        rec.conflictEvidence={kind:'unreviewed_integration',recordedAt:new Date().toISOString()};
+        this._persistRegistry(rec.gitCommonDir);
+        return {ok:false,status:'blocked',code:'INTEGRATION_SCOPE_CHANGED',
+          message:'integration changed paths outside the reviewed snapshot'};
+      }
       if (latestTargetHead !== targetHead) {
         rec.status = 'blocked';
         rec.conflictEvidence = {
@@ -753,6 +779,14 @@ export class WorktreeManager {
         }
 
         // 主工作区干净：仅执行严格 fast-forward，绝不用 reset --hard
+        if(mainClean.branch?.head!==targetBranch || mainClean.branch?.oid!==targetHead) {
+          rec.status='blocked';
+          rec.conflictEvidence={kind:'checkout_changed',recordedAt:new Date().toISOString()};
+          this._persistRegistry(rec.gitCommonDir);
+          return {ok:false,status:'blocked',code:'TARGET_HEAD_DRIFT',message:'checkout changed during verification'};
+        }
+        const leaseError=enforceOwnership();
+        if(leaseError)return leaseError;
         const ffRes = await this._git.exec(rec.repoRoot, ['merge', '--ff-only', committed.sha]);
         if (!ffRes.ok) {
           rec.status = 'blocked';
@@ -772,6 +806,8 @@ export class WorktreeManager {
         }
       } else {
         // 目标不是主工作区检出分支：使用 CAS update-ref 原子推进，完全不触碰主工作区
+        const leaseError=enforceOwnership();
+        if(leaseError)return leaseError;
         const updRes = await this._git.exec(rec.repoRoot, [
           'update-ref', targetRef, committed.sha, targetHead,
         ]);

@@ -585,6 +585,7 @@
       <a href="#sec-appearance">外观与主题中心</a>
       <a href="#sec-providers" class="active">模型与供应商</a>
       <a href="#sec-model-caps">逐模型能力自定义</a>
+      <a href="#sec-composer-assist">输入框智能辅助 (Beta)</a>
       <a href="#sec-breath-autonomy">换气水位与自主思考</a>
       <a href="#sec-harnesses">五平台宿主接入</a>
       <a href="#sec-persona-viz">人格层预算</a>
@@ -731,6 +732,72 @@
             <button type="button" class="as-btn as-btn-ghost as-btn-sm" id="btnMcReset" title="清除此模型的自定义覆盖，恢复内置/默认能力参数">恢复默认</button>
             <button type="button" class="as-btn as-btn-primary as-btn-sm" id="btnMcSave">保存此模型能力覆盖</button>
           </div>
+        </div>
+      </section>
+
+      <!-- 1c. 输入框智能辅助（意图预测 / 提示词增强 Beta，热生效） -->
+      <section class="as-card sec-anchor" id="sec-composer-assist">
+        <div class="sec-head">
+          <div>
+            <h2>输入框智能辅助 (Beta)</h2>
+            <div class="sec-note">为对话输入框提供轻量级意图预测与一键提示词增强（意图预测默认开启，提示词增强默认关闭；模型留空则跟随当前生效模型，保存后热生效，无需重启）。</div>
+          </div>
+          <span class="as-pill info" id="caHotReloadPill">热生效 · Beta</span>
+        </div>
+
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px">
+          <!-- 卡片 1：输入框意图预测 (Beta) -->
+          <div style="padding:14px;border-radius:12px;background:var(--bg-elevated);border:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:10px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <strong style="font-size:13.5px;color:var(--text-primary)">输入框意图预测 (Beta)</strong>
+                <span class="as-pill ok" id="caPredictBadge">已启用</span>
+              </div>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-secondary);cursor:pointer">
+                <input type="checkbox" id="caPredictEnabled" checked> 启用
+              </label>
+            </div>
+            <div style="font-size:12px;color:var(--text-secondary);line-height:1.55">
+              当输入框为空且短暂停止操作时，结合当前会话最近上下文预测下一句续写建议，并在输入框内以柔和灰字显示（按 <code>Tab</code> 一键采纳，键入或按 <code>Esc</code> 自动取消）。
+            </div>
+            <div class="as-field">
+              <label class="as-label" for="caPredictModelSelect">意图预测所用模型</label>
+              <select class="as-select" id="caPredictModelSelect">
+                <option value="">跟随当前生效模型</option>
+              </select>
+            </div>
+            <div class="as-field">
+              <label class="as-label" for="caPredictIdleMs">空闲触发延迟 (ms，200..5000)</label>
+              <input class="as-input as-mono" id="caPredictIdleMs" type="number" min="200" max="5000" step="50" value="650">
+            </div>
+          </div>
+
+          <!-- 卡片 2：输入框提示词增强 (Beta) -->
+          <div style="padding:14px;border-radius:12px;background:var(--bg-elevated);border:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:10px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <strong style="font-size:13.5px;color:var(--text-primary)">输入框提示词增强 (Beta)</strong>
+                <span class="as-pill info" id="caEnhanceBadge">已关闭</span>
+              </div>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-secondary);cursor:pointer">
+                <input type="checkbox" id="caEnhanceEnabled"> 启用
+              </label>
+            </div>
+            <div style="font-size:12px;color:var(--text-secondary);line-height:1.55">
+              在发送按钮旁显示「增强」按钮并启用 <code>Alt+Shift+E</code> 快捷键，结合当前会话与工作区上下文将草稿润色为目标明确、边界清晰的可执行提示词，支持一键撤回原稿。
+            </div>
+            <div class="as-field">
+              <label class="as-label" for="caEnhanceModelSelect">提示词增强所用模型</label>
+              <select class="as-select" id="caEnhanceModelSelect">
+                <option value="">跟随当前生效模型</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:12px;padding-top:10px;border-top:1px solid var(--border-subtle)">
+          <span id="caStatusNote" style="font-size:12px;color:var(--text-muted)">意图预测默认开启，提示词增强默认关闭；修改后点击右侧按钮或底部「原子保存」即可热生效。</span>
+          <button type="button" class="as-btn as-btn-primary as-btn-sm" id="btnCaSave">保存输入框辅助设置（热生效）</button>
         </div>
       </section>
 
@@ -1583,6 +1650,7 @@ function renderConfigForm(d) {
   renderProviders();
   refreshContextWindowBanner();
   syncBreathAutonomyFromForm();
+  syncComposerAssistFromForm();
   updateSaveDock();
 }
 
@@ -1857,6 +1925,180 @@ if ($('btnSetToggleZen')) {
 
 loadAll();
 
+/* ── Wave 9：输入框智能辅助卡片（意图预测 / 提示词增强，双向联动 config.composer） ── */
+function encodeComposerModelVal(provider, model) {
+  const p = String(provider || '').trim();
+  const m = String(model || '').trim();
+  if (!m && !p) return '';
+  if (p && m) return m.includes('/') ? m : `${p}/${m}`;
+  return m || p;
+}
+
+function decodeComposerModelVal(val) {
+  const s = String(val || '').trim();
+  if (!s) return { provider: '', model: '' };
+  const idx = s.indexOf('/');
+  if (idx > 0 && idx < s.length - 1) {
+    return { provider: s.slice(0, idx).trim(), model: s.slice(idx + 1).trim() };
+  }
+  return { provider: '', model: s };
+}
+
+function setFormRowValue(key, val) {
+  const rec = S.rowMap.get(key);
+  if (!rec || !rec.input) return;
+  if (rec.f && rec.f.type === 'bool') {
+    rec.input.checked = Boolean(val);
+  } else {
+    rec.input.value = val == null ? '' : String(val);
+    if (rec.clear) rec.clear.checked = (val == null || val === '');
+  }
+}
+
+function getFormRowValue(key, fallback = '') {
+  const rec = S.rowMap.get(key);
+  if (!rec || !rec.input) return fallback;
+  if (rec.f && rec.f.type === 'bool') return Boolean(rec.input.checked);
+  if (rec.clear && rec.clear.checked) return '';
+  return String(rec.input.value ?? '');
+}
+
+function populateComposerAssistModels() {
+  const selects = [$('caPredictModelSelect'), $('caEnhanceModelSelect')].filter(Boolean);
+  if (!selects.length) return;
+  const catalog = Array.isArray(MC.catalog) ? MC.catalog : [];
+  for (const sel of selects) {
+    const prev = sel.value;
+    const opts = ['<option value="">跟随当前生效模型</option>'];
+    const seen = new Set(['']);
+    for (const m of catalog) {
+      const pid = String(m.provider || '').trim();
+      const mid = String(m.model || m.id || '').trim();
+      if (!mid) continue;
+      const val = pid ? `${pid}/${mid}` : mid;
+      if (seen.has(val)) continue;
+      seen.add(val);
+      const label = (pid ? `${pid} / ${mid}` : mid) + (m.active ? '（当前生效）' : '');
+      opts.push(`<option value="${escapeHtml(val)}">${escapeHtml(label)}</option>`);
+    }
+    if (prev && !seen.has(prev)) {
+      opts.push(`<option value="${escapeHtml(prev)}">${escapeHtml(prev)}（自定义）</option>`);
+    }
+    sel.innerHTML = opts.join('');
+    sel.value = prev;
+  }
+  syncComposerAssistFromForm();
+}
+
+function syncComposerAssistFromForm() {
+  const pEnabled = Boolean(getFormRowValue('composer.intentPredict.enabled', true));
+  const pProv = String(getFormRowValue('composer.intentPredict.provider', '') || '').trim();
+  const pMod = String(getFormRowValue('composer.intentPredict.model', '') || '').trim();
+  const pIdleRaw = Number(getFormRowValue('composer.intentPredict.idleDelayMs', 650));
+  const pIdle = Number.isFinite(pIdleRaw) && pIdleRaw >= 200 && pIdleRaw <= 5000 ? Math.round(pIdleRaw) : 650;
+
+  const eEnabled = Boolean(getFormRowValue('composer.promptEnhance.enabled', false));
+  const eProv = String(getFormRowValue('composer.promptEnhance.provider', '') || '').trim();
+  const eMod = String(getFormRowValue('composer.promptEnhance.model', '') || '').trim();
+
+  if ($('caPredictEnabled')) $('caPredictEnabled').checked = pEnabled;
+  if ($('caPredictIdleMs') && document.activeElement !== $('caPredictIdleMs')) $('caPredictIdleMs').value = String(pIdle);
+  if ($('caEnhanceEnabled')) $('caEnhanceEnabled').checked = eEnabled;
+
+  const pBadge = $('caPredictBadge');
+  if (pBadge) {
+    pBadge.textContent = pEnabled ? '已启用' : '已关闭';
+    pBadge.className = 'as-pill ' + (pEnabled ? 'ok' : 'info');
+  }
+  const eBadge = $('caEnhanceBadge');
+  if (eBadge) {
+    eBadge.textContent = eEnabled ? '已启用' : '已关闭';
+    eBadge.className = 'as-pill ' + (eEnabled ? 'ok' : 'info');
+  }
+
+  const syncSelect = (sel, val) => {
+    if (!sel) return;
+    if (val && !Array.from(sel.options).some((o) => o.value === val)) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = val + '（自定义）';
+      sel.appendChild(opt);
+    }
+    sel.value = val;
+  };
+  syncSelect($('caPredictModelSelect'), encodeComposerModelVal(pProv, pMod));
+  syncSelect($('caEnhanceModelSelect'), encodeComposerModelVal(eProv, eMod));
+}
+
+function pushComposerAssistToForm() {
+  const pEnabled = Boolean($('caPredictEnabled') && $('caPredictEnabled').checked);
+  const pModel = decodeComposerModelVal($('caPredictModelSelect') ? $('caPredictModelSelect').value : '');
+  const pIdleRaw = parseInt($('caPredictIdleMs') ? $('caPredictIdleMs').value : '650', 10);
+  const pIdle = Number.isFinite(pIdleRaw) ? Math.max(200, Math.min(5000, pIdleRaw)) : 650;
+
+  const eEnabled = Boolean($('caEnhanceEnabled') && $('caEnhanceEnabled').checked);
+  const eModel = decodeComposerModelVal($('caEnhanceModelSelect') ? $('caEnhanceModelSelect').value : '');
+
+  setFormRowValue('composer.intentPredict.enabled', pEnabled);
+  setFormRowValue('composer.intentPredict.provider', pModel.provider);
+  setFormRowValue('composer.intentPredict.model', pModel.model);
+  setFormRowValue('composer.intentPredict.idleDelayMs', pIdle);
+  setFormRowValue('composer.promptEnhance.enabled', eEnabled);
+  setFormRowValue('composer.promptEnhance.provider', eModel.provider);
+  setFormRowValue('composer.promptEnhance.model', eModel.model);
+
+  syncComposerAssistFromForm();
+  updateSaveDock();
+}
+
+async function saveComposerAssistDirect() {
+  pushComposerAssistToForm();
+  const pEnabled = Boolean($('caPredictEnabled') && $('caPredictEnabled').checked);
+  const pModel = decodeComposerModelVal($('caPredictModelSelect') ? $('caPredictModelSelect').value : '');
+  const pIdleRaw = parseInt($('caPredictIdleMs') ? $('caPredictIdleMs').value : '650', 10);
+  const pIdle = Number.isFinite(pIdleRaw) ? Math.max(200, Math.min(5000, pIdleRaw)) : 650;
+  const eEnabled = Boolean($('caEnhanceEnabled') && $('caEnhanceEnabled').checked);
+  const eModel = decodeComposerModelVal($('caEnhanceModelSelect') ? $('caEnhanceModelSelect').value : '');
+
+  const btn = $('btnCaSave');
+  if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+  try {
+    const patch = {
+      'composer.intentPredict.enabled': pEnabled,
+      'composer.intentPredict.provider': pModel.provider,
+      'composer.intentPredict.model': pModel.model,
+      'composer.intentPredict.idleDelayMs': pIdle,
+      'composer.promptEnhance.enabled': eEnabled,
+      'composer.promptEnhance.provider': eModel.provider,
+      'composer.promptEnhance.model': eModel.model,
+    };
+    const r = await apiPost('/api/config', { patch });
+    if (!r || !r.ok) {
+      const msg = (r && r.error) || '保存失败';
+      toast('输入框辅助设置保存失败：' + msg, 'bad');
+      if ($('caStatusNote')) $('caStatusNote').textContent = '保存失败：' + msg;
+      return;
+    }
+    renderConfigForm(r);
+    if ($('caStatusNote')) {
+      $('caStatusNote').textContent = `✓ 已保存并热生效（意图预测：${pEnabled ? '开' : '关'} · 提示词增强：${eEnabled ? '开' : '关'}）`;
+    }
+    toast('输入框智能辅助设置已保存并热生效', 'ok');
+  } catch (err) {
+    toast('保存异常：' + (err.message || String(err)), 'bad');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '保存输入框辅助设置（热生效）'; }
+  }
+}
+
+['caPredictEnabled', 'caPredictModelSelect', 'caPredictIdleMs', 'caEnhanceEnabled', 'caEnhanceModelSelect'].forEach((id) => {
+  const el = $(id);
+  if (!el) return;
+  el.addEventListener('change', pushComposerAssistToForm);
+  if (id === 'caPredictIdleMs') el.addEventListener('input', pushComposerAssistToForm);
+});
+if ($('btnCaSave')) $('btnCaSave').addEventListener('click', saveComposerAssistDirect);
+
 /* ── v2.6 新增 1：逐模型能力自定义 (GET /api/models + POST /api/llm/provider-models) ── */
 const MC = { catalog: [], byProvider: new Map(), activeProvider: '' };
 
@@ -1911,6 +2153,7 @@ async function loadModelCapabilities(preservePid = '', preserveMid = '') {
     pill.textContent = `${models.length} 个模型 · ${provIds.length} 供应商`;
     pill.className = 'as-pill ok';
     renderMcProviderModels();
+    populateComposerAssistModels();
   } catch (err) {
     pill.textContent = '目录读取失败';
     pill.className = 'as-pill bad';

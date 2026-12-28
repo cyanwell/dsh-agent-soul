@@ -162,10 +162,17 @@ test('中止 + chatRetry：一次中止只记一条；进 chat() 时信号已中
   const { store, restore } = freshStore();
   try {
     let hits = 0;
-    await withMockServer((req, res) => { hits++; req.resume(); setTimeout(() => { try { sse(res, OK_FRAMES); } catch {} }, 3000); }, async (base) => {
+    const ac = new AbortController();
+    // Abort on observed receipt. A timer starting before DNS/socket setup
+    // can otherwise exercise the pre-aborted case twice on busy machines.
+    await withMockServer((req, res) => {
+      hits++;
+      req.resume();
+      setImmediate(()=>ac.abort('user_aborted'));
+      const guard=setTimeout(()=>{try{sse(res,OK_FRAMES)}catch{}},3000);
+      res.once('close',()=>clearTimeout(guard));
+    }, async (base) => {
       const llm = client(base);
-      const ac = new AbortController();
-      setTimeout(() => ac.abort('user_aborted'), 60);
       // chatRetry 对中止也会退避重试（上游行为）：重试时信号已中止，fetch 立刻拒绝，不该再记
       await assert.rejects(() => llm.chatRetry([{ role: 'user', content: PROMPT_MARK }], [], null, 3, { signal: ac.signal }));
       const pre = new AbortController();

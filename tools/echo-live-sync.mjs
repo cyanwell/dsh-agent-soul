@@ -33,6 +33,7 @@ import { syncFromSessionTail, SESSION_TAIL_VERSION } from './echo-source-build.m
 import { runImport } from './echo-index-import.mjs';
 import { openDatabase, configureConnection } from '../src/db/engine.mjs';
 import { echoSourceIdFor } from '../src/db/schema.mjs';
+import { readSchemaState } from '../src/db/migrate.mjs';
 
 // 会话日志文件名。generation 的判据在 DSH 侧是「有没有 .vN 后缀」：
 //   无后缀  → generation 0（SESSION_FORMAT_VERSION = 0，DSH 0.1.x 写的就是它）
@@ -185,9 +186,14 @@ export function peekPriorTail(dbPath, sourcePath) {
   try { db = openDatabase(dbPath, { readOnly: true }); } catch { return { exists: false, reason: 'db-unreadable' }; }
   try {
     configureConnection(db, { readOnly: true });
+    const schema = readSchemaState(db);
+    if (schema.tooNew) fail('SCHEMA_TOO_NEW', 'database schema v' + schema.current + ' is newer than code v' + schema.expected, 5);
     const id = echoSourceIdFor(String(sourcePath).replace(/\\/g, '/'), 'echo-index/1');
     const row = db.prepare('SELECT generation, state, cursor_json FROM echo_index_sources WHERE echo_source_id = ?').get(id);
     if (!row) return { exists: false, reason: 'no-source-row', echoSourceId: id };
+    // A cursor is not authority. In particular an interrupted generation must
+    // never take the unchanged shortcut. The builder owns recovery/refusal.
+    if (row.state !== 'committed') return { exists: false, reason: 'not-committed', echoSourceId: id };
     let cursor; try { cursor = JSON.parse(row.cursor_json); } catch { return { exists: false, reason: 'cursor-unreadable' }; }
     const tail = cursor && cursor.tail;
     if (!tail || tail.version !== SESSION_TAIL_VERSION || !tail.files) return { exists: false, reason: 'cursor-not-tail' };
@@ -232,6 +238,43 @@ function readManifestRows(manifestPath) {
  */
 export function runLiveSync(options) {
   const o = options || {};
+  const warnings = [];
+  try {
+    let result;
+    try {
+      result = runAttempt(o, warnings);
+    } catch (err) {
+      const reason = err?.detail?.appendRecovery;
+      if (!reason || o.fullRebuild || o._recoveryRetry || warnings.length) throw err;
+      // runAttempt exits its finally before the sole retry. A supplied output
+      // directory may contain the first delta: never clear it or reuse it.
+      result = runAttempt({ ...o, outDir: null, fullRebuild: true,
+        _recoveryRetry: true, _recoveryReason: reason }, warnings);
+    }
+    if (warnings.length) result.cleanupWarnings = warnings;
+    return result;
+  } catch (err) {
+    if (warnings.length) err.detail = { ...err.detail, cleanupWarnings: warnings };
+    throw err;
+  }
+}
+
+export function appendRecoveryCode(err) {
+  const code = String(err?.code || '').trim().toUpperCase();
+  if (['APPEND_COUNT_MISMATCH', 'APPEND_GAP', 'APPEND_WITHOUT_BASE'].includes(code)) return code;
+  const msg = String(err?.message || '');
+  if (/append mode needs an already-committed generation\b/i.test(msg)) return 'APPEND_WITHOUT_BASE';
+  return msg.match(/\b(?:APPEND_COUNT_MISMATCH|APPEND_GAP|APPEND_WITHOUT_BASE)\b/i)?.[0].toUpperCase() || null;
+}
+
+function runAttempt(o, warnings) {
+  const owned = [];
+  const temporary = kind => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'echo-live-' + kind + '-'));
+    owned.push({ kind, dir });
+    return dir;
+  };
+  let appendRecovery = null;
   const startedAt = Date.now();
   let stage = 'args';
   const t0 = Date.now();
@@ -303,7 +346,7 @@ export function runLiveSync(options) {
       }
       const kept = new Set(pick.files.map((f) => f.file));
       const pruned = rawRows.rows.filter((r) => kept.has(r.file));
-      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'echo-live-manifest-'));
+      const tmpRoot = temporary('manifest');
       manifestPath = path.join(tmpRoot, 'files.jsonl');
       manifestInfo = writeManifest(pruned, manifestPath);
       manifestInfo.path = manifestPath;
@@ -317,7 +360,7 @@ export function runLiveSync(options) {
       //   ★ 判据：`diskFiles` 已经在本函数开头解析过（含 v3/v4 择优 + 歧义拒绝），
       //     这里就该用它 —— 两条路必须同一个结论。
       if (!diskFiles.length) fail('E_NO_SESSIONS', 'no session[.vN].jsonl.zstd under ' + sourceRoot, 4);
-      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'echo-live-manifest-'));
+      const tmpRoot = temporary('manifest');
       manifestPath = path.join(tmpRoot, 'files.jsonl');
       manifestInfo = writeManifest(diskFiles, manifestPath);
       manifestInfo.path = manifestPath;
@@ -327,7 +370,7 @@ export function runLiveSync(options) {
     const tBuild = Date.now();
 
     stage = 'build';
-    const outDir = o.outDir ? path.resolve(o.outDir) : fs.mkdtempSync(path.join(os.tmpdir(), 'echo-live-out-'));
+    const outDir = o.outDir ? path.resolve(o.outDir) : temporary('out');
     const built = syncFromSessionTail({
       sourceRoot,
       manifestPath,
@@ -365,27 +408,13 @@ export function runLiveSync(options) {
     let receipt;
     try {
       receipt = runImport(importArgs);
-    } catch (importErr) {
-      const errCode = String((importErr && importErr.code) || '').trim().toUpperCase();
-      const isAppendMismatch = errCode === 'APPEND_COUNT_MISMATCH'
-        || errCode === 'APPEND_GAP'
-        || /APPEND_COUNT_MISMATCH|APPEND_GAP/i.test(String((importErr && importErr.message) || ''));
-      if (useAppend && isAppendMismatch && !o._recoveryRetry) {
-        if (manifestInfo.tempRoot) { try { fs.rmSync(manifestInfo.tempRoot, { recursive: true, force: true }); } catch {} }
-        try { fs.rmSync(outDir, { recursive: true, force: true }); } catch {}
-        return runLiveSync(Object.assign({}, o, {
-          fullRebuild: true,
-          _recoveryRetry: true,
-          _recoveryReason: errCode || 'APPEND_COUNT_MISMATCH',
-        }));
-      }
-      throw importErr;
+    } catch (err) {
+      appendRecovery = useAppend ? appendRecoveryCode(err) : null;
+      throw err;
     }
     marks.importMs = Date.now() - tImport;
     marks.totalMs = Date.now() - startedAt;
 
-    if (manifestInfo.tempRoot) { try { fs.rmSync(manifestInfo.tempRoot, { recursive: true, force: true }); } catch {} }
-    try { fs.rmSync(outDir, { recursive: true, force: true }); } catch {}
 
     return {
       ok: true,
@@ -412,9 +441,19 @@ export function runLiveSync(options) {
       version: SESSION_TAIL_VERSION,
     };
   } catch (err) {
-    const wrapped = err instanceof LiveSyncError ? err : new LiveSyncError('E_UNEXPECTED', String(err && err.message || err), 5);
-    wrapped.detail = Object.assign({}, wrapped.detail, { stage, attemptId: err && err.attemptId || (err && err.detail && err.detail.attemptId) || null });
+    const wrapped = err instanceof LiveSyncError ? err : new LiveSyncError(
+      appendRecovery || (err?.code === 'SCHEMA_TOO_NEW' ? err.code : 'E_UNEXPECTED'), String(err && err.message || err), 5);
+    wrapped.detail = Object.assign({}, wrapped.detail, { stage, attemptId: err && err.attemptId || (err && err.detail && err.detail.attemptId) || null, appendRecovery });
     throw wrapped;
+  } finally {
+    for (const { dir, kind } of owned.reverse()) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 60 });
+      } catch (err) {
+        // Keep the original import error/receipt and surface cleanup trouble separately.
+        warnings.push({ kind, code: err?.code || 'CLEANUP_FAILED' });
+      }
+    }
   }
 }
 

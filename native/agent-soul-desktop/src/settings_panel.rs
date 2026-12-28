@@ -165,6 +165,15 @@ pub(crate) const SETTINGS_PANEL_UI_LABELS: &[&str] = &[
     "老板键",
     "显存预算状态",
     "打开 Web 高级 Live2D 面板",
+    "输入框意图预测 (Beta)",
+    "输入框提示词增强 (Beta)",
+    "跟随当前生效模型",
+    "预测模型",
+    "增强模型",
+    "开启意图预测",
+    "开启提示词增强",
+    "默认开启",
+    "默认关闭",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -609,6 +618,22 @@ pub struct SettingsPanelState {
     pub mo_ledger_enabled: bool,
     pub mo_ledger_enabled_baseline: Option<bool>,
     pub mo_ledger_config_key: Option<String>,
+
+    // Wave 9：输入框意图预测 (Beta) & 提示词增强 (Beta) 配置（全部热生效）
+    pub composer_intent_predict_enabled: bool,
+    pub composer_intent_predict_provider: String,
+    pub composer_intent_predict_model: String,
+    pub composer_intent_predict_idle_delay_ms: u64,
+    pub composer_prompt_enhance_enabled: bool,
+    pub composer_prompt_enhance_provider: String,
+    pub composer_prompt_enhance_model: String,
+    pub composer_intent_predict_enabled_baseline: Option<bool>,
+    pub composer_intent_predict_provider_baseline: Option<String>,
+    pub composer_intent_predict_model_baseline: Option<String>,
+    pub composer_intent_predict_idle_delay_ms_baseline: Option<u64>,
+    pub composer_prompt_enhance_enabled_baseline: Option<bool>,
+    pub composer_prompt_enhance_provider_baseline: Option<String>,
+    pub composer_prompt_enhance_model_baseline: Option<String>,
 
     // 跨页跳转预选防竞态状态（从对话页点未配置模型直达设置页时，防止异步 Config/SetupStatus 洗掉预选）
     pub pending_preselect_provider: Option<String>,

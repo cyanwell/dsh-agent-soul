@@ -507,6 +507,38 @@ fn focus(ui: &mut Ui, r: Rect, id: &'static str, title: &str) -> (egui::Response
     (response, t)
 }
 
+/// Only measured values are rendered. The progress line saturates at the
+/// edge, while the text can still show pressure above 100 percent.
+fn measured_pct(value: Option<f32>) -> Option<f32> {
+    value.filter(|v| v.is_finite() && *v >= 0.)
+}
+
+fn draw_reading(p: &Painter, origin: Pos2, width: f32, tp: &ThemePalette,
+                label: &str, reading: Option<f32>, tint: Color32) {
+    if width < 80. { return; }
+    let value = measured_pct(reading);
+    let text = value.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "—".into());
+    p.text(origin, Align2::LEFT_CENTER, label, FontId::proportional(11.8), tp.text_secondary);
+    p.text(origin + vec2(width, 0.), Align2::RIGHT_CENTER, text, FontId::monospace(12.), tp.text_primary);
+    let start = origin + vec2(0., 12.);
+    p.line_segment([start, start + vec2(width, 0.)], Stroke::new(2.0_f32, palette::with_alpha(tp.hairline, 160)));
+    if let Some(v) = value {
+        let end = start + vec2(width * (v * 0.01).clamp(0., 1.), 0.);
+        if v > 0. { p.line_segment([start, end], Stroke::new(2.0_f32, tint)); }
+        p.circle_filled(end, 2.4, tint);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ion_percentages_keep_unknown_zero_and_overflow_distinct() {
+    assert_eq!(measured_pct(None), None);
+    assert_eq!(measured_pct(Some(f32::NAN)), None);
+    assert_eq!(measured_pct(Some(-1.)), None);
+    assert_eq!(measured_pct(Some(0.)), Some(0.));
+    assert_eq!(measured_pct(Some(118.)), Some(118.));
+}
+
 /// The orbit is the music signature. Diagnostics are a separate, labelled target.
 /// Keep artist, horizon and primary text on independent layers.
 pub fn stage_deck(
@@ -609,7 +641,7 @@ pub fn stage_deck(
     butterfly(p, mark, 21. * unit, travel, tp);
     ray(p, mark + vec2(22., -19.), 4., tp.accent_highlight);
     ray(p, mark + vec2(25., 4.), 2.5, tp.accent_warm);
-    let core = Rect::from_min_size(at(160., 147.), vec2((w - 160.).min(165.), 43. * unit));
+    let core = Rect::from_min_size(at(160., 147.), vec2((w - 160.).clamp(1., 165.), 43. * unit));
     let (diag, d) = focus(ui, core, "ion_stage_core", "查看内核诊断");
     let col = if ctx.core_online {
         tp.semantic_ok
@@ -732,6 +764,24 @@ pub fn stage_deck(
         FontId::proportional(11.7),
         tp.text_secondary,
     );
+    // The two readings sit outside the memory card, never over the portrait.
+    // No animation loop or extra network polling on the welcome surface.
+    let data_y = recall.bottom() + 25.;
+    if data_y + 16. < bounds.bottom() && w >= 250. {
+        let slot = (w - 36.) * 0.5;
+        let level = match measured_pct(ctx.watermark_pct) {
+            Some(v) if v >= 100. => tp.semantic_err,
+            Some(v) if v >= 85. => tp.semantic_warn,
+            _ => tp.accent_primary,
+        };
+        draw_reading(p, pos2(left + 5., data_y), slot, tp, "上下文", ctx.watermark_pct, level);
+        draw_reading(p, pos2(left + w - 5. - slot, data_y), slot, tp, "缓存命中", ctx.cache_hit_pct, tp.accent_secondary);
+    }
+    if echo.has_focus() || diag.has_focus() {
+        let selected = if echo.has_focus() { recall } else { core };
+        p.rect_stroke(selected.expand(2.), CornerRadius::same(18),
+            Stroke::new(1.5_f32, tp.text_primary), StrokeKind::Outside);
+    }
     let action = if talk.clicked() {
         Some(Action::GoTab(Tab::Chat))
     } else if diag.on_hover_text("查看本机状态与内核诊断").clicked() {
@@ -890,7 +940,7 @@ pub fn welcome(
     };
     ui.add_space(top_gap);
 
-    let header_h = if shallow { 92.0 } else { 118.0 };
+    let header_h = if shallow { 92.0 } else if w < 322.0 { 136.0 } else { 118.0 };
     let (hero, _) = ui.allocate_exact_size(vec2(w, header_h), Sense::hover());
     let p = ui.painter().with_clip_rect(hero.expand(4.0));
     let x = hero.left() + 4.0;
@@ -903,7 +953,15 @@ pub fn welcome(
         FontId::monospace(theme::scaled_px(12.0)),
         palette::with_alpha(tp.accent_primary, 210),
     );
-    let greet_px = (w * 0.068).clamp(28.0, 40.0) * scale.min(1.12);
+    let greet_px = ((w * 0.068).clamp(28.0, 40.0) * scale.min(1.12)).min(((w - 8.) / 8.2).max(1.));
+    if w > 292.0 {
+        let start = pos2(x + 222., y + 6.);
+        let end = pos2(hero.right() - 9., y + 6.);
+        let arrived = if active_motion_mode() == MotionMode::Full { intro } else { 1. };
+        let head = start + (end - start) * arrived;
+        p.line_segment([start, head], Stroke::new(0.9_f32, palette::with_alpha(tp.accent_secondary, 128)));
+        ray(&p, head, 3.2, tp.accent_primary);
+    }
     p.text(
         pos2(x, y + if shallow { 42.0 } else { 54.0 }),
         Align2::LEFT_CENTER,
@@ -913,7 +971,7 @@ pub fn welcome(
     );
     let note = match sessions {
         Some(0) => "开启一段新对话，或从一条记忆出发。".to_owned(),
-        Some(n) => format!("有 {n} 段会话可继续 · 右侧留着海与光。"),
+        Some(n) => format!("{n} 段会话  ·  沿着原话，接回上一次的思路。"),
         None => "正在连接本机服务…".to_owned(),
     };
     let galley = p.layout(
