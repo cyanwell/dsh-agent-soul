@@ -486,7 +486,8 @@ export function beginSweep(origins, stamp, { maxOrigins = MAX_SWEEP_ORIGINS_HARD
       const delta = [];
       for (; cursor < queue.length && cursor - start < limit; cursor++) {
         const [id, revision] = queue[cursor];
-        const r = reopen(id);
+        let r;
+        try { r=reopen(id); } catch { return invalidate(); }
         if (!r || r.id !== id || r.revision !== revision || r.current !== true || r.allowed !== true) {
           return invalidate();
         }
@@ -494,7 +495,7 @@ export function beginSweep(origins, stamp, { maxOrigins = MAX_SWEEP_ORIGINS_HARD
         delta.push({ id, revision });
       }
       return {
-        state: cursor === queue.length ? 'covered' : 'pending',
+        state: cursor === queue.length ? (truncated ? 'partial' : 'covered') : 'pending',
         examined: cursor - start,
         seen: index.size,
         total: queue.length,
@@ -507,7 +508,8 @@ export function beginSweep(origins, stamp, { maxOrigins = MAX_SWEEP_ORIGINS_HARD
       if (!Array.isArray(ids) || !ids.length) return { state: 'pending', automaticPush: false };
       for (const id of ids) {
         if (!index.has(id)) return { state: 'pending', automaticPush: false };
-        const r = reopen(id);
+        let r;
+        try { r=reopen(id); } catch { return invalidate(); }
         if (!r || r.id !== id || r.allowed !== true || r.current !== true || r.revision !== index.get(id).revision) {
           return invalidate();
         }

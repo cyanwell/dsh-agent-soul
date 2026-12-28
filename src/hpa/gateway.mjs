@@ -91,18 +91,27 @@ class RateLimiter {
     this.windowMs = Number(windowMs) > 0 ? Number(windowMs) : 1000;
     this.now = now;
     this.hits = [];
+    this.head = 0;
   }
 
   /** @returns {{ok:true}|{ok:false,code:string,retryAfterMs:number}} */
   take() {
     const t = this.now();
     const from = t - this.windowMs;
-    while (this.hits.length && this.hits[0] <= from) this.hits.shift();
-    if (this.hits.length >= this.maxCalls) {
+    // A burst can expire in one tick. Advance the head in place instead
+    // of repeatedly moving every survivor. Keep the same half-open window.
+    while (this.head < this.hits.length && this.hits[this.head] <= from) this.head++;
+    if (this.head === this.hits.length) {
+      this.reset();
+    } else if (this.head >= 64 && this.head * 2 >= this.hits.length) {
+      this.hits = this.hits.slice(this.head);
+      this.head = 0;
+    }
+    if (this.hits.length - this.head >= this.maxCalls) {
       return {
         ok: false,
         code: ERROR_CODES.RATE_LIMITED,
-        retryAfterMs: Math.max(1, this.hits[0] + this.windowMs - t),
+        retryAfterMs: Math.max(1, this.hits[this.head] + this.windowMs - t),
       };
     }
     this.hits.push(t);
@@ -111,10 +120,11 @@ class RateLimiter {
 
   reset() {
     this.hits.length = 0;
+    this.head = 0;
   }
 
   snapshot() {
-    return { used: this.hits.length, maxCalls: this.maxCalls, windowMs: this.windowMs };
+    return { used: this.hits.length - this.head, maxCalls: this.maxCalls, windowMs: this.windowMs };
   }
 }
 

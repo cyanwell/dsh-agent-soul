@@ -1,7 +1,22 @@
+import {createHash} from 'node:crypto';
 import { isInjectedText } from '../db/echo-injection-guard.mjs';
 import { beginSweep, chances } from './echo-pulse-math.mjs';
 
 const MAX_COLD_SWEEP_ORIGINS = 4096;
+
+export const eligibleUserWord = (source,word) => word?.role==='user' && !word.truncated &&
+  (['human','chat','user','message'].includes(word.kind) ||
+   (word.kind==='say' && source?.namespace==='v4log' && source?.source_version==='v4-self-live'));
+const digest=s=>createHash('sha256').update(JSON.stringify(s)).digest('hex');
+const sourceStamp=s=>JSON.stringify([s.namespace,s.generation,s.source_sha256,s.source_version??'']);
+function sourceReader(db,sourceId){
+  const names=new Set(db.prepare('PRAGMA table_info(echo_index_sources)').all().map(x=>x.name));
+  const fields=['state','generation','namespace','source_sha256',...['source_version','words_count'].filter(k=>names.has(k))];
+  // Some source cursors include thousands of sessions. Do not materialize
+  // cursor_json for a generation check on every original statement.
+  const stmt=db.prepare('SELECT '+fields.join(',')+' FROM echo_index_sources WHERE echo_source_id=?');
+  return ()=>stmt.get(sourceId);
+}
 
 // Browse one authorized source/session in index order. This is not a second
 // vector ranking. Only explicit user clauses are proposed; nothing is adopted.
@@ -15,9 +30,9 @@ export function reviewColdOrigins(store,{ptr,sourceId,cursor=null,epoch=null,lim
   if(root?.kind!=='word'||root.source?.echoSourceId!==sourceId||root.ptr!==ptr||!root.word?.session)
     throw dataError('COLD_ORIGIN_REQUIRED','当前原件无法核实');
   const {session}=root.word;
-  const source=store.db.prepare('SELECT state,generation,namespace,source_sha256 FROM echo_index_sources WHERE echo_source_id=?').get(sourceId);
+  const source=sourceReader(store.db,sourceId)();
   if(source?.state!=='committed'||!['v4log','log'].includes(source.namespace))throw dataError('COLD_SOURCE_UNAVAILABLE','该来源暂不可读');
-  const stamp=String(source.generation)+'/'+source.source_sha256;
+  const stamp=digest([sourceId,session,sourceStamp(source),source.words_count??null]);
   if(epoch!=null && epoch!==stamp)throw dataError('COLD_SOURCE_CHANGED','原件版本已变化，请重新打开');
   const start=cursor==null?-1:Number(cursor);
   if(!Number.isSafeInteger(start)||start< -1 || (start>=0&&epoch==null))
@@ -35,7 +50,7 @@ export function reviewColdOrigins(store,{ptr,sourceId,cursor=null,epoch=null,lim
     let o;
     try{o=store.echoOpen(ref,{echoSourceId:sourceId});}catch{continue;}
     if(o.source?.echoSourceId!==sourceId||o.ptr!==ref||o.word?.session!==session||
-       o.word?.role!=='user'||o.word.truncated||!['human','chat','user','message'].includes(o.word.kind))continue;
+       !eligibleUserWord(source,o.word))continue;
     const text=String(o.word.text||'');
     if(!text||text.length>8000||isInjectedText(text))continue;
     const clause=text.split(/(?<=[。！？?!\n])|\.\s+/u).map(s=>s.trim()).find(s=>s.length>=4&&s.length<=200&&cue.test(s)&&!qualifier.test(s));
@@ -57,15 +72,18 @@ export function createColdSweepCursor(store, { sourceId, epoch = null, batchSize
   if (typeof sourceId !== 'string' || !sourceId || sourceId.length > 180) {
     throw dataError('COLD_ORIGIN_REQUIRED', '需要有效的授权来源标识');
   }
-  const readSource = () => store.db.prepare(
-    'SELECT state,generation,namespace,source_sha256 FROM echo_index_sources WHERE echo_source_id=?',
-  ).get(sourceId);
+  const readSource = sourceReader(store.db,sourceId);
 
   const source = readSource();
   if (source?.state !== 'committed' || !['v4log', 'log'].includes(source.namespace)) {
     throw dataError('COLD_SOURCE_UNAVAILABLE', '该来源暂不可读');
   }
-  const stamp = String(source.generation) + '/' + source.source_sha256;
+  // Bind to the high watermark as well as the generation. Appends to a live
+  // source never extend an ongoing sweep, and cannot starve its last page.
+  const high = Number(store.db.prepare('SELECT MAX(word_ord) AS last FROM echo_words WHERE echo_source_id=?').get(sourceId)?.last ?? -1);
+  const expectedGeneration=sourceStamp(source);
+  const stamp = digest([sourceId,expectedGeneration,high]);
+  const reopened=new Map();
   if (epoch != null && epoch !== stamp) {
     throw dataError('COLD_SOURCE_CHANGED', '原件版本已变化，请重新打开');
   }
@@ -74,23 +92,28 @@ export function createColdSweepCursor(store, { sourceId, epoch = null, batchSize
     : MAX_COLD_SWEEP_ORIGINS;
   const defaultBatch = Number.isSafeInteger(batchSize) && batchSize > 0 ? Math.min(64, batchSize) : 16;
 
-  // High-watermark snapshot of eligible dialogue origins across the committed source.
-  const rows = store.db.prepare(`SELECT word_ord,session,seq FROM echo_words
-    WHERE echo_source_id=? AND role='user' AND truncated=0 AND content_class='dialogue'
-    ORDER BY word_ord LIMIT ?`).all(sourceId, cap + 1);
-
-  const origins = rows.map((row) => ({
-    id: `${source.namespace}:${row.session}#seq=${row.seq}`,
-    revision: stamp,
-    allowed: true,
-    current: true,
-  }));
-  const sweep = beginSweep(origins, stamp, { maxOrigins: cap });
+  const pageQuery=store.db.prepare(`SELECT word_ord,session,seq FROM echo_words
+    WHERE echo_source_id=? AND word_ord>? AND word_ord<=? AND role='user'
+      AND truncated=0 AND content_class='dialogue' ORDER BY word_ord LIMIT ?`);
+  let lower=-1, completePages=0, hasNext=false, drained=false, pages=0;
+  function page() {
+    reopened.clear();
+    const rows=pageQuery.all(sourceId,lower,high,cap+1);
+    hasNext=rows.length>cap;
+    if(hasNext)rows.pop();
+    if(rows.length)lower=rows.at(-1).word_ord;
+    pages++;
+    const origins=rows.map(row=>({
+      id: source.namespace+':'+row.session+'#seq='+row.seq,revision:stamp,allowed:true,current:true
+    }));
+    return beginSweep(origins,stamp,{maxOrigins:cap});
+  }
+  let sweep=page();
 
   const currentStamp = () => {
     const s = readSource();
     if (s?.state !== 'committed' || !['v4log', 'log'].includes(s.namespace)) return '';
-    return String(s.generation) + '/' + s.source_sha256;
+    return sourceStamp(s)===expectedGeneration?stamp:'';
   };
 
   const reopenOrigin = (ref) => {
@@ -104,13 +127,17 @@ export function createColdSweepCursor(store, { sourceId, epoch = null, batchSize
     }
     if (
       o?.kind !== 'word' || o.source?.echoSourceId !== sourceId || o.ptr !== ref
-      || o.word?.role !== 'user' || o.word.truncated
-      || !['human', 'chat', 'user', 'message'].includes(o.word.kind)
+      || !eligibleUserWord(source,o.word)
+      || source.namespace+':'+o.word.session+'#seq='+ref.split('#seq=').at(-1)!==ref
+      || (o.word.seq!=null && Number(o.word.seq)!==Number(ref.split('#seq=').at(-1)))
     ) {
       return null;
     }
     const text = String(o.word.text || '');
     if (!text || text.length > 8000 || isInjectedText(text)) return null;
+    const fingerprint=digest([stamp,ref,o.word.kind,o.word.role,text]);
+    if(reopened.has(ref)&&reopened.get(ref)!==fingerprint)return null;
+    reopened.set(ref,fingerprint);
     return { id: ref, revision: nowStamp, allowed: true, current: true };
   };
 
@@ -119,22 +146,37 @@ export function createColdSweepCursor(store, { sourceId, epoch = null, batchSize
     sourceId,
     step(limit = defaultBatch) {
       const n = Number.isSafeInteger(limit) && limit > 0 ? Math.min(64, limit) : defaultBatch;
-      const res = sweep.step(n, currentStamp(), reopenOrigin);
-      return { ok: res.state !== 'invalidated', epoch: stamp, ...res, automaticPush: false };
+      if(drained && hasNext && !sweep.stats().stale && currentStamp()===stamp){
+        completePages+=sweep.stats().seen;
+        sweep.invalidate();
+        sweep=page();
+        drained=false;
+      }
+      let res=sweep.step(n,currentStamp(),reopenOrigin);
+      if(currentStamp()!==stamp)res=sweep.invalidate();
+      drained=res.state==='covered';
+      return { ...res,ok:res.state!=='invalidated',epoch:stamp,
+        state:drained&&hasNext?'pending':res.state,seen:res.state==='invalidated'?0:completePages+(res.seen||0),
+        total:hasNext||res.state==='invalidated'?null:completePages+res.total,
+        page:pages,highWatermark:high,morePages:hasNext,truncated:hasNext,automaticPush:false };
     },
     recheck(refs) {
-      const res = sweep.recheck(refs, currentStamp(), reopenOrigin);
+      let res=sweep.recheck(refs,currentStamp(),reopenOrigin);
+      if(currentStamp()!==stamp)res=sweep.invalidate();
       return { ok: res.state === 'check-content', epoch: stamp, ...res, automaticPush: false };
     },
     invalidate() {
+      reopened.clear();
       return sweep.invalidate();
     },
     stats() {
-      return { sourceId, ...sweep.stats() };
+      const st=sweep.stats();
+      return { sourceId,...st,seen:st.stale?0:completePages+st.seen,total:hasNext?null:completePages+st.total,
+        page:pages,highWatermark:high,morePages:hasNext,truncated:hasNext };
     },
     forecast(k = 3, rounds = 1) {
       const st = sweep.stats();
-      if (st.total < 1 || k < 1 || k > st.total) return null;
+      if (st.stale || hasNext || completePages || st.total < 1 || k < 1 || k > st.total) return null;
       const b = Math.min(defaultBatch, st.total);
       return chances(st.total, b, k, Math.max(0, rounds));
     },

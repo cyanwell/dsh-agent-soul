@@ -301,8 +301,11 @@ export function buildReadOnlyEvolutionTimeline(records,{maxEntries=6}={}){
   const distinctOrders=new Set(sorted.map(x=>x.ord.val));
   if(distinctOrders.size<2)return null;
   const hasTransition=sorted.some(x=>x.cls.transition!=='none');
-  const entries=sorted.slice(0,Math.max(2,maxEntries)).map((x,idx)=>{
-    const isLatest=idx===sorted.length-1;
+  const cap=Number.isSafeInteger(maxEntries)?Math.max(2,maxEntries):6;
+  // Keep a bounded view of the most recent states. Display truncation
+  // must never turn a superseded row into the terminal decision.
+  const entries=sorted.slice(-cap).map(x=>{
+    const isLatest=x.ord.val===sorted.at(-1).ord.val;
     let effectiveStatus=x.cls.status;
     if(!isLatest&&x.cls.status==='active'&&hasTransition)effectiveStatus='historical';
     return {
@@ -321,7 +324,9 @@ export function buildReadOnlyEvolutionTimeline(records,{maxEntries=6}={}){
     causalEffect:'unidentified',
     sourceId:[...sources][0],
     hasTransition,
-    terminalStatus:latest?.status??'active',
+    terminalStatus:sorted.some(x=>x.ord.val===latest.orderValue && x.cls.status!==latest.status)
+      ? 'ambiguous' : (latest?.status??'active'),
+    truncated:entries.length<sorted.length,
     orderedIndices:sorted.map(x=>x.index),
     entries,
   };

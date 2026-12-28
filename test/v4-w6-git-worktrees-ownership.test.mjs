@@ -494,6 +494,83 @@ test('3.1 git-service: inspect / status(Unicode) / 独立临时索引快照不�
 // 4. worktrees.mjs 端到端全生命周期、并发隔离、回滚不污主工作区与冷启动孤儿对账
 // ============================================================================
 
+test('worktree metadata and unavailable Git cannot be reported as an integration', async t=>{
+ const {createCodingController}=await import('../src/harness/coding-http.mjs');
+ const plain=createCodingController({persist:false,isReadonly:()=>false});
+ const created=await plain.createWorktree({branch:'feature-only',realWorktree:false});
+ assert.equal(created.ok,true);assert.equal(created.worktree.metadataOnly,true);
+ const id=created.worktree.id;
+ const denied=await plain.integrateWorktree(id,{approved:true});
+ assert.equal(denied.ok,false);assert.equal(denied.code,'WORKTREE_METADATA_ONLY');assert.equal(denied.integrated,false);
+ assert.equal((await plain.listWorktrees()).worktrees[0].status,'active');
+ const gone=await plain.cleanupWorktree(id);
+ assert.equal(gone.metadataOnly,true);assert.equal(gone.reclaimedBytes,0);
+ assert.equal((await plain.listWorktrees()).count,0);
+ const unavailable=await plain.createWorktree({branch:'must-be-real',realWorktree:true});
+ assert.equal(unavailable.ok,false);assert.equal(unavailable.code,'WORKTREE_UNAVAILABLE');
+ assert.equal((await plain.listWorktrees()).count,0);
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'controller-wt-base-'));
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true,maxRetries:3}));
+ let calls=0;
+ const manager={getRecord:()=>null,listManaged:()=>[],createTaskWorktree:async()=>{calls++;throw Error('should not create')}};
+ const ctl=createCodingController({persist:false,isReadonly:()=>false,repoRoot:root,worktreeManager:manager,
+    gitService:{inspect:async()=>({topLevel:root,headSha:'a'.repeat(40)}),revParse:async()=>{throw Error('unknown ref')}}});
+ const badBase=await ctl.createWorktree({branch:'must-be-real',realWorktree:true,baseRef:'missing'});
+ assert.equal(badBase.code,'WORKTREE_BASE_UNAVAILABLE');assert.equal(calls,0);
+});
+
+test('integration revalidates the original lease, exact branch and authorized paths immediately before publishing',async t=>{
+ const base=fs.mkdtempSync(path.join(os.tmpdir(),'as-merge-fence-'));
+ t.after(()=>fs.rmSync(base,{recursive:true,force:true,maxRetries:3}));
+ for(const mode of ['expired','released','rebound','changed-branch','extended-path','allowed-main','allowed-ref']){
+  let now=1000;
+  const authority=createOwnershipService({now:()=>now,defaultTtlMs:200});
+  const writer={ownerId:'unit',repoId:'unit-repo',workspaceId:'unit-wt',runId:'unit-run',writeScopes:['src/**']};
+  const grant=authority.acquire(writer);
+  assert.equal(grant.ok,true);
+  const head='a'.repeat(40),source='b'.repeat(40),candidate='c'.repeat(40);
+  const target=mode==='allowed-ref'||mode==='released'?'other':'feature-a';
+  const calls=[];
+  const git={
+    inspect:async()=>({branch:'feature-a',headSha:head}),
+    revParse:async()=>head,
+    checkClean:async()=>({clean:true,branch:{head:mode==='changed-branch'?'drift':'feature-a',oid:head}}),
+    exec:async(_,args)=>{
+      calls.push(args);
+      if(args[0]==='diff')return {ok:true,stdout:'src/a.txt\0'+(mode==='extended-path'?'other.txt\0':'')};
+      return {ok:true,stdout:'',stderr:''};
+    },
+    commit:async()=>({ok:true,sha:candidate,treeSha:'d'.repeat(40)})
+  };
+  const manager=createWorktreeManager({gitService:git,ownership:authority,
+    worktreesRoot:base,registryPath:path.join(base,mode+'.json')});
+  const record={...writer,status:'allocated',branch:'topic',agentId:'unit',repoRoot:base,
+    gitCommonDir:base,worktreePath:base,baseSha:head,leaseId:grant.lease.leaseId,leaseEpoch:grant.lease.leaseEpoch};
+  manager._records.set(writer.workspaceId,record);
+  manager.diffWorktree=async()=>({clean:true,headSha:source,snapshotId:'selected',files:[],changedPaths:['src/a.txt']});
+  const answer=await manager.mergeBackWithGate(writer.workspaceId,{
+    expectedSnapshotId:'selected',targetBranch:target,leaseEpoch:grant.lease.leaseEpoch,
+    verifyFn:async ({changedPaths})=>{
+      changedPaths.push('other.txt');
+      if(mode==='expired') now+=501;
+      if(mode==='released'||mode==='rebound') authority.release(grant.lease.leaseId,grant.lease.leaseEpoch);
+      if(mode==='rebound'){
+        const next=authority.acquire(writer);
+        assert.ok(next.ok);record.leaseId=next.lease.leaseId;record.leaseEpoch=next.lease.leaseEpoch;
+      }
+      return {ok:true};
+    }
+  });
+  assert.ok(calls.some(args=>args[0]==='merge'&&args.at(-1)===source),'use the verified head, not a moving branch');
+  const publish=calls.filter(args=>args[0]==='update-ref'||(args[0]==='merge'&&args[1]==='--ff-only'));
+  assert.equal(publish.length,mode.startsWith('allowed')?1:0,mode);
+  assert.equal(answer.ok,mode.startsWith('allowed'),mode);
+  const expected={expired:'NO_ACTIVE_LEASE',released:'NO_ACTIVE_LEASE',rebound:'STALE_LEASE_EPOCH',
+    'changed-branch':'TARGET_HEAD_DRIFT','extended-path':'INTEGRATION_SCOPE_CHANGED'};
+  if(expected[mode])assert.equal(answer.code,expected[mode],mode);
+ }
+});
+
 test('4.1 worktrees: 并发隔离写入、主工作区未提交改动保护、门禁合并与安全回收', async (t) => {
   const git = createGitService();
   const ownership = createOwnershipService({ defaultTtlMs: 120_000 });

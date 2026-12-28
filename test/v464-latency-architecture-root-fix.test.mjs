@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 
 import { SessionStore } from '../src/session/store.mjs';
@@ -568,7 +569,10 @@ test('4. loop.mjs step-1 runs echoKernel.recall & pluginHost tails in parallel w
 // Test 5: Static Anti-Regression Guard on native-runtime.mjs
 // ---------------------------------------------------------------------------
 test('5. Static anti-regression guard: ZERO occurrences of store.load( remain in src/aurabot/adapter/native-runtime.mjs', () => {
-  const targetFile = path.resolve(process.cwd(), 'src/aurabot/adapter/native-runtime.mjs');
+  const targetFile = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../src/aurabot/adapter/native-runtime.mjs'
+  );
   const src = fs.readFileSync(targetFile, 'utf8');
   // Strip block and line comments so only executable code paths are checked
   const codeOnly = src

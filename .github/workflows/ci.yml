@@ -44,6 +44,11 @@ jobs:
           if ($LASTEXITCODE -or !$resolved) { throw "Cannot resolve fixture root" }
           "TEMP=$resolved" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           "TMP=$resolved" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Verify and provision the released BGE encoder for integration tests
+        run: |
+          $encoder = Join-Path $env:RUNNER_TEMP "ags-encoder"
+          ./tools/release/prepare-ci-encoder.ps1 -Destination $encoder
+          "AGENT_SOUL_TEST_BGE_DIR=$encoder" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Provision the isolated Python comparison tools
         run: |
           $venv = Join-Path $env:RUNNER_TEMP bench

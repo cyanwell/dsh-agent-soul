@@ -1,0 +1,295 @@
+{
+  "protocol": "v4.T6-memory-only",
+  "title": "LongMemEval: Benchmarking Chat Assistants on Long-Term Interactive Memory",
+  "identity": "2410.10813v2",
+  "inputsHash": "070874e208f37d5287f3672a85e26c429550f944fb10183a54d86d1f756ed4a6",
+  "goldHash": "bf943c5c2b787fa307d439c109c907b01fa60dc728b0a7493ecc5dcf25466bbf",
+  "guard": {
+    "permissionDenied": true,
+    "negativeControl": 1,
+    "readAttempts": 0,
+    "wordCount": 51,
+    "noOrderFields": true
+  },
+  "cost": {
+    "retrievalSteps": 47,
+    "bm25Calls": 0,
+    "vectorCalls": 0,
+    "hybridCalls": 47,
+    "echoOpenCalls": 36,
+    "injectedTokens": 37765,
+    "sourceFileReadsAttempted": 0,
+    "invalidPtrAccesses": 0,
+    "opened": 36,
+    "elapsedMs": 2280.048
+  },
+  "results": {
+    "metrics": {
+      "chunkCoverage": 1,
+      "C_micro": 1,
+      "C_macro": 1,
+      "fullChunkRecall": 1,
+      "orderKendallTau": 0.984127,
+      "orderKendallTauRaw": 0.968254,
+      "charRougeL": 0.919062,
+      "formulaAndNumberFidelity": 1,
+      "formulaFidelity": 1,
+      "numberFidelity": 1,
+      "F_joint": 0.972258,
+      "ptrProvenancePrecision": 1,
+      "contaminationRate": 0
+    },
+    "compositeFiveDim": 0.980638,
+    "compositeAvailableDims": 5,
+    "efficiencyTriple": {
+      "S": 47,
+      "T_in": 37765,
+      "E_tok": 290.242288,
+      "goldTotalTokens": 10961,
+      "recoveredGoldTokens": 10961
+    },
+    "counts": {
+      "goldChunks": 36,
+      "emittedSections": 36,
+      "recalledPrimaryChunks": 36,
+      "fullVerbatimPrimaryChunks": 36,
+      "contaminatedSections": 0,
+      "ungroundedSections": 0,
+      "validProvenanceSections": 36,
+      "goldFormulas": 13,
+      "matchedFormulas": 13,
+      "goldNumbers": 155,
+      "matchedNumbers": 155
+    },
+    "telemetry": {
+      "retrievalSteps": 47,
+      "bm25Calls": 0,
+      "vectorCalls": 0,
+      "hybridCalls": 47,
+      "echoOpenCalls": 36,
+      "injectedTokens": 37765,
+      "openedPtrs": [
+        "log:paper-memory-pool#seq=39",
+        "log:paper-memory-pool#seq=33",
+        "log:paper-memory-pool#seq=31",
+        "log:paper-memory-pool#seq=40",
+        "log:paper-memory-pool#seq=15",
+        "log:paper-memory-pool#seq=14",
+        "log:paper-memory-pool#seq=21",
+        "log:paper-memory-pool#seq=11",
+        "log:paper-memory-pool#seq=30",
+        "log:paper-memory-pool#seq=47",
+        "log:paper-memory-pool#seq=2",
+        "log:paper-memory-pool#seq=38",
+        "log:paper-memory-pool#seq=41",
+        "log:paper-memory-pool#seq=17",
+        "log:paper-memory-pool#seq=37",
+        "log:paper-memory-pool#seq=25",
+        "log:paper-memory-pool#seq=10",
+        "log:paper-memory-pool#seq=13",
+        "log:paper-memory-pool#seq=50",
+        "log:paper-memory-pool#seq=4",
+        "log:paper-memory-pool#seq=19",
+        "log:paper-memory-pool#seq=42",
+        "log:paper-memory-pool#seq=34",
+        "log:paper-memory-pool#seq=29",
+        "log:paper-memory-pool#seq=46",
+        "log:paper-memory-pool#seq=16",
+        "log:paper-memory-pool#seq=45",
+        "log:paper-memory-pool#seq=32",
+        "log:paper-memory-pool#seq=18",
+        "log:paper-memory-pool#seq=44",
+        "log:paper-memory-pool#seq=48",
+        "log:paper-memory-pool#seq=51",
+        "log:paper-memory-pool#seq=6",
+        "log:paper-memory-pool#seq=3",
+        "log:paper-memory-pool#seq=20",
+        "log:paper-memory-pool#seq=36"
+      ],
+      "sourceFileReadsAttempted": 0,
+      "invalidPtrAccesses": 0
+    }
+  },
+  "emitted": [
+    {
+      "ptr": "log:paper-memory-pool#seq=33",
+      "sha256": "2e377676cbbf109ef14642f913f40df1d797a6a3787516c5c9dd22f9e766e278",
+      "chars": 1773
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=30",
+      "sha256": "68f95b6c71bb519bcf4664fc25e9d4365e43be91ff5e9742081b4c735352a0ce",
+      "chars": 2624
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=11",
+      "sha256": "1e75c0687ea6dee0bae384859096d2c77d1088997b92ec8a4564a6d9a8ef7744",
+      "chars": 1771
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=21",
+      "sha256": "8591a3d4bae8b2c231601a7b1cd4555bd6dba64eddc12ffa91efc86e27c4bc04",
+      "chars": 1337
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=25",
+      "sha256": "364c3235354e9aba1d4a427e75345e0e43a8609bd0116d9e99314ced4cd6bcc7",
+      "chars": 2049
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=10",
+      "sha256": "a4a15d5c3e1f2fe47d70926f12e3a5c70e0b779e79dee69b066dd0091ca2fc50",
+      "chars": 349
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=17",
+      "sha256": "f6c80c75dcf1b0ab6d2682ce5673b9958ac666f80cd5198d84aaf7902dbebc66",
+      "chars": 1503
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=37",
+      "sha256": "b7cb6fb05474b718077d4a8e3af71c63d598f032002954977f56bf9eb0f61c0f",
+      "chars": 2024
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=47",
+      "sha256": "ad4f7a6fbb24d7bb3d2227f6c147d8a798f6114a8a3db61e592e2118d4720874",
+      "chars": 889
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=19",
+      "sha256": "48a3e557f2b7bc5c7e5a164684669ba7342807adf855aac247b5933b3c26cb5d",
+      "chars": 2353
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=45",
+      "sha256": "8ea15d8bfa241fdbbae93353e43aabb6729cc7f988669cdd2ced61e7270daf65",
+      "chars": 1325
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=41",
+      "sha256": "72f84168b490fcda17edc1b9f228099cf14ae45572eb1a3baa0c0a2e49910bf8",
+      "chars": 1040
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=38",
+      "sha256": "4cc952149cc119a4165a92927ba410d8a93f96e892790e59b700edeeff17d8e3",
+      "chars": 1824
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=18",
+      "sha256": "46f84d6ca99afe1e2e4647e25ef94597dc1dc9e3d2848c1039c4a1260ed9af95",
+      "chars": 422
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=4",
+      "sha256": "f5fe79e5e5b091d2ca82fdf96360b7afa130f8638e6f1f1f84d94953cb5ac5e8",
+      "chars": 691
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=32",
+      "sha256": "675030198c6ffbc181d9d58d797fc4d90d7d178d4a76c34e99f9c2d2e8ea8705",
+      "chars": 258
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=20",
+      "sha256": "f1a8614086f140804df7ca07d0a4fa6dec69498e10752cd3b96ba6a174ce5b6a",
+      "chars": 1813
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=29",
+      "sha256": "79bd9a1633288a63fbd8cbebf8d956aaa46c9f27febcee0dff505cbc886cee8a",
+      "chars": 1226
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=36",
+      "sha256": "d31a65b42cf7f1a444ad4db3d75c528e0edf3b64d25f61bd1133a1b95f7ffa54",
+      "chars": 442
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=42",
+      "sha256": "8f7ce6cfa920427d1ec3d83f0884b8555a95953557ea189821ae7cb90bb3508f",
+      "chars": 1228
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=34",
+      "sha256": "448aa2b5de6c907b1e4160ccea41a6cf86f6d5184b26610e93f6a68d951f030d",
+      "chars": 769
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=46",
+      "sha256": "851ebc478d3b9e8ce739bbc3b57a596d3999d3be171f3ec474ca35fd0efbf766",
+      "chars": 782
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=31",
+      "sha256": "a2bf6e122411aecf800ed15cd83998a8ef04c225c8d31be63078957286a6724d",
+      "chars": 1420
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=15",
+      "sha256": "5d86dd2cfd507e950297b44d2f5cf8359dd2468ce11fa0d29fa2836a2a7b765c",
+      "chars": 879
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=50",
+      "sha256": "16c25fceec23720fa1ea59e39e66b439f5bf6354646af1fb0fdc78ed1e98554b",
+      "chars": 783
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=6",
+      "sha256": "a919f79c02947597bcbc184e63e584c403c3ab229c44500c0a2e64dd7eb19e6c",
+      "chars": 686
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=16",
+      "sha256": "e96874a58139b0a73d4862e4f1303136c7b9b0ab5a2f6b9a5dd36252f223e098",
+      "chars": 1317
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=44",
+      "sha256": "f3991fa70bcafbb32e14e02c29ceb2d8f0d2f9d74232bd0f333093c1c0531fa3",
+      "chars": 1218
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=14",
+      "sha256": "ae7e66107876be6c733a85074c1de32f1d78cf1543e4451b76285e9449664a30",
+      "chars": 1637
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=39",
+      "sha256": "f40ddc80c8b33df7aa05046273302de3ac0d0c61613c3d8dbcb1a1c3768d7de4",
+      "chars": 2009
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=51",
+      "sha256": "a2196e8f00244a74f8abd1985ce0f71cb92ce7ebf37b89c611b31fe86e2da167",
+      "chars": 1356
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=13",
+      "sha256": "d8580f5b6d52283371f2886d15d2256743440c6b5c87a61c0d1b6de08871ecb4",
+      "chars": 1308
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=48",
+      "sha256": "1db42df1ac5c4f20c62fc97b7a6444281083ccd6db32194a787b7e9e998420da",
+      "chars": 1749
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=3",
+      "sha256": "d9bc43b3c869e70cc8d016b545cbedc7bc21e35bfc0478dc8153a7abe30219d1",
+      "chars": 1165
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=2",
+      "sha256": "868120fefb9ba1f3b4ae6993470cefe24fc3965e4e3261e078f37c21bdef4c1e",
+      "chars": 1073
+    },
+    {
+      "ptr": "log:paper-memory-pool#seq=40",
+      "sha256": "12bde1726414c2ab379a1db3f046aa487815142219f8ebb08549f78208418eca",
+      "chars": 2253
+    }
+  ]
+}

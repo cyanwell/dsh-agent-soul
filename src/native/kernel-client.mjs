@@ -131,6 +131,7 @@ export function createKernelClient(opts = {}) {
   let lastError = null;
   let lastErrorKind = null; // 'timeout' | 'socket_hang_up' | 'network' | null
   let lastSuccessAt = 0;
+  let lastPingMs = null;
   let lastTimeoutAt = 0;
   let timeoutCount = 0;
   let agent = null;
@@ -148,6 +149,7 @@ export function createKernelClient(opts = {}) {
   };
 
   function resetMetrics() {
+    lastPingMs = null;
     metrics = {
       rssMb: 0,
       built: false,
@@ -155,6 +157,13 @@ export function createKernelClient(opts = {}) {
       sessions: 0,
       rows: 0,
     };
+  }
+
+  function recordPingMs(startedAt) {
+    const elapsed = performance.now() - startedAt;
+    if (Number.isFinite(elapsed) && elapsed >= 0) {
+      lastPingMs = Math.round(elapsed * 100) / 100;
+    }
   }
 
   function stopPolling() {
@@ -282,6 +291,7 @@ export function createKernelClient(opts = {}) {
         : undefined;
       let done = false;
       let timedOut = false;
+      const t0 = performance.now();
       const finish = (val) => {
         if (done) return;
         done = true;
@@ -315,7 +325,10 @@ export function createKernelClient(opts = {}) {
           }
           const ok = statusCode >= 200 && statusCode < 300;
           const bodyOk = !(parsed && typeof parsed === 'object' && parsed.ok === false);
-          if (ok && bodyOk) clearErrorState({ markSuccess: true });
+          if (ok && bodyOk) {
+            clearErrorState({ markSuccess: true });
+            recordPingMs(t0);
+          }
           finish({
             ok,
             statusCode,
@@ -354,6 +367,7 @@ export function createKernelClient(opts = {}) {
         : undefined;
       let done = false;
       let timedOut = false;
+      const t0 = performance.now();
       const finish = (val) => {
         if (done) return;
         done = true;
@@ -383,7 +397,10 @@ export function createKernelClient(opts = {}) {
             const parsed = raw ? JSON.parse(raw) : null;
             const httpOk = statusCode >= 200 && statusCode < 300;
             const bodyOk = !(parsed && typeof parsed === 'object' && parsed.ok === false);
-            if (httpOk && bodyOk) clearErrorState({ markSuccess: true });
+            if (httpOk && bodyOk) {
+              clearErrorState({ markSuccess: true });
+              recordPingMs(t0);
+            }
             finish(parsed);
           } catch {
             finish(null);
@@ -410,10 +427,12 @@ export function createKernelClient(opts = {}) {
 
   async function health(ms = 1500) {
     lastHealthAt = Date.now();
+    const t0 = performance.now();
     const res = await requestJson('GET', '/kernel/health', null, ms);
     lastHealthAt = Date.now();
     if (res && res.ok) {
       clearErrorState({ markSuccess: true });
+      recordPingMs(t0);
     }
     syncMetrics(res);
     if (ready && port && !stopping) {
@@ -633,6 +652,7 @@ export function createKernelClient(opts = {}) {
       lastError,
       lastErrorKind,
       lastSuccessAt,
+      lastPingMs,
       lastTimeoutAt,
       timeoutCount,
     };

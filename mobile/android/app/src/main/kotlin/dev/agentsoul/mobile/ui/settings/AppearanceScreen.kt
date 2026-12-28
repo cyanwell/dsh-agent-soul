@@ -95,7 +95,7 @@ fun AppearanceScreen(modifier: Modifier = Modifier) {
                         if (dirty) SemanticBadge("预览中", Soul.palette.warn)
                     }
                     FollowSystemRow(selected = previewSlug == FOLLOW, systemTheme = ThemePrefs.effectiveTheme(prefs.copy(themeId = null), systemDark)) { previewSlug = FOLLOW }
-                    val all = SoulPalettes.all
+                    val all = SoulPalettes.all.sortedBy { if (it.id == SoulThemeId.DEFAULT) 0 else 1 }
                     all.chunked(2).forEach { row ->
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             row.forEach { p ->
@@ -229,6 +229,11 @@ private fun ThemeTile(p: SoulPalette, selected: Boolean, applied: Boolean, modif
             }
         }
         Box(Modifier.fillMaxWidth().height(3.dp).background(p.hairline))
-        Text(if (p.isLight) "浅色" else "深色", style = Soul.type.micro.copy(color = p.textMuted))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(if (p.isLight) "浅色" else "深色", style = Soul.type.micro.copy(color = p.textMuted))
+            if (p.id == SoulThemeId.IonTide) {
+                dev.agentsoul.mobile.ui.theme.IonSignature(Modifier.width(68.dp).height(19.dp))
+            }
+        }
     }
 }

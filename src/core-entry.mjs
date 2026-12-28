@@ -319,7 +319,7 @@ if (fs.existsSync(leadDbPath) && !readonlyEnabled()) {
 try {
   if (fs.existsSync(leadDbPath)) leadMetaStore = openMetaStore({ path: leadDbPath, mode: 'readonly' });
 } catch (e) {
-  if (!config.quiet) console.log('  [目标] MetaStore 未能打开，refresh 将明确降级 JSONL：' + String((e && e.message) || e).slice(0, 160));
+  if (!config.quiet) console.log('  [目标] MetaStore 未能打开，刷新时将复核来源：' + String((e && e.message) || e).slice(0, 160));
 }
 const tools = new ToolRegistry();
 const cuaApprovalQueue = createCuaApprovalQueue();
@@ -1510,6 +1510,7 @@ const metaDbFile = indexDbPath(config);
 const retiredJsonlCandidates = [];
 if (config.soul && config.soul.root) retiredJsonlCandidates.push(path.join(config.soul.root, '02-墨.jsonl'));
 if (config.ledger && config.ledger.file) retiredJsonlCandidates.push(config.ledger.file);
+  if (config.integrations?.ledgerFile) retiredJsonlCandidates.push(config.integrations.ledgerFile);
 if (config.dataDir) retiredJsonlCandidates.push(path.join(config.dataDir, 'ledger', '02-墨.jsonl'));
 
 const ledgerEnabled = !(config && config.ledger && config.ledger.enabled === false);

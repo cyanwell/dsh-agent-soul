@@ -40,6 +40,9 @@ import { classifyHuanqiTargetSession } from '../organs/huanqi-native-compact.mjs
 import { readonlyEnabled } from '../security/write-manifest.mjs';
 import { createProcessGuard } from './process-guard.mjs';
 import { HuanqiBreak } from '../llm/client.mjs';
+import { finishDelegatedReply } from '../companion/delegated-reply.mjs';
+import { DELEGATE_TOOL_NAME, resolveCompanionTurnProfile } from '../companion/profile.mjs';
+import { createStreamingActionTagFilter, parseCompanionReply } from '../companion/reply-parser.mjs';
 import { DeclWindow } from './decl-window.mjs';
 import {
   extractToolDigest,
@@ -123,6 +126,25 @@ export const ACTIVE_TURN_OUTPUT_MAX_BYTES = 64 * 1024 * 1024;
 /** 压缩失败退避上限 */
 export const COMPACT_BACKOFF_BASE_MS = 5000;
 export const COMPACT_BACKOFF_MAX_MS = 60000;
+
+// Keep diagnostic receipts useful after the UI disconnects. No excerpts,
+// paths, provider payloads, prompts or reason text go into the receipt.
+export function compactFailureCounters(result) {
+  const d=result?.fidelityBlockDetails??result?.fidelity??{};
+  const counts={};
+  for(const key of ['conflictCount','missingCriticalCount','exactRestoreRequiredCount','obligationCount',
+    'missingObligationCount','restoreBudget','restoredAnchors','restoreBudgetRemaining',
+    'archivedToolCount','archiveFailedCount','retention','criticalRetention','scanCount']){
+    if(Number.isFinite(d[key])&&d[key]>=0)counts[key]=d[key];
+  }
+  const t=result?.telemetry;
+  if(t?.auditExecution==='worker'||t?.auditExecution==='local')counts.auditExecution=t.auditExecution;
+  if(Number.isFinite(t?.auditWorkerMs))counts.auditWorkerMs=t.auditWorkerMs;
+  if(Number.isFinite(result?.proposedSavedTokens))counts.proposedSavedTokens=result.proposedSavedTokens;
+  return counts;
+}
+
+const logCompactAttempt = st => st && (st.reasonChanged || [1,2,4,8,16,32,64].includes(st.consecutiveFailures));
 /** 进程内完整工具输出 LRU 总字节上限（16 MiB，DS7 W6-J） */
 
 export const SOCIAL_CHANNEL_RE = /(?:qq|onebot|social|group|guild|external|aurabot|telegram|discord|webhook|wechat|dingtalk|federation)/iu;
@@ -604,6 +626,7 @@ function splitStaticAndLiveSelf(sl, env, wantLive = false) {
 }
 
 export class AgentLoop {
+  get handlesCompanionDelegation() { return true; }
   constructor({ store, llm, tools, config, pinNativePressure = false }) {
     this.store = store;
     this.llm = llm;
@@ -1170,7 +1193,9 @@ export class AgentLoop {
       cooldownSteps,
       details: details || null,
     };
+    this.__compactBackoff.delete(sid);
     this.__compactBackoff.set(sid, next);
+    if (this.__compactBackoff.size>256) this.__compactBackoff.delete(this.__compactBackoff.keys().next().value);
     return next;
   }
 
@@ -1185,7 +1210,10 @@ export class AgentLoop {
     if (!sid || !(this.__compactBackoff instanceof Map)) return null;
     const st = this.__compactBackoff.get(sid);
     if (!st) return null;
-    if (Date.now() >= st.cooldownUntilMs) return null;
+    if (Date.now() >= st.cooldownUntilMs) {
+      if(Date.now()-st.cooldownUntilMs>COMPACT_BACKOFF_MAX_MS)this.__compactBackoff.delete(sid);
+      return null;
+    }
     return st;
   }
 
@@ -1584,8 +1612,21 @@ export class AgentLoop {
    */
   async turn(sessionId, onEvent, turnOpts = {}) {
     const emit = (e) => { try { onEvent && onEvent(e); } catch { /* 不让 UI 错误毁掉回合 */ } };
-    const activeTools = (turnOpts && turnOpts.tools) || this.tools;
-    const toolLoadMode = resolveToolLoadMode(turnOpts, this.config);
+    const baseTools = (turnOpts && turnOpts.tools) || this.tools;
+    let companion=null;
+    if(turnOpts?.profile==='companion'){
+      const profile=typeof this.llm?.resolveProfile==='function'
+        ? this.llm.resolveProfile({...turnOpts.llmCall,...(turnOpts.provider?{provider:turnOpts.provider}:{}),
+            ...(turnOpts.model?{model:turnOpts.model}:{})}) : this.llm;
+      companion=resolveCompanionTurnProfile({config:this.config,baseTools,effectiveProfile:profile,turnOpts});
+      const {temperature,maxTokens,reasoningEffort}=companion.llmParams;
+      turnOpts={...turnOpts,maxSteps:companion.maxSteps,reasoningEffort,
+        llmCall:{...turnOpts.llmCall,temperature,maxTokens,reasoningEffort}};
+    }
+    const privateCompanion=Boolean(companion&&!companion.inheritMainPersona);
+    const waitForDelegation=companion?.toolPolicy==='delegate-only';
+    const activeTools=companion?.tools||baseTools;
+    const toolLoadMode = companion?'full':resolveToolLoadMode(turnOpts, this.config);
     const sessionActiveToolGroups = this.getSessionActivatedToolGroups(sessionId);
     const listTurnToolGroups = () => {
       if (activeTools && typeof activeTools.listToolGroups === 'function') {
@@ -2150,7 +2191,7 @@ export class AgentLoop {
       || (pluginHost && typeof pluginHost.getService === 'function'
         ? pluginHost.getService('dejavuContinuity')
         : null);
-    if (continuitySvc && typeof continuitySvc.consume === 'function' && sessionId) {
+    if (!privateCompanion && continuitySvc && typeof continuitySvc.consume === 'function' && sessionId) {
       try {
         const existing = this.store.recent(sessionId, 40);
         const hasAssistant = existing.some((f) => f && f.type === FRAME.ASSISTANT);
@@ -2185,9 +2226,13 @@ export class AgentLoop {
       try {
         this.store.append(sessionId, FRAME.EVENT, {
           kind: 'turn-aborted',
+          turnId: currentTurnId,
           step: steps,
           stage,
           reason,
+          terminationClass: reason==='post_draw_deadline' ? 'post-draw-tail'
+            : reason==='turn_budget_exceeded' ? 'budget-exceeded'
+              : /timeout|deadline/i.test(reason) ? 'timeout' : 'cancelled',
         });
       } catch { /* ignore */ }
       emit({ kind: 'aborted', type: 'aborted', sessionId, step: steps, maxSteps, stage, reason });
@@ -2381,7 +2426,7 @@ export class AgentLoop {
     };
     let turnAnchorUserSeq = findLatestUserSeq();
     const turnFrozenAt = new Date();
-    const frozenEphemeralTail = this.#buildSixSlotParts(sessionId, {
+    const frozenEphemeralTail = privateCompanion ? '' : this.#buildSixSlotParts(sessionId, {
       tools: activeTools,
       preset: (turnOpts && turnOpts.preset) || null,
       computeEphemeralTail: true,
@@ -3059,7 +3104,7 @@ export class AgentLoop {
         );
 
         const recallEligibleText = Boolean(
-          latestUserText.trim()
+          !privateCompanion && latestUserText.trim()
           && !isRuntimeInjectionText(latestUserText)
           && !isShortGreetingOrNoise(latestUserText),
         );
@@ -3100,7 +3145,7 @@ export class AgentLoop {
         }
 
         let pluginTailTask = Promise.resolve(null);
-        const hasPluginTailProvider = Boolean(pluginHost && typeof pluginHost.collectRuntimeTailSections === 'function');
+        const hasPluginTailProvider = Boolean(!privateCompanion && pluginHost && typeof pluginHost.collectRuntimeTailSections === 'function');
         if (hasPluginTailProvider) {
           const rawPluginTailPromise = Promise.resolve().then(() => pluginHost.collectRuntimeTailSections({
             sessionId,
@@ -3383,7 +3428,12 @@ export class AgentLoop {
         cachedToolsKey = toolsKey;
         cachedCanonicalSpecs = canonicalSpecs;
       }
-      const headerSlots = this.#buildSixSlotParts(sessionId, {
+      const headerSlots = companion ? {
+        slotPersona: companion.inheritMainPersona ? this.personaText() : companion.slotPersonaText,
+        slotManual: companion.slotManualText,
+        slotIndex: String(rawExtraCtx || ''),
+        tailSections: [],
+      } : this.#buildSixSlotParts(sessionId, {
         tools: activeTools,
         toolLoadMode,
         visibleToolNames,
@@ -3695,7 +3745,15 @@ export class AgentLoop {
       });
 
       const activeCompactBackoff = shrunkByModelSwitch ? null : this.getCompactBackoff(sessionId);
+      // Preserve the full overflow protection. Only defer a speculative
+      // watermark checkpoint while a completed image awaits its closing reply.
+      const pendingImage=turnOpts?.origin==='aurabot' && typeof turnOpts.hasPendingImageReply==='function'
+        && turnOpts.hasPendingImageReply()===true;
+      const deferOptionalCheckpoint=pendingImage && !shrunkByModelSwitch &&
+        calibratedWatermark<1 && Number(prepared.watermarkRatio??calibratedWatermark)<1;
+      if (pendingImage) stepCheckpointOpts.modelFill=false;
       const canRunAutoCompact = turnOpts?.autoCompact !== false
+        && !deferOptionalCheckpoint
         && !readonlyEnabled()
         && epochGate.allow
         && !activeCompactBackoff
@@ -3714,7 +3772,8 @@ export class AgentLoop {
               ? (epochGate.reason || 'gate_rejected')
               : (activeCompactBackoff
                 ? 'backoff_cooldown'
-                : (prepared.frames.length <= keepTailCfg ? 'below_min_frames' : 'not_invoked')))),
+                : (deferOptionalCheckpoint ? 'pending_image_reply' :
+                  (prepared.frames.length <= keepTailCfg ? 'below_min_frames' : 'not_invoked'))))),
         threshold: watermarkRatioCfg,
         calibratedWatermark,
         budgetTokens: stepBudgetTokens,
@@ -3782,6 +3841,17 @@ export class AgentLoop {
             autoCompactTelemetry,
             error: compactErr ? String(compactErr.message || compactErr) : (cRes && cRes.error ? String(cRes.error) : errCode),
           });
+          if(logCompactAttempt(backoff)) {
+            try {
+              this.store.append(sessionId,FRAME.EVENT,{
+                kind:'context-compact-skipped',turnId:currentTurnId,step:steps,
+                skippedReason:/^[A-Za-z0-9_.-]{1,60}$/u.test(errCode)?errCode:'compact_commit_error',
+                consecutiveFailures:backoff.consecutiveFailures,cooldownMs:backoff.cooldownMs,
+                watermark:Number(calibratedWatermark.toFixed(4)),compactCounters:compactFailureCounters(cRes),
+                autoCompactTelemetry:{...autoCompactTelemetry,reasonCode:'compact_commit_error',errorCode:'compact_commit_error'}
+              });
+            } catch { /* a diagnostic cannot interrupt the turn */ }
+          }
         } else if (cRes.compacted) {
           asyncCompacted = cRes;
           this.clearCompactBackoff(sessionId);
@@ -3862,7 +3932,7 @@ export class AgentLoop {
             ...(cRes && cRes.error ? { error: String(cRes.error) } : {}),
           };
           emit(diagPayload);
-          if (backoff && (backoff.consecutiveFailures === 1 || backoff.reasonChanged)) {
+          if (logCompactAttempt(backoff)) {
             console.warn(
               `[AgentSoul] compactNativeSessionAsync skipped (sid=${sessionId}, step=${steps}, reason=${skipReason}, watermark=${(calibratedWatermark * 100).toFixed(1)}%, backoff=${backoff.cooldownMs}ms)`
             );
@@ -3875,6 +3945,7 @@ export class AgentLoop {
                 consecutiveFailures: backoff.consecutiveFailures,
                 cooldownMs: backoff.cooldownMs,
                 watermark: Number(calibratedWatermark.toFixed(4)),
+                compactCounters: compactFailureCounters(cRes),
                 autoCompactTelemetry,
               });
             } catch { /* 诊断帧写入失败绝不打断主对话 */ }
@@ -4069,8 +4140,21 @@ export class AgentLoop {
         : null;
 
       const invokeLlmOnce = async (reqMessages, reqTail) => {
+        let announced=false;
+        const announce=({action,shy,source})=>{
+          if(announced||signal?.aborted||!(source==='tag'?companion?.enableActionTag:companion?.enableMood))return;
+          announced=true;
+          emit({kind:'companion_action',sessionId,action,shy,source});
+        };
+        const tagFilter=companion?createStreamingActionTagFilter(announce):null;
         const res = await callLlmWithAbort(reqMessages, canonicalSpecs, (ch) => {
           if (signal && signal.aborted) return;
+          if(waitForDelegation && ch.type==='text'){obs.text+=ch.delta;return}
+          if(tagFilter&&ch.type==='text'){
+            const delta=tagFilter.push(ch.delta);
+            if(!delta)return;
+            ch={...ch,delta};
+          }
           if (ch.type === 'text') obs.text += ch.delta;
           if (ch.type === 'reasoning') obs.reasoning += ch.delta;
           emit({ kind: 'delta', ...ch });
@@ -4083,6 +4167,25 @@ export class AgentLoop {
             }
           }
         }, reqTail);
+        if(companion && res && !signal?.aborted){
+          const delta=tagFilter.flush();
+          if(delta){obs.text+=delta;emit({kind:'delta',type:'text',delta})}
+          const parsed=parseCompanionReply(res.text || obs.text,{maxBubbleChars:companion.llmParams.softMaxChars*2});
+          const handedOff=waitForDelegation&&Array.isArray(res.toolCalls)&&res.toolCalls.some(tc=>tc?.name===DELEGATE_TOOL_NAME);
+          if(!handedOff&&parsed.cleanText){
+            announce(parsed);
+            if(waitForDelegation)emit({kind:'delta',type:'text',delta:parsed.cleanText});
+          }
+          // An injected executor must not let unadvertised commands cross
+          // from companion mode into the engineering tool registry.
+          for(const call of Array.isArray(res.toolCalls)?res.toolCalls:[]){
+            if(!visibleToolNames.includes(call.name)||(call.name==='soul_ledger'&&
+                !['list','stats'].includes(String(call.args?.action||'list').toLowerCase()))) {
+              throw Object.assign(Error('陪伴轨拒绝未授权工具调用'),{code:'TOOL_DISABLED_IN_COMPANION'});
+            }
+          }
+          obs.text=handedOff?'':parsed.cleanText;
+        }
         if (prepared?.budgetSettlement?.ok === true) {
           try { settleDeliveredPages(); } catch {
             emit({kind:'echo_pagein_not_committed',sessionId,step:steps});
@@ -4107,7 +4210,7 @@ export class AgentLoop {
           const vf = guard.final();
           if (vf && vf.shouldBreak) throw new HuanqiBreak(vf);
         }
-        return res;
+        return companion && res ? {...res,text:obs.text} : res;
       };
 
       let result;
@@ -4238,7 +4341,7 @@ export class AgentLoop {
           });
 
           // ★ 换气双栖自愈：流式过程判据掐断时，若为原生内嵌会话则原地检查点压缩隔离污染段
-          let nativeCompact = null;
+          let nativeCompact = null, nativeCompactSkip = null;
           try {
             if (
               turnOpts?.autoCompactOnHuanqiBreak !== false
@@ -4269,6 +4372,10 @@ export class AgentLoop {
                   ptr: cRes.ptr || null,
                   reason: 'huanqi-break',
                 });
+              } else {
+                nativeCompactSkip={ reason:'huanqi-break',skippedReason:cRes?.skippedReason||'unavailable',
+                  savedTokens:0,counts:compactFailureCounters(cRes) };
+                emit({kind:'context_compact_skipped',type:'context_compact_skipped',sessionId,step:steps,...nativeCompactSkip});
               }
             }
           } catch { /* 自愈压缩失败绝不掩盖原始 huanqiBreak */ }
@@ -4281,6 +4388,7 @@ export class AgentLoop {
             maxSteps,
             huanqiBreak: d,
             ...(nativeCompact ? { nativeCompact } : {}),
+            ...(nativeCompactSkip ? {nativeCompactSkip} : {}),
           };
         }
         const msg = String((e && e.message) || e);
@@ -4521,6 +4629,13 @@ export class AgentLoop {
           });
         }
         return finishAborted('after-llm', (result && result.text) || '');
+      }
+
+      if(waitForDelegation && Array.isArray(result?.toolCalls)){
+        const call=result.toolCalls.find(tc=>tc?.name===DELEGATE_TOOL_NAME);
+        if(call){
+          return finishDelegatedReply({store:this.store,sid:sessionId,turnId:currentTurnId,turnOpts,emit,call,signal,usage:result?.usage});
+        }
       }
 
       if (!obs.reasoning && result && result.reasoning) {

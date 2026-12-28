@@ -1852,6 +1852,10 @@ export function createHarnessRuntime({
       ...(reqCompactWatermarkRatio !== undefined ? { compactWatermarkRatio: reqCompactWatermarkRatio } : {}),
       ...(reqKeepTailFrames !== undefined ? { keepTailFrames: reqKeepTailFrames } : {}),
       ...(reqAutoCompact !== undefined ? { autoCompact: reqAutoCompact } : {}),
+      ...(Number.isSafeInteger(opts?.recallBudgetMs) && opts.recallBudgetMs>0
+        ? {recallBudgetMs:opts.recallBudgetMs}:{}),
+      ...(typeof opts?.hasPendingImageReply==='function'
+        ? {hasPendingImageReply:opts.hasPendingImageReply}:{}),
       ...(reqRuntimeContext !== undefined ? { runtimeContext: reqRuntimeContext } : {}),
       ...(reqLatestImages !== undefined ? { latestImages: reqLatestImages } : {}),
       ...(reqStripImages ? { stripImages: true } : {}),
@@ -2081,9 +2085,13 @@ export function createHarnessRuntime({
         messages.push({ role: 'user', content: rawUserInput || '（空输入）' });
       }
       emitUserEvent({ kind: 'step', sessionId: sid, turnId, step: 1, maxSteps: 1 });
-      const result = await llmClient.chatRetry(messages, specs, {
+      // chatRetry takes its event callback third and its call options fifth.
+      const result = await llmClient.chatRetry(messages, specs, null, 3, {
         ...(turnOpts.llmCall || {}),
+        ...(turnOpts.signal?{signal:turnOpts.signal}:{}),
         maxTokens: companionCtx.llmParams.maxTokens,
+        reasoningEffort:companionCtx.llmParams.reasoningEffort,
+        temperature:companionCtx.llmParams.temperature,
       });
       const rawToolCalls = Array.isArray(result && result.toolCalls) ? result.toolCalls : [];
       const delegateCall = rawToolCalls.find((tc) => tc && tc.name === DELEGATE_TOOL_NAME);
@@ -2105,7 +2113,7 @@ export function createHarnessRuntime({
         const emotion = typeof rawArgs.emotion === 'string' && rawArgs.emotion.trim()
           ? rawArgs.emotion.trim().toLowerCase()
           : 'think';
-        const action = mapDelegateEmotionToAction(emotion);
+        const {action} = mapDelegateEmotionToAction(emotion);
         const mergedAtts = turnAttachments.length ? turnAttachments : frameAttachments;
         let receipt = null;
         if (typeof reqOnDelegateToBackend === 'function') {
@@ -2168,6 +2176,7 @@ export function createHarnessRuntime({
     };
 
     const isDelegateOnlyCompanion = !matchedExternalBackend
+      && !loop?.handlesCompanionDelegation
       && reqProfile === 'companion'
       && reqToolPolicy === 'delegate-only'
       && Boolean(loop && loop.llm && typeof loop.llm.chatRetry === 'function');

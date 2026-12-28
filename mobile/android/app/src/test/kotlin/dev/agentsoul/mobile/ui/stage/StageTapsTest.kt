@@ -276,6 +276,9 @@ class StageTapsTest {
 
     @Test
     fun portraitFollowsTheDesktopMapping() {
+        assertEquals(SoulThemeId.IonTide, StageTaps.themeOf("agentsoul-ion"))
+        assertEquals("stage/agentsoul-ion.webp", stageAssetFor("agentsoul-ion"))
+        assertEquals("stage/agentsoul-ion.webp", stageAvatarAssetFor("agentsoul-ion"))
         assertEquals("stage/gemini-starcat.png", stageAssetFor("gemini-starcat"))
         assertEquals("stage/gemini-starcat.png", stageAssetFor("starcat"))
         // D02：电脑端 P3R 落到 Web 头像 deepseek-whale/base.png

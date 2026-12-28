@@ -297,6 +297,7 @@ export class SessionStore {
     /** 大容器尾部 nextSeq 缓存（key=sid, value={ size, nextSeq }），按文件字节长度精确校验跨进程安全，消除每帧重读 64KB 尾部 */
     this.tailSeqCache = new Map();
     this.maxTailSeqCache = 256;
+    this.frameCountByStamp = new Map();
   }
 
   attachKernel(kernel) {
@@ -1548,6 +1549,59 @@ export class SessionStore {
     }
   }
 
+  /**
+   * Snapshot a bounded set of sequence numbers (or just count valid frames).
+   * Read each session once and release each unmatched frame immediately.
+   * Sparse sequence numbers and malformed lines forbid inferring the total
+   * from the last seq. File changes during a scan invalidate the result.
+   */
+  async selectFrames(id, sequenceNumbers = [], { preview = false } = {}) {
+    if (typeof id !== 'string' || !id || id === '.' || id === '..' ||
+        /[\\/:\0]/u.test(id) || !Array.isArray(sequenceNumbers) || sequenceNumbers.length > 4096) {
+      throw Object.assign(new Error('会话或帧范围无效'),{code:'INVALID_SESSION_SELECTION'});
+    }
+    const wanted = new Set(sequenceNumbers.filter(Number.isSafeInteger));
+    const file = path.join(this.dir(id), 'frames.jsonl');
+    const stamp = async () => {
+      try {
+        if (!(await fs.promises.lstat(this.dir(id))).isDirectory()) return null;
+        const st = await fs.promises.lstat(file);
+        if (!st.isFile()) return null;
+        return [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(':');
+      } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      }
+    };
+    for (let pass=0; pass<2; pass++) {
+      const before = await stamp();
+      if (!before) return null;
+      const known = this.frameCountByStamp.get(id);
+      if (!wanted.size && known?.stamp === before) return {count:known.count, frames:[]};
+      const matches = [], seen = new Set();
+      let count = 0;
+      await this.#scanTextLines(file, line => {
+        let frame;
+        try { frame = JSON.parse(line); } catch { return; }
+        if (!frame || typeof frame !== 'object' || Array.isArray(frame)) return;
+        count++;
+        if (!wanted.has(frame.seq)) return;
+        if (seen.has(frame.seq)) throw Object.assign(new Error('同一会话的序号重复，无法确定原件'),{code:'AMBIGUOUS_FRAME'});
+        seen.add(frame.seq);
+        matches.push(preview ? {
+          seq:frame.seq, type:frame.type,
+          text:String(frame.content || frame.text || frame.name || frame.message || '').slice(0,160),
+        } : frame);
+      }, 256 * 1024);
+      if (before === await stamp()) {
+        if (this.frameCountByStamp.size >= 256) this.frameCountByStamp.delete(this.frameCountByStamp.keys().next().value);
+        this.frameCountByStamp.set(id,{stamp:before,count});
+        return {count,frames:matches};
+      }
+    }
+    throw Object.assign(new Error('会话在读取时持续变化，请重新读取'),{code:'SESSION_CHANGED'});
+  }
+
   /** 文件指纹：size + mtime。★ 用来发现「别的进程写了这个会话」 */
   #stamp(id) {
     try {
@@ -1948,6 +2002,7 @@ export class SessionStore {
   }
 
   #invalidateSessionCaches(sid) {
+    this.frameCountByStamp.delete(sid);
     this.cache.delete(sid);
     this.tailSeqCache.delete(sid);
     this._metaByName.delete(sid);

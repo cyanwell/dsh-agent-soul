@@ -7,6 +7,7 @@
 //   - 严格贯彻「双判据一致才开新线索」「候选转正防闲聊漂移」「A→B→A 回归同线索」「HMM 衰减权重与里程碑版本链」；
 //   - sidecar 持久化至 <dataDir>/sessions/<sid>/threads.json（不碰 frames.jsonl，丢失可无损重建）。
 
+import { isMachineUser } from '../memory/huanqi/history-archive.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FRAME } from '../session/frame.mjs';
@@ -87,6 +88,7 @@ function jaccardSet(a, b) {
 
 /** 清理对话正文，去除注入块与宿主 XML 包裹标签、保留纯图提示。 */
 export function cleanDialogFrameText(frame) {
+  if (isMachineUser(frame)) return '';
   if (!frame || typeof frame !== 'object') return '';
   const type = String(frame.type || '');
   if (type === FRAME.USER || type === FRAME.ASSISTANT) {

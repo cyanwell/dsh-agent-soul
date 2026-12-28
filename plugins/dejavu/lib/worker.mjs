@@ -10,6 +10,7 @@
 
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
+import { Worker } from 'node:worker_threads';
 import { openSqlite } from './db.mjs';
 import {
   ensureDejaVuSchema,
@@ -35,6 +36,74 @@ import {
 const STATE_KEY_ROWID = 'dejavu_word_rowid';
 const STATE_KEY_SEEDED = 'dejavu_word_seeded';
 const COLD_START_SEED_WINDOW = 200;
+
+const DB_MODULE_URL = new URL('./db.mjs', import.meta.url).href;
+const META_QUERY_WORKER_CODE = [
+  'import { parentPort, workerData } from "node:worker_threads";',
+  'const { openSqlite } = await import(workerData.dbModuleUrl);',
+  'let mDb = null;',
+  'try {',
+  '  mDb = openSqlite(workerData.metaPath, { mode: "readonly" });',
+  '  const maxRowid = Number(mDb.prepare("SELECT MAX(rowid) AS m FROM echo_words").get()?.m) || 0;',
+  '  let effectiveMark = Number(workerData.mark) || 0;',
+  '  let coldStartInitialized = false;',
+  '  if (effectiveMark === 0 && !workerData.seeded && maxRowid > 0) {',
+  '    effectiveMark = Math.max(0, maxRowid - (Number(workerData.coldStartWindow) || 200));',
+  '    coldStartInitialized = true;',
+  '  }',
+  '  let nsEntries = [];',
+  '  let rows = [];',
+  '  if (workerData.fetchRows && maxRowid > effectiveMark) {',
+  '    try {',
+  '      nsEntries = mDb.prepare("SELECT echo_source_id, namespace FROM echo_index_sources").all().map((s) => [s.echo_source_id, s.namespace || "log"]);',
+  '    } catch {}',
+  '    rows = mDb.prepare("SELECT rowid AS rid, echo_source_id AS sid, session, seq, t, role, text FROM echo_words WHERE rowid > ? AND content_class = \'dialogue\' ORDER BY rowid ASC LIMIT 600").all(effectiveMark);',
+  '  }',
+  '  parentPort.postMessage({ ok: true, maxRowid, effectiveMark, coldStartInitialized, nsEntries, rows });',
+  '} catch (e) {',
+  '  parentPort.postMessage({ ok: false, error: String((e && e.message) || e) });',
+  '} finally {',
+  '  if (mDb) { try { mDb.close(); } catch {} }',
+  '}',
+].join('\n');
+
+function queryMetaInWorker(metaPath, { mark = 0, seeded = 0, coldStartWindow = COLD_START_SEED_WINDOW, fetchRows = true } = {}) {
+  return new Promise((resolve, reject) => {
+    let w;
+    try {
+      w = new Worker(META_QUERY_WORKER_CODE, {
+        eval: true,
+        workerData: {
+          dbModuleUrl: DB_MODULE_URL,
+          metaPath,
+          mark,
+          seeded,
+          coldStartWindow,
+          fetchRows: Boolean(fetchRows),
+        },
+      });
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    w.unref?.();
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
+    w.on('message', (msg) => {
+      if (msg && msg.ok) finish(null, msg);
+      else finish(new Error((msg && msg.error) || 'dejavu meta worker failed'));
+    });
+    w.on('error', (e) => finish(e));
+    w.on('exit', (code) => {
+      if (!settled) finish(new Error('dejavu meta worker exited with code ' + code));
+    });
+  });
+}
 
 function stripJson(raw) {
   const s = String(raw || '').trim();
@@ -430,7 +499,6 @@ export function createDejaVuWorker(options = {}) {
     stats.rounds += 1;
 
     try {
-      const mDb = openSqlite(metaPath, { mode: 'readonly' });
       const gDb = openSqlite(dbPath, { mode: 'readwrite' });
       try {
         ensureDejaVuSchema(gDb);
@@ -441,9 +509,16 @@ export function createDejaVuWorker(options = {}) {
           engine.reload(true);
         }
 
-        const maxRowid = Number(mDb.prepare('SELECT MAX(rowid) AS m FROM echo_words').get()?.m) || 0;
         let mark = getStateMark(gDb, STATE_KEY_ROWID);
         const seeded = getStateMark(gDb, STATE_KEY_SEEDED);
+        const llmReadyNow = llmAvailable();
+        const metaRes = await queryMetaInWorker(metaPath, {
+          mark,
+          seeded,
+          coldStartWindow: COLD_START_SEED_WINDOW,
+          fetchRows: llmReadyNow,
+        });
+        const maxRowid = Number(metaRes.maxRowid) || 0;
         if (mark === 0 && !seeded && maxRowid > 0) {
           // 首轮冷启动种子窗口：回溯最近 200 条对话而非直接置 maxRowid 跳过全部历史
           const seedMark = Math.max(0, maxRowid - COLD_START_SEED_WINDOW);
@@ -451,7 +526,7 @@ export function createDejaVuWorker(options = {}) {
           setStateMark(gDb, STATE_KEY_SEEDED, 1);
           mark = seedMark;
           stats.watermarkRowid = seedMark;
-          if (!llmAvailable()) {
+          if (!llmReadyNow) {
             stats.lastRunAt = new Date().toISOString();
             stats.lastCode = 'WATERMARK_INITIALIZED';
             stats.lastMs = Date.now() - t0;
@@ -469,27 +544,15 @@ export function createDejaVuWorker(options = {}) {
           return { ok: true, code: stats.lastCode, incubated: backlogInc, watermarkRowid: mark, ms: stats.lastMs };
         }
 
-        if (!llmAvailable()) {
+        if (!llmReadyNow) {
           stats.lastRunAt = new Date().toISOString();
           stats.lastCode = 'LLM_UNAVAILABLE';
           stats.lastMs = Date.now() - t0;
           return { ok: false, code: 'LLM_UNAVAILABLE', reason: 'AgentSoul 内置 LlmClient 未就绪，游标未推进', ms: stats.lastMs };
         }
 
-        const nsMap = new Map();
-        try {
-          for (const s of mDb.prepare('SELECT echo_source_id, namespace FROM echo_index_sources').all()) {
-            nsMap.set(s.echo_source_id, s.namespace || 'log');
-          }
-        } catch {}
-
-        const rows = mDb.prepare(`
-          SELECT rowid AS rid, echo_source_id AS sid, session, seq, t, role, text
-          FROM echo_words
-          WHERE rowid > ? AND content_class = 'dialogue'
-          ORDER BY rowid ASC
-          LIMIT 600
-        `).all(mark);
+        const nsMap = new Map(Array.isArray(metaRes.nsEntries) ? metaRes.nsEntries : []);
+        const rows = Array.isArray(metaRes.rows) ? metaRes.rows : [];
 
         if (!rows.length) {
           setStateMark(gDb, STATE_KEY_ROWID, maxRowid);
@@ -566,7 +629,6 @@ export function createDejaVuWorker(options = {}) {
         if (outcomes.length || backlogInc) log(`[dejavu-worker] (${why}) 处理 ${outcomes.length} 场 · 存量孵化 ${backlogInc} 张 · 水位 ${newMark} · ${stats.lastMs}ms`);
         return { ok: true, code: stats.lastCode, processed: outcomes.length, incubated: backlogInc, outcomes, watermarkRowid: newMark, ms: stats.lastMs };
       } finally {
-        try { mDb.close(); } catch {}
         try { gDb.close(); } catch {}
       }
     } catch (e) {

@@ -248,7 +248,7 @@ function readStaticGitFallback(startAbs) {
 
 function runGitSyncQuiet(gitBin, cwd, args, timeoutMs = 3000) {
   try {
-    const out = execFileSync(gitBin, ['-c', 'core.quotepath=false', ...args], {
+    const out = execFileSync(gitBin, ['--no-optional-locks', '-c', 'core.quotepath=false', ...args], {
       cwd,
       encoding: 'buffer',
       timeout: timeoutMs,
@@ -272,11 +272,13 @@ export function readGitOverviewSync(dirAbs, { recentLimit = 5, gitBin: overrideB
   const gitBin = resolveGitBin(overrideBin);
   const topRes = runGitSyncQuiet(gitBin, abs, ['rev-parse', '--show-toplevel']);
   if (!topRes.ok || !topRes.stdout.trim()) {
-    return readStaticGitFallback(abs);
+    const fallback=readStaticGitFallback(abs);
+    return fallback.isGitRepo?{...fallback,statusAvailable:false,dirty:null,dirtyCount:null,
+      stagedCount:null,unstagedCount:null,untrackedCount:null}:fallback;
   }
 
   const gitRoot = path.resolve(topRes.stdout.trim());
-  const statusRes = runGitSyncQuiet(gitBin, gitRoot, ['status', '--porcelain=v2', '-z', '--branch']);
+  const statusRes = runGitSyncQuiet(gitBin, gitRoot, ['status', '--porcelain=v2', '-z', '--branch', '--untracked-files=normal']);
   const parsed = statusRes.ok ? parsePorcelainV2Z(statusRes.stdout) : null;
 
   let branch = parsed && parsed.branch && parsed.branch.head && parsed.branch.head !== '(detached)'
@@ -332,11 +334,13 @@ export function readGitOverviewSync(dirAbs, { recentLimit = 5, gitBin: overrideB
     gitRoot,
     branch,
     head,
-    dirty: dirtyCount > 0,
-    dirtyCount,
-    stagedCount,
-    unstagedCount,
-    untrackedCount,
+    // A timeout, unreadable index or missing git binary is not clean evidence.
+    statusAvailable:Boolean(parsed),
+    dirty: parsed ? dirtyCount > 0 : null,
+    dirtyCount:parsed?dirtyCount:null,
+    stagedCount:parsed?stagedCount:null,
+    unstagedCount:parsed?unstagedCount:null,
+    untrackedCount:parsed?untrackedCount:null,
     ahead: parsed && parsed.branch ? parsed.branch.ahead : 0,
     behind: parsed && parsed.branch ? parsed.branch.behind : 0,
     recentCommits,
@@ -460,7 +464,7 @@ export function inspectWorkspace(dirPath, { allowedRoots = null, recentLimit = 5
     heavyDevReady: {
       hasGitBaseline: Boolean(git.isGitRepo),
       hasTestGate: Boolean(project.recommendedTestPreset || project.testScripts.length > 0),
-      canCheckpoint: Boolean(git.isGitRepo && git.source === 'git-cli'),
+      canCheckpoint: Boolean(git.isGitRepo && git.source==='git-cli' && git.statusAvailable!==false),
     },
   };
 }
@@ -1009,6 +1013,8 @@ export async function runGitCheckpoint({
   if (act === 'status') {
     const overview = readGitOverviewSync(gitRoot, { recentLimit: 8 });
     const statusParsed = await gitSvc.status(gitRoot);
+    const actualPaths=new Set([...statusParsed.staged,...statusParsed.unstaged,
+      ...statusParsed.untracked,...(statusParsed.unmerged||[])]);
     const statRes = await gitSvc.exec(gitRoot, ['diff', '--stat']);
     return {
       ok: true,
@@ -1016,8 +1022,8 @@ export async function runGitCheckpoint({
       gitRoot,
       branch: overview.branch,
       head: overview.head,
-      dirty: overview.dirty,
-      dirtyCount: overview.dirtyCount,
+      dirty: actualPaths.size>0,
+      dirtyCount: actualPaths.size,
       staged: statusParsed.staged,
       unstaged: statusParsed.unstaged,
       untracked: statusParsed.untracked,
@@ -1294,7 +1300,9 @@ export function checkCoreRestartReadiness({
   if (!runtime.ready) {
     steps.push('先等待活跃回合/子任务结束，或调用 POST /api/harness/drain 进入安全排空态');
   }
-  if (wsSummary && wsSummary.ok && wsSummary.git && wsSummary.git.dirty) {
+  if (wsSummary?.git?.statusAvailable===false) {
+    steps.push('工作区状态暂时无法核实，请保留现有文件，稍后重新检查。');
+  } else if (wsSummary && wsSummary.ok && wsSummary.git && wsSummary.git.dirty) {
     steps.push('当前工作区存在未提交改动，建议重启前先执行 harness_git_checkpoint(action="create") 留快照');
   }
   if (wsSummary && wsSummary.ok && wsSummary.project && wsSummary.project.recommendedTestPreset) {

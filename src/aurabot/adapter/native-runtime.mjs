@@ -8,7 +8,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { resolveBuiltinToolDigest } from '../../tools/digest-protocol.mjs';
 import { FRAME } from '../../session/frame.mjs';
 import { ToolRegistry } from '../../tools/registry.mjs';
@@ -1777,6 +1777,30 @@ export function formatSafeLlmError(rawErr, maxLen = 240) {
   return String(safe || msg).slice(0, maxLen);
 }
 
+// Group nicknames are display text. Use only the host's sender identifier
+// for comparing two messages. Keep raw account numbers out of the new field.
+// This is a scoped equality key, not anonymisation or an authorisation token.
+export function groupSpeakerFields(body, chatKey, prefixChars) {
+  const group = body?.isGroup === true || /^group:/i.test(chatKey) || Boolean(body?.groupId);
+  if (!group) return {};
+  const raw = body?.userId;
+  const id = typeof raw === 'string' || Number.isSafeInteger(raw) ? String(raw).trim() : '';
+  const valid = id.length > 0 && id.length <= 256 && !/^(?:0|-1|unknown|null|undefined|anonymous)$/iu.test(id);
+  const fields = { isGroup: true };
+  // Missing on legacy kernels, filtered messages and merged turns. Keep
+  // their text as context but never credit the primary recipient as author.
+  const offset = body.authoredStartUtf16;
+  const text = typeof body.userMessage === 'string' ? body.userMessage : '';
+  if (valid && chatKey && !/^group:unknown$/iu.test(chatKey) &&
+      Number.isSafeInteger(offset) && offset > 0 && offset < text.trimEnd().length &&
+      Number.isSafeInteger(prefixChars) && prefixChars >= 0 && offset + prefixChars <= 2048 &&
+      text.trimStart() === text && !/^[\uDC00-\uDFFF]/u.test(text.slice(offset))) {
+    fields.speakerKey = createHash('sha256').update(JSON.stringify(['aurabot-room-v1', chatKey, id])).digest('hex');
+    fields.speakerPrefixChars = offset + prefixChars;
+  }
+  return fields;
+}
+
 function sanitizeChatSessionId(chatKey) {
   const raw = String(chatKey || 'default').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
   return 'ab-rust-' + (raw || 'default').slice(0, 48);
@@ -1807,7 +1831,9 @@ export async function executeInternalAurabotTurn(payload = {}, {
 } = {}) {
   const body = (payload && typeof payload === 'object') ? payload : {};
   const earlyChatKey = String(body.chatKey || (body.isGroup ? `group:${body.groupId || 'unknown'}` : `private:${body.userId || 'unknown'}`)).trim();
+  const queuedAt=Date.now();
   return enqueueChatTurn(earlyChatKey, () => executeInternalAurabotTurnCore(body, {
+    queuedAt,
     llm,
     loop,
     store,
@@ -1824,6 +1850,7 @@ export async function executeInternalAurabotTurn(payload = {}, {
 }
 
 async function executeInternalAurabotTurnCore(body = {}, {
+  queuedAt = Date.now(),
   llm = null,
   loop = null,
   store = null,
@@ -1837,7 +1864,18 @@ async function executeInternalAurabotTurnCore(body = {}, {
   postDrawTailBudgetMs = null,
   log = () => {},
 } = {}) {
-  const t0 = Date.now();
+  const t0 = queuedAt;
+  let attemptedTool = false;
+  const withToolAbortMeta = (res) => (
+    attemptedTool
+      ? { ...res, attemptedTool: true, state: 'unconfirmed', deliveryState: 'pending_confirmation' }
+      : res
+  );
+  const cancelled=()=>withToolAbortMeta({ok:false,aborted:true,reason:'external_abort',error:'调用方已取消本轮',
+    httpStatus:499,ms:Date.now()-t0});
+  const expired=()=>withToolAbortMeta({ok:false,aborted:true,reason:'turn_budget_exceeded',error:'回合预算已耗尽',
+    httpStatus:504,ms:Date.now()-t0});
+  if (signal?.aborted) return cancelled();
   const effectiveTurnBudgetMs = Math.max(
     1500,
     Number(turnBudgetMs ?? body.turnBudgetMs ?? config?.aurabot?.turnBudgetMs ?? AURABOT_TURN_DEFAULTS.turnBudgetMs) || AURABOT_TURN_DEFAULTS.turnBudgetMs,
@@ -1847,6 +1885,10 @@ async function executeInternalAurabotTurnCore(body = {}, {
     Number(postDrawTailBudgetMs ?? body.postDrawTailBudgetMs ?? config?.aurabot?.postDrawTailBudgetMs ?? AURABOT_TURN_DEFAULTS.postDrawTailBudgetMs) || AURABOT_TURN_DEFAULTS.postDrawTailBudgetMs,
   );
   const remainingBudgetMs = () => Math.max(0, effectiveTurnBudgetMs - (Date.now() - t0));
+  if (!remainingBudgetMs()) {
+    chatTurnStats.budgetAborts+=1;
+    return expired();
+  }
 
   const userMessage = String(body.userMessage ?? '').trim();
   const systemPrompt = String(body.systemPrompt ?? '').trim();
@@ -1928,16 +1970,17 @@ async function executeInternalAurabotTurnCore(body = {}, {
     }
   }
   const turnBudgetTimer = setTimeout(() => {
+    if(turnAbortController.signal.aborted)return;
     chatTurnStats.budgetAborts += 1;
     triggerTurnAbort('turn_budget_exceeded');
-  }, effectiveTurnBudgetMs);
+  }, remainingBudgetMs());
 
   let postDrawTimer = null;
   const armPostDrawDeadline = () => {
     if (postDrawTimer) clearTimeout(postDrawTimer);
     const tailWindow = Math.min(effectivePostDrawTailMs, Math.max(400, remainingBudgetMs() - 400));
     postDrawTimer = setTimeout(() => {
-      if (generatedImages.length > 0) {
+      if (!turnAbortController.signal.aborted && generatedImages.length > 0) {
         chatTurnStats.postDrawFastFinishes += 1;
         log(`[aurabot-internal-turn] [warn] 生图已完成但收尾文案超过 ${tailWindow}ms，触发快速收尾保障发图 (${chatKey})`);
         triggerTurnAbort('post_draw_deadline');
@@ -2080,6 +2123,9 @@ async function executeInternalAurabotTurnCore(body = {}, {
           };
         }
 
+        if(turnAbortController.signal.aborted||!remainingBudgetMs()){
+          return {ok:false,code:'TURN_ENDED',error:'本轮已结束'};
+        }
         if (drawCallCount >= MAX_DRAWS_PER_TURN) {
           return { ok: false, error: `本回合最多只能生成 ${MAX_DRAWS_PER_TURN} 张图片` };
         }
@@ -2105,6 +2151,7 @@ async function executeInternalAurabotTurnCore(body = {}, {
               error: formatSafeLlmError((res && res.error) || '生图失败', 200),
             };
           }
+          if(signal?.aborted)return {ok:false,code:'TURN_CANCELLED',error:'调用方已取消'};
           const savedPath = String(res.path).trim();
           if (!savedPath) return { ok: false, error: '生成结果缺少图片文件' };
           fs.mkdirSync(paintingsDir, { recursive: true });
@@ -2218,7 +2265,7 @@ async function executeInternalAurabotTurnCore(body = {}, {
     qq_painting_ledger: ledgerEnabled,
     qq_inspect_painting: ledgerEnabled,
   };
-  const turnTools = useOwnerFullTools
+  const scopedTools = useOwnerFullTools
     ? createOwnerPrivateToolView(tools, extraSocialTools, {
         identityDomain: 'owner_private',
         toolProfile: ownerToolProfile,
@@ -2228,6 +2275,16 @@ async function executeInternalAurabotTurnCore(body = {}, {
         identityDomain: turnIdentityDomain,
         approvedExtraCapabilities: approvedExtraCaps,
       });
+  // A vision retry after a call may repeat a real-world action. Once a
+  // tool has been entered, a failed model read can no longer replay the turn.
+  const turnTools=Object.create(scopedTools);
+  if(typeof scopedTools?.execute==='function'){
+    Object.defineProperty(turnTools,'execute',{value:async (...args)=>{
+      if(turnAbortController.signal.aborted||!remainingBudgetMs())return {ok:false,code:'TURN_ENDED',error:'本轮已结束'};
+      attemptedTool=true;
+      return scopedTools.execute(...args);
+    }});
+  }
   const turnToolStats = summarizeToolViewStats(turnTools, {
     profile: ownerToolProfile,
     identityDomain: turnIdentityDomain,
@@ -2253,6 +2310,9 @@ async function executeInternalAurabotTurnCore(body = {}, {
     ok: true,
     reply: String(replyText || '').trim() || AURABOT_TURN_DEFAULTS.postDrawFallbackReply,
     generatedImages: generatedImages.slice(),
+    deliveryState: 'queued',
+    completion: abortCause==='post_draw_deadline'?'image-ready-tail-timeout':
+      abortCause==='turn_budget_exceeded'?'image-ready-budget-ended':'image-ready',
     model: resolveModelName(),
     usage: normalizeTurnUsage(usageObj, accumulatedUsage),
     toolStats: turnToolStats,
@@ -2311,6 +2371,7 @@ async function executeInternalAurabotTurnCore(body = {}, {
             kind: 'aurabot-rust',
             chatKey,
             isGroup: Boolean(body.isGroup),
+            ...groupSpeakerFields(body, chatKey, formattedUserText.length - userMessage.length),
             isOwner: Boolean(body.isOwner),
             personaId: String(body.personaId || 'default'),
             managedBy: 'agentsoul',
@@ -2373,6 +2434,9 @@ async function executeInternalAurabotTurnCore(body = {}, {
           channel: 'qq',
           sourceChannel: 'qq',
           recallBudgetMs: isGroupTurn ? 1500 : 2000,
+          // Local signal only. A pending result still needs its short
+          // closing turn before optional maintenance takes the time budget.
+          hasPendingImageReply: () => generatedImages.length>0,
           origin: 'aurabot',
           managedBy: 'agentsoul',
           identityDomain: turnIdentityDomain,
@@ -2416,7 +2480,8 @@ async function executeInternalAurabotTurnCore(body = {}, {
         }
       } catch (firstErr) {
         const firstMsg = String((firstErr && firstErr.message) || firstErr);
-        if (effectiveImages.length > 0 && VISION_REJECT_RE.test(firstMsg)) {
+        if (!attemptedTool && !drawCallCount && !turnAbortController.signal.aborted &&
+            remainingBudgetMs()>0 && effectiveImages.length > 0 && VISION_REJECT_RE.test(firstMsg)) {
           visionRejectedByUpstream = true;
           log('[aurabot-internal-turn] [warn] 上游模型拒绝图片输入，自动去图重试一次：' + formatSafeLlmError(firstMsg, 180));
           res = await invokePrimaryTurn([], visionFallbackNotice, true);
@@ -2425,8 +2490,10 @@ async function executeInternalAurabotTurnCore(body = {}, {
         }
       }
 
+      if (signal?.aborted || (res?.aborted && /^(?:external_abort|user[_-]?stop|cancelled|run_cancelled|run_paused)$/i.test(res.reason))) return cancelled();
+      if (abortCause==='turn_budget_exceeded' && !generatedImages.length) return expired();
       const reply = String((res && res.text) || lastPartialText || '').trim();
-      if ((reply || generatedImages.length > 0) && !(res && res.error) && !(res && res.aborted)) {
+      if (!abortCause && (reply || generatedImages.length > 0) && !(res && res.error) && !(res && res.aborted)) {
         return {
           ok: true,
           reply: reply || (generatedImages.length > 0 ? AURABOT_TURN_DEFAULTS.postDrawFallbackReply : ''),
@@ -2485,6 +2552,8 @@ async function executeInternalAurabotTurnCore(body = {}, {
         ms: Date.now() - t0,
       };
     } catch (e) {
+      if(signal?.aborted)return cancelled();
+      if(abortCause==='turn_budget_exceeded' && !generatedImages.length)return expired();
       const errMsg = formatSafeLlmError(String((e && e.message) || e), 240);
       if (generatedImages.length > 0) {
         const postDrawFastFinish = abortCause === 'post_draw_deadline' || abortCause === 'turn_budget_exceeded';
@@ -2593,11 +2662,12 @@ async function executeInternalAurabotTurnCore(body = {}, {
     ? fallbackNoticeForTurn
     : '';
   const directExtraNotice = [directVisionNotice, directToolNotice].filter(Boolean).join('\n\n');
-  const directChatOpts = Object.keys(callOpts).length ? callOpts : undefined;
+  const directChatOpts = { ...callOpts, signal:turnAbortController.signal };
 
   try {
     let directMsgs = buildDirectMessages(directImages, directExtraNotice);
     const callDirectOnce = async (msgs, allowVisionRetry) => {
+      turnAbortController.signal.throwIfAborted();
       try {
         return await withRequestContext({ source: 'chat' }, () => effectiveLlm.chat(
           msgs,
@@ -2607,7 +2677,8 @@ async function executeInternalAurabotTurnCore(body = {}, {
         ));
       } catch (directErr) {
         const errMsg = String((directErr && directErr.message) || directErr);
-        if (allowVisionRetry && directImages.length > 0 && VISION_REJECT_RE.test(errMsg)) {
+        if (!attemptedTool && !turnAbortController.signal.aborted && remainingBudgetMs()>0 &&
+            allowVisionRetry && directImages.length > 0 && VISION_REJECT_RE.test(errMsg)) {
           log('[aurabot-internal-turn] [warn] 直调模型拒绝图片输入，自动去图重试一次：' + formatSafeLlmError(errMsg, 180));
           directMsgs = buildDirectMessages([], [fallbackNoticeForTurn, directToolNotice].filter(Boolean).join('\n\n'));
           return await withRequestContext({ source: 'chat' }, () => effectiveLlm.chat(
@@ -2643,6 +2714,7 @@ async function executeInternalAurabotTurnCore(body = {}, {
           })),
         });
         for (const c of pending) {
+          turnAbortController.signal.throwIfAborted();
           let out;
           try {
             out = await turnTools.execute(c.name, c.args, { sessionId: sid, chatKey, callId: c.id });
@@ -2658,7 +2730,12 @@ async function executeInternalAurabotTurnCore(body = {}, {
       }
     }
 
+    turnAbortController.signal.throwIfAborted();
     const reply = String((directRes && directRes.text) || '').trim();
+    if(!reply&&!generatedImages.length){
+      return {ok:false,error:'模型没有返回可交付正文',code:'EMPTY_REPLY',
+        via:'direct-llm-fallback',httpStatus:502,ms:Date.now()-t0};
+    }
     return {
       ok: true,
       reply: reply || (generatedImages.length > 0 ? AURABOT_TURN_DEFAULTS.postDrawFallbackReply : ''),
@@ -2674,6 +2751,8 @@ async function executeInternalAurabotTurnCore(body = {}, {
       ms: Date.now() - t0,
     };
   } catch (e) {
+    if(signal?.aborted)return cancelled();
+    if(abortCause==='turn_budget_exceeded'&&!generatedImages.length)return expired();
     if (generatedImages.length > 0) {
       return buildTurnSuccessWithImages(lastPartialText, null, { degradedAfterDraw: true, via: 'direct-llm-fallback' });
     }

@@ -3487,5 +3487,90 @@ async fn test_26_test_send_image_owner_private_only_and_magic_validation() {
 
     // Confirm blocked calls never reached gateway
     assert_eq!(gw.calls.lock().unwrap().len(), 1);
+
+    // 6) Group target with allowGroupImage=true -> 200 OK & group image sent
+    let (st, v) = post_json(json!({
+        "groupId": "10001",
+        "text": "群里分享一张架构图",
+        "imageBase64": png_b64,
+        "allowGroupImage": true
+    }))
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={v}");
+    assert_eq!(v.get("sent").and_then(Value::as_bool), Some(true));
+    assert_eq!(v.get("imageSent").and_then(Value::as_bool), Some(true));
+    assert_eq!(v.get("target").and_then(Value::as_str), Some("group:10001"));
+    {
+        let calls = gw.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].0, "group:10001");
+        assert_eq!(calls[1].1.len(), 2);
+    }
+
+    // 7) Stranger private target even with allowGroupImage=true -> still 403 IMAGE_OWNER_PRIVATE_ONLY
+    let (st, v) = post_json(json!({
+        "userId": "200002",
+        "text": "不应发给陌生人私聊",
+        "imageBase64": png_b64,
+        "allowGroupImage": true
+    }))
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(v.get("code").and_then(Value::as_str), Some("IMAGE_OWNER_PRIVATE_ONLY"));
+    assert_eq!(gw.calls.lock().unwrap().len(), 2);
+
+    // 8) Readonly turn-refs list & query endpoint (zero path traversal, zero absolute paths)
+    let png_bytes = base64::engine::general_purpose::STANDARD.decode(png_b64).unwrap();
+    let persisted = agent_soul_aurabot::companion::persist_turn_ref_images(
+        &dir,
+        &[agent_soul_aurabot::media::EncodedTurnImage {
+            kind: "image".to_string(),
+            media_type: "image/png".to_string(),
+            data: png_b64.to_string(),
+            name: Some("arch.png".to_string()),
+            is_animated: false,
+        }],
+        agent_soul_aurabot::onebot::now_millis(),
+    );
+    assert_eq!(persisted.len(), 1);
+    let ref_token = persisted[0].token.clone();
+
+    let get_json = |uri: String| {
+        let app = app.clone();
+        async move {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(&uri)
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let json_val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, json_val)
+        }
+    };
+
+    let (st, list_v) = get_json("/aurabot/api/turn-refs?limit=10".to_string()).await;
+    assert_eq!(st, StatusCode::OK, "list={list_v}");
+    assert_eq!(list_v.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(list_v.get("count").and_then(Value::as_u64), Some(1));
+    assert_eq!(
+        list_v["items"][0].get("token").and_then(Value::as_str),
+        Some(ref_token.as_str())
+    );
+    assert!(!list_v.to_string().contains(":\\"), "must not leak absolute path");
+
+    let (st, item_v) = get_json(format!("/aurabot/api/turn-ref?token={ref_token}")).await;
+    assert_eq!(st, StatusCode::OK, "item={item_v}");
+    assert_eq!(item_v.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(item_v.get("mime").and_then(Value::as_str), Some("image/png"));
+    assert_eq!(item_v.get("bytes").and_then(Value::as_u64), Some(png_bytes.len() as u64));
+    assert_eq!(item_v.get("base64").and_then(Value::as_str), Some(png_b64));
+
+    let (st, bad_v) = get_json("/aurabot/api/turn-ref?token=..%2Fconfig".to_string()).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(bad_v.get("code").and_then(Value::as_str), Some("TURN_REF_NOT_FOUND"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -80,16 +80,8 @@ export function estimateTokensBreakdown(text) {
     }
   }
 
-  const raw =
-    cjk * SEGMENT_WEIGHTS.cjk +
-    cjkPunct * SEGMENT_WEIGHTS.cjkPunct +
-    asciiAlnum * SEGMENT_WEIGHTS.asciiAlnum +
-    asciiSymbol * SEGMENT_WEIGHTS.asciiSymbol +
-    whitespace * SEGMENT_WEIGHTS.whitespace +
-    other * SEGMENT_WEIGHTS.other;
-
   return {
-    tokens: Math.max(1, Math.ceil(raw)),
+    tokens: tokensFromSegmentCounts({cjk,cjkPunct,asciiAlnum,asciiSymbol,whitespace,other}),
     cjk,
     cjkPunct,
     asciiAlnum,
@@ -97,6 +89,15 @@ export function estimateTokensBreakdown(text) {
     whitespace,
     other,
   };
+}
+
+// Round once, only after combining the six integer counts. This makes
+// concatenation across newline-delimited fragments exactly additive.
+export function tokensFromSegmentCounts({cjk,cjkPunct,asciiAlnum,asciiSymbol,whitespace,other}) {
+  const raw = cjk*SEGMENT_WEIGHTS.cjk + cjkPunct*SEGMENT_WEIGHTS.cjkPunct +
+    asciiAlnum*SEGMENT_WEIGHTS.asciiAlnum + asciiSymbol*SEGMENT_WEIGHTS.asciiSymbol +
+    whitespace*SEGMENT_WEIGHTS.whitespace + other*SEGMENT_WEIGHTS.other;
+  return raw>0 ? Math.max(1,Math.ceil(raw)) : 0;
 }
 
 /**

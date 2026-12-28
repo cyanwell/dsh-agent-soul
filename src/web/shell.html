@@ -1140,6 +1140,12 @@
     align-items: flex-end;
     gap: 10px;
   }
+  .composer-inp-wrap {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    display: flex;
+  }
   #inp {
     flex: 1;
     min-width: 0;
@@ -1149,6 +1155,58 @@
     line-height: 1.55;
     padding: 10px 13px;
     border-radius: 12px;
+  }
+  .composer-ghost {
+    position: absolute;
+    inset: 0;
+    padding: 10px 13px;
+    pointer-events: none;
+    display: none;
+    align-items: flex-start;
+    gap: 8px;
+    overflow: hidden;
+    line-height: 1.55;
+    font-size: 13.5px;
+    color: var(--text-muted, #8693ad);
+    opacity: 0.78;
+    border-radius: 12px;
+  }
+  .composer-ghost.show {
+    display: flex;
+  }
+  .composer-ghost-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+    flex: 1;
+  }
+  .composer-ghost-tag {
+    flex: none;
+    font-size: 11.5px;
+    line-height: 1.25;
+    padding: 2px 6px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.22));
+    background: var(--bg-elevated, rgba(20, 26, 40, 0.72));
+    color: var(--text-secondary, #b2bfd6);
+    margin-top: 1px;
+  }
+  .composer-assist-btn,
+  .composer-revert-btn {
+    height: 46px;
+    flex: none;
+    white-space: nowrap;
+    padding: 0 12px;
+    font-size: 12.5px;
+  }
+  .composer-assist-btn.busy {
+    border-color: var(--accent-ice, #76A9FA);
+    color: var(--accent-ice, #76A9FA);
+  }
+  .composer-revert-btn {
+    border-style: dashed;
+    color: var(--text-secondary, #b2bfd6);
   }
   .composer-foot {
     display: flex;
@@ -1735,6 +1793,66 @@
     font-size: 12px;
     line-height: 1.5;
   }
+  /* ION · 月蝶星潮。压力刻度由当前会话读数驱动，静止时无需动画。 */
+  html[data-theme="agentsoul-ion"] .chat-pane {
+    border-color:color-mix(in srgb,var(--ion-iris,#86a8ff) 18%,transparent);
+    box-shadow:inset 0 1px 0 #d2edff10,0 18px 42px #01091d20;
+  }
+  html[data-theme="agentsoul-ion"] .ion-lead {
+    border-radius:22px;box-shadow:0 12px 34px #00103132,inset 0 1px 0 #c8e9ff18;
+  }
+  html[data-theme="agentsoul-ion"] .ion-lead::after {
+    content:"";position:absolute;pointer-events:none;right:8%;bottom:-26%;z-index:-1;
+    width:64%;aspect-ratio:2.6;transform:rotate(-19deg);
+    border:1px solid color-mix(in srgb,var(--ion-ice,#70e8f2) 30%,transparent);
+    border-radius:50%;box-shadow:0 -9px 0 -8px #a7adff5e,0 -24px 0 -23px #a7adff45;
+  }
+  html[data-theme="agentsoul-ion"] .ion-quick > :is(a,button) {
+    border-radius:16px;
+    background:radial-gradient(ellipse at 0% 0%,color-mix(in srgb,var(--tint) 11%,transparent),transparent 83%),color-mix(in srgb,var(--bg-elevated) 86%,transparent);
+    box-shadow:inset 0 1px 0 #b8e5ff11;
+  }
+  html[data-theme="agentsoul-ion"] :is(.ion-quick > *,#btnHuanqi,#btnSend,#btnPickImg):focus-visible {
+    outline:2px solid var(--ion-ice,#81edfc);outline-offset:3px;
+  }
+  html[data-theme="agentsoul-ion"] .lung-strip {
+    --dial:var(--ion-ice,#70f4ed);
+    background:linear-gradient(105deg,color-mix(in srgb,var(--dial) 8%,transparent),transparent 72%),color-mix(in srgb,var(--bg-input) 82%,transparent);
+    border:1px solid color-mix(in srgb,var(--dial) 29%,transparent);border-radius:14px;
+    padding:10px 13px;gap:13px;
+  }
+  html[data-theme="agentsoul-ion"] .lung-strip.lv-pending {--dial:var(--text-secondary)}
+  html[data-theme="agentsoul-ion"] .lung-strip.lv-warn {--dial:var(--accent-gold,#f6d291)}
+  html[data-theme="agentsoul-ion"] .lung-strip.lv-alert {--dial:#ffc380}
+  html[data-theme="agentsoul-ion"] .lung-strip.lv-emergency {--dial:#ffa6ac;animation:none}
+  html[data-theme="agentsoul-ion"] .lung-dot {
+    display:inline-block;flex:0 0 17px;width:17px;height:17px;box-shadow:none;animation:none;
+    background:conic-gradient(from 218deg,var(--dial) var(--ion-load,0%),color-mix(in srgb,var(--dial) 23%,transparent) 0);
+    mask:radial-gradient(circle,transparent 46%,black 51%);border-radius:50%;
+  }
+  html[data-theme="agentsoul-ion"] .lung-track {height:6px;background:var(--border-subtle);border:0}
+  html[data-theme="agentsoul-ion"] .lung-lv-badge,
+  html[data-theme="agentsoul-ion"] #lungPct {color:var(--dial);font-variant-numeric:tabular-nums}
+  html[data-theme="agentsoul-ion"] .lung-seg-prefix {background:var(--ion-iris,#95afff)}
+  html[data-theme="agentsoul-ion"] .lung-seg-hot {background:var(--dial)}
+  html[data-theme="agentsoul-ion"] .lung-seg-warm {background:#b99cf4}
+  html[data-theme="agentsoul-ion"] .lung-title {flex-wrap:wrap}
+  html[data-theme="agentsoul-ion"] .lung-nums {font-size:12px}
+  html[data-theme="agentsoul-ion"] #btnSend {border-radius:14px;background:linear-gradient(123deg,#67eee7,#9bd8ff);color:#06233a;box-shadow:0 6px 24px #38bbff19}
+  html[data-theme="agentsoul-ion"] .composer:focus-within .lung-strip {border-color:color-mix(in srgb,var(--dial) 60%,transparent)}
+  html[data-theme="agentsoul-ion"] #inp {border-radius:14px;}
+  @media (prefers-reduced-motion:no-preference) {
+    html[data-theme="agentsoul-ion"]:not([data-motion="off"],[data-motion="reduced"]) .lung-seg {transition:width .28s cubic-bezier(.2,.8,.2,1)}
+    html[data-theme="agentsoul-ion"]:not([data-motion="off"],[data-motion="reduced"]) .ion-quick svg {transition:transform .2s ease}
+    html[data-theme="agentsoul-ion"]:not([data-motion="off"],[data-motion="reduced"]) .ion-quick > :hover svg {transform:scale(1.07) rotate(-5deg)}
+  }
+  @media(max-width:720px){
+    html[data-theme="agentsoul-ion"] .lung-strip {padding:7px 9px;gap:6px}
+    html[data-theme="agentsoul-ion"] .lung-nums {font-size:11.5px}
+    html[data-theme="agentsoul-ion"] .ion-lead {border-radius:16px}
+  }
+  html:is([data-motion="off"],[data-motion="reduced"]) :is(.lung-seg,.lung-fill,.lung-dot,.lung-strip) {animation:none!important;transition:none!important}
+  @media(prefers-reduced-motion:reduce){:is(.lung-seg,.lung-fill,.lung-dot,.lung-strip,.ion-signal circle){animation:none!important;transition:none!important}}
 </style>
 </head>
 <body>
@@ -1859,18 +1977,18 @@
               <span class="lung-title">
                 <span class="lung-dot" id="lungDot"></span>
                 <span><span class="lung-caption-extra">肺活量 · </span>上下文水位</span>
-                <span class="lung-lv-badge" id="lungLevelBadge">充裕 OK</span>
+                <span class="lung-lv-badge" id="lungLevelBadge">待检测</span>
                 <span class="lung-vm-pill" id="lungCacheShield" style="display:none" title="Prompt KV Cache 前缀命中护盾">⚡ Cache —</span>
                 <span class="lung-vm-pill ptr-saved" id="lungPtrSaved" style="display:none" title="换气 v3 步级/回合无损指针遮蔽已节省上下文">🔖 省 0 tok</span>
-                <span class="lung-vm-pill" id="lungFoldingPill" style="display:inline-flex" title="动态自适应折叠 v4.0 状态">🟢 0% · 📌 0/5</span>
+                <span class="lung-vm-pill" id="lungFoldingPill" style="display:none" title="动态自适应折叠 v4.0 状态">🟢 0% · 📌 0/5</span>
               </span>
               <span class="lung-nums">
                 <strong id="lungTokens">— / — tok</strong>
-                <span id="lungPct">0.0%</span>
-                <span id="lungFrames">0 帧</span>
+                <span id="lungPct">—</span>
+                <span id="lungFrames">— 帧</span>
               </span>
             </div>
-            <div class="lung-track" id="lungTrack">
+            <div class="lung-track" id="lungTrack" role="meter" aria-label="上下文占用" aria-valuemin="0" aria-valuemax="100" aria-valuetext="等待当前会话用量">
               <div class="lung-seg lung-seg-prefix" id="lungSegPrefix" style="width:0%" title="静态前缀 · KV Cache 锁定底座"></div>
               <div class="lung-seg lung-seg-hot" id="lungSegHot" style="width:0%" title="热工作集 · 最近 3 步完整上下文"></div>
               <div class="lung-seg lung-seg-warm" id="lungSegWarm" style="width:0%" title="温指针骨架 · 步级/回合无损折卷胶囊"></div>
@@ -1887,7 +2005,15 @@
         <input id="imgFile" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
         <div class="composer-row">
           <button class="as-btn as-btn-ghost" id="btnPickImg" type="button" aria-label="选择图片" title="选择图片（支持 PNG/JPEG/GIF/WebP，单张 ≤ 4MB，总计 ≤ 12MB）">图片</button>
-          <textarea class="as-input" id="inp" rows="2" placeholder="输入消息…（Enter 发送，Shift+Enter 换行）"></textarea>
+          <div class="composer-inp-wrap">
+            <textarea class="as-input" id="inp" rows="2" placeholder="输入消息…（Enter 发送，Shift+Enter 换行）"></textarea>
+            <div class="composer-ghost" id="composerGhost" aria-hidden="true">
+              <span class="composer-ghost-text" id="composerGhostText"></span>
+              <span class="composer-ghost-tag">Tab 采纳</span>
+            </div>
+          </div>
+          <button class="as-btn as-btn-ghost composer-revert-btn" id="btnRevertEnhance" type="button" style="display:none" title="撤回提示词增强，一键恢复刚才手敲的原稿">撤回原稿</button>
+          <button class="as-btn as-btn-ghost composer-assist-btn" id="btnEnhance" type="button" style="display:none" title="一键增强提示词 (Alt+Shift+E)">✨ 增强</button>
           <button class="as-btn as-btn-primary" id="btnSend" type="button" style="height:46px;min-width:88px">发送</button>
           <button class="as-btn as-btn-danger" id="btnAbort" type="button" style="height:46px;display:none;min-width:86px">⏹ 停止</button>
         </div>
@@ -2046,9 +2172,10 @@ const S = {
   curMaxSteps: 120,
   traces: [],
   modalCopyText: '',
-  windowTokens: 131072,
+  windowTokens: 0,
   budgetTokens: 0,
   contextVitals: null,
+  vitalsTicket: 0,
   huanqiBusy: false,
   contextVitalsTimer: null,
 };
@@ -2067,33 +2194,47 @@ function fmtCompactTokens(n) {
   return formatNum(v);
 }
 
+function readContextGauge(v) {
+  const valid=n=>n!==null && n!==undefined && n!=='' && Number.isFinite(Number(n)) && Number(n)>=0;
+  if(!v || v.ok===false)return null;
+  const used=[v.promptTokens,v.estimatedTokens,v.usedTokens].find(valid);
+  const budget=[v.budgetTokens,v.effectiveBudget,v.windowTokens,S.budgetTokens,S.windowTokens].find(n=>valid(n)&&Number(n)>0);
+  if(!valid(used)||budget==null)return null;
+  const raw=[v.usageRatio,v.ratio,valid(v.usagePct)?Number(v.usagePct)/100:null].find(valid);
+  const ratio=raw==null || (Number(raw)===0&&Number(used)>0) ? Number(used)/Number(budget) : Number(raw);
+  return {used:Number(used),budget:Number(budget),ratio,pct:ratio*100,barPct:Math.min(100,ratio*100)};
+}
+
 function syncAsideContextFromVitals(v) {
-  const txtEl = $('vCtxTxt');
-  const barEl = $('vCtxBar');
-  if (!txtEl || !barEl || !v || v.ok === false) return;
-  const budget = Number(v.budgetTokens || v.effectiveBudget || v.windowTokens || S.budgetTokens || S.windowTokens || 0);
-  const used = Number(v.promptTokens ?? v.estimatedTokens ?? v.usedTokens ?? 0);
-  const ratio = Number.isFinite(Number(v.usageRatio))
-    ? Number(v.usageRatio)
-    : (Number.isFinite(Number(v.ratio))
-      ? Number(v.ratio)
-      : (Number.isFinite(Number(v.usagePct)) ? Number(v.usagePct) / 100 : (budget > 0 ? used / budget : 0)));
-  const pct = Math.min(100, Math.max(0, ratio * 100));
-  const srcTag = v.source === 'live-budget' ? '实测' : '估算';
-  txtEl.textContent = fmtCompactTokens(used) + ' / ' + fmtCompactTokens(budget) + ' tok · ' + pct.toFixed(1) + '% (' + srcTag + ')';
-  barEl.style.width = pct.toFixed(1) + '%';
+  const txtEl=$('vCtxTxt'),barEl=$('vCtxBar');
+  if(!txtEl || !barEl)return;
+  const gauge=readContextGauge(v);
+  if(!gauge){txtEl.textContent='等待当前会话用量';barEl.style.width='0%';return}
+  const {used,budget,pct,barPct}=gauge;
+  const srcTag=v.source==='live-budget'?'实测':'估算';
+  txtEl.textContent=fmtCompactTokens(used)+' / '+fmtCompactTokens(budget)+' tok · '+pct.toFixed(1)+'% ('+srcTag+')';
+  barEl.style.width=barPct.toFixed(1)+'%';
 }
 
 function renderContextVitals(v) {
-  const strip = $('lungStrip');
-  if (!strip) return;
-  if (!v || v.ok === false) {
-    strip.className = 'lung-strip lv-ok';
-    $('lungLevelBadge').textContent = '待检测';
-    $('lungTokens').textContent = '— / — tok';
-    $('lungPct').textContent = '—';
-    $('lungFrames').textContent = '0 帧';
-    $('lungFill').style.width = '0%';
+  const strip=$('lungStrip');
+  if(!strip)return;
+  const gauge=readContextGauge(v);
+  if(!gauge){
+    strip.className='lung-strip lv-pending';
+    strip.title='等待当前会话用量';
+    $('lungLevelBadge').removeAttribute('title');
+    if(!S.huanqiBusy)$('btnHuanqi').disabled=!S.sid||S.busy;
+    $('lungLevelBadge').textContent='待检测';
+    $('lungTokens').textContent='— / — tok';
+    $('lungPct').textContent='—';
+    $('lungFrames').textContent='— 帧';
+    for(const k of ['lungFill','lungSegPrefix','lungSegHot','lungSegWarm']){$(k).style.width='0%';$(k).title='待检测'}
+    for(const k of ['lungCacheShield','lungPtrSaved','lungFoldingPill'])$(k).style.display='none';
+    $('lungTrack').removeAttribute('aria-valuenow');
+    $('lungTrack').setAttribute('aria-valuetext','等待当前会话用量');
+    strip.style.setProperty('--ion-load','0%');
+    syncAsideContextFromVitals(null);
     return;
   }
   const wm = v.watermark || {};
@@ -2102,32 +2243,16 @@ function renderContextVitals(v) {
   const compactTh = Number.isFinite(Number(wm.compact)) ? Number(wm.compact) : 0.72;
   const emergencyTh = Number.isFinite(Number(wm.emergency)) ? Number(wm.emergency) : 0.80;
 
-  const used = Number(v.promptTokens ?? v.estimatedTokens ?? v.usedTokens ?? 0);
-  const budget = Number(v.budgetTokens || v.effectiveBudget || v.windowTokens || S.budgetTokens || S.windowTokens || 131072);
-  const win = Number(v.windowTokens || S.windowTokens || budget || 131072);
-  if (budget > 0) S.budgetTokens = budget;
-  if (win > 0) S.windowTokens = win;
-
-  let ratio = 0;
-  if (Number.isFinite(Number(v.usageRatio))) {
-    ratio = Number(v.usageRatio);
-  } else if (Number.isFinite(Number(v.ratio))) {
-    ratio = Number(v.ratio);
-  } else if (Number.isFinite(Number(v.usagePct))) {
-    ratio = Number(v.usagePct) / 100;
-  } else if (budget > 0) {
-    ratio = used / budget;
-  }
-  // 防止上游回传 usageRatio=0 但真实 used > 0 的错位
-  if (ratio <= 0 && used > 0 && budget > 0) {
-    ratio = used / budget;
-  }
-  const pct = Math.max(0, ratio * 100);
-  const barPct = Math.min(100, pct);
-
+  const {used,budget,pct,ratio,barPct}=gauge;
+  const win=Number(v.windowTokens||S.windowTokens||budget);
+  S.budgetTokens=budget;
+  if(win>0)S.windowTokens=win;
+  strip.style.setProperty('--ion-load',barPct.toFixed(2)+'%');
+  $('lungTrack').setAttribute('aria-valuenow',barPct.toFixed(2));
+  $('lungTrack').setAttribute('aria-valuetext',pct.toFixed(1)+'%，已使用 '+formatNum(used)+'，有效预算 '+formatNum(budget));
   const computedLevel = ratio >= emergencyTh ? 'emergency'
     : (ratio >= alertTh ? 'alert' : (ratio >= warnTh ? 'warn' : 'ok'));
-  const lv = LUNG_LEVEL_META[v.level] ? v.level : computedLevel;
+  const lv = ratio>=1?'emergency':Object.hasOwn(LUNG_LEVEL_META,v.level) ? v.level : computedLevel;
   const meta = LUNG_LEVEL_META[lv];
   strip.className = 'lung-strip ' + meta.cls;
   $('lungLevelBadge').textContent = meta.label;
@@ -2138,7 +2263,7 @@ function renderContextVitals(v) {
 
   $('lungTokens').textContent = fmtCompactTokens(used) + ' / ' + fmtCompactTokens(budget) + ' tok';
   $('lungPct').textContent = pct.toFixed(1) + '%';
-  $('lungFrames').textContent = formatNum(v.frameCount || 0) + ' 帧';
+  $('lungFrames').textContent = (v.frameCount==null?'—':formatNum(v.frameCount)) + ' 帧';
   $('lungFill').style.width = barPct.toFixed(2) + '%';
 
   // ★ 换气 v3.0 三段色虚拟内存分解（静态前缀 Cache 锁定 / 热工作集 / 温指针骨架）+ 护盾与省流胶囊
@@ -2163,11 +2288,12 @@ function renderContextVitals(v) {
       segPrefix.style.width = pPct.toFixed(2) + '%';
       segHot.style.width = hPct.toFixed(2) + '%';
       segWarm.style.width = '0%';
+      segPrefix.title='系统前缀';segHot.title='其余用量';segWarm.title='未提供分层数据';
     }
   }
   const shieldEl = $('lungCacheShield');
   if (shieldEl) {
-    const hit = ws && ws.cacheShield && ws.cacheShield.hitRatio !== null ? Number(ws.cacheShield.hitRatio) : (v.cacheHitRatio != null ? Number(v.cacheHitRatio) : null);
+    const hit = ws && ws.cacheShield && ws.cacheShield.hitRatio != null ? Number(ws.cacheShield.hitRatio) : (v.cacheHitRatio != null ? Number(v.cacheHitRatio) : null);
     if (hit !== null && Number.isFinite(hit)) {
       const st = hit >= 0.80 ? 'shield-strong' : (hit >= 0.55 ? 'shield-fair' : 'shield-broken');
       shieldEl.className = 'lung-vm-pill ' + st;
@@ -2209,7 +2335,7 @@ function renderContextVitals(v) {
       }
     }
     foldPill.title = fsTips.join(' · ');
-    foldPill.style.display = 'inline-flex';
+    foldPill.style.display = fs ? 'inline-flex' : 'none';
   }
 
   const tipParts = [
@@ -2242,20 +2368,24 @@ function renderContextVitals(v) {
 
   const btn = $('btnHuanqi');
   if (btn && !S.huanqiBusy) {
-    btn.disabled = !S.sid;
+    btn.disabled = !S.sid || S.busy;
     btn.className = 'as-btn lung-huanqi-btn ' + (lv === 'alert' || lv === 'emergency' ? 'as-btn-primary' : 'as-btn-ghost');
   }
 }
 
 async function loadContextVitals() {
-  try {
-    const q = S.sid ? ('?session=' + encodeURIComponent(S.sid)) : '';
-    const v = await apiGet('/api/context/vitals' + q, { timeoutMs: 4000 });
-    if (v && v.ok) {
-      S.contextVitals = v;
-      renderContextVitals(v);
-    }
-  } catch {}
+  const sid=S.sid,epoch=S.viewEpoch,ticket=++S.vitalsTicket;
+  const current=()=>sid===S.sid && epoch===S.viewEpoch && ticket===S.vitalsTicket;
+  if(!sid){S.contextVitals=null;renderContextVitals(null);return}
+  try{
+    const v=await apiGet('/api/context/vitals?session='+encodeURIComponent(sid),{timeoutMs:4000});
+    if(!current())return;
+    if(v?.sessionId && v.sessionId!==sid)return;
+    S.contextVitals=v?.ok?v:null;
+    renderContextVitals(S.contextVitals);
+  }catch{
+    if(current()){S.contextVitals=null;renderContextVitals(null)}
+  }
 }
 
 function scheduleContextVitals(delayMs = 220) {
@@ -2302,6 +2432,17 @@ function formatHuanqiCompactFeedback(r) {
         duration: 6000,
         shouldReloadSession: false,
       };
+    }
+    const guidance = {
+      'source-changed':'核查期间出现新消息，保留当前会话，等待下一轮。',
+      'source-incomplete':'有记录未能完整读取，本次保留原始上下文。',
+      'compaction-cancelled':'本轮已取消，未保存换气结果。',
+      'compaction-worker-busy':'后台正在核查其他会话，稍后重试。',
+      'compaction-worker-timeout':'核查时间已用完，原文保留。',
+      'no-net-savings':'整理后的内容更长，已保留原文以避免上下文倒涨。',
+    };
+    if(Object.hasOwn(guidance,skippedReason)){
+      return {kind:'info',text:guidance[skippedReason],duration:4800,shouldReloadSession:false};
     }
     if (skippedReason === 'below-min-frames') {
       return {
@@ -2493,6 +2634,7 @@ function setRunningUi(running) {
     return;
   }
   if (running) {
+    clearIntentGhost(true);
     sendBtn.disabled = false;
     sendBtn.textContent = '⚡ 插话';
     sendBtn.classList.add('as-btn-steer');
@@ -2512,6 +2654,8 @@ function setRunningUi(running) {
     setInputPrompt(false);
     $('composerState').textContent = 'SSE /api/turn · 实时流式';
     updateStepPill(0, S.maxSteps, false);
+    S.frameCount = (S.frameCount || 0) + 1;
+    scheduleIntentPredict();
   }
 }
 
@@ -2759,6 +2903,7 @@ async function deleteSessionItem(sid) {
       swapDraft(null,false);
       chatDrafts.delete(sid);
       S.sid = null;
+      S.budgetTokens=0; S.contextVitals=null; renderContextVitals(null);
       $('stageTitle').textContent = '准备就绪';
       $('stageSid').textContent = '尚未选择会话';
       $('msgsView').innerHTML = '<div class="as-empty">会话已删除，请选择其他会话或新建对话。</div>';
@@ -3715,9 +3860,15 @@ async function openSession(id, takeFirst=false) {
   const epoch = ++S.viewEpoch;
   swapDraft(id,takeFirst);
   S.sid = id;
+  S.frameCount = 0;
+  clearIntentGhost(true);
+  clearEnhanceRevert();
   if (S.busy) setRunningUi(true);
   S.stickToBottom = true;
   S.contextVitals = null;
+  S.budgetTokens=0;
+  S.windowTokens=0;
+  renderContextVitals(null);
   S.traces = [];
   updateDejavuPill(0);
   renderTraces();
@@ -3738,6 +3889,7 @@ async function openSession(id, takeFirst=false) {
       applyLocalSessionTitle(id, j.header.title, { autoTitled: j.header.autoTitled });
     }
     const frames = Array.isArray(j.frames) ? j.frames : [];
+    S.frameCount = frames.length;
     const eng = j.engine || 'tail';
     $('stageEngine').innerHTML = '<span class="as-pill ' + (eng === 'rust' ? 'ok' : 'info') + '" style="padding:1px 7px;font-size:11.5px">' +
       escapeHtml(eng) + ' · ' + frames.length + ' 帧</span>';
@@ -3747,6 +3899,7 @@ async function openSession(id, takeFirst=false) {
       updateLiveFocusBar();
       loadQuestions();
       scheduleContextVitals(150);
+      clearIntentGhost(true);
       return;
     }
     const stamp = (f) => {
@@ -3793,6 +3946,7 @@ async function openSession(id, takeFirst=false) {
       showConversationStart('这个会话还没有消息，发送第一句话开始。');
     } else {
       scrollMsgsBottom(true, false);
+      scheduleIntentPredict();
     }
     updateLiveFocusBar();
     loadQuestions();
@@ -4023,7 +4177,13 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
             const merged = ai.setDejavuHit({ count: hitCount, preview: previewText });
             updateDejavuPill(merged.count, merged.preview);
             pushTrace('res', '既视感命中 ×' + merged.count, previewText || 'DejaVu 已召回关联记忆');
-          } else if (o.kind === 'compact' || o.kind === 'huanqi' || o.kind === 'checkpoint') {
+          } else if (o.kind === 'context_compact_skipped') {
+            const note=formatHuanqiCompactFeedback({...o,ok:true,compacted:false});
+            const retry=o.cooldownMs>0?' · 至少 '+Math.ceil(o.cooldownMs/1000)+' 秒后再尝试':'';
+            pushTrace('res','保留原文',note.text+retry);
+            $('lungLevelBadge').title=note.text+retry;
+          } else if (o.kind === 'context_compacted' || o.kind === 'compact' || o.kind === 'huanqi' || o.kind === 'checkpoint') {
+            $('lungLevelBadge').removeAttribute('title');
             const savedTok = Number(o.savedTokens || o.saved_tokens || (o.savedChars ? Math.round(o.savedChars / 2.2) : 0)) || 0;
             const detail = o.message || o.summary || o.reason || '上下文已自动换气折叠';
             pushTrace('res', '换气压缩', detail);
@@ -4032,16 +4192,18 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
             }
             scheduleContextVitals(120);
           } else if (o.kind === 'cache_telemetry' && o.foldingState) {
+            ++S.vitalsTicket;
             S.contextVitals = Object.assign({}, S.contextVitals || {}, {
               ok: true,
               foldingState: o.foldingState,
               ...(o.budgetTokens ? { budgetTokens: o.budgetTokens } : {}),
-              ...(o.totalContextTokens ? { estimatedTokens: o.totalContextTokens } : {}),
+              ...(o.totalContextTokens!=null ? { estimatedTokens:o.totalContextTokens,promptTokens:null,usageRatio:null,ratio:null,usagePct:null } : {}),
               ...(o.watermarkRatio != null ? { usageRatio: o.watermarkRatio } : {}),
             });
             renderContextVitals(S.contextVitals);
           } else if (o.kind === 'budget' && (o.budgetTokens || o.effectiveBudget || o.estimatedTokens || o.promptTokens)) {
-            S.contextVitals = Object.assign({}, S.contextVitals || {}, { ok: true }, o);
+            ++S.vitalsTicket;
+            S.contextVitals = Object.assign({}, S.contextVitals || {}, { ok:true,usageRatio:null,ratio:null,usagePct:null,promptTokens:null }, o);
             renderContextVitals(S.contextVitals);
           } else if (o.kind === 'done') {
             scheduleContextVitals(120);
@@ -4110,6 +4272,9 @@ async function sendMessage() {
     }
   }
   $('inp').value = '';
+  clearIntentGhost(true);
+  clearEnhanceRevert();
+  S.frameCount = (S.frameCount || 0) + 1;
   growInput();
   await runTurnStream({ text, continueTurn: false });
 }
@@ -4159,7 +4324,7 @@ async function loadVitals() {
     } else if (v.context && Number.isFinite(v.context.keptTokens)) {
       const kept = Number(v.context.keptTokens || 0);
       const folded = Number(v.context.foldedTokens || 0);
-      const denom = S.budgetTokens || S.windowTokens || 131072;
+      const denom = S.budgetTokens || S.windowTokens || 0;
       const ctxPct = denom > 0 ? Math.min(100, Math.round((kept / denom) * 100)) : 0;
       $('vCtxTxt').textContent = formatNum(kept) + ' tok（保留 ' + (v.context.kept || 0) + ' 帧 / 折 ' + formatNum(folded) + '）';
       $('vCtxBar').style.width = ctxPct + '%';
@@ -4421,14 +4586,33 @@ function growInput() {
   ta.style.height = Math.min(ta.scrollHeight, 180) + 'px';
 }
 
-$('inp').addEventListener('input', growInput);
+$('inp').addEventListener('input', () => {
+  growInput();
+  if ($('inp').value !== '') {
+    clearIntentGhost(true);
+  } else {
+    scheduleIntentPredict();
+  }
+});
 $('inp').addEventListener('keydown', (e) => {
+  if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && !e.isComposing && CA.ghostText && $('inp').value === '') {
+    e.preventDefault();
+    acceptIntentGhost();
+    return;
+  }
+  if (e.key === 'Escape' && CA.ghostText) {
+    e.preventDefault();
+    clearIntentGhost(true);
+    return;
+  }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
     sendMessage();
   }
 });
 $('btnSend').addEventListener('click', sendMessage);
+if ($('btnEnhance')) $('btnEnhance').addEventListener('click', triggerPromptEnhance);
+if ($('btnRevertEnhance')) $('btnRevertEnhance').addEventListener('click', revertPromptEnhance);
 $('btnAbort').addEventListener('click', stopActiveTurn);
 if ($('stepCapGroup')) {
   $('stepCapGroup').querySelectorAll('button[data-max-steps]').forEach((btn) => {
@@ -4483,6 +4667,13 @@ $('btnToggleLeft').addEventListener('click', () => setHistory(!$('paneLeft').cla
 $('btnCloseHistory').addEventListener('click', () => setHistory(false));
 $('historyShade').addEventListener('click', () => setHistory(false));
 document.addEventListener('keydown', event => {
+  if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey && (event.code === 'KeyE' || event.key === 'E' || event.key === 'e')) {
+    if (CA.promptEnhance.enabled) {
+      event.preventDefault();
+      triggerPromptEnhance();
+      return;
+    }
+  }
   if (event.key === 'Escape' && $('paneLeft').classList.contains('open') &&
       !$('modalBackdrop').classList.contains('open')) setHistory(false);
 });
@@ -4636,6 +4827,252 @@ if ($('btnPtcToggle')) {
   });
 }
 
+/* ── Wave 9：输入框意图预测 (Beta) 与提示词增强 (Beta) ── */
+const CA = {
+  intentPredict: { enabled: true, provider: '', model: '', idleDelayMs: 650 },
+  promptEnhance: { enabled: false, provider: '', model: '' },
+  ghostText: '',
+  predictTimer: null,
+  predictAc: null,
+  predictCache: new Map(),
+  enhanceAc: null,
+  enhancing: false,
+  lastOriginal: null,
+  lastCfgFetchAt: 0,
+};
+
+function applyComposerConfig(cfg) {
+  if (!cfg || !Array.isArray(cfg.groups)) return;
+  const fieldVal = (key, fallback) => {
+    for (const g of cfg.groups) {
+      const f = (g.fields || []).find((x) => x.key === key);
+      if (f) return f.value != null ? f.value : fallback;
+    }
+    return fallback;
+  };
+  const idleRaw = Number(fieldVal('composer.intentPredict.idleDelayMs', 650));
+  CA.intentPredict = {
+    enabled: Boolean(fieldVal('composer.intentPredict.enabled', true)),
+    provider: String(fieldVal('composer.intentPredict.provider', '') || '').trim(),
+    model: String(fieldVal('composer.intentPredict.model', '') || '').trim(),
+    idleDelayMs: Number.isFinite(idleRaw) ? Math.max(200, Math.min(5000, Math.round(idleRaw))) : 650,
+  };
+  CA.promptEnhance = {
+    enabled: Boolean(fieldVal('composer.promptEnhance.enabled', false)),
+    provider: String(fieldVal('composer.promptEnhance.provider', '') || '').trim(),
+    model: String(fieldVal('composer.promptEnhance.model', '') || '').trim(),
+  };
+
+  const btnEnh = $('btnEnhance');
+  if (btnEnh) btnEnh.style.display = CA.promptEnhance.enabled ? '' : 'none';
+  if (!CA.intentPredict.enabled) {
+    clearIntentGhost(true);
+  } else {
+    scheduleIntentPredict();
+  }
+}
+
+async function refreshComposerConfig(force = false) {
+  const now = Date.now();
+  if (!force && now - CA.lastCfgFetchAt < 3000) return;
+  CA.lastCfgFetchAt = now;
+  try {
+    const cfg = await apiGet('/api/config').catch(() => null);
+    if (cfg && Array.isArray(cfg.groups)) applyComposerConfig(cfg);
+  } catch {}
+}
+
+function showIntentGhost(text) {
+  const s = String(text || '').trim();
+  const box = $('composerGhost');
+  const txt = $('composerGhostText');
+  if (!box || !txt) return;
+  if (!s || $('inp').value !== '' || S.busy || !CA.intentPredict.enabled) {
+    CA.ghostText = '';
+    txt.textContent = '';
+    box.classList.remove('show');
+    return;
+  }
+  CA.ghostText = s;
+  txt.textContent = s;
+  box.classList.add('show');
+}
+
+function clearIntentGhost(cancelInflight = false) {
+  if (CA.predictTimer) {
+    clearTimeout(CA.predictTimer);
+    CA.predictTimer = null;
+  }
+  if (cancelInflight && CA.predictAc) {
+    try { CA.predictAc.abort(); } catch {}
+    CA.predictAc = null;
+  }
+  CA.ghostText = '';
+  const box = $('composerGhost');
+  const txt = $('composerGhostText');
+  if (txt) txt.textContent = '';
+  if (box) box.classList.remove('show');
+}
+
+function acceptIntentGhost() {
+  const s = CA.ghostText;
+  if (!s) return;
+  clearIntentGhost(true);
+  const inp = $('inp');
+  inp.value = s;
+  growInput();
+  inp.focus();
+  try { inp.setSelectionRange(s.length, s.length); } catch {}
+}
+
+function scheduleIntentPredict() {
+  if (!CA.intentPredict.enabled || S.busy || !S.sid) {
+    clearIntentGhost(true);
+    return;
+  }
+  const inp = $('inp');
+  if (!inp || inp.value !== '') {
+    clearIntentGhost(true);
+    return;
+  }
+  if (!(S.frameCount > 0)) {
+    clearIntentGhost(false);
+    return;
+  }
+  const cacheKey = `${S.sid}:${S.frameCount}`;
+  if (CA.predictCache.has(cacheKey)) {
+    const cached = CA.predictCache.get(cacheKey);
+    if (cached) showIntentGhost(cached);
+    return;
+  }
+  if (CA.predictTimer) clearTimeout(CA.predictTimer);
+  const targetSid = S.sid;
+  const targetFrames = S.frameCount;
+  CA.predictTimer = setTimeout(async () => {
+    CA.predictTimer = null;
+    if (!CA.intentPredict.enabled || S.busy || S.sid !== targetSid || S.frameCount !== targetFrames) return;
+    if ($('inp').value !== '') return;
+    if (CA.predictAc) {
+      try { CA.predictAc.abort(); } catch {}
+    }
+    const ac = new AbortController();
+    CA.predictAc = ac;
+    try {
+      const resp = await fetch('/api/composer/predict', {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ sessionId: targetSid }),
+        signal: ac.signal,
+      });
+      if (!resp.ok) return;
+      const data = await resp.json().catch(() => null);
+      if (ac.signal.aborted) return;
+      if (!data || !data.ok) return;
+      const suggestion = String(data.suggestion || '').trim();
+      if (CA.predictCache.size > 40) {
+        const firstKey = CA.predictCache.keys().next().value;
+        if (firstKey !== undefined) CA.predictCache.delete(firstKey);
+      }
+      CA.predictCache.set(cacheKey, suggestion);
+      if (S.sid === targetSid && S.frameCount === targetFrames && !S.busy && $('inp').value === '') {
+        showIntentGhost(suggestion);
+      }
+    } catch {
+      /* aborted or network error — fail silently */
+    } finally {
+      if (CA.predictAc === ac) CA.predictAc = null;
+    }
+  }, CA.intentPredict.idleDelayMs || 650);
+}
+
+function clearEnhanceRevert() {
+  CA.lastOriginal = null;
+  const btn = $('btnRevertEnhance');
+  if (btn) btn.style.display = 'none';
+}
+
+function setEnhanceBusyUi(busy) {
+  CA.enhancing = busy;
+  const btn = $('btnEnhance');
+  if (!btn) return;
+  btn.classList.toggle('busy', busy);
+  btn.textContent = busy ? '增强中…' : '✨ 增强';
+  btn.title = busy ? '点击取消本次提示词增强' : '一键增强提示词 (Alt+Shift+E)';
+}
+
+function revertPromptEnhance() {
+  if (CA.lastOriginal == null) return;
+  const orig = CA.lastOriginal;
+  clearEnhanceRevert();
+  const inp = $('inp');
+  inp.value = orig;
+  growInput();
+  inp.focus();
+  toast('已恢复原稿', 'info');
+}
+
+async function triggerPromptEnhance() {
+  if (!CA.promptEnhance.enabled) return;
+  if (CA.enhancing && CA.enhanceAc) {
+    try { CA.enhanceAc.abort(); } catch {}
+    CA.enhanceAc = null;
+    setEnhanceBusyUi(false);
+    toast('已取消提示词增强', 'info');
+    return;
+  }
+  const inp = $('inp');
+  const raw = inp ? String(inp.value || '') : '';
+  if (!raw.trim()) {
+    toast('请先输入一段草稿再增强', 'warn');
+    if (inp) inp.focus();
+    return;
+  }
+  clearIntentGhost(true);
+  const ac = new AbortController();
+  CA.enhanceAc = ac;
+  setEnhanceBusyUi(true);
+  try {
+    const resp = await fetch('/api/composer/enhance', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        text: raw,
+        sessionId: S.sid || '',
+      }),
+      signal: ac.signal,
+    });
+    const data = await resp.json().catch(() => null);
+    if (ac.signal.aborted) return;
+    if (!resp.ok || !data || !data.ok) {
+      toast('提示词增强失败：' + ((data && data.error) || ('HTTP ' + resp.status)), 'bad');
+      return;
+    }
+    const enhanced = String(data.enhanced || '').trim();
+    if (!enhanced) {
+      toast('未生成有效增强结果', 'warn');
+      return;
+    }
+    CA.lastOriginal = typeof data.original === 'string' ? data.original : raw;
+    inp.value = enhanced;
+    growInput();
+    inp.focus();
+    const rev = $('btnRevertEnhance');
+    if (rev) rev.style.display = '';
+    toast('提示词已增强（可点「撤回原稿」恢复）', 'ok');
+  } catch (err) {
+    if (ac.signal.aborted) return;
+    toast('提示词增强异常：' + (err && err.message ? err.message : String(err)), 'bad');
+  } finally {
+    if (CA.enhanceAc === ac) CA.enhanceAc = null;
+    setEnhanceBusyUi(false);
+  }
+}
+
+window.addEventListener('focus', () => { refreshComposerConfig(false); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') refreshComposerConfig(false);
+});
+
 /* ── 初始化 ── */
 async function boot() {
   try {
@@ -4645,6 +5082,8 @@ async function boot() {
         const f = (g.fields || []).find((x) => x.key === 'context.windowTokens');
         if (f && Number(f.value) > 0) S.windowTokens = Number(f.value);
       }
+      applyComposerConfig(cfg);
+      CA.lastCfgFetchAt = Date.now();
     }
   } catch {}
   await Promise.all([loadHealth(), loadSessions(), loadVitals(), loadQuestions(), loadHarnessPresets()]);

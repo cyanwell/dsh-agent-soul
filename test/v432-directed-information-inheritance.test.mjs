@@ -12,6 +12,48 @@ import {
   computeUnifiedEchoHuanqiScore,
 } from '../src/memory/echo-information-inheritance.mjs';
 
+test('Repeated clauses retain their positions, corrections and unit IDs within a pair', () => {
+  const navigation = '引航员在 08:20 出发，值班员在 09:50 出发。';
+  const version = 'Switch channel port 6011 -> 6102; queue_delay = 38ms.';
+  const notes = 'relay disabled. relay enabled. 步道没有开放。';
+  const other = 'C:\\station\\map.txt; ./relay/summary.mjs; call me Rowan.';
+  const a = [notes, navigation, version, other, notes, version].join('\n');
+  const b = [version, navigation, other, notes, navigation, 'port 6102 -> 6378'].join('\n');
+  for (const opts of [{}, { equalWeights: true }, { skipReverse: true }, { maxTextChars: 150 }]) {
+    // Text carriers run independent scans. Compare every field of both directions.
+    for (const [x, y] of [[a,b],[b,a],[a,a]]) {
+      assert.deepEqual(computeDirectedInheritance(x, y, opts),
+        computeDirectedInheritance({ text: x }, { content: y }, opts));
+    }
+  }
+  const noDigits = extractInformationUnits('档案室允许出入。档案室禁止出入。');
+  assert.ok(noDigits.units.some(u => u.polarity === -1));
+  const first = computeDirectedInheritance('port 6102', 'port 6102');
+  assert.equal(first.inheritance, 1);
+  assert.notEqual(computeDirectedInheritance('port 6102', 'port 6102 -> 6243').inheritance, 1);
+});
+
+test('A custom resolver sees complete indexes and independent term arrays even for identical inputs', () => {
+  const text = 'src/coast/radio.mjs. port 6767. The winch is disabled.';
+  let calls = 0;
+  const score = computeDirectedInheritance(text, text, {
+    supportResolver(unit, target, index) {
+      for (const k of ['byKey','byTypeSubject','bySubject','byType','byTerm','byBasename']) {
+        assert.ok(index[k] instanceof Map);
+      }
+      const counterpart = index.byKey.get(unit.key);
+      assert.ok(target.units.includes(counterpart));
+      assert.notEqual(unit, counterpart);
+      assert.notEqual(unit.terms, counterpart.terms);
+      assert.deepEqual(unit.terms, counterpart.terms);
+      calls++;
+      return { status: UNIT_STATUS.SUPPORTED, support: 1, matchedUnitId: counterpart.id };
+    },
+  });
+  assert.ok(calls > 1);
+  assert.equal(score.inheritance, 1);
+});
+
 test('Theorem 1 (Directional Asymmetry): exact 10-unit A subset of 100-unit B yields I(A->B)=100% and I(B->A)=10%', () => {
   // Build 100 completely distinct factual natural-language statements
   const statements = Array.from({ length: 100 }, (_, i) => {

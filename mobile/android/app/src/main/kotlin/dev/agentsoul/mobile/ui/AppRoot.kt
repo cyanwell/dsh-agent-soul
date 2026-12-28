@@ -162,9 +162,12 @@ fun AppRoot(vm: RootVm = viewModel()) {
     Box(Modifier.fillMaxSize()) {
         // 主题背景图垫在最底下；各页面背景透明（电脑端 BackdropMode::Image）
         // 阅读场景自动降暗（2.6 reading_dim_backdrop）：电脑端除灵境、设置外都算阅读页（main.rs:8184-8188 @5dad624）
-        var readingSurface by remember { mutableStateOf(false) }
+        var surfaceRoute by remember { mutableStateOf<String?>(null) }
+        val readingSurface = isReadingRoute(surfaceRoute)
+        val ionActor = surfaceRoute == Routes.STAGE &&
+            dev.agentsoul.mobile.ui.theme.Soul.palette.id == dev.agentsoul.mobile.ui.theme.SoulThemeId.IonTide
         dev.agentsoul.mobile.ui.theme.ThemeBackdrop(
-            enabled = dev.agentsoul.mobile.ui.theme.ThemePrefs.effectiveBackdrop(appearance),
+            enabled = !ionActor && dev.agentsoul.mobile.ui.theme.ThemePrefs.effectiveBackdrop(appearance),
             imageAlpha = dev.agentsoul.mobile.ui.theme.ThemePrefs.effectiveBackdropAlpha(appearance, readingSurface),
         )
         Column(Modifier.fillMaxSize()) {
@@ -173,7 +176,7 @@ fun AppRoot(vm: RootVm = viewModel()) {
                 when (onboarded) {
                     null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                     false -> OnboardingScreen(onDone = { vm.refresh() })
-                    true -> MainScaffold(vm, onReadingSurface = { readingSurface = it })
+                    true -> MainScaffold(vm, onSurface = { surfaceRoute = it })
                 }
             }
         }
@@ -183,14 +186,14 @@ fun AppRoot(vm: RootVm = viewModel()) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MainScaffold(vm: RootVm, onReadingSurface: (Boolean) -> Unit = {}) {
+private fun MainScaffold(vm: RootVm, onSurface: (String?) -> Unit = {}) {
     val nav = rememberNavController()
     val unread by vm.unread.collectAsStateWithLifecycle()
     val ledgerName by vm.ledgerName.collectAsStateWithLifecycle()
     val entry by nav.currentBackStackEntryAsState()
     val route = entry?.destination?.route
     val isTop = TABS.any { it.route == route } || route == null
-    LaunchedEffect(route) { onReadingSurface(isReadingRoute(route)) }
+    androidx.compose.runtime.SideEffect { onSurface(route) }
     // 远程灵魂（§1.18）：对话页按「本机 / 远程」分流。remoteMode 在 prefs 构造时同步读出，冷启动第一帧就是对的
     val ctx = LocalContext.current
     val remote = remember(ctx) { RemoteSoulStore.get(ctx) }

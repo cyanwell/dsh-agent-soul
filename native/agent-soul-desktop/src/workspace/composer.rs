@@ -13,7 +13,7 @@ use crate::soul_gfx::{self, BlurSourceLayer, ClipShape, SdfSurfaceStyle, Surface
 use crate::theme::{active_palette, active_theme, palette, type_scale, ThemeId, ThemePalette};
 use crate::ui_assets::paint_rounded_image;
 use crate::ui_kit::{
-    bold_text, interactive_chip, mono_meta, semantic_badge,
+    bold_text, interactive_chip, mono_meta, paint_icon, semantic_badge, IconKind,
 };
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout,
@@ -194,6 +194,7 @@ pub enum ComposerAction {
     RetrySteer,
     RestoreFailedSteerToInput,
     DismissSteeringStatus,
+    RefreshCatalogues,
     OpenConnectModel,
     AbortTurn,
     ExecuteSlash(String),
@@ -214,10 +215,12 @@ pub enum ComposerAction {
     ClearQueue,
     DroppedImageBytes { media_type: String, bytes: Vec<u8> },
     ShowNotice { text: String, ok: bool },
+    TriggerPromptEnhance,
+    RevertPromptEnhance,
 }
 
-/// 输入舱附加状态（提及胶囊、排队队列、弹窗标记、IME 与剪贴板贴图防抖）。
-#[derive(Debug, Default, Clone)]
+/// 输入舱附加状态（提及胶囊、排队队列、弹窗标记、IME 与剪贴板贴图防抖、Wave 9 意图预测 & 提示词增强 Beta）。
+#[derive(Debug, Clone)]
 pub struct ComposerUiState {
     pub mentions: Vec<MentionChip>,
     pub drag_hover_active: bool,
@@ -231,6 +234,59 @@ pub struct ComposerUiState {
     pub workspace_menu_open: bool,
     pub more_menu_open: bool,
     pub send_sweep_seq: u64,
+    // ── Wave 9：输入框意图预测 (Beta) ──
+    pub intent_predict_enabled: bool,
+    pub intent_predict_provider: String,
+    pub intent_predict_model: String,
+    pub intent_predict_idle_delay_ms: u64,
+    pub predict_suggestion: Option<String>,
+    pub predict_req_id: u64,
+    pub predict_inflight_req_id: Option<u64>,
+    pub predict_last_key: Option<(String, usize)>,
+    pub predict_idle_since: Option<std::time::Instant>,
+    pub predict_cursor_to_end: bool,
+    // ── Wave 9：输入框提示词增强 (Beta) ──
+    pub prompt_enhance_enabled: bool,
+    pub prompt_enhance_provider: String,
+    pub prompt_enhance_model: String,
+    pub enhance_req_id: u64,
+    pub enhance_busy: bool,
+    pub pre_enhance_draft: Option<String>,
+}
+
+impl Default for ComposerUiState {
+    fn default() -> Self {
+        Self {
+            mentions: Vec::new(),
+            drag_hover_active: false,
+            vision_gate_warning: None,
+            steering_state: SteeringState::default(),
+            ime_composing: false,
+            ime_suppress_enter_until: None,
+            ctrl_v_was_down: false,
+            last_text_paste_at: None,
+            attach_menu_open: false,
+            workspace_menu_open: false,
+            more_menu_open: false,
+            send_sweep_seq: 0,
+            intent_predict_enabled: true,
+            intent_predict_provider: String::new(),
+            intent_predict_model: String::new(),
+            intent_predict_idle_delay_ms: 650,
+            predict_suggestion: None,
+            predict_req_id: 0,
+            predict_inflight_req_id: None,
+            predict_last_key: None,
+            predict_idle_since: None,
+            predict_cursor_to_end: false,
+            prompt_enhance_enabled: false,
+            prompt_enhance_provider: String::new(),
+            prompt_enhance_model: String::new(),
+            enhance_req_id: 0,
+            enhance_busy: false,
+            pre_enhance_draft: None,
+        }
+    }
 }
 
 fn should_consume_ime_backspace(composer_focused: bool, ime_composing: bool) -> bool {
@@ -248,6 +304,227 @@ fn is_vk_v_pressed() -> bool {
 }
 
 impl ComposerUiState {
+    /// 从 `/api/config` 快照热同步输入框 Beta 配置（意图预测 + 提示词增强）。
+    pub fn sync_beta_config_from_view(&mut self, view: &crate::models::ConfigViewResponse) {
+        for group in &view.groups {
+            for field in &group.fields {
+                match field.key.as_str() {
+                    "composer.intentPredict.enabled" => {
+                        if let Some(b) = field.value.as_bool() {
+                            if !b && self.intent_predict_enabled {
+                                self.cancel_intent_prediction();
+                            }
+                            self.intent_predict_enabled = b;
+                        }
+                    }
+                    "composer.intentPredict.provider" => {
+                        if let Some(s) = field.value.as_str() {
+                            self.intent_predict_provider = s.trim().to_string();
+                        }
+                    }
+                    "composer.intentPredict.model" => {
+                        if let Some(s) = field.value.as_str() {
+                            self.intent_predict_model = s.trim().to_string();
+                        }
+                    }
+                    "composer.intentPredict.idleDelayMs" => {
+                        if let Some(n) = field.value.as_u64() {
+                            self.intent_predict_idle_delay_ms = n.clamp(100, 5000);
+                        }
+                    }
+                    "composer.promptEnhance.enabled" => {
+                        if let Some(b) = field.value.as_bool() {
+                            self.prompt_enhance_enabled = b;
+                        }
+                    }
+                    "composer.promptEnhance.provider" => {
+                        if let Some(s) = field.value.as_str() {
+                            self.prompt_enhance_provider = s.trim().to_string();
+                        }
+                    }
+                    "composer.promptEnhance.model" => {
+                        if let Some(s) = field.value.as_str() {
+                            self.prompt_enhance_model = s.trim().to_string();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// 判断当前输入是否会打开 `/` 或 `@` 快捷浮窗。
+    pub fn is_slash_or_mention_open(input_text: &str) -> bool {
+        let trimmed = input_text.trim();
+        if trimmed.starts_with('/') && !trimmed.contains('\n') && !trimmed.contains(' ') {
+            return true;
+        }
+        if let Some(at_pos) = input_text.rfind('@') {
+            let after_at = input_text.get(at_pos + 1..).unwrap_or("");
+            let valid_prefix = at_pos == 0
+                || input_text
+                    .get(..at_pos)
+                    .and_then(|s| s.chars().last())
+                    .is_some_and(char::is_whitespace);
+            if valid_prefix
+                && !after_at.contains(' ')
+                && !after_at.contains('\n')
+                && after_at.len() <= 20
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 立即清空行内预测建议并递增 `predict_req_id` 丢弃在途响应。
+    pub fn cancel_intent_prediction(&mut self) {
+        self.predict_suggestion = None;
+        self.predict_inflight_req_id = None;
+        self.predict_idle_since = None;
+        self.predict_req_id = self.predict_req_id.wrapping_add(1).max(1);
+    }
+
+    /// 切换会话或进入流式运行态时重置预测与增强在途状态。
+    pub fn on_session_or_stream_change(&mut self) {
+        self.cancel_intent_prediction();
+        self.predict_last_key = None;
+        if self.enhance_busy {
+            self.enhance_busy = false;
+            self.enhance_req_id = self.enhance_req_id.wrapping_add(1).max(1);
+        }
+    }
+
+    /// 空闲防抖推进：满足条件且经过 `idle_delay_ms` 后，按 `(session_id, frame_count)` 去重返回一次 `req_id`。
+    /// 第二个返回值给出距离触发的剩余毫秒数（供 UI 调度单次延迟重绘，静息保持 0Hz）。
+    pub fn tick_intent_prediction(
+        &mut self,
+        now: std::time::Instant,
+        eligible: bool,
+        session_id: &str,
+        frame_count: usize,
+    ) -> (Option<u64>, Option<u64>) {
+        if !eligible {
+            self.predict_idle_since = None;
+            if self.predict_suggestion.is_some() || self.predict_inflight_req_id.is_some() {
+                self.cancel_intent_prediction();
+            }
+            return (None, None);
+        }
+        let key = (session_id.to_string(), frame_count);
+        if self.predict_last_key.as_ref() == Some(&key) {
+            return (None, None);
+        }
+        if self.predict_inflight_req_id.is_some() {
+            return (None, None);
+        }
+        let delay_ms = self.intent_predict_idle_delay_ms.clamp(100, 5000);
+        let since = match self.predict_idle_since {
+            Some(t) => t,
+            None => {
+                self.predict_idle_since = Some(now);
+                return (None, Some(delay_ms));
+            }
+        };
+        let elapsed_ms = now.duration_since(since).as_millis() as u64;
+        if elapsed_ms >= delay_ms {
+            self.predict_req_id = self.predict_req_id.wrapping_add(1).max(1);
+            let req_id = self.predict_req_id;
+            self.predict_inflight_req_id = Some(req_id);
+            self.predict_last_key = Some(key);
+            (Some(req_id), None)
+        } else {
+            (None, Some(delay_ms.saturating_sub(elapsed_ms).max(16)))
+        }
+    }
+
+    /// 处理预测回包：自动丢弃过期 `req_id`，仅在当前仍空闲且输入框为空时展示建议。
+    pub fn apply_predict_response(
+        &mut self,
+        req_id: u64,
+        suggestion: Option<String>,
+        input_is_empty: bool,
+        eligible: bool,
+    ) -> bool {
+        if req_id != self.predict_req_id {
+            return false;
+        }
+        self.predict_inflight_req_id = None;
+        if !eligible || !input_is_empty {
+            self.predict_suggestion = None;
+            return false;
+        }
+        let clean = suggestion
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let accepted = clean.is_some();
+        self.predict_suggestion = clean;
+        accepted
+    }
+
+    /// 按 Tab 一键采纳当前行内续写建议并请求光标移至末尾。
+    pub fn accept_predict_suggestion(&mut self, input_text: &mut String) -> bool {
+        let Some(sug) = self.predict_suggestion.take() else {
+            return false;
+        };
+        if sug.trim().is_empty() {
+            return false;
+        }
+        *input_text = sug;
+        self.predict_cursor_to_end = true;
+        self.predict_inflight_req_id = None;
+        self.predict_idle_since = None;
+        self.predict_req_id = self.predict_req_id.wrapping_add(1).max(1);
+        true
+    }
+
+    /// 触发一次提示词增强请求，返回唯一 `req_id`。
+    pub fn begin_prompt_enhance(&mut self, input_text: &str) -> Option<u64> {
+        if !self.prompt_enhance_enabled || self.enhance_busy || input_text.trim().is_empty() {
+            return None;
+        }
+        self.enhance_req_id = self.enhance_req_id.wrapping_add(1).max(1);
+        self.enhance_busy = true;
+        Some(self.enhance_req_id)
+    }
+
+    /// 应用提示词增强回包：忽略过期 `req_id`，保存 `pre_enhance_draft` 并平滑替换输入框文本。
+    pub fn apply_enhance_response(
+        &mut self,
+        req_id: u64,
+        original: String,
+        enhanced: String,
+        input_text: &mut String,
+    ) -> bool {
+        if req_id != self.enhance_req_id {
+            return false;
+        }
+        self.enhance_busy = false;
+        let clean_enhanced = enhanced.trim().to_string();
+        if clean_enhanced.is_empty() {
+            return false;
+        }
+        let backup = if original.trim().is_empty() {
+            input_text.clone()
+        } else {
+            original
+        };
+        self.pre_enhance_draft = Some(backup);
+        *input_text = clean_enhanced;
+        self.predict_cursor_to_end = true;
+        true
+    }
+
+    /// 撤回至增强前原稿。
+    pub fn revert_enhanced_draft(&mut self, input_text: &mut String) -> bool {
+        let Some(orig) = self.pre_enhance_draft.take() else {
+            return false;
+        };
+        *input_text = orig;
+        self.predict_cursor_to_end = true;
+        true
+    }
+
     /// 将已选 `@` 上下文微胶囊格式化拼接到发送文本前。
     pub fn compose_with_mentions(&mut self, raw: &str) -> String {
         if self.mentions.is_empty() {
@@ -404,16 +681,18 @@ pub fn render_composer(
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                    semantic_badge(ui, &tp, "服务未连接", tp.semantic_warn);
+                    semantic_badge(ui, &tp, "连接检查", tp.semantic_warn);
                     ui.label(
                         RichText::new(format!("{reason}（草稿已保留）"))
                             .size(type_scale::CAPTION)
                             .color(tp.text_primary),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if interactive_chip(ui, &tp, "连接模型", true, tp.accent_primary).clicked()
-                        {
+                        if interactive_chip(ui, &tp, "连接设置", false, tp.accent_primary).clicked() {
                             actions.push(ComposerAction::OpenConnectModel);
+                        }
+                        if interactive_chip(ui, &tp, "重新读取", true, tp.accent_primary).clicked() {
+                            actions.push(ComposerAction::RefreshCatalogues);
                         }
                     });
                 });
@@ -1019,6 +1298,58 @@ pub fn render_composer(
                     }
                 }
 
+                // Wave 9：输入任意字符或进入流式运行立即清空预测建议并丢弃在途响应；手工清空输入框时清除撤回原稿缓存
+                if (!input_text.is_empty() || streaming)
+                    && (composer_state.predict_suggestion.is_some()
+                        || composer_state.predict_inflight_req_id.is_some())
+                {
+                    composer_state.cancel_intent_prediction();
+                }
+                if input_text.trim().is_empty() && composer_state.pre_enhance_draft.is_some() {
+                    composer_state.pre_enhance_draft = None;
+                }
+
+                // Wave 9：行内意图预测 Tab 一键采纳 / Esc 取消（必须在 TextEdit 消费按键前拦截）
+                if has_focus
+                    && !streaming
+                    && input_text.is_empty()
+                    && composer_state.predict_suggestion.is_some()
+                {
+                    let tab_hit = ui.ctx().input_mut(|i| {
+                        if !i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.alt {
+                            i.consume_key(Modifiers::NONE, Key::Tab)
+                        } else {
+                            false
+                        }
+                    });
+                    if tab_hit {
+                        composer_state.accept_predict_suggestion(input_text);
+                    } else if ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                        composer_state.cancel_intent_prediction();
+                    }
+                }
+
+                // Wave 9：Alt+Shift+E 快捷键触发提示词增强 (Beta)
+                if !streaming
+                    && composer_state.prompt_enhance_enabled
+                    && !composer_state.enhance_busy
+                    && !input_text.trim().is_empty()
+                {
+                    let enhance_hotkey = ui.ctx().input_mut(|i| {
+                        i.consume_key(
+                            Modifiers {
+                                alt: true,
+                                shift: true,
+                                ..Modifiers::NONE
+                            },
+                            Key::E,
+                        )
+                    });
+                    if enhance_hotkey {
+                        actions.push(ComposerAction::TriggerPromptEnhance);
+                    }
+                }
+
                 if has_focus {
                     let ime_guard_active = composer_state.ime_composing
                         || has_ime_event
@@ -1037,12 +1368,21 @@ pub fn render_composer(
                     }
                 }
 
+                let show_ghost_predict = !streaming
+                    && input_text.is_empty()
+                    && composer_state
+                        .predict_suggestion
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+
                 ScrollArea::vertical()
                     .id_salt("workspace_composer_text_scroll")
                     .max_height(target_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let hint = if streaming {
+                        let hint = if show_ghost_predict {
+                            String::new()
+                        } else if streaming {
                             format!(
                                 "正在运行：Enter 排入「本轮后发送」(发往 {target_label})，或点「现在告诉它」立即补充…"
                             )
@@ -1053,16 +1393,84 @@ pub fn render_composer(
                                 "发往 {target_label} (Enter 发送 · Shift+Enter 换行 · / 命令 · @ 上下文 · 支持拖拽图片/文件)..."
                             )
                         };
-                        ui.add_sized(
-                            vec2(ui.available_width().max(180.0), target_h - 4.0),
-                            TextEdit::multiline(input_text)
-                                .id(te_id)
-                                .hint_text(hint)
-                                .font(FontId::proportional(crate::theme::scaled_px(
-                                    type_scale::READING_BODY,
-                                )))
-                                .frame(false),
-                        );
+                        let font_id = FontId::proportional(crate::theme::scaled_px(
+                            type_scale::READING_BODY,
+                        ));
+                        let mut te_out = TextEdit::multiline(input_text)
+                            .id(te_id)
+                            .hint_text(hint)
+                            .font(font_id.clone())
+                            .frame(false)
+                            .desired_width(ui.available_width().max(180.0))
+                            .min_size(vec2(ui.available_width().max(180.0), target_h - 4.0))
+                            .show(ui);
+
+                        if composer_state.predict_cursor_to_end {
+                            let end_idx = input_text.chars().count();
+                            te_out.state.cursor.set_char_range(Some(
+                                egui::text::CCursorRange::one(egui::text::CCursor::new(end_idx)),
+                            ));
+                            te_out.state.store(ui.ctx(), te_id);
+                            composer_state.predict_cursor_to_end = false;
+                        }
+
+                        if show_ghost_predict {
+                            if let Some(sug) = composer_state.predict_suggestion.as_deref() {
+                                let te_rect = te_out.response.rect;
+                                let pill_font = FontId::proportional(type_scale::CAPTION);
+                                let pill_galley = ui.painter().layout_no_wrap(
+                                    "Tab 采纳".to_string(),
+                                    pill_font,
+                                    tp.accent_primary,
+                                );
+                                let pill_w = pill_galley.size().x + 12.0;
+                                let pill_h = (pill_galley.size().y + 4.0).max(18.0);
+                                let max_ghost_w = (te_rect.width() - pill_w - 18.0).max(60.0);
+                                let first_line = sug.lines().next().unwrap_or(sug).trim();
+                                let ghost_galley = ui.painter().layout(
+                                    first_line.to_string(),
+                                    font_id,
+                                    palette::with_alpha(tp.text_muted, 195),
+                                    max_ghost_w,
+                                );
+                                let text_pos = pos2(te_rect.left() + 4.0, te_rect.top() + 2.0);
+                                ui.painter().with_clip_rect(te_rect).galley(
+                                    text_pos,
+                                    ghost_galley.clone(),
+                                    palette::with_alpha(tp.text_muted, 195),
+                                );
+                                let pill_x = (text_pos.x + ghost_galley.size().x + 8.0)
+                                    .min(te_rect.right() - pill_w - 2.0);
+                                let pill_y = text_pos.y
+                                    + (ghost_galley.size().y.min(22.0) - pill_h) * 0.5;
+                                let pill_rect = Rect::from_min_size(
+                                    pos2(pill_x, pill_y.max(te_rect.top())),
+                                    vec2(pill_w, pill_h),
+                                );
+                                ui.painter().rect_filled(
+                                    pill_rect,
+                                    CornerRadius::same(6),
+                                    palette::mix_color(tp.surface_2, tp.accent_primary, 0.14, 224),
+                                );
+                                ui.painter().rect_stroke(
+                                    pill_rect,
+                                    CornerRadius::same(6),
+                                    Stroke::new(
+                                        0.9_f32,
+                                        palette::with_alpha(tp.accent_primary, 150),
+                                    ),
+                                    StrokeKind::Inside,
+                                );
+                                ui.painter().galley(
+                                    pos2(
+                                        pill_rect.center().x - pill_galley.size().x * 0.5,
+                                        pill_rect.center().y - pill_galley.size().y * 0.5,
+                                    ),
+                                    pill_galley,
+                                    tp.accent_primary,
+                                );
+                            }
+                        }
                     });
             }
 
@@ -1326,6 +1734,90 @@ pub fn render_composer(
                             enter_submit = true;
                         }
 
+                        // Wave 9：提示词增强 (Beta) 一键增强按钮（紧邻发送按钮左侧）+ 撤回原稿轻量胶囊
+                        if !streaming && composer_state.prompt_enhance_enabled {
+                            let can_enhance = !input_text.trim().is_empty() && !composer_state.enhance_busy;
+                            let enh_lbl = if composer_state.enhance_busy {
+                                "增强中..."
+                            } else {
+                                "增强"
+                            };
+                            let enh_galley = ui.painter().layout_no_wrap(
+                                enh_lbl.to_string(),
+                                FontId::proportional(type_scale::CAPTION),
+                                if can_enhance { tp.accent_primary } else { tp.text_muted },
+                            );
+                            let enh_w = (22.0 + enh_galley.size().x + 12.0).max(56.0).ceil();
+                            let (er, eresp) = ui.allocate_exact_size(vec2(enh_w, 26.0), Sense::click());
+                            if eresp.hovered() && can_enhance {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if ui.is_rect_visible(er) {
+                                let acc = tp.accent_primary;
+                                let bg = if composer_state.enhance_busy {
+                                    palette::mix_color(tp.surface_2, acc, 0.16, 224)
+                                } else if eresp.hovered() && can_enhance {
+                                    palette::mix_color(tp.surface_2, acc, 0.18, 236)
+                                } else if can_enhance {
+                                    palette::mix_color(tp.surface_2, acc, 0.09, 214)
+                                } else {
+                                    palette::with_alpha(tp.surface_2, 120)
+                                };
+                                let border = if can_enhance || composer_state.enhance_busy {
+                                    palette::with_alpha(acc, if eresp.hovered() { 210 } else { 135 })
+                                } else {
+                                    palette::with_alpha(tp.border_glass, 90)
+                                };
+                                let cr = CornerRadius::same(13);
+                                ui.painter().rect_filled(er, cr, bg);
+                                ui.painter().rect_stroke(er, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+                                let icon_col = if can_enhance || composer_state.enhance_busy {
+                                    acc
+                                } else {
+                                    tp.text_muted
+                                };
+                                paint_icon(
+                                    ui.painter(),
+                                    pos2(er.left() + 12.0, er.center().y),
+                                    12.0,
+                                    IconKind::Sparkles,
+                                    icon_col,
+                                    elapsed,
+                                );
+                                let txt_col = if can_enhance || composer_state.enhance_busy {
+                                    if eresp.hovered() { tp.text_primary } else { acc }
+                                } else {
+                                    tp.text_muted
+                                };
+                                ui.painter().galley(
+                                    pos2(er.left() + 22.0, er.center().y - enh_galley.size().y * 0.5),
+                                    enh_galley,
+                                    txt_col,
+                                );
+                            }
+                            if eresp
+                                .on_hover_text("一键增强提示词 (Alt+Shift+E)")
+                                .clicked()
+                                && can_enhance
+                            {
+                                actions.push(ComposerAction::TriggerPromptEnhance);
+                            }
+
+                            if composer_state.pre_enhance_draft.is_some() {
+                                if crate::ui_kit::micro_pill_button(
+                                    ui,
+                                    "撤回原稿",
+                                    tp.accent_secondary,
+                                    false,
+                                )
+                                .on_hover_text("恢复增强前的原始输入草稿")
+                                .clicked()
+                                {
+                                    actions.push(ComposerAction::RevertPromptEnhance);
+                                }
+                            }
+                        }
+
                         // 永久右锚「···」无框三点矢量按钮（紧邻发送键左侧，绝不被覆盖）
                         let (mr, mresp) =
                             ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
@@ -1368,15 +1860,18 @@ pub fn render_composer(
 
             // 处理 Enter 提交或点击发送
             if enter_submit && !read_only_archived {
+                composer_state.cancel_intent_prediction();
                 let raw_trim = input_text.trim().to_string();
                 if raw_trim.starts_with('/') && !raw_trim.contains('\n') && !raw_trim.contains(' ') {
                     input_text.clear();
+                    composer_state.pre_enhance_draft = None;
                     actions.push(ComposerAction::ExecuteSlash(raw_trim));
                 } else {
                     let composed = composer_state.compose_with_mentions(input_text);
                     let has_payload = !composed.is_empty() || !pending_images.is_empty();
                     if has_payload {
                         input_text.clear();
+                        composer_state.pre_enhance_draft = None;
                         composer_state.send_sweep_seq =
                             composer_state.send_sweep_seq.wrapping_add(1).max(1);
                         if streaming {
@@ -1703,7 +2198,7 @@ pub fn render_composer(
         };
         ui.painter()
             .line_segment([pos2(left_x, y), pos2(right_x, y)], Stroke::new(1.5_f32, track_col));
-        let fill_x = left_x + (right_x - left_x) * ratio.max(0.02);
+        let fill_x = left_x + (right_x - left_x) * ratio;
         ui.painter().line_segment(
             [pos2(left_x, y), pos2(fill_x, y)],
             Stroke::new(2.0_f32, palette::with_alpha(bar_col, 210)),
@@ -2168,15 +2663,16 @@ fn compute_vitals_summary(
     tp: &ThemePalette,
     vitals: &ContextVitalsResponse,
 ) -> (u32, Color32, String) {
-    let ratio = (vitals.usage_ratio as f32).clamp(0.0, 1.0);
+    let ratio = (vitals.usage_ratio as f32).max(0.0);
     let pct_raw = ratio * 100.0;
     let pct = if vitals.estimated_tokens > 0 && pct_raw > 0.0 && pct_raw < 1.0 {
         1u32
     } else {
-        pct_raw.round().clamp(0.0, 100.0) as u32
+        pct_raw.round() as u32
     };
     let level = vitals.level.trim().to_ascii_lowercase();
     let (col, level_zh) = match level.as_str() {
+        _ if ratio > 1.0 => (tp.semantic_err, "超出窗口"),
         "emergency" => (tp.semantic_err, "紧急"),
         "alert" => (tp.semantic_warn, "预警"),
         "warn" => (tp.semantic_info, "温和"),

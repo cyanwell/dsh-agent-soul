@@ -1050,6 +1050,10 @@ export const HTTP_GET_READ_ROUTES = [
  * 判一条 HTTP 请求。
  * 返回 verdict：'read' | 'write' | 'control' | 'delegate' | 'unknown'
  */
+export const HTTP_POST_READ_ROUTES = Object.freeze({
+  'POST /api/echo/evidence-review': 'Authenticated read-only review. Body protects the query from URL logs.',
+});
+
 export function classifyHttp(method, pathname) {
   const m = String(method == null ? '' : method).toUpperCase();
   const p = String(pathname == null ? '' : pathname);
@@ -1057,6 +1061,9 @@ export function classifyHttp(method, pathname) {
 
   if (p === HTTP_MCP_PATH) {
     return { verdict: 'delegate', surface: 'mcp', key: m + ' ' + p, why: 'POST /mcp 交给 MCP manifest 逐调用判' };
+  }
+  if (Object.hasOwn(HTTP_POST_READ_ROUTES,key)) {
+    return {verdict:'read',key,why:HTTP_POST_READ_ROUTES[key]};
   }
   if (HTTP_CONTROL_ROUTES[key]) {
     return { verdict: 'control', key, why: HTTP_CONTROL_ROUTES[key] };
