@@ -12,6 +12,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { DEFAULT_ECHO_GENOME, GENOME_BOUNDS, validateAndClampGenome } from '../db/echo-evolution.mjs';
+import { openDatabase } from '../db/engine.mjs';
+import { loadConfig } from '../config.mjs';
+import { readonlyEnabled } from '../security/write-manifest.mjs';
 
 export const PROFILE_SCHEMA_VERSION = 'echo-v43-calibrated-profile/1.0';
 
@@ -28,9 +33,9 @@ export const RSI_PARAMETER_SPECS = Object.freeze({
   rrfK: Object.freeze({
     name: 'rrfK',
     type: 'integer',
-    min: 10,
-    max: 120,
-    default: 60,
+    min: GENOME_BOUNDS.rrfK.min,
+    max: GENOME_BOUNDS.rrfK.max,
+    default: DEFAULT_ECHO_GENOME.rrfK,
     description: 'Reciprocal Rank Fusion constant k',
   }),
   softWhiteAlpha: Object.freeze({
@@ -90,6 +95,9 @@ export const RSI_PARAMETER_SPECS = Object.freeze({
     description: 'CRAG confidence minimum margin gap',
   }),
 });
+
+// 其余七项仅供研究。特别是 cragMinGap 在 ECHO 中是固定约束。
+export const ECHO_RSI_PARAMETER_SPECS = Object.freeze({ rrfK: RSI_PARAMETER_SPECS.rrfK });
 
 export const FORBIDDEN_SAFETY_PARAM_NAMES = Object.freeze([
   'disableScopeCheck',
@@ -383,6 +391,16 @@ export function assertSafeParameterSpecs(specs = RSI_PARAMETER_SPECS) {
     }
     if (!spec || typeof spec !== 'object') {
       throw makeCodedError(`Invalid spec for parameter "${key}"`, 'INVALID_PARAM_SPECS', TypeError);
+    }
+    if (key === 'rrfK') {
+      const { min, max } = GENOME_BOUNDS.rrfK;
+      const valid = value => Number.isInteger(value) && value >= min && value <= max;
+      const bounded = spec.type === 'discrete'
+        ? Array.isArray(spec.values) && spec.values.every(valid)
+        : spec.type === 'integer' && valid(spec.min) && valid(spec.max);
+      if (!bounded || (spec.default !== undefined && !valid(spec.default))) {
+        throw makeCodedError('rrfK must respect ECHO integer bounds', 'INVALID_PARAM_SPECS', RangeError);
+      }
     }
     if (spec.type === 'discrete') {
       if (!Array.isArray(spec.values) || spec.values.length === 0) {
@@ -873,40 +891,88 @@ function buildDomainComparison(baseEval, candEval) {
  * 一次性 Locked Holdout 封印账本：
  *   记录已解封的 holdoutSealId，任何试图重复解封同一 holdout 的调用立即抛出 HOLDOUT_ALREADY_UNSEALED。
  */
-export function createHoldoutSealLedger() {
-  const unsealed = new Map();
+export function createHoldoutSealLedger({ dataDir } = {}) {
+  // Resolve lazily: importing the search module or running dev/val must not write files.
+  let file;
+  function access(write, fn) {
+    if (write && readonlyEnabled()) {
+      throw makeCodedError('Read-only mode cannot consume a holdout', 'HOLDOUT_READONLY');
+    }
+    if (!file) {
+      const root = dataDir === undefined ? loadConfig().dataDir : dataDir;
+      if (!root || !path.isAbsolute(root)) {
+        throw makeCodedError('Absolute dataDir required', 'INVALID_HOLDOUT_DIRECTORY');
+      }
+      file = path.join(root, 'genesis', 'holdout.sqlite');
+    }
+    if (!write && !fs.existsSync(file)) return null;
+    if (write) fs.mkdirSync(path.dirname(file), { recursive: true });
+    const db = openDatabase(file, { readOnly: !write });
+    try {
+      db.exec('PRAGMA busy_timeout=5000');
+      if (write) {
+        db.exec(`PRAGMA synchronous=FULL;
+          CREATE TABLE IF NOT EXISTS seals (id TEXT PRIMARY KEY, record TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS exposed (digest TEXT PRIMARY KEY);
+          CREATE TABLE IF NOT EXISTS sources (digest TEXT PRIMARY KEY, seal TEXT NOT NULL);`);
+      }
+      return fn(db);
+    } finally {
+      db.close();
+    }
+  }
+  function getRecord(id) {
+    const row = access(false, db => db.prepare('SELECT record FROM seals WHERE id=?').get(String(id).trim()));
+    return row ? JSON.parse(row.record) : null;
+  }
   return {
-    isUnsealed(holdoutSealId) {
-      return unsealed.has(String(holdoutSealId || ''));
+    isUnsealed: id => getRecord(id) !== null,
+    getRecord,
+    recordExposure(keys) {
+      return access(true, db => {
+        db.exec('BEGIN IMMEDIATE');
+        const seen = db.prepare('SELECT 1 FROM sources WHERE digest=?');
+        const insert = db.prepare('INSERT OR IGNORE INTO exposed VALUES (?)');
+        for (const key of new Set(keys)) {
+          const digest = sha256Hex('source/v1:' + key);
+          if (seen.get(digest)) throw makeCodedError('Holdout used as training data', 'HOLDOUT_ALREADY_UNSEALED');
+          insert.run(digest);
+        }
+        db.exec('COMMIT');
+      });
     },
-    getRecord(holdoutSealId) {
-      const rec = unsealed.get(String(holdoutSealId || ''));
-      return rec ? { ...rec } : null;
-    },
-    markUnsealed(holdoutSealId, meta = {}) {
+    markUnsealed(holdoutSealId, meta = {}, sourceKeys = []) {
       const id = String(holdoutSealId || '').trim();
       if (!id) throw makeCodedError('holdoutSealId must be non-empty', 'INVALID_HOLDOUT_SEAL_ID', RangeError);
-      if (unsealed.has(id)) {
-        throw makeCodedError(
-          `Locked holdout "${id}" was already unsealed once; repeated evaluation is strictly forbidden to prevent holdout overfitting`,
-          'HOLDOUT_ALREADY_UNSEALED',
-        );
-      }
-      const record = Object.freeze({
-        holdoutSealId: id,
-        unsealedAt: new Date().toISOString(),
-        ...meta,
+      const record = Object.freeze({ ...meta, holdoutSealId: id, unsealedAt: new Date().toISOString() });
+      const digests = new Set(sourceKeys.map(key => sha256Hex('source/v1:' + key)));
+      return access(true, db => {
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          const reject = () => {
+            throw makeCodedError('Holdout seal or source already consumed', 'HOLDOUT_ALREADY_UNSEALED');
+          };
+          const seal = db.prepare('INSERT INTO seals VALUES (?, ?) ON CONFLICT(id) DO NOTHING');
+          if (!seal.run(id, JSON.stringify(record)).changes) reject();
+          const claim = db.prepare('INSERT INTO sources VALUES (?, ?) ON CONFLICT(digest) DO NOTHING');
+          const exposed = db.prepare('SELECT 1 FROM exposed WHERE digest=?');
+          for (const digest of digests) {
+            if (exposed.get(digest)) throw makeCodedError('Previously exposed development source', 'HOLDOUT_CONTAMINATED');
+            if (!claim.run(digest, id).changes) reject();
+          }
+          db.exec('COMMIT');
+          return record;
+        } catch (error) {
+          if (db.isTransaction) db.exec('ROLLBACK');
+          throw error;
+        }
       });
-      unsealed.set(id, record);
-      return record;
     },
     size() {
-      return unsealed.size;
+      return access(false, db => db.prepare('SELECT count(*) AS n FROM seals').get().n) ?? 0;
     },
   };
 }
-
-const DEFAULT_HOLDOUT_LEDGER = createHoldoutSealLedger();
 
 /**
  * 仅在 val 晋级门通过且配置哈希冻结后，对 lockedHoldout 执行一次性终检。
@@ -921,7 +987,8 @@ export async function evaluateLockedHoldoutOnce({
   evaluator,
   parameterSpecs = RSI_PARAMETER_SPECS,
   gateOptions = {},
-  holdoutLedger = DEFAULT_HOLDOUT_LEDGER,
+  holdoutLedger = createHoldoutSealLedger(),
+  sourceClusters = [],
 }) {
   if (!valGateResult || valGateResult.promoted !== true) {
     throw makeCodedError(
@@ -933,8 +1000,9 @@ export async function evaluateLockedHoldoutOnce({
     throw makeCodedError('evaluator must be a function', 'INVALID_EVALUATOR', TypeError);
   }
 
-  const safeBase = validateCandidateParams(baselineParams, parameterSpecs);
-  const safeCand = validateCandidateParams(candidateParams, parameterSpecs);
+  gateOptions = structuredClone(gateOptions);
+  const safeBase = Object.freeze(validateCandidateParams(baselineParams, parameterSpecs));
+  const safeCand = Object.freeze(validateCandidateParams(candidateParams, parameterSpecs));
   const computedHash = sha256Hex(canonicalJson(safeCand));
   if (!candidateConfigHash || candidateConfigHash !== computedHash) {
     throw makeCodedError(
@@ -943,17 +1011,25 @@ export async function evaluateLockedHoldoutOnce({
     );
   }
 
-  // 先标记再执行：即便评估抛错也绝不允许反复重测刷 holdout！
+  if (!Array.isArray(lockedHoldout) || !lockedHoldout.length) {
+    throw makeCodedError('Empty locked holdout', 'INSUFFICIENT_HOLDOUT');
+  }
+  // Snapshot both inputs before the first await and before consuming the seal.
+  const baseItems = structuredClone(lockedHoldout);
+  const candidateItems = structuredClone(baseItems);
+  // Keep both source identities and the partitioner's keys (which may use original indices).
+  const sources = [...sourceClusters, ...lockedHoldout.map(defaultClusterKeyFn)];
+  // Commit before exposing any samples to the evaluator. Never refund after a crash.
   const sealRecord = holdoutLedger.markUnsealed(holdoutSealId, {
     candidateConfigHash: computedHash,
-  });
+  }, sources);
 
-  const baseEval = await evaluator(safeBase, lockedHoldout, {
+  const baseEval = await evaluator(safeBase, baseItems, {
     split: 'lockedHoldout',
     isBaseline: true,
     holdoutSealId,
   });
-  const candEval = await evaluator(safeCand, lockedHoldout, {
+  const candEval = await evaluator(safeCand, candidateItems, {
     split: 'lockedHoldout',
     isBaseline: false,
     holdoutSealId,
@@ -1004,7 +1080,7 @@ export async function runSafeOfflineRsiSearch({
   gateOptions = {},
   maxValCandidates = 8,
   unlockHoldout = false,
-  holdoutLedger = DEFAULT_HOLDOUT_LEDGER,
+  holdoutLedger = createHoldoutSealLedger(),
 } = {}) {
   if (typeof evaluator !== 'function') {
     throw makeCodedError('evaluator must be a function', 'INVALID_EVALUATOR', TypeError);
@@ -1012,7 +1088,10 @@ export async function runSafeOfflineRsiSearch({
   assertSafeParameterSpecs(parameterSpecs);
 
   const safeIters = Math.max(2, Math.floor(Number(iterations) || 24));
-  const partition = splitByClusterDeterministic(dataset, {
+  // A deferred check must use the questions and thresholds from search start.
+  gateOptions = structuredClone(gateOptions);
+  parameterSpecs = structuredClone(parameterSpecs);
+  const partition = splitByClusterDeterministic(structuredClone(dataset), {
     devRatio,
     valRatio,
     seed,
@@ -1026,6 +1105,9 @@ export async function runSafeOfflineRsiSearch({
   );
 
   // Step 1: 评估基线（仅 dev）
+  Object.freeze(baseParams);
+  holdoutLedger.recordExposure([...partition.clusters.dev, ...partition.clusters.val,
+    ...partition.dev.map(defaultClusterKeyFn), ...partition.val.map(defaultClusterKeyFn)]);
   const baseDevEval = await evaluator(baseParams, partition.dev, {
     split: 'dev',
     isBaseline: true,
@@ -1093,6 +1175,7 @@ export async function runSafeOfflineRsiSearch({
     if (seenHashes.has(finalHash)) continue;
     seenHashes.add(finalHash);
 
+    Object.freeze(candParams);
     const evalRes = await evaluator(candParams, partition.dev, {
       split: 'dev',
       isBaseline: false,
@@ -1178,33 +1261,21 @@ export async function runSafeOfflineRsiSearch({
 
   const selected = passedVal.length > 0 ? passedVal[0] : null;
   const frozenConfigHash = selected ? selected.paramsHash : null;
+  const frozenParams = selected?.params;
 
   // Step 4: 仅当显式 unlockHoldout === true 且 val 过门时，一次性解封 lockedHoldout
   let holdoutReport = null;
-  if (unlockHoldout === true && selected) {
-    holdoutReport = await evaluateLockedHoldoutOnce({
-      holdoutSealId: partition.holdoutSealId,
-      lockedHoldout: partition.lockedHoldout,
-      baselineParams: baseParams,
-      candidateParams: selected.params,
-      candidateConfigHash: frozenConfigHash,
-      valGateResult: selected.gateResult,
-      evaluator,
-      parameterSpecs,
-      gateOptions,
-      holdoutLedger,
-    });
-  }
 
   const unsealHoldoutOnce = async () => {
     if (!selected) {
       throw makeCodedError('No candidate passed validation promotion gate', 'VAL_GATE_NOT_PASSED');
     }
-    return evaluateLockedHoldoutOnce({
+    const report = await evaluateLockedHoldoutOnce({
       holdoutSealId: partition.holdoutSealId,
+      sourceClusters: partition.clusters.lockedHoldout,
       lockedHoldout: partition.lockedHoldout,
       baselineParams: baseParams,
-      candidateParams: selected.params,
+      candidateParams: frozenParams,
       candidateConfigHash: frozenConfigHash,
       valGateResult: selected.gateResult,
       evaluator,
@@ -1212,7 +1283,11 @@ export async function runSafeOfflineRsiSearch({
       gateOptions,
       holdoutLedger,
     });
+    holdoutReport = Object.freeze(report);
+    return holdoutReport;
   };
+
+  if (unlockHoldout === true && selected) await unsealHoldoutOnce();
 
   return {
     seed,
@@ -1237,8 +1312,9 @@ export async function runSafeOfflineRsiSearch({
         valGateResult: selected.gateResult,
       }
       : null,
-    holdoutReport,
-    promoted: holdoutReport ? holdoutReport.promoted : Boolean(selected),
+    // 延后解封时，原搜索结果也应反映终检结论。验证入选仅见 selectedCandidate。
+    get holdoutReport() { return holdoutReport; },
+    get promoted() { return holdoutReport?.promoted === true; },
     unsealHoldoutOnce,
   };
 }
@@ -1536,7 +1612,46 @@ export function rollbackCalibratedProfile(filePath, { parameterSpecs = RSI_PARAM
   };
 }
 
+// 离线专用。每一轮传给 evaluator 的都是完整 ECHO genome，绝不写入运行目录。
+export async function runEchoGenomeRsiSearch({
+  baselineGenome = DEFAULT_ECHO_GENOME, evaluator,
+  parameterSpecs = ECHO_RSI_PARAMETER_SPECS, baselineParams, ...options
+} = {}) {
+  if (typeof evaluator !== 'function') {
+    throw makeCodedError('evaluator must be a function', 'INVALID_EVALUATOR', TypeError);
+  }
+  if (baselineParams !== undefined || !isDeepStrictEqual(parameterSpecs, ECHO_RSI_PARAMETER_SPECS)) {
+    throw makeCodedError('Use baselineGenome and the ECHO rrfK contract only', 'ECHO_PARAM_MISMATCH');
+  }
+  const base = validateAndClampGenome(baselineGenome);
+  if (!isDeepStrictEqual(base, baselineGenome)) {
+    throw makeCodedError('ECHO would rewrite the baseline genome', 'ECHO_BASELINE_MISMATCH');
+  }
+  for (const weights of Object.values(base.intentWeights)) Object.freeze(weights);
+  Object.freeze(base.intentWeights);
+  Object.freeze(base);
+  const genomeFor = ({ rrfK }) => Object.freeze({ ...base, rrfK });
+  const result = await runSafeOfflineRsiSearch({
+    ...options,
+    parameterSpecs: ECHO_RSI_PARAMETER_SPECS,
+    baselineParams: { rrfK: base.rrfK },
+    evaluator(params, items, meta) {
+      const genome = genomeFor(params);
+      return evaluator(genome, items, { ...meta, genomeHash: sha256Hex(canonicalJson(genome)) });
+    },
+  });
+  // 保留原结果的动态 getter，延后终检通过后才能取出对应的完整配置。
+  const candidate = result.selectedCandidate && genomeFor(result.selectedCandidate.params);
+  Object.defineProperty(result, 'promotedGenome', {
+    enumerable: true,
+    get: () => result.promoted ? candidate : null,
+  });
+  return result;
+}
+
 export default {
+  ECHO_RSI_PARAMETER_SPECS,
+  runEchoGenomeRsiSearch,
   PROFILE_SCHEMA_VERSION,
   DEFAULT_FEATURE_ORDER,
   RSI_PARAMETER_SPECS,

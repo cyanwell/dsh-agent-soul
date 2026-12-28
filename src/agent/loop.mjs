@@ -3029,6 +3029,7 @@ export class AgentLoop {
             } catch { /* an unavailable review store cannot interrupt a turn */ }
             const kRes = await Promise.resolve(this.__echoKernel.recall({
               sessionId,
+              genesisUserTurn: true,
               query: latestUserText,
               stage: 'auto',
               limit: 4,
