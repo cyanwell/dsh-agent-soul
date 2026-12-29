@@ -2699,13 +2699,17 @@ export class SwarmManager {
               });
               if (checkResp.ok) {
                 const cdata = await checkResp.json().catch(() => ({}));
-                const archived = Boolean(cdata?.conversation?.annotations?.archived);
-                alive = !archived;
+                const convObj = cdata?.conversation || cdata || {};
+                const archived = Boolean(convObj?.annotations?.archived);
+                const runState = String(convObj?.state?.runState || '').toUpperCase();
+                const updateMs = Date.parse(convObj?.state?.updateTime || 0);
+                const recentlyActive = Number.isFinite(updateMs) && (Date.now() - updateMs) < 35_000;
+                // 仅当常驻会话未归档且仍在运行或 35 秒内有定时器心跳活动时复用；
+                // 若用户已关闭/停止常驻会话（RUN_STATE_IDLE 且超心跳期），则自动重新创建并唤醒。
+                alive = !archived && (runState === 'RUN_STATE_RUNNING' || recentlyActive);
               }
             } catch {
-              // 网络抖动时若距上次使用不足 15 分钟仍按存活复用，避免重复建会话
-              const ageMs = Date.now() - Date.parse(existing.lastUsedAt || existing.createdAt || 0);
-              alive = Number.isFinite(ageMs) && ageMs < 15 * 60 * 1000;
+              alive = false;
             }
             if (alive) {
               existing.turnsCount = (Number(existing.turnsCount) || 0) + 1;
@@ -2725,7 +2729,20 @@ export class SwarmManager {
             return `[#${m.seq} ${who}]: ${m.text}${atts}`;
           };
           const historyText = recent.map(formatMsgForPrompt).join('\n');
-          const tokenPath = path.join(path.dirname(this.dataDir), 'token.txt');
+          const resolveTokenPath = (startDir) => {
+            let cur = startDir;
+            for (let i = 0; i < 6 && cur; i++) {
+              const cand = path.join(cur, 'token.txt');
+              if (fs.existsSync(cand)) return cand;
+              const candData = path.join(cur, 'data', 'token.txt');
+              if (fs.existsSync(candData)) return candData;
+              const parent = path.dirname(cur);
+              if (parent === cur) break;
+              cur = parent;
+            }
+            return path.join(path.dirname(startDir), 'token.txt');
+          };
+          const tokenPath = resolveTokenPath(this.dataDir);
           const isWorkMode = room?.modelTier === 'work';
           const agyModel = isWorkMode ? 'pro' : (dyn.model || 'flash');
           const agyPrompt = [
