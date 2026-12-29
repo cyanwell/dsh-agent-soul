@@ -4412,6 +4412,7 @@ impl eframe::App for AgentSoulApp {
             self.hidden_to_tray || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         frame_scheduler::set_main_window_hidden(self.hidden_to_tray);
         self.api.set_background_sleeping(main_sleeping);
+        self.api.set_genesis_tray(main_sleeping);
         if self.was_sleeping_in_tray && !main_sleeping {
             self.was_sleeping_in_tray = false;
             self.sync_realtime_now();
@@ -6314,6 +6315,7 @@ impl eframe::App for AgentSoulApp {
                                 match self.memory_view_tab {
                                     MemoryViewTab::Echo => {
                                         self.panels.refresh_memory_receipt();
+                                        self.panels.echo_v3.research.set_current_session(self.chat.selected_session_id.as_deref());
                                         render_echo_panel(ui, &self.api, &mut self.panels, self.elapsed);
                                         sync_v452_cross_module_links(
                                             &mut self.panels,
@@ -6352,6 +6354,7 @@ impl eframe::App for AgentSoulApp {
                             match self.memory_view_tab {
                                 MemoryViewTab::Echo => {
                                     self.panels.refresh_memory_receipt();
+                                    self.panels.echo_v3.research.set_current_session(self.chat.selected_session_id.as_deref());
                                     render_echo_panel(ui, &self.api, &mut self.panels, self.elapsed);
                                     sync_v452_cross_module_links(
                                         &mut self.panels,

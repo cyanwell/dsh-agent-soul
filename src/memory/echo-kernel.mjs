@@ -81,6 +81,7 @@ import { createEchoEmbedder, getEmbedderProfile } from '../../tools/echo-embed.m
 import { compileEvidenceQuery, compileAnswerRequirement, answerRequirement, compileDeliveryRequirement, missingDeliveryEvidence, focusedVectorBudget, REFLEX_EXCERPT_CHARS } from './echo-evidence-policy.mjs';
 import { matchesRegisteredSpace } from '../db/echo-vector-space.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
+import { createResearch } from './genesis-research.mjs';
 import { estimateTokens } from '../agent/context-budget.mjs';
 import {
   createPtrResolutionRecord,
@@ -917,6 +918,7 @@ export function createEchoMemoryKernel(options = {}) {
   const isReadonly = options.readonly === true || readonlyEnabled();
   const effectiveReadonly = () => isReadonly || readonlyEnabled();
   const dataDir = isReadonly ? null : (options.dataDir || null);
+  const research = dataDir && path.isAbsolute(dataDir) ? createResearch(dataDir) : null;
   const pulseReview = createPulseReview({dataDir:options.dataDir || null,readonly:effectiveReadonly});
   const config = options.config || {};
   const metaPathResolver = typeof options.resolveMetaPath === 'function'
@@ -1982,7 +1984,29 @@ export function createEchoMemoryKernel(options = {}) {
    * 统一神经召回入口：L0 (<5ms) -> L1 (四路 RRF + CRAG) -> (按需 L2 + P1 Reranker)
    * 同时执行换气 v3 双向契约（过滤已在热窗的 activePtrs、标记刚换出的 pagedOutPtrs）。
    */
-  async function recall({
+  async function recall(input = {}) {
+    if (!research || effectiveReadonly() || input.genesisUserTurn !== true ||
+        !input.sessionId || typeof input.query !== 'string') return recallOnce(input);
+    const original = input.query.trim();
+    let expanded = original;
+    try { expanded = research.expand(input.sessionId, original); } catch { /* keep normal retrieval */ }
+    const result = await recallOnce(expanded === original ? input : { ...input, query:expanded });
+    if (input.signal?.aborted) return result;
+    if (effectiveReadonly()) return expanded === original ? result : recallOnce(input);
+    if (expanded !== original) {
+      // A pause, rollback or revocation during retrieval invalidates the trial.
+      try {
+        if (research.expand(input.sessionId, original) === expanded && result?.ok && !result.abstained) {
+          return { ...result, genesisApplied:true };
+        }
+      } catch { /* use original */ }
+      return recallOnce(input);
+    }
+    try { research.observe(input.sessionId, original, result); } catch { /* optional research */ }
+    return result;
+  }
+
+  async function recallOnce({
     sessionId = 'default',
     query = '',
     stage = 'auto',
@@ -3309,10 +3333,16 @@ export function createEchoMemoryKernel(options = {}) {
           embedder: resolvedEmbedder,
         });
         // v3.2.0 双榜门禁：Dev 榜搜索 + Holdout 榜验真
-        evalFn = defaultEvaluator.devCount > 0 && defaultEvaluator.holdoutCount > 0
-          ? defaultEvaluator.evaluateDev
-          : defaultEvaluator.evaluateGenome;
-        if (typeof holdoutFn !== 'function' && defaultEvaluator.holdoutCount > 0) {
+        evalFn = defaultEvaluator.evaluateDev;
+        if (typeof holdoutFn !== 'function') {
+          if (!defaultEvaluator.holdoutCount) {
+            return {
+              ok: false, promoted: false, code: 'INSUFFICIENT_HOLDOUT',
+              error: '独立留出题为空，无法验证候选效果。请补充题库后重试。',
+              evaluatorSource: defaultEvaluator.source,
+              queryCount: defaultEvaluator.queryCount, holdoutCount: 0,
+            };
+          }
           holdoutFn = defaultEvaluator.evaluateHoldout;
         }
         if (typeof pickJudgeCases !== 'function') {
@@ -3427,6 +3457,11 @@ export function createEchoMemoryKernel(options = {}) {
       });
       if (result && result.ok === false && result.code === 'EVOLUTION_BUSY') {
         return { triggered: false, reason: 'busy' };
+      }
+      if (result?.ok === false) {
+        darwinPolicy.lastAutoError = result.error || result.code;
+        try { persistDarwinPolicy(); } catch {}
+        return { triggered: false, reason: 'error', error: darwinPolicy.lastAutoError, code: result.code };
       }
       darwinPolicy.lastAutoError = null;
       try { persistDarwinPolicy(); } catch {}
