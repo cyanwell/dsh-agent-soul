@@ -465,6 +465,21 @@ export const DEFAULTS = {
     parallelReadOnlyTools: true,
     bridgeSoulTools: true,
   },
+
+  // 输入框智能辅助（意图预测默认开启，提示词增强默认关闭，均支持热生效）
+  composer: {
+    intentPredict: {
+      enabled: true,
+      provider: '',
+      model: '',
+      idleDelayMs: 650,
+    },
+    promptEnhance: {
+      enabled: false,
+      provider: '',
+      model: '',
+    },
+  },
 };
 
 function deepMerge(base, patch) {

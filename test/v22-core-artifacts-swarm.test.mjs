@@ -868,14 +868,20 @@ test('5. 清理过时僵尸配置 organs.huanqi.enabled & 新增安全 POST /api
     const port = await listen(server);
     const token = readToken(dir);
 
-    // 5a. GET /api/config 中 organs.huanqi.enabled 已在 v2.5 真实接线生效，且 stats.unwired === 0
+    // 5a. GET /api/config 中 organs.huanqi.enabled 热生效。唯一兼容标记不提供后端切换。
     const cfgRes = await httpJson(port, 'GET', '/api/config');
     assert.equal(cfgRes.status, 200);
     const organsGroup = cfgRes.json.groups.find((g) => g.id === 'organs');
     assert.ok(organsGroup);
     const hqField = organsGroup.fields.find((f) => f.key === 'organs.huanqi.enabled');
     assert.ok(hqField && hqField.wired === true, 'v2.5 organs.huanqi.enabled 应已真实接线且 wired === true');
-    assert.equal(cfgRes.json.stats.unwired, 0, '未接线配置项计数应归零');
+    // v4.6.2 retains exactly one non-switch compatibility marker. Assert
+    // the complete set, so a new unwired setting cannot hide in the total.
+    const legacy = cfgRes.json.groups.flatMap(g=>g.fields).filter(f=>f.wired===false);
+    assert.deepEqual(legacy.map(f=>f.key),['ledger.backend']);
+    assert.equal(cfgRes.json.stats.unwired,legacy.length);
+    assert.equal(legacy[0].hotReload,false);
+    assert.match(legacy[0].note,/不可切回 JSONL 写入/);
 
     // 5b. POST /api/system/restart-core 安全校验与优雅重启触发
     const unauth = await httpJson(port, 'POST', '/api/system/restart-core', { body: { reason: 'test' } });

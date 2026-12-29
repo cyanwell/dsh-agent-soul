@@ -1,6 +1,8 @@
 # AgentSoul
 
-**v4.6.2 · 性能优化、工程闭环与 150 轮 ECHO 压测收口**　[本版发行说明](docs/releases/release-notes-4.6.2.md) · [下载 4.6.2 稳定版](https://github.com/cyanwell/dsh-agent-soul/releases/tag/v4.6.2) · [AgentSoul 官网](https://agentsoul.ink/)
+**v4.6.4 · 长任务与记忆校验**　[本版说明](docs/releases/release-notes-4.6.4.md) · [验收标准](docs/v4/4.6.4-stability.md) · [记忆十项全能](benchmarks/decathlon/README.md) · [已发布的版本](https://github.com/cyanwell/dsh-agent-soul/releases/latest) · [官网](https://agentsoul.ink/)
+
+本版聚焦长任务、记忆证据复核、输入框智能辅助（Composer Beta）与 ION 界面。**输入框意图预测默认开启**（按 `Tab` 采纳、`Esc` 取消），**提示词增强默认关闭**（按需在设置页热开启）。进入「ECHO 记忆中枢」可查阅记忆十项全能报告（冻结 S1「回声湾」单一配置原生轨 + 3,000 道冻结 v4.0 题库分类扩充轨，合计 3,090 道结构化题 + 论文端到端题；LoCoMo Cat-5 446 题严格与 Core 分列，禁止跨赛道算术平均，独立论文题不与旧六赛道相加）。下文历史测量保留各自版本、语料与分母。
 
 在「记忆 → 记忆观测台」输入问题，查看命中的原件和待核实的关系。例如，问开业年份时，关闭年份不能直接拿来作答。图脉冲可核对待办、草稿与反馈，换气后仍能沿来源查回受保护的原句。4.4 默认保留可读原文，对有疑点的关系给出核实提示。强制拦截仅供隔离研究。
 
@@ -25,16 +27,9 @@
 
 ### 第 1 步：下载安装或源码启动
 
-- **Windows 发行版（推荐）**：前往 [GitHub Releases](https://github.com/cyanwell/dsh-agent-soul/releases/latest) 下载 `AgentSoul-Setup-<ver>.exe`（无需管理员权限，升级与卸载均保留 `config.json` 与 `data/`，已通过 `Setup.cs` + `tools/verify-setup.mjs` 全隔离沙盒「安装 → 验活 → 卸载」E2E 闭环验证），或解压便携包以当前登录用户身份运行 `AgentSoulNative.exe`。
-  - **代码签名与验真**：`v4.6.2` 全部 5 个 Windows 二进制均已采用 Authenticode 代码签名（RSA-3072 SHA-256 + DigiCert RFC3161 时间戳），公开公钥证书见 [`certs/AgentSoul-CodeSigning.cer`](certs/AgentSoul-CodeSigning.cer)（外部机器如需消除 SmartScreen 未知发布者提示，可导入该 `.cer` 或在本地打包时替换为商业 OV/EV 证书指纹）；发布脚本 `tools/publish-release.ps1` 支持无 PAT/401 时自动回退至原生 `gh` CLI。
-  - **`v4.6.2` 干净复测摘要**：Darwin 80 空载 **`score = 100.0`**（`Avg 13.778 ms / P95 25.159 ms`，`latencyPenalty = 0`，6 项准确率全 `1.000`；冷启动首轮 JIT 预热 `P95 30.283 ms`、`score = 99.86`）、ECHO 4.7 OOV A/B 干净沙盒 **正例 `6/6` + 负例 `3/3`（`P46_Irrel_clouds`/`OOV_Neg_rain`/`OOV_Neg_jade`）严格 `abstain(0)`**、Harness Extreme 全套 **`6/6 PASS`**。
-
-  | `v4.6.2` 制品 | 大小（bytes） | SHA-256 |
-  | --- | ---: | --- |
-  | `AgentSoul-Setup-4.6.2.exe` | `186336576` | `dd33e17ed1211e4dab54fc9003e488d547bfb806fb68753be0da4e5b291af8e0` |
-  | `AgentSoul-4.6.2-portable.zip` | `186144077` | `c51067644063dbd6fd9a294883a719436fccc63e7279539fb04bab561663fed7` |
-  | `AgentSoul-4.6.2-htmlpatch.zip` | `1934400` | `ce2792c3e7728c4d204dbb1379bd78df375a076cbb1d3677754146b180e209a0` |
-  | `SHA256SUMS-4.6.2.txt` | `429` | `8be93b2f7b00608682377ca5ba5c618a728d23dec4f29b6d4e32314d30c18586` |
+- **Windows 安装与校验**　从 [v4.6.4 发行页](https://github.com/cyanwell/dsh-agent-soul/releases/tag/v4.6.4) 获取安装器或便携包。逐个比对 [SHA256SUMS-4.6.4.txt](https://github.com/cyanwell/dsh-agent-soul/releases/download/v4.6.4/SHA256SUMS-4.6.4.txt) 中的摘要（已通过 Authenticode SHA-256 签名与 DigiCert RFC3161 时间戳，`artifactsPending: false`）。签名使用项目的[公开证书](certs/AgentSoul-CodeSigning.cer)。换版本前先保存当前任务并正常退出。
+  - 安装器 `AgentSoul-Setup-4.6.4.exe`（`186,536,648` B，`7a0633569ee24a7af5bd4be2d6e2eff58ed2047cf6111831e7b40a3483443b49`）和便携包 `AgentSoul-4.6.4-portable.zip`（`186,344,152` B，`f19eef2311c665e37c1edefb18d17472fbfb0d95109bd6825b54fb1affe8a31b`）包含匹配的 Windows 核心。网页补丁 `AgentSoul-4.6.4-htmlpatch.zip`（`2,009,207` B，`c2690714730db58c65925a7ec82d251e5c3ab640269fa734f25e0ecbbc1a3d81`）仅适用于版本匹配的核心，无法更新旧核心。
+  - 查阅 [4.6.2 的原始签名与基准记录](docs/releases/release-notes-4.6.2.md) 时，请使用该版本对应的校验文件。
 - **开发者源码运行**（需 Node.js `>= 22.23.4` 或 `24.x`）：
   ```bash
   git checkout v4main

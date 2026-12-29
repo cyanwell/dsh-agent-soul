@@ -136,6 +136,14 @@ fun StageSlot(modifier: Modifier, palette: SoulPalette) {
             .testTag("stage_slot"),
         contentAlignment = Alignment.Center,
     ) {
+        if (palette.id == dev.agentsoul.mobile.ui.theme.SoulThemeId.IonTide) {
+            val prefs by dev.agentsoul.mobile.ui.theme.ThemePrefs.get(
+                androidx.compose.ui.platform.LocalContext.current,
+            ).state.collectAsStateWithLifecycle()
+            if (dev.agentsoul.mobile.ui.theme.ThemePrefs.effectiveBackdrop(prefs)) {
+                dev.agentsoul.mobile.ui.theme.IonStageSky(Modifier.fillMaxSize().testTag("ion_stage_sky"))
+            }
+        }
         val scale = when (LocalMotionMode.current) {
             MotionMode.Full -> 1f
             MotionMode.Reduced -> 0.35f

@@ -153,6 +153,11 @@ function main() {
     store = openMetaStore({ path: dbPath, mode: 'readonly' });
     store.assertOpen();
     store.ensureReady();
+    if (workerData.op === 'deep-stats') {
+      const stats=store.echoStats({deep:true,includeCursorJson:workerData.includeCursorJson===true});
+      parentPort.postMessage({kind:'stats',data:stats});
+      return;
+    }
 
     if (bytes >= threshold) {
       try {
@@ -168,7 +173,9 @@ function main() {
   } catch (err) {
     parentPort.postMessage({
       kind: 'error',
-      error: String((err && err.message) || err || 'worker failed').slice(0, 240),
+      ...(workerData?.op==='deep-stats' ? {code:err?.code||'ECHO_QUERY_FAILED'} : {}),
+      error: workerData?.op==='deep-stats' ? 'ECHO deep audit unavailable' :
+        String((err && err.message) || err || 'worker failed').slice(0, 240),
     });
   } finally {
     if (store) {

@@ -304,10 +304,13 @@ async function transcribeViaLocalHook(wavPath, config) {
     warn: () => {},
     error: () => {},
   };
-  const out = await Promise.race([
-    Promise.resolve(fn({ file: wavPath, log })),
-    new Promise((_, reject) => setTimeout(() => reject(new Error('本地语音脚本识别超时（30s）')), 30000)),
-  ]);
+  let timer,out;
+  try {
+    out = await Promise.race([
+      Promise.resolve().then(()=>fn({ file: wavPath, log })),
+      new Promise((_, reject) => { timer=setTimeout(() => reject(new Error('本地语音脚本识别超时（30s）')), 30000); }),
+    ]);
+  } finally { clearTimeout(timer); }
   const text = typeof out === 'string' ? out : (out && typeof out.text === 'string' ? out.text : '');
   return cleanAsrTranscript(text);
 }

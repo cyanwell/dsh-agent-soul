@@ -79,6 +79,33 @@ test('findUserPathsInBinary finds personal home paths in ASCII and UTF-16, ignor
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+if (process.platform === 'win32') {
+  test('Windows signing uses the native module path in its own child only', () => {
+    const previous = process.env.PSModulePath;
+    const override = 'fixture-module-directory';
+    const thumbprint = 'A'.repeat(40);
+    try {
+      process.env.PSModulePath = override;
+      const calls = [];
+      signFiles(['fixture-app.exe'], signingConfig({ AGENT_SOUL_SIGN_THUMBPRINT: thumbprint }), {
+        signtool: '',
+        exec(name, _args, options) {
+          calls.push(name);
+          assert.equal(Object.keys(options.env).some(k => k.toLowerCase() === 'psmodulepath'), false);
+          assert.equal(options.env.AS_SIGN_THUMB, thumbprint);
+          assert.equal(options.env.AS_SIGN_MODE, 'thumbprint');
+          assert.equal(options.windowsHide, true);
+        },
+      });
+      assert.deepEqual(calls, ['powershell']);
+      assert.equal(process.env.PSModulePath, override);
+    } finally {
+      if (previous == null) delete process.env.PSModulePath;
+      else process.env.PSModulePath = previous;
+    }
+  });
+}
+
 test('signFiles never surfaces the signtool command line (it carries the PFX password)', () => {
   const pw = ['fake', 'pfx', 'pw', '7f3a'].join('-');
   const cfg = signingConfig({ AGENT_SOUL_SIGN_PFX: 'C:\\c.pfx', AGENT_SOUL_SIGN_PFX_PASSWORD: pw });

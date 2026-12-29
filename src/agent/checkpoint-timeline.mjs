@@ -10,7 +10,7 @@
 //   7. renderTimelineCheckpoint 仅依赖自身数据，重复渲染 100% 逐字节稳定（保护 Prefix Cache）。
 
 import { FRAME } from '../session/frame.mjs';
-import { estimateSegmentedTokens } from '../llm/token-estimate.mjs';
+import { estimateTokensBreakdown, tokensFromSegmentCounts } from '../llm/token-estimate.mjs';
 import { frameTokens } from './context-budget.mjs';
 import {
   THREAD_DEFAULTS,
@@ -868,6 +868,9 @@ export async function fillTimelineWithModel(skeleton, {
 
   const hardTimeout = Math.max(1000, Number(timeoutMs) || DEFAULT_TIMELINE_OPTS.timeoutMs);
   const ac = new AbortController();
+  const outer = callOpts?.signal;
+  let cancelled = false;
+  let stopFromParent = null;
   let timer = null;
   let timedOut = false;
 
@@ -878,13 +881,28 @@ export async function fillTimelineWithModel(skeleton, {
 
   try {
     // ★ 注意 LlmClient.chat(messages, tools, onDelta, callOpts) 为四参签名：第 3 参为 onDelta，第 4 参才是 callOpts
-    const chatPromise = llm.chat(messages, [], null, {
+    if (outer?.aborted) {
+      cancelled = true;
+      throw new Error('CHECKPOINT_CANCELLED');
+    }
+    const stopped=new Promise((_,reject)=>{
+      stopFromParent=()=>{
+        cancelled=true;
+        ac.abort();
+        reject(new Error('CHECKPOINT_CANCELLED'));
+      };
+      outer?.addEventListener?.('abort',stopFromParent,{once:true});
+    });
+    const chatPromise = Promise.resolve().then(()=>{
+      if(ac.signal.aborted)throw new Error('CHECKPOINT_CANCELLED');
+      return llm.chat(messages, [], null, {
       temperature: 0.1,
       maxTokens: Math.min(8192, Number(callOpts.maxTokens) || defaultMaxOut),
       reasoningEffort: 'off',
       strictNoThinking: true,
       ...callOpts,
       signal: ac.signal,
+      });
     });
     const timeoutPromise = new Promise((_, reject) => {
       timer = setTimeout(() => {
@@ -895,7 +913,7 @@ export async function fillTimelineWithModel(skeleton, {
       if (timer.unref) timer.unref();
     });
 
-    const resp = await Promise.race([chatPromise, timeoutPromise]);
+    const resp = await Promise.race([chatPromise, timeoutPromise, stopped]);
     const text = String((resp && (resp.text ?? resp.content)) || '').trim();
     validateAndMergeModelFill(skeleton, text, opts);
     if (resp && resp.usage) {
@@ -906,13 +924,14 @@ export async function fillTimelineWithModel(skeleton, {
     skeleton.modelFillMeta = {
       usedModel: false,
       degraded: true,
-      degradeReason: timedOut ? 'timeout' : String((err && err.message) || err || 'llm-error').slice(0, 120),
+      degradeReason: cancelled ? 'cancelled' : timedOut ? 'timeout' : String((err && err.message) || err || 'llm-error').slice(0, 120),
       rejectedFields: 0,
       rejectedDetails: [],
     };
     return skeleton;
   } finally {
     if (timer) clearTimeout(timer);
+    if(stopFromParent)outer?.removeEventListener?.('abort',stopFromParent);
   }
 }
 
@@ -1001,11 +1020,48 @@ export function applyTierBudget(allEvents, {
     .map((e) => ({ ...e }))
     .sort((a, b) => (a.tStart - b.tStart) || (a.seqFrom - b.seqFrom));
 
-  const measure = (arr) => estimateSegmentedTokens(
-    renderTimelineLines(arr, { sessionId, tzOffsetMinutes, gapMs, keepRelational }).join('\n')
-  );
+  // An event merge changes just one span and its adjoining gaps. Track
+  // integer segment counts, never a sum of individually rounded tokens.
+  // No partial measure may change the old deterministic tier or cut order.
+  const counts=estimateTokensBreakdown('');
+  const lines=new WeakMap();
+  const increment=(x,sign)=>{
+    counts.cjk+=sign*x.cjk;
+    counts.cjkPunct+=sign*x.cjkPunct;
+    counts.asciiAlnum+=sign*x.asciiAlnum;
+    counts.asciiSymbol+=sign*x.asciiSymbol;
+    counts.whitespace+=sign*x.whitespace;
+    counts.other+=sign*x.other;
+  };
+  const addLine=(e,sign)=>{
+    let v=lines.get(e);
+    if(!v) {
+      v=estimateTokensBreakdown(formatEventLine(e,sessionId,tzOffsetMinutes,keepRelational));
+      lines.set(e,v);
+    }
+    increment(v,sign);
+  };
+  const addBoundary=(prev,next,sign)=>{
+    if(!prev||!next)return;
+    counts.whitespace+=sign;
+    const d=(Number(next.tStart)||0)-(Number(prev.tEnd)||Number(prev.tStart)||0);
+    if(d>=gapMs)increment(estimateTokensBreakdown('  '+formatGapLabel(d)+'\n'),sign);
+  };
+  const replace=(left,old,next,merged)=>{
+    let prev=left;
+    for(const e of old) {
+      addBoundary(prev,e,-1);addLine(e,-1);prev=e;
+    }
+    addBoundary(prev,next,-1);
+    addBoundary(left,merged,1);addLine(merged,1);addBoundary(merged,next,1);
+  };
+  for(let i=0;i<list.length;i++){
+    addBoundary(list[i-1],list[i],1);
+    addLine(list[i],1);
+  }
+  const fits=()=>tokensFromSegmentCounts(counts)<=maxTimelineTokens;
 
-  if (measure(list) <= maxTimelineTokens) return list;
+  if (fits()) return list;
 
   // 第一档：把连续相邻的同线索同小时 L0 合并为 L1（从最老开始逐桶压，直到达标）
   const coarsenPass = (arr, targetTier, keyFn, eligibleFn) => {
@@ -1026,12 +1082,10 @@ export function applyTierBudget(allEvents, {
         j++;
       }
       if (bucket.length > 1) {
-        out.push(mergeEventBucket(bucket, targetTier));
-        // 若已经降到预算内，余下较新的保持原颗粒度
-        const remaining = arr.slice(j);
-        if (measure([...out, ...remaining]) <= maxTimelineTokens) {
-          return [...out, ...remaining];
-        }
+        const merged=mergeEventBucket(bucket,targetTier);
+        replace(out.at(-1),bucket,arr[j],merged);
+        out.push(merged);
+        if (fits()) return out.concat(arr.slice(j));
       } else {
         out.push({ ...cur, tier: targetTier });
       }
@@ -1047,7 +1101,7 @@ export function applyTierBudget(allEvents, {
     (e) => `${e.threadId}|${shiftedParts(e.tStart, tzOffsetMinutes).hourKey}`,
     (e) => (e.tier || 'L0') === 'L0'
   );
-  if (measure(list) <= maxTimelineTokens) return list;
+  if (fits()) return list;
 
   // L1 → L2（同线索同天）
   list = coarsenPass(
@@ -1056,18 +1110,18 @@ export function applyTierBudget(allEvents, {
     (e) => `${e.threadId}|${shiftedParts(e.tStart, tzOffsetMinutes).ymd}`,
     (e) => (e.tier || 'L0') !== 'L2'
   );
-  if (measure(list) <= maxTimelineTokens) return list;
+  if (fits()) return list;
 
-  // L2 → 跨线索同天合并（仅针对最老的一半，绝不动最新的 4 条事件）
-  while (list.length > 6 && measure(list) > maxTimelineTokens) {
-    const head = list.splice(0, 2);
-    const merged = mergeEventBucket(head, 'L2');
-    if (head[0].threadId !== head[1].threadId) {
-      merged.threadTitle = '早期事件合集';
-    }
-    list.unshift(merged);
+  // Same pairwise prefix collapse, without shifting or re-rendering the tail.
+  let offset=0;
+  while (list.length-offset>6 && !fits()) {
+    const head=[list[offset],list[offset+1]];
+    const merged=mergeEventBucket(head,'L2');
+    if(head[0].threadId!==head[1].threadId)merged.threadTitle='早期事件合集';
+    replace(null,head,list[offset+2],merged);
+    list[++offset]=merged;
   }
-  return list;
+  return list.slice(offset);
 }
 
 // ── 最终固化与逐字节稳定渲染（Design §6.4 & 铁律 7） ─────────────────────
@@ -1257,6 +1311,7 @@ export function renderTimelineCheckpoint(state, opts = {}) {
 // Checkpoint controls live in frames.jsonl as ordinary append-only event frames.
 // They move the active view while leaving every original conversation frame intact.
 function checkpointFrames(store, sessionId) {
+  if (store && typeof store.exists === 'function' && !store.exists(sessionId)) return null;
   const entry = store && typeof store.load === 'function' ? store.load(sessionId) : null;
   if (!entry || !Array.isArray(entry.frames)) return null;
   const frames = entry.frames;

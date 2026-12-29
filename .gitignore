@@ -96,3 +96,5 @@ _ref/
 native/*/target/
 target/
 
+# Vendored eframe-0.31.1 crate icon required by include_bytes! on clean CI checkouts
+!native/patches/eframe-0.31.1/data/

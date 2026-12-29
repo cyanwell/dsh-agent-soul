@@ -16,7 +16,7 @@ import { SCHEMA_VERSION, MIGRATIONS, rebuildFrameFts, ECHO_PTR_NAMESPACES, ECHO_
 import { searchFrames, buildQueryPlan, searchIndexInfoFor, SEARCH_MODES, containsNeedle } from './search.mjs';
 // ECHO 完整性判据的唯一实现（Task-14）。store 侧只做「取数 + 组装回执」，
 // 不再自己抄一份 problem 明细 —— 抄两份的结果是两边字段名各长各的（maxBuild vs maxBuildGeneration）。
-import { analyzeEchoIntegrity, echoMissingTables, isEchoSourceAligned } from './echo-integrity.mjs';
+import { analyzeEchoIntegrity, auditNativeEchoSource, echoMissingTables, isEchoSourceAligned } from './echo-integrity.mjs';
 import {
   registerArtifact as doRegisterArtifact,
   getArtifact as doGetArtifact,
@@ -1125,6 +1125,13 @@ function summarizeCursorJson(rawCursorJson, expectedSeq, includeCursorJson) {
   return { parsed, fields };
 }
 
+function applyLiveReceipt(fields, live) {
+  if (!live) return;
+  fields.auditMode = live.mode;
+  fields.cursorJsonValid = fields.cursorValid;
+  fields.cursorValid = live.valid;
+}
+
 function echoStatsFastIn(db, options) {
   const includeCursorJson = Boolean(options && options.includeCursorJson === true);
   const missing = echoMissingTables(db);
@@ -1137,6 +1144,7 @@ function echoStatsFastIn(db, options) {
       howToFix: 'node tools/echo-index-import.mjs --manifest <f.json> --sha256 <64hex> --generation 1 --db <meta.sqlite>',
     };
   }
+  const receipts = new Map();
   db.exec('SAVEPOINT echo_stats_fast_read');
   let baseRows, buildsMap, maxGenMap, ftsWordsDocsize = null, ftsSummariesDocsize = null;
   try {
@@ -1147,6 +1155,9 @@ function echoStatsFastIn(db, options) {
       '  s.source_sha256 AS sha, s.source_bytes AS bytes, s.built_at AS built_at, s.imported_at AS imported_at, s.importer AS importer',
       'FROM echo_index_sources s ORDER BY s.source_path, s.source_version',
     ].join(' ')).all();
+    for (const row of baseRows) {
+      if (row.version === 'v4-self-live') receipts.set(row.sid, auditNativeEchoSource(db, row.sid));
+    }
     buildsMap = new Map();
     maxGenMap = new Map();
     for (const r of db.prepare('SELECT echo_source_id AS sid, COUNT(*) AS builds, MAX(generation) AS max_gen FROM echo_source_builds GROUP BY echo_source_id').all()) {
@@ -1178,13 +1189,15 @@ function echoStatsFastIn(db, options) {
     const generation = Number(row.generation);
     const builds = buildsMap.get(row.sid) || 0;
     const maxBuildGeneration = maxGenMap.has(row.sid) ? maxGenMap.get(row.sid) : null;
-    if (maxBuildGeneration !== generation) {
+    const live = receipts.get(row.sid);
+    if (live ? !live.valid : maxBuildGeneration !== generation) {
       problems.push({ echoSourceId: row.sid, kind: 'generation-vs-builds', generation, builds, maxBuildGeneration });
     }
     if (row.state !== 'committed') {
       problems.push({ echoSourceId: row.sid, kind: 'state', state: row.state });
     }
     const cursorInfo = summarizeCursorJson(row.cursor_json, Number(row.cursor_seq), includeCursorJson);
+    applyLiveReceipt(cursorInfo.fields, live);
     if (!cursorInfo.fields.cursorValid) {
       problems.push(includeCursorJson
         ? {
@@ -1267,7 +1280,11 @@ function echoStatsFastIn(db, options) {
       ? '快速统计发现来源状态或构建审计异常，请传 deep: true 做逐源完整排查。'
       : totalsMismatch
         ? '来源状态正常，但 FTS 文档总数和来源声明对不上（可能是缺行，也可能只是孤儿行），请传 deep: true 判定。'
-        : '快速统计未发现漂移（未做孤儿行与逐行核验，不能据此断言完整；需要确认请传 deep: true）。',
+        : problems.length
+          ? '来源索引可读，构建记录或直写游标有异常。请查看分源明细并执行深度检查。'
+          : receipts.size
+            ? '直写来源按实际行号和游标核查，批量来源按构建记录核查。快速统计未检查孤儿行和逐行对齐。'
+            : '快速统计未发现漂移。未做孤儿行与逐行核验，需要确认请使用深度检查。',
   };
 }
 
@@ -1276,6 +1293,17 @@ function echoStatsIn(db, options) {
   if (options && options.fast === true && options.deep !== true) {
     return echoStatsFastIn(db, options);
   }
+  // Counters, receipts and the integrity report must observe the same
+  // database revision when another host appends during a long FTS scan.
+  db.exec('SAVEPOINT echo_stats_deep_read');
+  try {
+    return echoStatsDeepIn(db, includeCursorJson);
+  } finally {
+    db.exec('RELEASE echo_stats_deep_read');
+  }
+}
+
+function echoStatsDeepIn(db, includeCursorJson) {
   const integrity = analyzeEchoIntegrity(db);
   if (!integrity.available) {
     return {
@@ -1306,6 +1334,9 @@ function echoStatsIn(db, options) {
   const richSources = integrity.index.sources.map((s) => {
     const m = metaMap.get(s.echoSourceId) || {};
     const cursorInfo = summarizeCursorJson(m.cursor_json || '', Number(m.cursor_seq || 0), includeCursorJson);
+    if (s.sourceVersion === 'v4-self-live') {
+      applyLiveReceipt(cursorInfo.fields, auditNativeEchoSource(db, s.echoSourceId, {deep:true}));
+    }
     return {
       echoSourceId: s.echoSourceId,
       sourcePath: s.sourcePath,
@@ -1351,7 +1382,7 @@ function echoStatsIn(db, options) {
     ok: integrity.ok,
     searchable: integrity.aligned,
     note: integrity.aligned
-      ? '检索可用：每来源的 words/summaries 与两张 FTS、有序 srcSeqs 逐行对齐。'
+      ? (integrity.ok ? '检索可用，各来源的记录数和全文索引计数一致，未发现孤儿行。' : '索引计数对齐，但仍有审计问题，请查看分源明细。')
       : '检索被闸住（ECHO_INDEX_STALE）：计数不对齐时返回结果会在无信号的情况下少命中，所以宁可拒绝。',
   };
 }
@@ -1376,22 +1407,29 @@ export function openMetaStore(options) {
   const migrations = o.migrations || MIGRATIONS;
 
   const db = openDatabase(filePath, { readOnly });
-  const pragmas = configureConnection(db, { readOnly, timeoutMs, memory: isMemory });
-  const engine = engineInfo();
-
-  let state = readSchemaState(db);
-
-  if (!readOnly && o.migrateOnOpen === true && !state.ready && !state.tooNew) {
-    try {
-      runMigrations(db, { migrations, targetVersion: SCHEMA_VERSION });
-    } catch (err) {
-      throw translateSqliteError(err);
+  // Opening succeeds even for a malformed SQLite file. Own the handle
+  // from the first PRAGMA until ownership transfers to the returned store.
+  let pragmas,engine,state;
+  try {
+    pragmas=configureConnection(db,{readOnly,timeoutMs,memory:isMemory});
+    engine=engineInfo();
+    state=readSchemaState(db);
+    if (!readOnly && o.migrateOnOpen === true && !state.ready && !state.tooNew) {
+      try {
+        runMigrations(db, { migrations, targetVersion: SCHEMA_VERSION });
+      } catch (err) {
+        throw translateSqliteError(err);
+      }
+      state=readSchemaState(db);
     }
-    state = readSchemaState(db);
+  } catch (err) {
+    try { db.close(); } catch { /* Preserve the failed PRAGMA or migration. */ }
+    throw err;
   }
 
   let closed = false;
   let echoProofCache = null;
+  const frameStatements = !readOnly && o.cacheFrameStatements === true ? {db,statements:new Map()} : null;
 
   // ── v8：导入行是溯源，不是「现在」 ──────────────────────────────────────
   // 当前主导只认**本机写入**的 lead（import_batch_id IS NULL）。历史导入的 lead 行
@@ -1439,6 +1477,7 @@ export function openMetaStore(options) {
       state = readSchemaState(db);
       ledgerColumns = null;
       echoProofCache = null;
+      frameStatements?.statements.clear();
       return state;
     },
 
@@ -1474,6 +1513,7 @@ export function openMetaStore(options) {
     migrate(migrateOptions) {
       store.assertOpen();
       if (readOnly) fail(CODES.READONLY, 'readonly store cannot migrate', { path: filePath });
+      frameStatements?.statements.clear();
       let result;
       try {
         result = runMigrations(db, Object.assign({ migrations, targetVersion: SCHEMA_VERSION }, migrateOptions || {}));
@@ -1627,7 +1667,7 @@ export function openMetaStore(options) {
         }
       }
       try {
-        return ingestRecord(db, record, { now: new Date().toISOString() });
+        return ingestRecord(db, record, { now: new Date().toISOString(), frameStatements });
       } catch (err) {
         throw translateSqliteError(err);
       }
@@ -2032,6 +2072,7 @@ export function openMetaStore(options) {
     close() {
       if (closed) return false;
       echoProofCache = null;
+      frameStatements?.statements.clear();
       closed = true;
       if (!readOnly && !isMemory) {
         try { checkpointWal(db, { mode: 'PASSIVE' }); } catch { /* ignore */ }

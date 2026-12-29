@@ -35,6 +35,7 @@ import {
   renderSupersededPointer,
 } from '../tools/digest-protocol.mjs';
 import {
+  applyTierBudget,
   buildTimelineSkeleton,
   fillTimelineWithModel,
   finalizeTimelineState,
@@ -72,6 +73,9 @@ import {
   settleTurnBudgetGeneration,
 } from '../vctx/budget-arbiter.mjs';
 import { createHuanqiAuditor } from '../memory/echo-information-inheritance.mjs';
+import { runCompactionJob } from './compaction-executor.mjs';
+import { quoteDialogueBlock, quoteMissingDialogue, quoteOmittedUsers, quoteRefs, verifyQuotes } from '../memory/huanqi/dialogue-repair.mjs';
+import { archiveCompletedTools, isMachineUser, scalarLookup, rebindCheckpoint } from '../memory/huanqi/history-archive.mjs';
 import { originSeqs, prepareOriginLedger, verifyOrigins, normalizeLedgerVisibleText } from '../memory/huanqi/origin-ledger.mjs';
 import {
   openQuestionOriginSeqs,
@@ -542,7 +546,8 @@ export function frameToolText(frame) {
   if (typeof frame.__projectedContent === 'string') return frame.__projectedContent;
   if (typeof frame.inlineContent === 'string' && frame.inlineContent) return frame.inlineContent;
   if (typeof frame.pointerText === 'string' && frame.pointerText) return frame.pointerText;
-  if (typeof frame.content === 'string') return frame.content;
+  if (typeof frame.content === 'string' && frame.content) return frame.content;
+  if (frame.type===FRAME.TOOL_RESULT && typeof frame.text==='string') return frame.text;
   return '';
 }
 
@@ -1871,7 +1876,139 @@ export function selectActiveWindowFrames(frames) {
 }
 
 /** Stream frames in bounded pages and retain only the active checkpoint epoch. */
-function readActiveFramesPaged(store, sessionId) {
+function fileRevision(file) {
+  const s = fs.lstatSync(file, { bigint: true });
+  if (!s.isFile() || s.isSymbolicLink()) throw new Error('invalid-session-source');
+  return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join('/');
+}
+
+// Reuse *positions*, never cached messages or authorization. Every projection
+// re-hashes whole-line pages. This also catches same-size in-place edits and
+// migrations which preserve timestamps. A new checkpoint can change the
+// selection even if all earlier pages match. Commits always do a fresh scan.
+const dialoguePagePlans = new WeakMap();
+const PAGE_BYTES = 256 * 1024;
+const MAX_INDEX_ROWS = 65536;
+
+function projectVerifiedPages(store, file) {
+  const stamp = fileRevision(file);
+  const size = Number(stamp.split('/')[2]);
+  if (size < 512*1024 || size > 512*1024*1024) return null;
+  const plans = dialoguePagePlans.get(store) || new Map();
+  const prior = plans.get(file);
+  const fd = fs.openSync(file,'r');
+  const buffer = Buffer.allocUnsafe(PAGE_BYTES);
+  const pages = [];
+  let count=0, checkpointPosition=null, pos=0, start=0;
+  let parts=[], partLength=0;
+  const read = (out,offset,n) => {
+    let loaded=0;
+    while(loaded<n) {
+      const got=fs.readSync(fd,out,loaded,n-loaded,offset+loaded);
+      if(!got)throw new Error('incomplete frame page');
+      loaded+=got;
+    }
+  };
+  try {
+    // Markers: 0 ordinary dialogue, 1 checkpoint, 2 continuity summary.
+    // A page carries just [relative start, length, seq, marker] tuples.
+    while(pos<size) {
+      const bytes=Math.min(buffer.length,size-pos);
+      read(buffer,pos,bytes);
+      pos+=bytes;
+      const chunk=buffer.subarray(0,bytes);
+      const cut=chunk.lastIndexOf(10)+1;
+      if(!cut) {
+        if(partLength+bytes>16*1024*1024)return null;
+        parts.push(Buffer.from(chunk));partLength+=bytes;continue;
+      }
+      const prefix=chunk.subarray(0,cut);
+      const data=partLength?Buffer.concat([...parts,prefix],partLength+cut):prefix;
+      parts=[];partLength=0;
+      const key=crypto.createHash('sha256').update(data).digest('hex');
+      const cached=prior?.pages[pages.length];
+      let entries=cached?.key===key?cached.entries:null;
+      if(!entries) {
+        const tmp=[];
+        for(let at=0,end;at<data.length;at=end+1) {
+          end=data.indexOf(10,at);
+          if(end<0)return null;
+          const text=data.toString('utf8',at,end).trim();
+          if(!text)continue;
+          const row=JSON.parse(text);
+          if(!row||typeof row!=='object'||Array.isArray(row))return null;
+          if(row.type===FRAME.SESSION || (row.type!==SUMMARY_FRAME_TYPE && !isDialogEligibleFrame(row)))continue;
+          if(!Number.isSafeInteger(row.seq))return null;
+          const kind=row.type!==SUMMARY_FRAME_TYPE?0:(row.kind==='dejavu-continuity'?2:1);
+          tmp.push(at,end-at,row.seq,kind);
+          if(count+tmp.length/4>MAX_INDEX_ROWS)return null;
+        }
+        entries=Float64Array.from(tmp);
+      }
+      count+=entries.length/4;
+      if(count>MAX_INDEX_ROWS)return null;
+      for(let j=entries.length-4;j>=0;j-=4) {
+        if(entries[j+3]===1){checkpointPosition=[start+entries[j],entries[j+1]];break}
+      }
+      pages.push({start,key,entries});
+      start+=data.length;
+      if(cut<bytes){parts=[Buffer.from(chunk.subarray(cut))];partLength=bytes-cut}
+    }
+    // Unfinished final lines keep the existing tolerant read semantics.
+    if(start!==size)return null;
+    let low=-1, high=-1;
+    const reopen=(offset,len)=>{
+      if(len>buffer.length){
+        const whole=Buffer.allocUnsafe(len);read(whole,offset,len);
+        return JSON.parse(whole.toString('utf8').trim());
+      }
+      if(offset<low || offset+len>high){
+        low=offset;high=Math.min(size,offset+buffer.length);
+        read(buffer,low,high-low);
+      }
+      return JSON.parse(buffer.toString('utf8',offset-low,offset-low+len).trim());
+    };
+    const checkpoint=checkpointPosition?reopen(...checkpointPosition):null;
+    if(checkpoint && (checkpoint.type!==SUMMARY_FRAME_TYPE || checkpoint.kind==='dejavu-continuity'))return null;
+    const covered=Number(checkpoint?.coveredToSeq);
+    const boundary=Number.isFinite(covered)?covered:(checkpoint?Number(checkpoint.seq):-Infinity);
+    const keep=originSeqs(checkpoint);
+    for(const r of quoteRefs(checkpoint))keep.add(r.seq);
+    for(const seq of openQuestionOriginSeqs(checkpoint))keep.add(seq);
+    const frames=[];
+    let skippedBeforeCheckpoint=0;
+    for(const page of pages) {
+      const v=page.entries;
+      for(let i=0;i<v.length;i+=4){
+        const seq=v[i+2],kind=v[i+3];
+        if(seq!==checkpoint?.seq && (kind!==0 || (seq<=boundary&&!keep.has(seq)))){
+          if(checkpoint)skippedBeforeCheckpoint++;
+          continue;
+        }
+        const row=reopen(page.start+v[i],v[i+1]);
+        if(row.seq!==seq)return null;
+        frames.push(row);
+      }
+    }
+    if(stamp!==fileRevision(file))return null;
+    plans.delete(file);
+    let total=count;
+    for(const plan of plans.values())total+=plan.count;
+    while(plans.size && (total>MAX_INDEX_ROWS || plans.size>=4)) {
+      const first=plans.keys().next().value;
+      total-=plans.get(first).count;plans.delete(first);
+    }
+    plans.set(file,{pages,count});
+    dialoguePagePlans.set(store,plans);
+    return {frames,skippedBeforeCheckpoint,revision:null};
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// The dialog path may tolerate partial log tails. New checkpoints may not
+// claim to cover unreadable bytes. Keep a revision across asynchronous work.
+function readActiveFramesPaged(store, sessionId, { committing = false } = {}) {
   if (!store || typeof store.dir !== 'function') return null;
   let file;
   try {
@@ -1884,43 +2021,69 @@ function readActiveFramesPaged(store, sessionId) {
     if (!stat.isFile() || stat.isSymbolicLink()) return null;
   } catch { return null; }
 
-  const scan = (visit) => {
+  if (!committing) {
+    try {
+      const paged = projectVerifiedPages(store,file);
+      if (paged) return paged;
+    } catch { /* Unsupported or malformed logs use the original, uncached reader. */ }
+  }
+  const before = committing ? fileRevision(file) : null;
+  let malformed = false;
+  const scan = (visit, checkpointOnly = false) => {
     const fd = fs.openSync(file, 'r');
     const buffer = Buffer.allocUnsafe(64 * 1024);
-    let carry = Buffer.alloc(0);
+    let chunks = [], carried = 0;
+    const finishLine = last => {
+      const row = carried ? Buffer.concat([...chunks,last], carried + last.length) : last;
+      chunks = []; carried = 0;
+      // The second pass parses every row and retains malformed-line guards.
+      // An escaped JSON string may encode part of the type; never skip it.
+      if (checkpointOnly && !row.includes(SUMMARY_FRAME_TYPE) && !row.includes('\\u')) return;
+      const line = row.toString('utf8').trim();
+      if (!line) return;
+      let value;
+      try { value = JSON.parse(line); } catch { malformed = true; return; }
+      if (!value || typeof value !== 'object' || Array.isArray(value)) { malformed = true; return; }
+      visit(value);
+    };
     try {
       while (true) {
         const read = fs.readSync(fd, buffer, 0, buffer.length, null);
         if (!read) break;
-        const data = carry.length ? Buffer.concat([carry, buffer.subarray(0, read)]) : buffer.subarray(0, read);
+        const data = buffer.subarray(0, read);
         let start = 0;
-        for (let i = 0; i < data.length; i += 1) {
-          if (data[i] !== 10) continue;
-          const line = data.subarray(start, i).toString('utf8').trim();
+        for (let i = data.indexOf(10); i >= 0; i = data.indexOf(10,start)) {
+          finishLine(data.subarray(start,i));
           start = i + 1;
-          if (!line) continue;
-          try { visit(JSON.parse(line)); } catch { /* malformed frames are ignored like SessionStore.load */ }
         }
-        carry = Buffer.from(data.subarray(start));
+        if (start < read) {
+          carried += read - start;
+          chunks.push(Buffer.from(data.subarray(start)));
+        }
       }
-      if (carry.length) {
-        const line = carry.toString('utf8').trim();
-        if (line) try { visit(JSON.parse(line)); } catch { /* ignore a malformed final row */ }
-      }
+      if (carried) finishLine(Buffer.alloc(0));
     } finally { fs.closeSync(fd); }
   };
 
   let checkpoint = null;
   scan((frame) => {
     if (frame && frame.type === SUMMARY_FRAME_TYPE && frame.kind !== 'dejavu-continuity') checkpoint = frame;
-  });
+  }, true);
   const selected = [];
   let skippedBeforeCheckpoint = 0;
   const coveredToSeq = checkpoint ? Number(checkpoint.coveredToSeq) : NaN;
   const boundary = checkpoint ? (Number.isFinite(coveredToSeq) ? coveredToSeq : Number(checkpoint.seq)) : -Infinity;
   const referenced = originSeqs(checkpoint);
+  for(const item of quoteRefs(checkpoint))referenced.add(item.seq);
   for (const seq of openQuestionOriginSeqs(checkpoint)) referenced.add(seq);
+  // Only the old tool anchors need a second look. Locate their calls on
+  // the streamed pass without retaining the rest of the historical body.
+  const oldAnchors = new Set((committing && Array.isArray(checkpoint?.compactionFidelity?.restoredItems)
+    ? checkpoint.compactionFidelity.restoredItems.slice(0,96) : []).map(f => f?.seq).filter(Number.isSafeInteger));
+  const earlierCalls = new Map();
+  const lookup=committing && checkpoint ? scalarLookup(checkpoint,sessionId) : null;
   scan((frame) => {
+    if(lookup?.needed)lookup.accept(frame);
     if (!frame || frame.type === FRAME.SESSION) return;
     if (frame.type === SUMMARY_FRAME_TYPE) {
       if (checkpoint && frame.seq === checkpoint.seq) selected.push(frame);
@@ -1929,10 +2092,42 @@ function readActiveFramesPaged(store, sessionId) {
     }
     if (!isDialogEligibleFrame(frame)) return;
     if (checkpoint && frame.seq === checkpoint.seq) { selected.push(frame); return; }
+    if (oldAnchors.has(frame.seq) && Number(frame.seq)<=boundary &&
+        (frame.type===FRAME.USER || frame.type===FRAME.ASSISTANT)) {
+      selected.push(frame);
+      return;
+    }
+    if (oldAnchors.size && Number(frame.seq) <= boundary && frame.callId) {
+      const pair = JSON.stringify([frame.turnId ?? '', frame.callId]);
+      if (frame.type === FRAME.TOOL_CALL) {
+        // Keep just the call identity, not historical payloads.
+        if (earlierCalls.size >= 512 && !earlierCalls.has(pair)) {
+          // No eviction followed by accidental reuse of an ambiguous call id.
+          // Beyond the scan budget leave the remaining historical anchors intact.
+          oldAnchors.clear(); earlierCalls.clear();
+        } else earlierCalls.set(pair, earlierCalls.has(pair) ? null : {
+          type:frame.type,seq:frame.seq,name:frame.name,turnId:frame.turnId,callId:frame.callId,
+          deleted:frame.deleted,redacted:frame.redacted,accessDenied:frame.accessDenied,
+          readable:frame.readable,revoked:frame.revoked,pinned:frame.pinned,keepRaw:frame.keepRaw,
+          requireExact:frame.requireExact,pending:frame.pending
+        });
+      } else if (frame.type === FRAME.TOOL_RESULT && oldAnchors.has(frame.seq)) {
+        const call = earlierCalls.get(pair);
+        if (call) { selected.push(call, frame); return; }
+      }
+    }
     if (Number.isFinite(Number(frame.seq)) && (Number(frame.seq) > boundary || referenced.has(frame.seq))) selected.push(frame);
     else if (checkpoint) skippedBeforeCheckpoint += 1;
   });
-  return { frames: selected, skippedBeforeCheckpoint };
+  if (committing && (malformed || before !== fileRevision(file))) {
+    return { blocked: malformed ? 'source-incomplete' : 'source-changed' };
+  }
+  if(lookup?.needed){
+    const seen=new Set(selected.map(x=>x.seq));
+    for(const [,f] of lookup.matches()) if(!seen.has(f.seq)){selected.push(f);seen.add(f.seq)}
+  }
+  return { frames: rebindCheckpoint(selected,checkpoint,sessionId,lookup,store.canReadOrigin?.bind(store)),
+    skippedBeforeCheckpoint, revision: before ? {file, stamp:before} : null };
 }
 
 function cleanSnippet(text, maxLen = 140) {
@@ -2287,7 +2482,7 @@ function extractCompactionSourceEntries(frames) {
       }
       continue;
     }
-    if (f.kind === 'dejavu-continuity') continue;
+    if (f.kind === 'dejavu-continuity' || isMachineUser(f)) continue;
     if (f.type === FRAME.EVENT && (f.eventType === 'checkpoint_control' || f.eventType === 'checkpoint_rewind')) continue;
     let raw = '';
     if (f.type === FRAME.TOOL_RESULT) {
@@ -2432,7 +2627,9 @@ export function applyHuanqiCompactionFidelityGate({
   }
 
   const sourceEntries = Array.isArray(frames) ? extractCompactionSourceEntries(frames) : [];
-  const original = prepareOriginLedger({
+  const prior=Array.isArray(frames)?frames.find(f=>f?.type===SUMMARY_FRAME_TYPE&&f.kind!=='dejavu-continuity'):null;
+  const quoteFailure=verifyQuotes(prior,opts.originFrames??frames??[],sessionId,opts.canReadOrigin);
+  const original = quoteFailure ? {ok:false,reason:quoteFailure} : prepareOriginLedger({
     frames:frames || [], available:opts.originFrames ?? frames ?? [], entries:sourceEntries,
     sid:sessionId,clean:stripRuntimeInjectForFidelity,permit:opts.canReadOrigin,
   });
@@ -2891,6 +3088,110 @@ export function applyHuanqiCompactionFidelityGate({
   }
   if (rawSummary.trim() && lateConditionAdded) finalAudit = audit(finalSummaryText);
 
+  // A bounded second proposal, charged to the same repair limits. Keep
+  // the previous proposed text if the quotes cannot pass the original gate.
+  if (opts.allowDialogueRepair === true && !finalAudit.pass && rawSummary.trim()
+      && preAudit.retention < effectiveMinRetention && targetedRepair.elapsedMs < repairMaxMsCap
+      && !original.inspect(finalSummaryText).failure && !getExactRestoreRequiredCount(finalAudit)) {
+    const start = performance.now();
+    const room = Math.min(maxRestoreAnchors-restoredItems.length, targetedRepair.maxRows-targetedRepair.addedRows);
+    const remaining = repairMaxTokensCap-targetedRepair.addedTokens;
+    const lines = quoteMissingDialogue({
+      entries:frameEntries, breakdown:finalAudit.unitBreakdown, available:opts.originFrames,
+      permit:opts.canReadOrigin, sessionId, countTokens:estimateTokens, already:finalSummaryText,
+      maxRows:Math.max(0,room), maxTokens:Math.max(0,remaining-12),
+      deadline:start+repairMaxMsCap-targetedRepair.elapsedMs
+    });
+    if(lines.length) {
+      const appendix = '\n【对话摘录，仅供核对】\n'+lines.map(x=>x.text).join('\n');
+      const proposed = finalSummaryText+appendix;
+      const cost = estimateTokens(appendix);
+      const result = cost<=remaining && !original.inspect(proposed).failure ? audit(proposed) : null;
+      if(result?.pass && targetedRepair.elapsedMs+performance.now()-start <= repairMaxMsCap) {
+        finalSummaryText=proposed;
+        finalAudit=result; applied=true;
+        restoredItems.push(...lines.map(x=>x.entry));
+        targetedRepair.addedRows+=lines.length; targetedRepair.addedTokens+=cost;
+        targetedRepair.improved=true; targetedRepair.triggered=true;
+        targetedRepair.stopReason='verified_dialogue'; targetedRepair.budgetExhausted=false;
+      }
+    }
+    targetedRepair.elapsedMs=Number((targetedRepair.elapsedMs+performance.now()-start).toFixed(4));
+  }
+
+  let dialogueBlock=null;
+  if (opts.allowDialogueRepair===true && rawSummary.trim() && !finalAudit.pass &&
+      opts.dialogueBudget>0 && frameEntries.length<=maxRestoreAnchors) {
+    const block=quoteDialogueBlock({
+      entries:frameEntries,available:opts.originFrames,permit:opts.canReadOrigin,sessionId,
+      maxRows:maxRestoreAnchors,countTokens:estimateTokens,tokenBudget:opts.dialogueBudget
+    });
+    if(block){
+      // Reallocate the common budget between a timeline and attributed
+      // excerpts. Tier compaction preserves the recent events, open items,
+      // reversals, and task handoff. The full state remains on disk.
+      const head=opts.renderDialogueTimeline?.(block.tokens) ?? rawSummary;
+      const proposed=head+block.appendix;
+      const check=original.inspect(proposed);
+      const result=check.failure?null:audit(proposed);
+      if(result?.pass && !result.conflicts.length && !getExactRestoreRequiredCount(result)){
+        finalAudit=result;
+        finalSummaryText=proposed;
+        restoredItems.splice(0,restoredItems.length,...block.items);
+        dialogueBlock={rows:block.items.length,tokens:block.tokens,allReopened:true,
+          timelineTokens:estimateTokens(head),tiered:head!==rawSummary};
+        applied=true;
+      }
+    }
+  }
+
+  let preservedUsers = 0;
+  if (finalAudit.pass && !dialogueBlock && opts.allowDialogueRepair===true &&
+      opts.spareSpeechTokens>0 && maxRestoreAnchors>restoredItems.length &&
+      !original.inspect(finalSummaryText).failure) {
+    // Reopen a conserved excerpt only if its exact prior receipt survived
+    // the active ledger. A retired value, arbitrary scalar or assistant
+    // response must never acquire user authority on the next handoff.
+    const inherited = new Map(quoteRefs(prior).filter(x=>x.type==='user').map(x=>[x.seq,x]));
+    const eligible = [], carried = [];
+    const retired = new Set(original.origins?.retired || []);
+    for (const e of frameEntries) {
+      if (retired.has(e.seq)) continue;
+      const previous=inherited.get(e.seq);
+      if (previous && (e.type==='user'||e.type==='conserved') && e.text===previous.raw) {
+        carried.push({...e,type:'user'});
+      } else if (e.type==='user') eligible.push(e);
+    }
+    const cap=maxRestoreAnchors-restoredItems.length;
+    const common={available:opts.originFrames,permit:opts.canReadOrigin,sessionId,maxRows:cap,
+      countTokens:estimateTokens,already:finalSummaryText};
+    const existing=estimateTokens(finalSummaryText);
+    const remaining=Math.floor((opts.spareSpeechTokens-existing)/4);
+    // For unexpired prior quotes, reserve their cost before deciding whether
+    // this checkpoint is profitable. Do not silently trade them for a small
+    // gain. The ordinary net-savings gate below still has the last word.
+    const preservedBudget = Math.min(opts.dialogueBudget,Math.floor((opts.beforeSavingsLimit-existing)/4));
+    const retained=carried.length && preservedBudget>remaining
+      ? quoteOmittedUsers({...common,entries:carried,tokenBudget:preservedBudget}) : null;
+    const reserve=retained && retained.tokens>remaining;
+    const extra=reserve ? retained : quoteOmittedUsers({...common,entries:eligible.concat(carried),
+      tokenBudget:Math.min(remaining,opts.dialogueBudget)});
+    if(extra) {
+      const proposed=finalSummaryText+extra.appendix;
+      const result=estimateTokens(proposed)<=(reserve?opts.beforeSavingsLimit:opts.spareSpeechTokens) &&
+        !original.inspect(proposed).failure
+        ? audit(proposed) : null;
+      if(result?.pass && !getExactRestoreRequiredCount(result) && !result.conflicts.length &&
+          result.retention>=finalAudit.retention && result.criticalRetention>=finalAudit.criticalRetention) {
+        finalSummaryText=proposed;
+        finalAudit=result;
+        restoredItems.push(...extra.items);
+        preservedUsers=extra.items.length;
+        applied=true;
+      }
+    }
+  }
+
   const reverseCheck = typeof original.inspect === 'function'
     ? original.inspect(finalSummaryText)
     : {
@@ -2933,6 +3234,8 @@ export function applyHuanqiCompactionFidelityGate({
       enabled: true,
       gateVersion: 'v4.5.1',
       ...(original.origins ? { origins: original.origins } : {}),
+      ...(dialogueBlock ? {dialogueBlock} : {}),
+      ...(preservedUsers ? {preservedUsers} : {}),
       ...(openQuestionsOut?.ok && openQuestionsOut.manifest ? { openQuestions: openQuestionsOut.manifest } : {}),
       ...(openQuestionsOut && !openQuestionsOut.ok ? { openQuestionsError: openQuestionsOut.reason } : {}),
       preRetention: preAudit.retention,
@@ -2994,12 +3297,28 @@ function planNativeCompaction({
   }
 
   let rawFrames = null;
+  let revision = null;
   try {
-    const paged = readActiveFramesPaged(store, sid);
+    const paged = readActiveFramesPaged(store, sid, { committing: true });
+    if (paged?.blocked) return { done:true, result:staleCompaction(sid,paged.blocked,dryRun) };
+    revision = paged?.revision ?? null;
     rawFrames = paged ? paged.frames : null;
-    if (rawFrames === null && typeof store.load === 'function') {
+    if (rawFrames === null && typeof store.exists === 'function' && !store.exists(sid)) {
+      rawFrames = null;
+    } else if (rawFrames === null && typeof store.load === 'function') {
       const s = store.load(sid);
       rawFrames = s ? s.frames : null;
+      if(Array.isArray(rawFrames)){
+        revision={digest:sha256Hex(JSON.stringify(rawFrames))};
+        const checkpoint=rawFrames.findLast(f=>f?.type===SUMMARY_FRAME_TYPE&&f.kind!=='dejavu-continuity');
+        if(checkpoint) {
+          const lookup=scalarLookup(checkpoint,sid);
+          if(lookup.needed){
+            for(const frame of rawFrames) lookup.accept(frame);
+            rawFrames=rebindCheckpoint(rawFrames,checkpoint,sid,lookup,store.canReadOrigin?.bind(store));
+          }
+        }
+      }
     } else if (rawFrames === null && typeof store.tailFrames === 'function') {
       const t = store.tailFrames(sid, Math.max(60, Number(maxFrames) || 400));
       rawFrames = t ? t.frames : null;
@@ -3063,7 +3382,7 @@ function planNativeCompaction({
   }
 
   const normReason = String(reason || 'manual');
-  const autoGuard = !force && !dryRun && normReason === 'watermark';
+  const autoGuard = !force && normReason === 'watermark';
   const bTok = Number(budgetTokens);
   const hasTinyBudget = Number.isFinite(bTok) && bTok > 0 && bTok < 16000;
   const defaultMinCompact = hasTinyBudget ? Math.min(DEFAULT_MIN_COMPACT_TOKENS, Math.floor(bTok * 0.30)) : DEFAULT_MIN_COMPACT_TOKENS;
@@ -3098,14 +3417,14 @@ function planNativeCompaction({
     usageRatio,
   });
 
-  if (!force && !dryRun && effMinCompactTokens > 0 && built.toCompactTokens < effMinCompactTokens) {
+  if (!force && effMinCompactTokens > 0 && built.toCompactTokens < effMinCompactTokens) {
     return {
       done: true,
       result: {
         ok: true,
         compacted: false,
         wouldCommit: false,
-        dryRun: false,
+        dryRun: Boolean(dryRun),
         sessionId: sid,
         reason: normReason,
         skippedReason: 'low-savings',
@@ -3118,7 +3437,25 @@ function planNativeCompaction({
     };
   }
 
+  // In-memory stores have no stat identity. A deterministic digest also
+  // detects mutation of a frame in place without an append.
+  if (!revision && typeof store.load === 'function') revision = { digest: sha256Hex(JSON.stringify(rawFrames)) };
+  built.revision = revision;
   return built;
+}
+
+function staleCompaction(sid, skippedReason, dryRun=false) {
+  return {ok:true,sessionId:sid,dryRun:Boolean(dryRun),wouldCommit:false,compacted:false,
+    skippedReason,reason:skippedReason,savedTokens:0,fidelityBlockDetails:null};
+}
+
+function sameCompactionSource(store, plan) {
+  try {
+    const v=plan.revision;
+    if (v?.file && fileRevision(v.file)!==v.stamp) return false;
+    if (v?.digest && sha256Hex(JSON.stringify(store.load(plan.sid)?.frames))!==v.digest) return false;
+    return true;
+  } catch { return false; }
 }
 
 function buildCompactionSlicePlan({
@@ -3275,6 +3612,8 @@ function buildFidelityBlockDetails(fidelity, plan, proposedAfterTokens = null, a
     conflictCount: Number(fidelity.conflictCount || 0),
     missingCriticalCount,
     exactRestoreRequiredCount,
+    archivedToolCount: Number(fidelity.archive?.count || 0),
+    archiveFailedCount: Number(fidelity.archive?.failed || 0),
     missingCriticalByType: fidelity.missingCriticalByType && typeof fidelity.missingCriticalByType === 'object'
       ? { ...fidelity.missingCriticalByType }
       : {},
@@ -3301,17 +3640,56 @@ function buildFidelityBlockDetails(fidelity, plan, proposedAfterTokens = null, a
   };
 }
 
-function buildCompactionCandidate(store, plan, { summaryText, timelineState, workingThreadState, checkpointOpts = {} }) {
+function buildCompactionCandidate(store, plan, { summaryText, timelineState, workingThreadState, checkpointOpts = {}, keepPacked=false }) {
+  const permit = store.canReadOrigin?.bind(store) ?? checkpointOpts.canReadOrigin;
+  const archive = checkpointOpts.archiveHistoricalTools !== false &&
+    (typeof store.load === 'function' || typeof store.readFrames === 'function' || typeof store.dir === 'function') &&
+    isHuanqiFidelityGateEnabled(checkpointOpts)
+    ? archiveCompletedTools(plan.toCompact, plan.rawFrames, plan.sid, permit, frameToolText,{keepPacked})
+    : null;
+  // Spend at most a quarter of verified net tool savings on extra evidence.
+  // The other three quarters and the configured minimum net gain stay
+  // reserved. A supplied dialogue budget is always a hard ceiling.
+  const roomForSpeech = archive ? Math.max(0,
+    plan.toCompactTokens - Math.max(1,plan.minSavedTokens||0) - estimateTokens(archive.note) - 128) : 0;
+  let defaultCap = 4096;
+  if (roomForSpeech > defaultCap && plan.budgetTokens > 0) {
+    const released = Math.max(0, plan.toCompactTokens -
+      archive.projected.reduce((sum,f)=>sum+frameTokens(f),0) - estimateTokens(archive.note));
+    const slack = Math.min(released, roomForSpeech-defaultCap);
+    defaultCap = Math.max(defaultCap, Math.min(8192, Math.floor(plan.budgetTokens/8),
+      defaultCap + Math.floor(slack/4)));
+  }
   const gateOut = applyHuanqiCompactionFidelityGate({
-    frames: plan.toCompact,
+    frames: archive?.projected ?? plan.toCompact,
     summaryText,
     sessionId: plan.sid,
     coveredFromSeq: plan.coveredFromSeq,
     coveredToSeq: plan.coveredToSeq,
-    opts: { ...checkpointOpts, originFrames: plan.rawFrames, canReadOrigin: store.canReadOrigin?.bind(store) ?? checkpointOpts.canReadOrigin },
+    opts: { ...checkpointOpts, originFrames: plan.rawFrames, canReadOrigin: permit,
+      allowDialogueRepair: Boolean(archive && checkpointOpts.allowDialogueRepair !== false),
+      beforeSavingsLimit: archive ? plan.toCompactTokens - estimateTokens(archive.note) - 128 : 0,
+      spareSpeechTokens: !plan.enforceCacheBreakEven && checkpointOpts.preserveUserQuotes !== false ? roomForSpeech : 0,
+      dialogueBudget: Math.max(0,Math.min(defaultCap,
+        Number(checkpointOpts.dialogueBudget ?? defaultCap),roomForSpeech)),
+      renderDialogueTimeline: (quoteTokens)=>{
+        const room=plan.toCompactTokens - Math.max(1,plan.minSavedTokens||0) - quoteTokens - estimateTokens(archive?.note||'');
+        if(!timelineState || estimateTokens(summaryText)<=room) return summaryText;
+        const overhead=estimateTokens(renderTimelineCheckpoint({...timelineState,events:[]},checkpointOpts));
+        const events=applyTierBudget(timelineState.events||[], {
+          sessionId:plan.sid,tzOffsetMinutes:timelineState.tzOffsetMinutes,gapMs:timelineState.gapMs,
+          keepRelational:timelineState.keepRelational, maxTimelineTokens:Math.max(128,room-overhead)
+        });
+        return renderTimelineCheckpoint({...timelineState,events},checkpointOpts);
+      } },
   });
-  const finalSummaryText = gateOut.summaryText;
   const fidelity = gateOut.fidelity;
+  const finalSummaryText = archive && gateOut.summaryText ? gateOut.summaryText + '\n' + archive.note : gateOut.summaryText;
+  if (archive) {
+    fidelity.archive = archive.receipt;
+    fidelity.auditScope = 'dialogue-and-unarchived';
+    fidelity.summaryMode = fidelity.dialogueBlock ? 'verified-dialogue' : fidelity.targetedRepair?.stopReason === 'verified_dialogue' ? 'dialogue-repair' : 'timeline';
+  }
   const summaryTokens = estimateTokens(finalSummaryText);
   const afterTokens = summaryTokens + plan.tailTokens;
   const signedSavedTokens = plan.beforeTokens - afterTokens;
@@ -3359,6 +3737,18 @@ function buildCompactionCandidate(store, plan, { summaryText, timelineState, wor
     && cacheBreakEven.shouldReject
   );
   const wouldCommit = !fidelityBlocked && !negativeSavingsBlocked && !lowSavingsBlocked && !cacheBreakEvenBlocked;
+  // Removing extra anchors changes the remaining source's weight distribution.
+  // Recheck the more conservative candidate at most once, with identical gates.
+  if (!wouldCommit && !keepPacked && archive?.receipt.verifiedBundles>0 &&
+      !(fidelity.reasons || []).some(s=>UNRECOVERABLE_ORIGIN_REASONS.has(s))) {
+    const conservative=buildCompactionCandidate(store,plan,{
+      summaryText,timelineState,workingThreadState,checkpointOpts,keepPacked:true
+    });
+    if(conservative.wouldCommit){
+      conservative.fidelity.keptVerifiedBundles=archive.receipt.verifiedBundles;
+      return conservative;
+    }
+  }
   return {
     plan,
     summaryText,
@@ -3473,9 +3863,10 @@ function tryAdaptiveSafeBatchFallback(store, initialCandidate, { threadState, no
       cacheBreakPenaltyRatio: basePlan.cacheBreakPenaltyRatio,
       usageRatio: basePlan.usageRatio,
     });
+    subPlan.revision = basePlan.revision;
     const cand = buildDeterministicCandidateForPlan(store, subPlan, { threadState, now, checkpointOpts });
     const positiveSavings = cand.rawSavedTokens > 0;
-    const minCompactOk = basePlan.force || basePlan.dryRun || !(basePlan.minCompactTokens > 0) || subPlan.toCompactTokens >= basePlan.minCompactTokens;
+    const minCompactOk = basePlan.force || !(basePlan.minCompactTokens > 0) || subPlan.toCompactTokens >= basePlan.minCompactTokens;
     const accepted = Boolean(cand.wouldCommit && (!cand.fidelity.enabled || cand.fidelity.pass) && positiveSavings && minCompactOk);
     if (!accepted && isCandidateCloserToPassing(cand, bestFailedCand)) {
       bestFailedCand = cand;
@@ -3608,6 +3999,8 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
 
   const telemetry = {
     format: CHECKPOINT_TIMELINE_FORMAT,
+    auditExecution: cand.workerMs==null?'local':'worker',
+    ...(cand.workerMs!=null?{auditWorkerMs:cand.workerMs}:{}),
     threadCount: Array.isArray(cand.timelineState?.threads) ? cand.timelineState.threads.length : 0,
     eventCount: Array.isArray(cand.timelineState?.events) ? cand.timelineState.events.length : 0,
     flipCount: Array.isArray(cand.timelineState?.flips) ? cand.timelineState.flips.length : 0,
@@ -3768,9 +4161,7 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
     };
   }
 
-  if (cand.workingThreadState) {
-    saveThreadSidecar(store, activePlan.sid, cand.workingThreadState);
-  }
+  if (!sameCompactionSource(store, activePlan)) return staleCompaction(activePlan.sid,'source-changed');
 
   const summaryFrame = store.append(activePlan.sid, SUMMARY_FRAME_TYPE, {
     text: finalSummaryText,
@@ -3792,6 +4183,7 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
     createdAt: now.toISOString(),
   });
 
+  if (cand.workingThreadState) saveThreadSidecar(store, activePlan.sid, cand.workingThreadState);
   const eventFrame = store.append(activePlan.sid, FRAME.EVENT, {
     kind: 'huanqi-native-compact',
     reason: activePlan.reason,
@@ -3903,6 +4295,32 @@ export function compactNativeSession({
 /**
  * 异步版原生检查点压缩（Design §6.2：两段式「确定性骨架 + 同步模型填写与严格校验」，硬超时退回规则版）。
  */
+function evaluateLocalCompaction(store,{plan,skeleton,threadState,now,checkpointOpts}){
+  const timelineState = finalizeTimelineState(skeleton, checkpointOpts);
+  const summaryText = renderTimelineCheckpoint(timelineState, checkpointOpts);
+  const initialCandidate = buildCompactionCandidate(store, plan, {
+    summaryText,
+    timelineState,
+    workingThreadState: skeleton.workingThreadState,
+    checkpointOpts,
+  });
+  const { candidate, adaptiveFallback } = tryAdaptiveSafeBatchFallback(store, initialCandidate, {
+    threadState,
+    now,
+    checkpointOpts,
+  });
+  return {candidate,adaptiveFallback};
+}
+
+// Internal boundary. A worker holds no store, cannot write to a session,
+// and can only evaluate options whose inputs are structured-cloneable.
+export function evaluateIsolatedCompaction(payload){
+  const readOnly={load(){throw Error('worker cannot load live sessions')}};
+  const {candidate,adaptiveFallback}=evaluateLocalCompaction(readOnly,payload);
+  const {plan,...safe}=candidate;
+  return {candidate:safe,cut:plan.cut,coveredToSeq:plan.coveredToSeq,adaptiveFallback};
+}
+
 export async function compactNativeSessionAsync({
   store,
   sessionId,
@@ -3953,6 +4371,7 @@ export async function compactNativeSessionAsync({
     opts: checkpointOpts,
   });
 
+  if(callOpts?.signal?.aborted)return staleCompaction(plan.sid,'compaction-cancelled',dryRun);
   const wantModel = checkpointOpts.modelFill !== false && Boolean(llm);
   if (wantModel) {
     await fillTimelineWithModel(skeleton, {
@@ -3964,19 +4383,32 @@ export async function compactNativeSessionAsync({
     });
   }
 
-  const timelineState = finalizeTimelineState(skeleton, checkpointOpts);
-  const summaryText = renderTimelineCheckpoint(timelineState, checkpointOpts);
-  const initialCandidate = buildCompactionCandidate(store, plan, {
-    summaryText,
-    timelineState,
-    workingThreadState: skeleton.workingThreadState,
-    checkpointOpts,
-  });
-  const { candidate, adaptiveFallback } = tryAdaptiveSafeBatchFallback(store, initialCandidate, {
-    threadState,
-    now,
-    checkpointOpts,
-  });
+  const signal=callOpts?.signal;
+  if(signal?.aborted)return staleCompaction(plan.sid,'compaction-cancelled',dryRun);
+  if(!sameCompactionSource(store,plan))return staleCompaction(plan.sid,'source-changed',dryRun);
+  const payload={plan,skeleton,threadState,now,checkpointOpts};
+  const useWorker=checkpointOpts.auditWorker!==false && !store.canReadOrigin && !checkpointOpts.canReadOrigin &&
+    Boolean(plan.revision) && (checkpointOpts.auditWorker===true || plan.toCompactTokens>=6000 || plan.toCompact.length>=96);
+  const job=useWorker ? await runCompactionJob(payload,signal) : null;
+  if(job?.skipped)return staleCompaction(plan.sid,job.skipped,dryRun);
+  const {candidate,adaptiveFallback}=job??evaluateLocalCompaction(store,payload);
+  if(job){
+    // Only scalar boundaries return across the worker boundary. Recompute
+    // token counts on the caller side and bind to the same live revision.
+    const cut=job.cut;
+    if(!Number.isSafeInteger(cut)||cut<1||cut>plan.cut) return staleCompaction(plan.sid,'invalid-cut',dryRun);
+    const activePlan=cut===plan.cut?plan:buildCompactionSlicePlan({...plan,cut});
+    activePlan.revision=plan.revision;
+    if(activePlan.coveredToSeq!==job.coveredToSeq ||
+       activePlan.beforeTokens-(estimateTokens(candidate.finalSummaryText)+activePlan.tailTokens)!==candidate.signedSavedTokens ||
+       (candidate.wouldCommit && candidate.fidelity.enabled && !candidate.fidelity.pass)) {
+      return staleCompaction(plan.sid,'candidate-mismatch',dryRun);
+    }
+    candidate.plan=activePlan;
+    candidate.workerMs=job.workerMs;
+  }
+  if(signal?.aborted)return staleCompaction(plan.sid,'compaction-cancelled',dryRun);
+  if(!sameCompactionSource(store,plan))return staleCompaction(plan.sid,'source-changed',dryRun);
   return commitNativeCompaction(store, candidate.plan, {
     summaryText: candidate.summaryText,
     timelineState: candidate.timelineState,
@@ -4247,6 +4679,59 @@ function formatImageDegradedPlaceholder(ref) {
   return `[图片附件未水合/已过期: ${ref.id} (${ref.mime}, ${ref.bytes}B)]`;
 }
 
+function isProjectableImageItem(im) {
+  if (!im || typeof im !== 'object') return false;
+  return Boolean(
+    im.data
+    || im.url
+    || im.image_url
+    || (im.type === 'image_ref' && typeof im.relPath === 'string' && im.relPath.trim())
+  );
+}
+
+/**
+ * 从 <attachmentsDir>/<relPath> 安全水合 CAS image_ref 为标准 inline image 块。
+ * 严格校验路径穿越与符号链接，绝不读取 attachmentsDir 之外的任何文件。
+ */
+function resolveCasImageRef(item, attachmentsDir) {
+  if (!item || item.type !== 'image_ref' || typeof item.relPath !== 'string') {
+    return { ok: false, reason: 'invalid_image_ref' };
+  }
+  const relRaw = item.relPath.trim();
+  if (!relRaw || relRaw.includes('\0')) {
+    return { ok: false, reason: 'invalid_image_ref' };
+  }
+  const dirStr = typeof attachmentsDir === 'string' ? attachmentsDir.trim() : '';
+  if (!dirStr) {
+    return { ok: false, reason: 'no_attachments_dir' };
+  }
+  const baseAbs = path.resolve(dirStr);
+  const targetAbs = path.resolve(baseAbs, relRaw);
+  const rel = path.relative(baseAbs, targetAbs);
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+    return { ok: false, reason: 'path_traversal' };
+  }
+  try {
+    const lst = fs.lstatSync(targetAbs);
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      return { ok: false, reason: 'invalid_blob_target' };
+    }
+    const buf = fs.readFileSync(targetAbs);
+    if (!buf.length) return { ok: false, reason: 'empty_blob' };
+    return {
+      ok: true,
+      block: {
+        type: 'image',
+        mediaType: String(item.mediaType || item.media_type || 'image/png'),
+        data: buf.toString('base64'),
+      },
+    };
+  } catch (err) {
+    const code = err && err.code;
+    return { ok: false, reason: code === 'ENOENT' ? 'blob_missing_on_disk' : 'blob_unreadable' };
+  }
+}
+
 /** 将历史帧序列转为消息数组并定位锚点 user 索引（自动合并并发 TOOL_CALL，绝不产生连续两条 user，且 messages 中 0 条中间 system）。 */
 export function framesToDialogWithMeta(frames, {
   latestImages = null,
@@ -4298,9 +4783,9 @@ export function framesToDialogWithMeta(frames, {
         fr
         && fr.type === FRAME.USER
         && Array.isArray(fr.images)
-        && fr.images.some((im) => im && (im.data || im.url || im.image_url))
+        && fr.images.some((im) => isProjectableImageItem(im))
       ) {
-        const validCount = fr.images.filter((im) => im && (im.data || im.url || im.image_url)).length;
+        const validCount = fr.images.filter((im) => isProjectableImageItem(im)).length;
         if (validCount <= remaining || (keepImageIndices.size === 0 && !hasLatestImages)) {
           keepImageIndices.add(i);
           remaining = Math.max(0, remaining - validCount);
@@ -4314,7 +4799,7 @@ export function framesToDialogWithMeta(frames, {
         fr
         && fr.type === FRAME.USER
         && Array.isArray(fr.images)
-        && fr.images.some((im) => im && (im.data || im.url || im.image_url))
+        && fr.images.some((im) => isProjectableImageItem(im))
       ) {
         keepImageIndices.add(i);
         break;
@@ -4403,7 +4888,18 @@ export function framesToDialogWithMeta(frames, {
         if (keepImageIndices.has(idx) && Array.isArray(f.images) && f.images.length) {
           for (const im of f.images) {
             if (!im || typeof im !== 'object') continue;
-            if (im.type === 'image_url' && im.image_url) {
+            if (im.type === 'image_ref' && im.relPath) {
+              const resolved = resolveCasImageRef(im, attachmentsDir);
+              if (resolved.ok && resolved.block) {
+                imgsForFrame.push(resolved.block);
+              } else {
+                const label = im.casSha256 ? String(im.casSha256).slice(0, 12) : 'cas';
+                const mt = String(im.mediaType || im.media_type || 'image/png');
+                const bytes = Number(im.bytes) || 0;
+                fallbackNotes.push(`[图片附件未水合/已过期: ${label} (${mt}, ${bytes}B)]`);
+                degradedAttachments.push({ id: im.casSha256 || null, reason: resolved.reason || 'blob_missing_on_disk' });
+              }
+            } else if (im.type === 'image_url' && im.image_url) {
               imgsForFrame.push({ type: 'image_url', image_url: im.image_url });
             } else if (im.data) {
               imgsForFrame.push({
@@ -5377,12 +5873,35 @@ export function assembleSixSlotMessages({
     const effectiveMinTurns = (input !== null && input !== undefined)
       ? Math.max(minTurns, 0)
       : Math.max(minTurns, 1); // 无独立 input 时，history 最后一轮包含 Slot ⑥ input，绝不能裁光
-    while (totalTokens > budget && turns.length > effectiveMinTurns) {
-      const dropped = turns.shift();
-      droppedHistoryMessages += dropped.length;
-      keptHistory = rebuildWithLeadingCheckpoints(turns.flat());
+    if (tailMode && input == null && turns.length > effectiveMinTurns) {
+      // No tail material is merged into history on this path. The tokenizer
+      // charges a sum of per-message costs, so only a newly leading user
+      // message can change (pinned checkpoint + its original content).
+      // Evaluate *every* boundary in order; monotonicity isn't assumed.
+      const fixed = totalTokens - countCtx(keptHistory);
+      const costs = turns.map(countCtx);
+      let remaining = costs.reduce((a, b) => a + b, 0);
+      let cut = 0;
+      while (turns.length - cut > effectiveMinTurns) {
+        remaining -= costs[cut];
+        droppedHistoryMessages += turns[cut++].length;
+        const head = turns[cut][0];
+        const boundary = countCtx(rebuildWithLeadingCheckpoints([head])) - countMsg(head);
+        if (fixed + remaining + boundary <= budget) break;
+      }
+      keptHistory = rebuildWithLeadingCheckpoints(turns.slice(cut).flat());
       assembled = buildCurrent();
       totalTokens = measure(assembled);
+    } else {
+      // Explicit input or an older tail format can merge with the last
+      // message. Keep the general serializer as the authority in these modes.
+      while (totalTokens > budget && turns.length > effectiveMinTurns) {
+        const dropped = turns.shift();
+        droppedHistoryMessages += dropped.length;
+        keptHistory = rebuildWithLeadingCheckpoints(turns.flat());
+        assembled = buildCurrent();
+        totalTokens = measure(assembled);
+      }
     }
   }
 
@@ -6119,15 +6638,18 @@ export function prepareHarnessContext({
   const loadAndProject = (forceBatchFold = false) => {
     const paged = readActiveFramesPaged(store, sid);
     let raw = paged ? paged.frames : [];
-    if (!raw.length && store && typeof store.load === 'function') {
+    if (paged === null && store && typeof store.load === 'function' && (typeof store.exists !== 'function' || store.exists(sid))) {
       const full = store.load(sid);
       if (full && Array.isArray(full.frames)) raw = full.frames;
     }
-    if (!raw.length && store && typeof store.recent === 'function') raw = store.recent(sid, fetchLimit);
+    if (paged === null && !raw.length && store && typeof store.recent === 'function' && (typeof store.exists !== 'function' || store.exists(sid))) {
+      raw = store.recent(sid, fetchLimit);
+    }
     const win = selectActiveWindowFrames(raw);
     // A checkpoint whose original is gone must not reconstruct it on a read.
-    if (win.checkpoint?.compactionFidelity?.origins &&
-        !verifyOrigins(win.checkpoint.compactionFidelity.origins, raw, sid, stripRuntimeInjectForFidelity, store.canReadOrigin?.bind(store)).ok) {
+    if (verifyQuotes(win.checkpoint,raw,sid,store.canReadOrigin?.bind(store)) ||
+        (win.checkpoint?.compactionFidelity?.origins &&
+        !verifyOrigins(win.checkpoint.compactionFidelity.origins, raw, sid, stripRuntimeInjectForFidelity, store.canReadOrigin?.bind(store)).ok)) {
       win.frames=win.frames.filter(f=>f!==win.checkpoint);
       win.checkpoint=null;
     }

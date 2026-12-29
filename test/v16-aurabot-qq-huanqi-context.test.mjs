@@ -597,11 +597,31 @@ test('6. 换气双栖自愈：跨轮退化 intervene & 流式 HuanqiBreak 触发
     };
     const breakLoop = new AgentLoop({ store, llm: breakLlm, tools, config: cfgBreak });
     const breakEvents = [];
-    const breakRes = await breakLoop.turn(sidBreak, (ev) => breakEvents.push(ev), { keepTailFrames: 4, autoCompact: false });
+    // The original tiny conversation triggers the guard, but its full text
+    // is shorter than even the checkpoint header. It must not expand history.
+    const shortEvents=[];
+    const shortRes=await breakLoop.turn(sidBreak,ev=>shortEvents.push(ev),{keepTailFrames:4,autoCompact:false});
+    assert.ok(shortRes.huanqiBreak);
+    assert.equal(shortRes.nativeCompact,undefined);
+    assert.equal(shortRes.nativeCompactSkip?.skippedReason,'no-net-savings');
+    assert.ok(shortEvents.some(e=>e.kind==='context_compact_skipped'&&e.savedTokens===0));
+    assert.equal(store.load(sidBreak).frames.some(f=>f.type===SUMMARY_FRAME_TYPE),false);
+
+    // Keep the positive integration assertion on a genuinely compressible
+    // history. Both paths use the same guard settings and LLM stub.
+    const sidLong=store.create(dir,null,{id:'s_huanqi_long_break'}).id;
+    for(let i=1;i<=14;i++) {
+      store.append(sidLong,FRAME.USER,{text:`资料核对第 ${i}`+'核对资料。'.repeat(60)});
+      store.append(sidLong,FRAME.ASSISTANT,{text:'已完成核对。'.repeat(60)});
+    }
+    store.append(sidLong,FRAME.USER,{text:'触发流式循环'});
+    const breakRes = await breakLoop.turn(sidLong, (ev) => breakEvents.push(ev), { keepTailFrames: 4, autoCompact: false });
 
     assert.ok(breakRes.huanqiBreak, '流式周期重复应触发 huanqiBreak');
     assert.ok(breakRes.nativeCompact && breakRes.nativeCompact.compacted, 'HuanqiBreak 应触发原生会话原地检查点自愈压缩');
     assert.ok(breakEvents.some((e) => e.kind === 'context_compacted' && e.reason === 'huanqi-break'));
+    assert.ok(breakRes.nativeCompact.savedTokens>0);
+    assert.equal(breakRes.nativeCompact.fidelity.pass,true);
 
     // C) 双栖分流器：原生会话走 compactNativeSession，DSH 宿主会话（带 meta.seq）走 dshIntervene
     const sidDsh = store.create(dir, null, { id: 'session-dsh-host-demo' }).id;

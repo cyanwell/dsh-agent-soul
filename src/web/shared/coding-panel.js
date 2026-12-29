@@ -539,8 +539,8 @@ export function mountCodingPanel(rootEl, deps = {}) {
     if (destroyed) return;
     if (res && res.ok) {
       state.worktrees = state.worktrees.filter((w) => w.id !== worktreeId);
-      setStatus(`已回收 Worktree ${worktreeId}（释放 ${formatBytes(res.reclaimedBytes)}）。`, 'ok');
-      toast('Worktree 已清理', 'ok');
+      setStatus(res.metadataOnly ? '已移除登记，没有删除项目文件。' : `已回收 Worktree ${worktreeId}（释放 ${formatBytes(res.reclaimedBytes)}）。`, 'ok');
+      toast(res.metadataOnly ? '已移除登记' : 'Worktree 已清理', 'ok');
     } else {
       setStatus((res && res.error) || '清理 Worktree 失败', 'bad');
     }
@@ -553,9 +553,9 @@ export function mountCodingPanel(rootEl, deps = {}) {
     const res = await apiPost(`/api/coding/worktrees/${encodeURIComponent(worktreeId)}/integrate`, {});
     state.busy = false;
     if (destroyed) return;
-    if (res && res.ok && res.worktree) {
+    if (res && res.ok && res.worktree && res.integrated && res.mergedSha) {
       state.worktrees = state.worktrees.map((w) => (w.id === worktreeId ? res.worktree : w));
-      setStatus(`Worktree ${worktreeId} 已标记整合完成。`, 'ok');
+      setStatus(res.noOp ? '工作区没有待整合的差异。' : `已整合到提交 ${String(res.mergedSha).slice(0,12)}。`, 'ok');
     } else {
       setStatus((res && res.error) || '整合 Worktree 失败', 'bad');
     }
@@ -789,7 +789,7 @@ export function mountCodingPanel(rootEl, deps = {}) {
                 <span class="cp-help cp-mono" style="margin-left:8px">基线 ${escapeHtml(wt.baseRef)} · ${escapeHtml(wt.workspaceRel)}</span>
               </div>
               <div class="cp-row">
-                <span class="cp-chip" data-tone="${wt.dirty ? 'warn' : 'ok'}">${wt.dirty ? '有未提交更改' : '净树'}</span>
+                <span class="cp-chip" data-tone="${wt.metadataOnly || wt.dirty ? 'warn' : 'ok'}">${wt.metadataOnly ? '仅登记' : wt.dirty ? '有未提交更改' : '净树'}</span>
                 ${wt.locked ? '<span class="cp-chip" data-tone="bad">已锁定</span>' : ''}
                 <span class="cp-chip cp-mono">${escapeHtml(formatBytes(wt.diskBytes))}</span>
               </div>
@@ -797,8 +797,8 @@ export function mountCodingPanel(rootEl, deps = {}) {
             <div class="cp-between">
               <span class="cp-help">任务归属：${escapeHtml(wt.taskId || '未绑定')} · 状态：${escapeHtml(wt.status)}</span>
               <div class="cp-row">
-                <button type="button" class="cp-btn" data-cp-wt-integrate="${escapeHtml(wt.id)}" ${state.busy ? 'disabled' : ''}>整合</button>
-                <button type="button" class="cp-btn cp-btn-danger" data-cp-wt-cleanup="${escapeHtml(wt.id)}" ${(wt.locked || state.busy) ? 'disabled' : ''}>一键清理</button>
+                <button type="button" class="cp-btn" data-cp-wt-integrate="${escapeHtml(wt.id)}" ${wt.metadataOnly || state.busy ? 'disabled' : ''}>${wt.metadataOnly ? '未建工作区' : '整合'}</button>
+                <button type="button" class="cp-btn cp-btn-danger" data-cp-wt-cleanup="${escapeHtml(wt.id)}" ${(wt.locked || state.busy) ? 'disabled' : ''}>${wt.metadataOnly ? '移除登记' : '一键清理'}</button>
               </div>
             </div>
           </div>

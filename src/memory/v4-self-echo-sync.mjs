@@ -12,7 +12,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { openDatabase, configureConnection } from '../db/engine.mjs';
 import { echoSourceIdFor } from '../db/schema.mjs';
+import { auditNativeEchoSource } from '../db/echo-integrity.mjs';
 import { buildSearchText } from '../db/search.mjs';
+import { isMachineUser } from './huanqi/history-archive.mjs';
 import { classifyEchoWordContent } from '../db/echo-injection-guard.mjs';
 
 const SQLITE_HEADER_PREFIX = 'SQLite format 3\0';
@@ -97,7 +99,11 @@ function extractDialogueFrames(store, sessionId, maxSeq = -1) {
     const rawType = String(f.type || f.role || '').toLowerCase();
     if (rawType === 'reasoning' || rawType === 'thinking') continue;
     if (rawType !== 'user' && rawType !== 'assistant') continue;
-    if (rawType === 'user') turnCounter += 1;
+    if (rawType === 'user') {
+      turnCounter += 1;
+      if (isMachineUser(f.type==='user'?f:{...f,type:'user'})) continue;
+    }
+    if (f.deleted || f.revoked || f.redacted || f.accessDenied || f.readable===false || f.truncated) continue;
 
     const kind = String(f.kind || 'say').toLowerCase();
     if (kind === 'reasoning' || kind === 'thinking') continue;
@@ -142,6 +148,7 @@ function runSyncOnce({ dbPath, sessionsRoot, sessionId, store, readonly = false 
       !tableExists(db, 'echo_index_sources')
       || !tableExists(db, 'echo_words')
       || !tableExists(db, 'echo_words_fts')
+      || !tableExists(db, 'echo_source_builds')
     ) {
       return { ok: true, skipped: 'tables-missing', inserted: 0 };
     }
@@ -165,7 +172,11 @@ function runSyncOnce({ dbPath, sessionsRoot, sessionId, store, readonly = false 
     db.exec('BEGIN IMMEDIATE');
     inTx = true;
 
-    const srcExists = db.prepare('SELECT 1 FROM echo_index_sources WHERE echo_source_id = ?').get(echoSourceId);
+    const srcExists = db.prepare('SELECT state,source_version,namespace FROM echo_index_sources WHERE echo_source_id = ?').get(echoSourceId);
+    if (srcExists && (srcExists.state !== 'committed' || srcExists.source_version !== V4_SELF_SOURCE_VERSION ||
+        srcExists.namespace !== V4_SELF_NAMESPACE)) throw new Error('source state changed');
+    const previous = srcExists ? auditNativeEchoSource(db, echoSourceId) : null;
+    if (srcExists && !previous?.valid) throw new Error('native live source receipt mismatch');
     if (!srcExists) {
       db.prepare(
         'INSERT INTO echo_index_sources ('
@@ -213,9 +224,22 @@ function runSyncOnce({ dbPath, sessionsRoot, sessionId, store, readonly = false 
       'INSERT INTO echo_words_fts (search_text, raw_text, echo_source_id, word_ord, session, seq) VALUES (?,?,?,?,?,?)'
     );
 
+    // A different host may have filled the gap while this process loaded
+    // the session. Re-check the frontier under the writer lease.
+    const lockedMax = Number(db.prepare(
+      'SELECT COALESCE(MAX(seq), -1) AS m FROM echo_words WHERE echo_source_id=? AND session=?'
+    ).get(echoSourceId,sid)?.m ?? -1);
+    if (lockedMax < maxSeq) throw new Error('source was replaced during sync');
     let inserted = 0;
-    let highestSeq = Math.max(0, maxSeq);
+    // A newly started session often has lower seq than earlier conversations.
+    // Retain a witness for the cross-session maximum without invalidating an
+    // in-progress cold sweep on a pure append.
+    let highestSeq = previous?.seq ?? -1;
+    let witnessOrd = previous?.at ?? -1;
+    const staged=new Set();
     for (const item of pendingFrames) {
+      if(item.seq<=lockedMax || staged.has(item.seq))continue;
+      staged.add(item.seq);
       const hash = crypto.createHash('sha256')
         .update(`${echoSourceId}:${sid}:${item.seq}:${item.text}`, 'utf8')
         .digest('hex');
@@ -247,17 +271,27 @@ function runSyncOnce({ dbPath, sessionsRoot, sessionId, store, readonly = false 
           ? built
           : String(built?.searchText ?? built?.text ?? item.text);
         insFts.run(searchStr, item.text, echoSourceId, nextOrd, sid, item.seq);
+        if (item.seq > highestSeq) {
+          highestSeq = item.seq;
+          witnessOrd = nextOrd;
+        }
         nextOrd += 1;
         inserted += 1;
       }
-      if (item.seq > highestSeq) highestSeq = item.seq;
     }
 
     if (inserted > 0) {
-      const totalRow = db.prepare('SELECT COUNT(*) AS n FROM echo_words WHERE echo_source_id = ?').get(echoSourceId);
-      db.prepare(
-        'UPDATE echo_index_sources SET words_count = ?, cursor_seq = MAX(cursor_seq, ?), imported_at = ? WHERE echo_source_id = ?'
-      ).run(Number(totalRow?.n ?? nextOrd), highestSeq, nowIso, echoSourceId);
+      // The source and both tables are updated atomically. Count only
+      // successful INSERTs, without recounting the entire history per turn.
+      const words = (previous?.words ?? 0) + inserted;
+      if (nextOrd !== words || witnessOrd < 0 || !Number.isSafeInteger(highestSeq)) {
+        throw new Error('invalid native live frontier');
+      }
+      const receipt = JSON.stringify({kind:V4_SELF_SOURCE_VERSION, seq:highestSeq, words, at:witnessOrd});
+      const write = db.prepare(
+        'UPDATE echo_index_sources SET words_count = ?, cursor_seq = ?, cursor_json = ?, imported_at = ? WHERE echo_source_id = ?'
+      ).run(words, highestSeq, receipt, nowIso, echoSourceId);
+      if (Number(write.changes) !== 1) throw new Error('native source disappeared');
     }
 
     db.exec('COMMIT');

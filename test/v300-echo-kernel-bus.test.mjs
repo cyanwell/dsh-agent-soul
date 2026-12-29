@@ -383,6 +383,10 @@ test('5. 回归：Darwin-Evaluator 真实写入 mo_ledger_supersede + POST /api/
     dataDir: env.tmpDir,
     db: env.db,
     verifyDarwinApprovalTicket: verifyTestTicket,
+    ...(process.env.AGENT_SOUL_TEST_BGE_DIR ? {
+      darwinOnnxTier: 'bge-small-zh',
+      darwinModelDir: process.env.AGENT_SOUL_TEST_BGE_DIR,
+    } : {}),
   });
 
   // 启动即应成功从磁盘字符串目录加载活跃基因组（source === 'disk'）
@@ -479,7 +483,9 @@ test('5. 回归：Darwin-Evaluator 真实写入 mo_ledger_supersede + POST /api/
         body: JSON.stringify({ generations: 1, populationSize: 4, dryRun: true }),
       }).then((r) => r.json());
       assert.equal(httpEvo.ok, true);
+      assert.ok(httpEvo.baseline, 'Real BGE baseline missing: ' + (httpEvo.reason || 'unknown'));
       assert.equal(typeof httpEvo.baseline.objectiveScore, 'number');
+      assert.ok(Number.isFinite(httpEvo.baseline.objectiveScore));
 
       // POST /api/echo/darwin/rollback 精确回滚至第 0 代
       const httpRb = await fetch(`${base}/api/echo/darwin/rollback`, {
@@ -501,6 +507,28 @@ test('5. 回归：Darwin-Evaluator 真实写入 mo_ledger_supersede + POST /api/
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }
+  } finally {
+    kernel.close();
+    env.cleanup();
+  }
+});
+
+test('Darwin keeps an unavailable encoder distinct from a scored baseline', async () => {
+  const env = seedTestMetaDb();
+  const kernel = createEchoMemoryKernel({
+    dataDir: env.tmpDir, db: env.db, darwinOnnxTier: 'bge-small-zh',
+    darwinModelDir: path.join(env.tmpDir, 'missing'),
+    verifyDarwinApprovalTicket: verifyTestTicket,
+  });
+  try {
+    const before = kernel.getDarwinSnapshot();
+    const proposal = await kernel.evolveNow({dryRun:true, generations:1, populationSize:4});
+    assert.equal(proposal.status, 'PROPOSAL_ONLY');
+    assert.equal(proposal.reason, 'DARWIN_ONNX_UNAVAILABLE');
+    assert.equal(proposal.baseline, null);
+    assert.equal(proposal.champion, null);
+    assert.equal(proposal.promoted, false);
+    assert.deepEqual(kernel.getDarwinSnapshot().activeGenome, before.activeGenome);
   } finally {
     kernel.close();
     env.cleanup();

@@ -269,11 +269,11 @@ test('1. Schema v15 幂等迁移 + mo_ledger_supersede 旁路双时态链 + MO_A
     const fx = buildHybridFixture(dir);
     try {
       const db = fx.store.db;
-      assert.equal(SCHEMA_VERSION, 15);
+      assert.ok(SCHEMA_VERSION >= 15, `expected SCHEMA_VERSION >= 15, got ${SCHEMA_VERSION}`);
       // 幂等二次迁移不报错
       const mig2 = fx.store.migrate();
       assert.equal(mig2.applied.length, 0);
-      assert.equal(mig2.current, 15);
+      assert.equal(mig2.current, SCHEMA_VERSION);
 
       // 索引核验
       const idxs = db

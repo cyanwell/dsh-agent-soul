@@ -10,6 +10,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { FRAME, newSessionId, nowMs, sessionHeader, extractText } from './frame.mjs';
 import {
   classifySessionSource,
@@ -153,6 +154,74 @@ function yieldToLoop() {
   });
 }
 
+const CAS_OFFLOAD_MIN_CHARS = 16384;
+
+function mediaTypeToExt(mediaType) {
+  const mt = String(mediaType || '').toLowerCase().split(';')[0].trim();
+  if (mt === 'image/png') return 'png';
+  if (mt === 'image/jpeg' || mt === 'image/jpg') return 'jpg';
+  if (mt === 'image/webp') return 'webp';
+  if (mt === 'image/gif') return 'gif';
+  if (mt === 'image/bmp') return 'bmp';
+  if (mt === 'image/svg+xml') return 'svg';
+  if (mt === 'image/avif') return 'avif';
+  return 'bin';
+}
+
+function offloadInlineImageToCas(img, attachmentsDir) {
+  if (!img || typeof img !== 'object') return img;
+  if (img.type !== undefined && img.type !== 'image') return img;
+  if (typeof img.data !== 'string' || img.data.length <= CAS_OFFLOAD_MIN_CHARS) return img;
+  if (process.env.AGENT_SOUL_READONLY === '1') return img;
+
+  try {
+    let rawB64 = img.data;
+    let mediaType = String(img.mediaType || img.media_type || 'image/png').trim() || 'image/png';
+    if (rawB64.startsWith('data:')) {
+      const m = rawB64.match(/^data:([^;,\s]+);base64,(.+)$/s);
+      if (m) {
+        if (!img.mediaType && !img.media_type && m[1]) mediaType = m[1].trim();
+        rawB64 = m[2];
+      }
+    }
+    const buf = Buffer.from(rawB64, 'base64');
+    if (!buf.length) return img;
+
+    const casSha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    const shard = casSha256.slice(0, 2);
+    const ext = mediaTypeToExt(mediaType);
+    const fileName = `${casSha256}.${ext}`;
+    const relPath = `cas/${shard}/${fileName}`;
+    const targetDir = path.join(attachmentsDir, 'cas', shard);
+    const targetPath = path.join(targetDir, fileName);
+
+    if (!fs.existsSync(targetPath)) {
+      fs.mkdirSync(targetDir, { recursive: true });
+      const tmpPath = `${targetPath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
+      fs.writeFileSync(tmpPath, buf);
+      try {
+        fs.renameSync(tmpPath, targetPath);
+      } catch (renameErr) {
+        // 并发写入同 SHA-256 目标已存在时，清理临时文件即可
+        try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+        if (!fs.existsSync(targetPath)) throw renameErr;
+      }
+    }
+
+    return {
+      type: 'image_ref',
+      casSha256,
+      mediaType,
+      bytes: buf.length,
+      relPath,
+      ...(img.name ? { name: img.name } : {}),
+    };
+  } catch {
+    // 写盘失败时回退保留原 inline image，绝不破坏 append
+    return img;
+  }
+}
+
 export class SessionStore {
   constructor(dataDir) {
     this.root = path.join(dataDir, 'sessions');
@@ -228,6 +297,7 @@ export class SessionStore {
     /** 大容器尾部 nextSeq 缓存（key=sid, value={ size, nextSeq }），按文件字节长度精确校验跨进程安全，消除每帧重读 64KB 尾部 */
     this.tailSeqCache = new Map();
     this.maxTailSeqCache = 256;
+    this.frameCountByStamp = new Map();
   }
 
   attachKernel(kernel) {
@@ -235,6 +305,16 @@ export class SessionStore {
   }
 
   dir(id) { return path.join(this.root, id); }
+
+  /** O(1) 检查会话是否存在（仅 statSync frames.jsonl，绝不加载或解析文件，<0.1ms）。 */
+  exists(id) {
+    if (!id || typeof id !== 'string') return false;
+    try {
+      return fs.statSync(path.join(this.dir(id), 'frames.jsonl')).isFile();
+    } catch {
+      return false;
+    }
+  }
 
   /** 新建会话（写帧 0） */
   /**
@@ -247,7 +327,7 @@ export class SessionStore {
     const o = opts || {};
     const id = o.id ? String(o.id) : newSessionId();
 
-    const existing = this.load(id);
+    const existing = this.readHeader(id);
     if (existing) return existing.header;
 
     const d = this.dir(id);
@@ -1469,6 +1549,59 @@ export class SessionStore {
     }
   }
 
+  /**
+   * Snapshot a bounded set of sequence numbers (or just count valid frames).
+   * Read each session once and release each unmatched frame immediately.
+   * Sparse sequence numbers and malformed lines forbid inferring the total
+   * from the last seq. File changes during a scan invalidate the result.
+   */
+  async selectFrames(id, sequenceNumbers = [], { preview = false } = {}) {
+    if (typeof id !== 'string' || !id || id === '.' || id === '..' ||
+        /[\\/:\0]/u.test(id) || !Array.isArray(sequenceNumbers) || sequenceNumbers.length > 4096) {
+      throw Object.assign(new Error('会话或帧范围无效'),{code:'INVALID_SESSION_SELECTION'});
+    }
+    const wanted = new Set(sequenceNumbers.filter(Number.isSafeInteger));
+    const file = path.join(this.dir(id), 'frames.jsonl');
+    const stamp = async () => {
+      try {
+        if (!(await fs.promises.lstat(this.dir(id))).isDirectory()) return null;
+        const st = await fs.promises.lstat(file);
+        if (!st.isFile()) return null;
+        return [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(':');
+      } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      }
+    };
+    for (let pass=0; pass<2; pass++) {
+      const before = await stamp();
+      if (!before) return null;
+      const known = this.frameCountByStamp.get(id);
+      if (!wanted.size && known?.stamp === before) return {count:known.count, frames:[]};
+      const matches = [], seen = new Set();
+      let count = 0;
+      await this.#scanTextLines(file, line => {
+        let frame;
+        try { frame = JSON.parse(line); } catch { return; }
+        if (!frame || typeof frame !== 'object' || Array.isArray(frame)) return;
+        count++;
+        if (!wanted.has(frame.seq)) return;
+        if (seen.has(frame.seq)) throw Object.assign(new Error('同一会话的序号重复，无法确定原件'),{code:'AMBIGUOUS_FRAME'});
+        seen.add(frame.seq);
+        matches.push(preview ? {
+          seq:frame.seq, type:frame.type,
+          text:String(frame.content || frame.text || frame.name || frame.message || '').slice(0,160),
+        } : frame);
+      }, 256 * 1024);
+      if (before === await stamp()) {
+        if (this.frameCountByStamp.size >= 256) this.frameCountByStamp.delete(this.frameCountByStamp.keys().next().value);
+        this.frameCountByStamp.set(id,{stamp:before,count});
+        return {count,frames:matches};
+      }
+    }
+    throw Object.assign(new Error('会话在读取时持续变化，请重新读取'),{code:'SESSION_CHANGED'});
+  }
+
   /** 文件指纹：size + mtime。★ 用来发现「别的进程写了这个会话」 */
   #stamp(id) {
     try {
@@ -1507,7 +1640,7 @@ export class SessionStore {
     const __t0 = Date.now();
     let __size = 0;
     try { __size = fs.statSync(f).size; } catch { /* 读不到就让下面的 readFileSync 抛 */ }
-    if (__size >= 32 * 1048576) {
+    if (__size >= 8 * 1048576) {
       try {
         let __stack = '';
         try { __stack = String(new Error().stack || '').split('\n').slice(2, 5).map((l) => l.trim().replace(/^at\s+/, '').replace(/^.*agent-soul[\\/]/, '')).join(' <- '); } catch { /* ignore */ }
@@ -1672,6 +1805,13 @@ export class SessionStore {
     const clean = {};
     for (const [k, v] of Object.entries(payload || {})) {
       if (v !== undefined && k !== 'seq' && k !== 't' && k !== 'type') clean[k] = v;
+    }
+
+    // CAS Media Blob Offload：大体积 inline base64 图片自动去重落盘至 <attachmentsDir>/cas/<ab>/<sha256>.<ext>，
+    // frames.jsonl 仅保留轻量 image_ref 指针；任何磁盘错误自动回退保留 inline image。
+    if (Array.isArray(clean.images) && clean.images.length > 0) {
+      const attachmentsDir = path.join(this.dataDir || path.dirname(this.root), 'attachments');
+      clean.images = clean.images.map((img) => offloadInlineImageToCas(img, attachmentsDir));
     }
 
     // ★★★ 2026-11-17（阶段 1）：**大容器轻量追加**。
@@ -1862,6 +2002,7 @@ export class SessionStore {
   }
 
   #invalidateSessionCaches(sid) {
+    this.frameCountByStamp.delete(sid);
     this.cache.delete(sid);
     this.tailSeqCache.delete(sid);
     this._metaByName.delete(sid);

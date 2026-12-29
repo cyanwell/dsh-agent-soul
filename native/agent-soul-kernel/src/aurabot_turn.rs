@@ -2269,8 +2269,17 @@ fn build_core_turn_payload(
     let is_group = turn.chat.kind == ChatKind::Group;
     let group_id_str = turn.chat.group_id.clone().unwrap_or_default();
     let draw_ready = is_image_gen_ready(cfg);
+    // A primary recipient in a merged turn is not evidence of authorship.
+    // Invalidate the span when context or media hints changed the message.
+    let authored_start = turn.authored_start_utf16.filter(|_| {
+        is_group
+            && turn.senders.len() == 1
+            && turn.senders.contains(primary_user_id)
+            && user_message == turn.prompt_text
+    });
     json!({
         "chatKey": turn.chat.chat_id,
+        "authoredStartUtf16": authored_start,
         "isGroup": is_group,
         "groupId": if is_group { Value::String(group_id_str) } else { Value::Null },
         "userId": primary_user_id,
@@ -3342,8 +3351,39 @@ mod tests {
             filtered_message_ids: HashSet::new(),
             started_at_ms: 1_700_000_000_000,
             prompt_text: prompt_text.to_string(),
+            authored_start_utf16: None,
             media_segments: media,
         }
+    }
+
+    #[test]
+    fn group_authorship_does_not_follow_primary_recipient_or_mutated_prompt() {
+        let mut turn = sample_turn(ChatTarget::group("g", "测试"), "短标题。消息", vec![]);
+        turn.authored_start_utf16 = Some(4);
+        let cfg = AurabotConfig::default();
+        let offset = |turn: &TurnSnapshot, who: &str, msg: &str| {
+            let payload = build_core_turn_payload(
+                turn,
+                &cfg,
+                who,
+                "昵称",
+                "",
+                "",
+                msg,
+                vec![],
+                Value::Null,
+                &[],
+                "off",
+                false,
+                &[],
+            );
+            payload["authoredStartUtf16"].as_u64()
+        };
+        assert_eq!(offset(&turn, "20001", &turn.prompt_text), Some(4));
+        assert_eq!(offset(&turn, "other", &turn.prompt_text), None);
+        assert_eq!(offset(&turn, "20001", "插入提示"), None);
+        turn.senders.insert("20002".into());
+        assert_eq!(offset(&turn, "20001", &turn.prompt_text), None);
     }
 
     #[test]

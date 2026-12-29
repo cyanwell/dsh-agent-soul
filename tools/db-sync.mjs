@@ -77,14 +77,39 @@ const sameDb = (a, b) => {
   return n(a) === n(b)
 }
 
+// Publish only complete progress. A failed replacement may leave the old
+// cursor, but must never leave an owned temporary file or a partial JSON.
+function publishCursors(cursor) {
+  fs.mkdirSync(path.dirname(CURSORS), { recursive:true })
+  const tmp=CURSORS+'.tmp-'+process.pid+'-'+Date.now()
+  const fd=fs.openSync(tmp,'wx')
+  let open=true
+  try {
+    fs.writeFileSync(fd,JSON.stringify(cursor),'utf8')
+    fs.fsyncSync(fd)
+    fs.closeSync(fd)
+    open=false
+    fs.renameSync(tmp,CURSORS)
+  } finally {
+    if(open)try{fs.closeSync(fd)}catch{}
+    try{fs.unlinkSync(tmp)}catch(e){if(e.code!=='ENOENT')throw e}
+  }
+}
+
 const lockWaitMs = Number.isFinite(Number(process.env.AGENT_SOUL_META_LOCK_WAIT_MS))
   ? Math.max(0, Number(process.env.AGENT_SOUL_META_LOCK_WAIT_MS))
   : 15000
 
 try {
   await withMetaWriteLock(DB, 'db-sync', async () => {
-    const DB_EXISTED = fs.existsSync(DB)
-    const store = openMetaStore({ path: DB, mode: 'readwrite' })
+    const DB_EXISTED = Boolean(fs.statSync(DB,{throwIfNoEntry:false}))
+    // A crash between creation and migration must not resurrect old offsets,
+    // even if the filesystem reuses birth time when a file is recreated.
+    if (!DB_EXISTED && fs.statSync(CURSORS,{throwIfNoEntry:false})) {
+      publishCursors({__db:DB,__dbBirth:null})
+      console.log('  游标作废（新库创建前），从头建')
+    }
+    const store = openMetaStore({ path: DB, mode: 'readwrite', cacheFrameStatements:true })
     let abortCode = 0
     let abortWhy = ''
 
@@ -106,21 +131,22 @@ try {
 
       const dbBirth = (() => { try { const b = fs.statSync(DB).birthtimeMs; return b > 0 ? Math.round(b) : null } catch { return null } })()
       const birthMismatch = cursors.__dbBirth != null && dbBirth != null && cursors.__dbBirth !== dbBirth
-      if (!DB_EXISTED || (cursors.__db && !sameDb(cursors.__db, DB)) || birthMismatch) {
-        if (Object.keys(cursors).length) {
-          console.log('  游标作废（' + (!DB_EXISTED ? '库是新建的' : birthMismatch ? '库文件换过了（例如还原了备份）' : '游标记的是另一本库') + '），从头建')
+      const identity = fs.statSync(DB,{bigint:true})
+      const fileKey = String(identity.dev)+'/'+String(identity.ino)
+      const replaced = cursors.__dbFileKey!=null && cursors.__dbFileKey!==fileKey
+      const noRows = Object.keys(cursors).some(k=>!k.startsWith('__')) &&
+        !store.db.prepare('SELECT 1 AS found FROM frame_index WHERE source_id=? LIMIT 1').get(source.sourceId)
+      if (!DB_EXISTED || (cursors.__db && !sameDb(cursors.__db, DB)) || birthMismatch || replaced || noRows) {
+        if (DB_EXISTED && Object.keys(cursors).length) {
+          console.log('  游标作废（'+(noRows?'目标来源为空':birthMismatch||replaced?'数据库文件已替换':'数据库路径变化')+'），从头建')
         }
         cursors = {}
       }
       cursors.__db = DB
       cursors.__dbBirth = dbBirth
 
-      const saveCursors = () => {
-        fs.mkdirSync(path.dirname(CURSORS), { recursive: true })
-        const tmp = CURSORS + '.tmp-' + process.pid
-        fs.writeFileSync(tmp, JSON.stringify(cursors), 'utf8')
-        fs.renameSync(tmp, CURSORS)
-      }
+      cursors.__dbFileKey=fileKey
+      const saveCursors = () => publishCursors(cursors)
 
       // ★ 游标作废后在入库前立刻落盘，防重建中途被杀后旧游标复活
       saveCursors()
@@ -147,7 +173,7 @@ try {
         if (!fs.existsSync(f)) continue
         const st = fs.statSync(f)
         const cur = cursors[d.name]
-        if (INCR && cur && cur.mtime === st.mtimeMs) continue
+        if (INCR && cur && cur.mtime === st.mtimeMs && cur.size === st.size) continue
         const startLine = (INCR && cur && cur.lines >= 0 && st.size >= (cur.size || 0)) ? cur.lines : 0
 
         const text = fs.readFileSync(f, 'utf8')
@@ -155,48 +181,58 @@ try {
         const complete = lines.length - 1
         if (complete <= startLine) { cursors[d.name] = { lines: complete, mtime: st.mtimeMs, size: st.size }; continue }
 
-        let ordinal = 0
-        for (let i = 0; i < complete; i++) {
-          const line = lines[i]
-          if (!line) { ordinal++; continue }
-          if (i < startLine) { ordinal++; continue }
-          if ((i & 1023) === 0 && parentGone()) {
-            cursors[d.name] = { lines: i, mtime: 0, size: st.size }
-            abortCode = 4; abortWhy = '父进程（core）已退出，停在这里（游标已保存，下次接着来）'
+        // An outer transaction amortizes WAL commits. ingestRecord keeps
+        // its own per-row savepoint (including source/FTS and no-op undo).
+        // Runtimes without an isTransaction flag keep single-row commits.
+        const batchSize = typeof store.db.isTransaction === 'boolean' ? 128 : 1
+        for (let first=startLine;first<complete;first+=batchSize) {
+          if (parentGone()) {
+            cursors[d.name]={lines:first,mtime:0,size:st.size}
+            abortCode=4
+            abortWhy='父进程已退出，保留已提交的进度'
             break sessions
           }
-          let rec = null
-          try { rec = JSON.parse(line) } catch { failed++; ordinal++; continue }
-          if (!rec || typeof rec.seq !== 'number') { failed++; ordinal++; continue }
-          if (rec.type === 'session') { ordinal++; continue }
-          const t = typeof rec.text === 'string' ? rec.text : ''
-          if (!t) { skipped++; ordinal++; continue }
+          const stop=Math.min(complete,first+batchSize)
+          let staged=0
           try {
-            store.ingest({
-              source,
-              session: { sessionId: d.name, containerId: null },
-              frame: {
-                seq: rec.seq,
-                frameOrdinal: ordinal,
-                rawPath: f,
-                text: t,
-                type: String(rec.type || 'unknown').slice(0, 64),
-                eventAt: rec.t ? new Date(rec.t).toISOString() : null,
-              },
-            })
-            ingested++
-          } catch (e) {
-            if (isStoreLevelError(e)) {
-              cursors[d.name] = { lines: i, mtime: 0, size: st.size }
-              abortCode = 3
-              abortWhy = (e && e.code === 'STORE_BUSY' ? '库忙（STORE_BUSY：别的进程正占着写锁）' : '写库出错（' + String((e && (e.code || e.message)) || e).slice(0, 120) + '）')
-                + '，停在 ' + d.name + ' 第 ' + i + ' 行，下一轮接着来'
-              break sessions
+            if (batchSize>1) store.db.exec('BEGIN IMMEDIATE')
+            for (let i=first;i<stop;i++) {
+              if (!lines[i]) continue
+              let rec
+              try{rec=JSON.parse(lines[i])}catch{failed++;continue}
+              if(!rec || typeof rec.seq!=='number'){failed++;continue}
+              if(rec.type==='session') continue
+              const text=typeof rec.text==='string'?rec.text:''
+              if (!text){skipped++;continue}
+              try {
+                const result=store.ingest({
+                  source,
+                  session:{sessionId:d.name,containerId:null},
+                  frame:{seq:rec.seq,frameOrdinal:i,rawPath:f,text,
+                    type:String(rec.type||'unknown').slice(0,64),
+                    eventAt:rec.t?new Date(rec.t).toISOString():null},
+                })
+                if(result?.skipped)skipped++
+                else staged++
+              } catch(e) {
+                if (isStoreLevelError(e) || (batchSize>1 && !store.db.isTransaction))throw e
+                failed++
+                if(failed<=3)console.log('  失败 '+String(e?.code||e?.name||'unknown').slice(0,64))
+              }
             }
-            failed++
-            if (failed <= 3) console.log('  失败: ' + String((e && e.message) || e).slice(0, 150))
+            if(batchSize>1)store.db.exec('COMMIT')
+          } catch(e) {
+            if (batchSize>1 && store.db.isTransaction)try{store.db.exec('ROLLBACK')}catch{}
+            cursors[d.name]={lines:first,mtime:0,size:st.size}
+            abortCode=3
+            abortWhy='写库出错（'+String(e?.code||e?.name||'unknown').slice(0,64)+'），下次从未提交的批次重新读取'
+            break sessions
           }
-          ordinal++
+          ingested+=staged
+          if(stop<complete){
+            cursors[d.name]={lines:stop,mtime:0,size:st.size}
+            maybeSaveCursors()
+          }
         }
         cursors[d.name] = { lines: complete, mtime: st.mtimeMs, size: st.size }
         touched++

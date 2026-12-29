@@ -3,6 +3,7 @@
 // 全程仅使用 os.tmpdir() 隔离临时目录或只读访问本机已安装模型，绝不污染生产数据。
 
 import test from 'node:test';
+import {createDeterministicEmbedder} from '../tools/echo-golden-benchmark.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -436,7 +437,20 @@ test('3. BUG-03: echo-window-vectorize 空库优雅退出，多源全部向量�
     insWord.run('src-b', nowIso, 'sess-b', txtB.length, txtB, sha256(txtB));
     st.close();
 
-    const rMulti = spawnSync(process.execPath, [scriptPath, '--db', multiDbPath, '--tier=bge-small-zh', '--batch=4'], {
+    const modelDir = process.env.AGENT_SOUL_TEST_BGE_DIR || path.resolve('models/bge-small-zh');
+    const missing = spawnSync(process.execPath, [scriptPath, '--db', multiDbPath, '--tier=bge-small-zh',
+      '--model-dir', path.join(dir, 'missing')], { encoding: 'utf8', timeout: 30000 });
+    assert.equal(missing.status, 2);
+    assert.match(missing.stderr, /MODEL_NOT_INSTALLED/);
+    const check = openMetaStore({ path: multiDbPath, mode: 'readonly' });
+    try {
+      assert.equal(check.db.prepare('SELECT COUNT(*) AS n FROM echo_word_windows').get().n, 0);
+    } finally {
+      check.close();
+    }
+    const args = [scriptPath, '--db', multiDbPath, '--tier=bge-small-zh', '--batch=4'];
+    if (process.env.AGENT_SOUL_TEST_BGE_DIR) args.push('--model-dir', modelDir);
+    const rMulti = spawnSync(process.execPath, args, {
       encoding: 'utf8',
       timeout: 60000,
     });
@@ -445,7 +459,7 @@ test('3. BUG-03: echo-window-vectorize 空库优雅退出，多源全部向量�
     assert.equal(parsedMulti.ok, true);
     assert.equal(parsedMulti.sourcesProcessed, 2, '应遍历全部 2 个已提交源');
     assert.ok(parsedMulti.windowsWritten >= 2, '两源均应写出窗口向量');
-    const tfPkgPath = path.resolve('models/bge-small-zh/node_modules/@huggingface/transformers/package.json');
+    const tfPkgPath = path.join(modelDir, 'node_modules/@huggingface/transformers/package.json');
     const expectedTfVer = JSON.parse(fs.readFileSync(tfPkgPath, 'utf8')).version;
     assert.equal(parsedMulti.transformersVersion, expectedTfVer, 'transformersVersion 必须动态读取自实际安装的 @huggingface/transformers package.json');
     const vecScriptSrc = fs.readFileSync(scriptPath, 'utf8');
@@ -820,7 +834,11 @@ test('6. Step 3: 锚点级废止不株连多主题 + CRAG 孤立端口 OOV 硬�
 
     // 6h. Darwin 阻断合成假库/128d 伪向量覆盖线上生产基因组 + Holdout 跌分拒绝晋级
     const prodKernel = createEchoMemoryKernel({ dataDir: dir, db: seeded.db });
-    const blocked = await prodKernel.evolveNow({ generations: 1, populationSize: 4, dryRun: false });
+    // Exercise the synthetic guard explicitly. Without an evaluator v4.6.2+
+    // stops much earlier on the missing approval configuration. This verifier
+    // denies every ticket and cannot authorize promotion, even in this fixture.
+    const blocked = await prodKernel.evolveNow({ generations:1,populationSize:4,dryRun:false,
+      verifyApprovalTicket:()=>false,fixturePath:'builtin-mini',embedder:createDeterministicEmbedder() });
     assert.equal(blocked.promoted, false, '未传入真实本地 embedder 时严禁假库晋级覆盖生产 echo-genome.json');
     assert.equal(blocked.promotionBlockedReason, 'SYNTHETIC_EVALUATOR_BLOCKED_FROM_PRODUCTION');
     assert.equal(fs.existsSync(path.join(dir, 'echo-genome.json')), false, '被生产护栏拦截后不得写出 echo-genome.json');

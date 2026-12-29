@@ -150,7 +150,7 @@ export function separation(masses,{closed=false}={}) {
 // ── AgentSoul 4.5.1 · Codex Issue 07 (Revision: Reverse Proof Invalidation, Bounded Replay, Conservative Aside) ──
 
 /**
- * Flat transitive root-to-claim reverse invalidation index (Codex Issue 07 branch.py::Supports).
+ * Transitive root-to-claim reverse invalidation index (Codex Issue 07 branch.py::Supports).
  * Implements S_q = OR_{P in P_q} AND_{r in P} valid(r).
  * Rejects empty proofs and cyclic claim self-support.
  * Positive support alone never overrides permissions, counter-evidence, or validity clocks.
@@ -181,55 +181,57 @@ export function createProofSupportIndex(alternatives = {}) {
     deps.set(claimId, normalizedParts);
   }
 
-  // Reject direct or transitive cyclic support among registered claim IDs.
-  const color = new Map();
-  function checkCycle(node) {
-    color.set(node, 1);
-    for (const part of deps.get(node) || []) {
-      for (const root of part) {
-        if (!deps.has(root)) continue;
-        const c = color.get(root) || 0;
-        if (c === 1) throw new Error('cyclic proof support');
-        if (c === 0) checkCycle(root);
-      }
+  // Kahn's traversal validates even 50k-deep chains without exhausting
+  // the JS call stack. Each alternative is a separate AND dependency.
+  const pending = new Map(), ready = [], dependents = new Map(), alive = new Map();
+  for (const [claim, alternatives] of deps) {
+    const prior = new Set();
+    alive.set(claim, new Set(alternatives));
+    for (const proof of alternatives) for (const root of proof) {
+      if (deps.has(root)) prior.add(root);
+      if (!dependents.has(root)) dependents.set(root, []);
+      dependents.get(root).push({claim, proof});
     }
-    color.set(node, 2);
+    pending.set(claim, prior.size);
+    if (!prior.size) ready.push(claim);
   }
-  for (const claimId of deps.keys()) {
-    if (!color.has(claimId)) checkCycle(claimId);
+  for (let i=0; i<ready.length; i++) {
+    for (const to of reverse.get(ready[i]) || []) {
+      const degree=pending.get(to)-1;
+      pending.set(to,degree);
+      if (degree===0) ready.push(to);
+    }
   }
+  if (ready.length !== deps.size) throw new Error('cyclic proof support');
 
   function surviving(claimId) {
-    const parts = deps.get(claimId);
-    if (!parts) return [];
-    const out = [];
-    for (const part of parts) {
-      let ok = true;
-      for (const r of part) {
-        if (withdrawn.has(r)) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) out.push([...part]);
-    }
-    return out;
+    return Array.from(alive.get(claimId) || [], proof=>[...proof]);
   }
 
   function isSupported(claimId) {
-    return surviving(claimId).length > 0;
+    return (alive.get(claimId)?.size || 0)>0;
   }
 
   function invalidate(origin) {
     if (!STR(origin)) throw new TypeError('origin root key required');
     if (withdrawn.has(origin)) return {};
     withdrawn.add(origin);
-    const affected = [...(reverse.get(origin) || [])].sort();
-    const transitions = {};
-    for (const claimId of affected) {
-      transitions[claimId] = surviving(claimId).length > 0 ? 'other-proof' : 'review';
+    const touched=new Set(), queue=[origin];
+    if (alive.has(origin)) {
+      alive.get(origin).clear();
+      touched.add(origin);
     }
-    return transitions;
+    // Only a last surviving proof can change the truth of a derived dependency.
+    // A backup proof cuts off traversal at its claim. No unrelated scan.
+    for (let i=0; i<queue.length; i++) {
+      for (const {claim,proof} of dependents.get(queue[i]) || []) {
+        const alternatives=alive.get(claim);
+        if (!alternatives.delete(proof)) continue;
+        touched.add(claim);
+        if (!alternatives.size) queue.push(claim);
+      }
+    }
+    return Object.fromEntries([...touched].sort().map(k=>[k,isSupported(k)?'other-proof':'review']));
   }
 
   function affectedBy(origin) {
@@ -238,11 +240,8 @@ export function createProofSupportIndex(alternatives = {}) {
 
   function snapshot() {
     let supportedClaims = 0;
-    let reviewClaims = 0;
-    for (const claimId of deps.keys()) {
-      if (surviving(claimId).length > 0) supportedClaims += 1;
-      else reviewClaims += 1;
-    }
+    for (const alternatives of alive.values()) if (alternatives.size) supportedClaims++;
+    const reviewClaims = deps.size-supportedClaims;
     return {
       claims: deps.size,
       withdrawnCount: withdrawn.size,

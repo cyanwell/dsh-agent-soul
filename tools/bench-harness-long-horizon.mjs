@@ -1395,6 +1395,7 @@ export async function runSingleSeedChaos({
         runManager.transition(runId, RUN_STATUS.REVIEWING, { reason: 'automated_review_gate' });
         const targetConvergenceRound = plan.reviewExtraRound ? 3 : 2;
 
+        const reviewStartedAt=Date.now();
         const revRes = await reviewEngine.run({
           allowedWriteFiles: ['src/module-a/core.mjs'],
           getSnapshot: async () => ({
@@ -1503,6 +1504,8 @@ export async function runSingleSeedChaos({
         });
 
         // Gated merge into dedicated integration branch + safe worktree cleanup + orphan reconciliation.
+        const mergeStartedAt=Date.now();
+        const activeBeforeMerge=ownership.canWrite('agent-a','src/module-a/core.mjs',{workspaceId:wtId,leaseId,leaseEpoch});
         const mergeRes = await worktrees.mergeBackWithGate(wtId, {
           targetBranch: 'integration',
           allowProtectedBranch: false,
@@ -1510,7 +1513,8 @@ export async function runSingleSeedChaos({
           verifyFn: async () => ({ ok: receiptOk && wtCommit.ok }),
           commitMessage: `bench: integrate reviewed module-a (seed=${seed})`,
         });
-        ownership.release(leaseId, leaseEpoch);
+        const mergeFinishedAt=Date.now();
+        const releaseReceipt=ownership.release(leaseId, leaseEpoch);
         const cleanA = await worktrees.cleanupWorktree(wtId, { deleteBranch: true });
         const orphanReport = await worktrees.reconcileOrphans(repoInfo.repoDir, { activeRunIds: [] });
 
@@ -1535,6 +1539,20 @@ export async function runSingleSeedChaos({
           receiptInvalidatedOnMutation: reviewReceiptInvalidated,
           worktreeCleanVerified,
           mainDraftIntact,
+          integration: {
+            reviewMs:mergeStartedAt-reviewStartedAt,
+            mergeMs:mergeFinishedAt-mergeStartedAt,
+            activeBeforeMerge:activeBeforeMerge.ok,
+            leaseCode:activeBeforeMerge.code||null,
+            commitOk:wtCommit.ok===true,
+            mergeOk:mergeRes.ok===true,
+            mergeCode:mergeRes.code||null,
+            releaseCode:releaseReceipt.code||null,
+            cleanupOk:cleanA.ok===true,
+            cleanupCode:cleanA.code||null,
+            preserved:orphanReport.preserved.length,
+            unmanaged:orphanReport.unmanaged.length,
+          },
           resolved: Boolean(receiptOk && reviewReceiptInvalidated && worktreeCleanVerified && mainDraftIntact),
         });
       }

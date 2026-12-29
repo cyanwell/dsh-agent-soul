@@ -113,6 +113,20 @@ impl Default for SettingsPanelState {
             mo_ledger_enabled: true,
             mo_ledger_enabled_baseline: None,
             mo_ledger_config_key: None,
+            composer_intent_predict_enabled: true,
+            composer_intent_predict_provider: String::new(),
+            composer_intent_predict_model: String::new(),
+            composer_intent_predict_idle_delay_ms: 650,
+            composer_prompt_enhance_enabled: false,
+            composer_prompt_enhance_provider: String::new(),
+            composer_prompt_enhance_model: String::new(),
+            composer_intent_predict_enabled_baseline: None,
+            composer_intent_predict_provider_baseline: None,
+            composer_intent_predict_model_baseline: None,
+            composer_intent_predict_idle_delay_ms_baseline: None,
+            composer_prompt_enhance_enabled_baseline: None,
+            composer_prompt_enhance_provider_baseline: None,
+            composer_prompt_enhance_model_baseline: None,
             pending_preselect_provider: None,
             providers_loading: false,
             providers_error: None,
@@ -615,6 +629,20 @@ impl SettingsPanelState {
                             if self.mo_ledger_config_key.is_some() {
                                 self.mo_ledger_enabled_baseline = Some(self.mo_ledger_enabled);
                             }
+                            self.composer_intent_predict_enabled_baseline =
+                                Some(self.composer_intent_predict_enabled);
+                            self.composer_intent_predict_provider_baseline =
+                                Some(self.composer_intent_predict_provider.clone());
+                            self.composer_intent_predict_model_baseline =
+                                Some(self.composer_intent_predict_model.clone());
+                            self.composer_intent_predict_idle_delay_ms_baseline =
+                                Some(self.composer_intent_predict_idle_delay_ms);
+                            self.composer_prompt_enhance_enabled_baseline =
+                                Some(self.composer_prompt_enhance_enabled);
+                            self.composer_prompt_enhance_provider_baseline =
+                                Some(self.composer_prompt_enhance_provider.clone());
+                            self.composer_prompt_enhance_model_baseline =
+                                Some(self.composer_prompt_enhance_model.clone());
                         }
                         self.last_config_save = Some(save.clone());
                         self.settings_save_failed_error = None;
@@ -1372,6 +1400,53 @@ impl SettingsPanelState {
                             self.mo_ledger_enabled_baseline = Some(b);
                         }
                     }
+                    "composer.intentPredict.enabled" => {
+                        if let Some(b) = field.value.as_bool() {
+                            self.composer_intent_predict_enabled = b;
+                            self.composer_intent_predict_enabled_baseline = Some(b);
+                        }
+                    }
+                    "composer.intentPredict.provider" => {
+                        if let Some(s) = field.value.as_str() {
+                            let clean = s.trim().to_string();
+                            self.composer_intent_predict_provider = clean.clone();
+                            self.composer_intent_predict_provider_baseline = Some(clean);
+                        }
+                    }
+                    "composer.intentPredict.model" => {
+                        if let Some(s) = field.value.as_str() {
+                            let clean = s.trim().to_string();
+                            self.composer_intent_predict_model = clean.clone();
+                            self.composer_intent_predict_model_baseline = Some(clean);
+                        }
+                    }
+                    "composer.intentPredict.idleDelayMs" => {
+                        if let Some(n) = field.value.as_u64() {
+                            let clamped = n.clamp(100, 5000);
+                            self.composer_intent_predict_idle_delay_ms = clamped;
+                            self.composer_intent_predict_idle_delay_ms_baseline = Some(clamped);
+                        }
+                    }
+                    "composer.promptEnhance.enabled" => {
+                        if let Some(b) = field.value.as_bool() {
+                            self.composer_prompt_enhance_enabled = b;
+                            self.composer_prompt_enhance_enabled_baseline = Some(b);
+                        }
+                    }
+                    "composer.promptEnhance.provider" => {
+                        if let Some(s) = field.value.as_str() {
+                            let clean = s.trim().to_string();
+                            self.composer_prompt_enhance_provider = clean.clone();
+                            self.composer_prompt_enhance_provider_baseline = Some(clean);
+                        }
+                    }
+                    "composer.promptEnhance.model" => {
+                        if let Some(s) = field.value.as_str() {
+                            let clean = s.trim().to_string();
+                            self.composer_prompt_enhance_model = clean.clone();
+                            self.composer_prompt_enhance_model_baseline = Some(clean);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1636,6 +1711,78 @@ impl SettingsPanelState {
             if changed {
                 patch.insert(ledger_key.clone(), json!(self.mo_ledger_enabled));
             }
+        }
+        if self
+            .composer_intent_predict_enabled_baseline
+            .unwrap_or(true)
+            != self.composer_intent_predict_enabled
+        {
+            patch.insert(
+                "composer.intentPredict.enabled".into(),
+                json!(self.composer_intent_predict_enabled),
+            );
+        }
+        if self
+            .composer_intent_predict_provider_baseline
+            .as_deref()
+            .unwrap_or("")
+            != self.composer_intent_predict_provider.trim()
+        {
+            patch.insert(
+                "composer.intentPredict.provider".into(),
+                json!(self.composer_intent_predict_provider.trim()),
+            );
+        }
+        if self
+            .composer_intent_predict_model_baseline
+            .as_deref()
+            .unwrap_or("")
+            != self.composer_intent_predict_model.trim()
+        {
+            patch.insert(
+                "composer.intentPredict.model".into(),
+                json!(self.composer_intent_predict_model.trim()),
+            );
+        }
+        let idle_ms = self.composer_intent_predict_idle_delay_ms.clamp(100, 5000);
+        if self
+            .composer_intent_predict_idle_delay_ms_baseline
+            .unwrap_or(650)
+            != idle_ms
+        {
+            patch.insert("composer.intentPredict.idleDelayMs".into(), json!(idle_ms));
+        }
+        if self
+            .composer_prompt_enhance_enabled_baseline
+            .unwrap_or(false)
+            != self.composer_prompt_enhance_enabled
+        {
+            patch.insert(
+                "composer.promptEnhance.enabled".into(),
+                json!(self.composer_prompt_enhance_enabled),
+            );
+        }
+        if self
+            .composer_prompt_enhance_provider_baseline
+            .as_deref()
+            .unwrap_or("")
+            != self.composer_prompt_enhance_provider.trim()
+        {
+            patch.insert(
+                "composer.promptEnhance.provider".into(),
+                json!(self.composer_prompt_enhance_provider.trim()),
+            );
+        }
+        if self
+            .composer_prompt_enhance_model_baseline
+            .as_deref()
+            .unwrap_or("")
+            != self.composer_prompt_enhance_model.trim()
+        {
+            patch.insert(
+                "composer.promptEnhance.model".into(),
+                json!(self.composer_prompt_enhance_model.trim()),
+            );
         }
         patch
     }

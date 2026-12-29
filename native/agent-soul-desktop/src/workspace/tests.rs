@@ -1165,3 +1165,170 @@ mod desktop_crash_killer_workspace_tests {
     }
 }
 
+#[cfg(test)]
+mod composer_beta_state_machine_tests {
+    use super::super::composer::ComposerUiState;
+    use crate::models::{ConfigField, ConfigGroup, ConfigViewResponse, KernelHealth};
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn intent_prediction_debounce_dedup_tab_accept_esc_cancel_and_stale_drop() {
+        let mut st = ComposerUiState::default();
+        assert!(st.intent_predict_enabled, "intent predict enabled by default");
+        assert_eq!(st.intent_predict_idle_delay_ms, 650);
+
+        let t0 = Instant::now();
+
+        // 1. 首次进入空闲：启动防抖计时，返回剩余等待毫秒，不立即发请求
+        let (req, wait) = st.tick_intent_prediction(t0, true, "sess-a", 4);
+        assert!(req.is_none());
+        assert_eq!(wait, Some(650));
+
+        // 2. 未满 650ms：继续等待，不发请求
+        let (req, wait) = st.tick_intent_prediction(t0 + Duration::from_millis(300), true, "sess-a", 4);
+        assert!(req.is_none());
+        assert!(wait.is_some_and(|w| w >= 300));
+
+        // 3. 满 650ms：触发一次预测请求
+        let (req1, wait) = st.tick_intent_prediction(t0 + Duration::from_millis(660), true, "sess-a", 4);
+        let req1 = req1.expect("must fire intent predict after idleDelayMs");
+        assert!(wait.is_none());
+
+        // 4. 相同 (session_id, frame_count) 去重：不再重复发起请求
+        let (dup, _) = st.tick_intent_prediction(t0 + Duration::from_millis(1500), true, "sess-a", 4);
+        assert!(dup.is_none(), "same (session_id, frame_count) must deduplicate");
+
+        // 5. 过期 req_id 回包必须被丢弃
+        assert!(!st.apply_predict_response(req1.wrapping_sub(1), Some("stale".into()), true, true));
+        assert!(st.predict_suggestion.is_none());
+
+        // 6. 有效 req_id 回包展示建议，按 Tab 采纳并请求光标移至末尾
+        assert!(st.apply_predict_response(req1, Some("帮我检查刚刚修改的单测".into()), true, true));
+        assert_eq!(st.predict_suggestion.as_deref(), Some("帮我检查刚刚修改的单测"));
+
+        let mut input = String::new();
+        assert!(st.accept_predict_suggestion(&mut input));
+        assert_eq!(input, "帮我检查刚刚修改的单测");
+        assert!(st.predict_cursor_to_end);
+        assert!(st.predict_suggestion.is_none());
+
+        // 7. 帧数变化后触发新一轮预测，Esc 取消立即清空并丢弃在途响应
+        let t1 = t0 + Duration::from_secs(3);
+        let _ = st.tick_intent_prediction(t1, true, "sess-a", 6);
+        let (req2, _) = st.tick_intent_prediction(t1 + Duration::from_millis(700), true, "sess-a", 6);
+        let req2 = req2.expect("new frame_count should trigger next prediction");
+        st.cancel_intent_prediction();
+        assert!(
+            !st.apply_predict_response(req2, Some("迟到的建议".into()), true, true),
+            "in-flight response after Esc cancel must be dropped"
+        );
+        assert!(st.predict_suggestion.is_none());
+    }
+
+    #[test]
+    fn prompt_enhance_trigger_replace_stale_drop_and_revert() {
+        let mut st = ComposerUiState::default();
+        assert!(st.begin_prompt_enhance("优化一下首页").is_none(), "disabled by default");
+
+        st.prompt_enhance_enabled = true;
+        assert!(st.begin_prompt_enhance("   ").is_none(), "empty text must not trigger");
+
+        let req1 = st.begin_prompt_enhance("优化一下首页").expect("must start enhance");
+        assert!(st.enhance_busy);
+        assert!(st.begin_prompt_enhance("重复点击").is_none(), "busy must block re-entry");
+
+        let mut input = "优化一下首页".to_string();
+        assert!(
+            !st.apply_enhance_response(req1 + 99, input.clone(), "错乱回包".into(), &mut input),
+            "mismatched req_id must be ignored"
+        );
+        assert_eq!(input, "优化一下首页");
+        assert!(st.enhance_busy);
+
+        assert!(st.apply_enhance_response(
+            req1,
+            "优化一下首页".to_string(),
+            "请结合当前项目结构重构首页视觉层级、响应式断点与加载性能，并给出改动清单。".to_string(),
+            &mut input,
+        ));
+        assert!(!st.enhance_busy);
+        assert!(input.contains("重构首页视觉层级"));
+        assert_eq!(st.pre_enhance_draft.as_deref(), Some("优化一下首页"));
+        assert!(st.predict_cursor_to_end);
+
+        // 撤回原稿恢复初始文本并清空备份
+        assert!(st.revert_enhanced_draft(&mut input));
+        assert_eq!(input, "优化一下首页");
+        assert!(st.pre_enhance_draft.is_none());
+        assert!(!st.revert_enhanced_draft(&mut input));
+    }
+
+    #[test]
+    fn beta_config_sync_and_kernel_last_ping_ms_parse() {
+        let mut st = ComposerUiState::default();
+        let view = ConfigViewResponse {
+            ok: true,
+            groups: vec![ConfigGroup {
+                id: "composer".into(),
+                name: "Composer".into(),
+                fields: vec![
+                    ConfigField {
+                        key: "composer.intentPredict.enabled".into(),
+                        value: json!(true),
+                        ..Default::default()
+                    },
+                    ConfigField {
+                        key: "composer.intentPredict.provider".into(),
+                        value: json!("deepseek"),
+                        ..Default::default()
+                    },
+                    ConfigField {
+                        key: "composer.intentPredict.model".into(),
+                        value: json!("deepseek-chat"),
+                        ..Default::default()
+                    },
+                    ConfigField {
+                        key: "composer.intentPredict.idleDelayMs".into(),
+                        value: json!(450),
+                        ..Default::default()
+                    },
+                    ConfigField {
+                        key: "composer.promptEnhance.enabled".into(),
+                        value: json!(true),
+                        ..Default::default()
+                    },
+                    ConfigField {
+                        key: "composer.promptEnhance.provider".into(),
+                        value: json!("openai"),
+                        ..Default::default()
+                    },
+                    ConfigField {
+                        key: "composer.promptEnhance.model".into(),
+                        value: json!("gpt-4.1-mini"),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        st.sync_beta_config_from_view(&view);
+        assert!(st.intent_predict_enabled);
+        assert_eq!(st.intent_predict_provider, "deepseek");
+        assert_eq!(st.intent_predict_model, "deepseek-chat");
+        assert_eq!(st.intent_predict_idle_delay_ms, 450);
+        assert!(st.prompt_enhance_enabled);
+        assert_eq!(st.prompt_enhance_provider, "openai");
+        assert_eq!(st.prompt_enhance_model, "gpt-4.1-mini");
+
+        let kh: KernelHealth = serde_json::from_value(json!({
+            "available": true,
+            "ready": true,
+            "lastPingMs": 12.75
+        }))
+        .expect("KernelHealth must parse lastPingMs");
+        assert_eq!(kh.last_ping_ms, Some(12.75));
+    }
+}
+

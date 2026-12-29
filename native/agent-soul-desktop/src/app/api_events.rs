@@ -1293,6 +1293,7 @@ impl crate::AgentSoulApp {
                     );
                 }
                 ApiExtEvent::ConfigSaved(Ok(ref save)) if save.ok => {
+                    self.api.fetch_config();
                     self.api.fetch_health();
                     self.api.fetch_llm_providers();
                     self.api.fetch_models();

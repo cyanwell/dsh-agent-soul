@@ -92,6 +92,108 @@ export function computeSourceDirSignature(rootDir, { maxDepth = 6 } = {}) {
   return 'N:' + entryCount + ':' + hash.digest('hex').slice(0, 24);
 }
 
+/**
+ * 异步零阻塞版源目录内容签名：全程 fs.promises + 有界并发 + 定期 setImmediate 让出事件循环。
+ * 与同步版 computeSourceDirSignature 保持字节级一致的字典序排序与 SHA-256 输出。
+ */
+export async function computeSourceDirSignatureAsync(
+  rootDir,
+  { maxDepth = 6, concurrency = 32, yieldMs = 6 } = {},
+) {
+  if (!rootDir) return 'NONE';
+  const abs = path.resolve(String(rootDir));
+  let rootStat;
+  try {
+    rootStat = await fs.promises.stat(abs);
+  } catch {
+    return 'MISSING';
+  }
+  if (!rootStat.isDirectory()) return 'NOT_DIR:' + rootStat.size + ':' + Math.trunc(rootStat.mtimeMs);
+
+  const effConcurrency = Number.isFinite(Number(concurrency)) && Number(concurrency) > 0
+    ? Math.floor(Number(concurrency))
+    : 32;
+  const effYieldMs = Number.isFinite(Number(yieldMs)) && Number(yieldMs) > 0
+    ? Number(yieldMs)
+    : 6;
+
+  let lastYield = performance.now();
+  const maybeYield = async () => {
+    const now = performance.now();
+    if (now - lastYield >= effYieldMs) {
+      await new Promise((r) => setImmediate(r));
+      lastYield = performance.now();
+    }
+  };
+
+  const hash = crypto.createHash('sha256');
+  let entryCount = 0;
+
+  const walk = async (dir, relBase, depth) => {
+    if (depth > maxDepth) return;
+    await maybeYield();
+    let ents;
+    try {
+      ents = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    ents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+    // 对当前目录下的文件以有界并发异步 stat，避免海量文件逐个串行 await 或同步阻塞事件循环
+    const fileIndices = [];
+    for (let i = 0; i < ents.length; i += 1) {
+      if (ents[i].isFile()) fileIndices.push(i);
+    }
+    const statLines = new Array(ents.length);
+    if (fileIndices.length > 0) {
+      let cursor = 0;
+      const workerCount = Math.min(effConcurrency, fileIndices.length);
+      const workers = new Array(workerCount);
+      for (let w = 0; w < workerCount; w += 1) {
+        workers[w] = (async () => {
+          while (cursor < fileIndices.length) {
+            const idx = fileIndices[cursor];
+            cursor += 1;
+            const en = ents[idx];
+            const rel = relBase ? relBase + '/' + en.name : en.name;
+            const full = path.join(dir, en.name);
+            try {
+              const st = await fs.promises.stat(full);
+              statLines[idx] = 'F:' + rel + ':' + st.size + ':' + Math.trunc(st.mtimeMs) + '\n';
+            } catch {
+              statLines[idx] = 'F:' + rel + ':ERR\n';
+            }
+            await maybeYield();
+          }
+        })();
+      }
+      await Promise.all(workers);
+    }
+
+    for (let i = 0; i < ents.length; i += 1) {
+      const en = ents[i];
+      const name = en.name;
+      const rel = relBase ? relBase + '/' + name : name;
+      const full = path.join(dir, name);
+      if (en.isDirectory()) {
+        if (SIG_SKIP_DIRS.has(name)) continue;
+        entryCount += 1;
+        hash.update('D:' + rel + '\n');
+        await walk(full, rel, depth + 1);
+      } else if (en.isFile()) {
+        entryCount += 1;
+        hash.update(statLines[i] || ('F:' + rel + ':ERR\n'));
+      }
+      if ((i & 31) === 31) await maybeYield();
+    }
+  };
+
+  await walk(abs, '', 0);
+  if (entryCount === 0) return 'EMPTY:0';
+  return 'N:' + entryCount + ':' + hash.digest('hex').slice(0, 24);
+}
+
 function isEmptySourceFailure(code, errorMsg) {
   const c = String(code || '').trim().toUpperCase();
   if (c === 'E_NO_SESSIONS' || c === 'E_UNEXPECTED' || c === 'ZERO_ROWS') return true;
@@ -101,8 +203,8 @@ function isEmptySourceFailure(code, errorMsg) {
 
 function isAppendMismatchFailure(code, errorMsg) {
   const c = String(code || '').trim().toUpperCase();
-  if (c === 'APPEND_COUNT_MISMATCH' || c === 'APPEND_GAP') return true;
-  return /APPEND_COUNT_MISMATCH|APPEND_GAP/i.test(String(errorMsg || ''));
+  if (['APPEND_COUNT_MISMATCH','APPEND_GAP','APPEND_WITHOUT_BASE'].includes(c)) return true;
+  return /APPEND_COUNT_MISMATCH|APPEND_GAP|APPEND_WITHOUT_BASE|append mode needs an already-committed generation/i.test(String(errorMsg || ''));
 }
 
 function isValidSqliteFile(filePath) {
@@ -246,6 +348,23 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
       })),
       recoveredSources: recovered.map((e) => e.source),
     };
+  }
+
+  // A DSH no-op never clears a failing peer. Keep the DSH counters separate
+  // from the overall code, including cycles on which the v4 worker backed off.
+  function projectHealth(rec, v4 = null) {
+    const health = deriveOverallHealth();
+    const failed = health.failedSources.find(f => f.code === 'SCHEMA_TOO_NEW') || health.failedSources[0];
+    const dshCode = bySource.dsh?.code || rec.dshCode || rec.code || null;
+    const workerFailure = v4 && !v4.ok && !v4.skipped;
+    const ok = health.ok && !workerFailure;
+    const code = !ok ? (failed?.code || v4?.code || 'V4_SYNC_ERROR')
+      : (v4?.code === 'IMPORTED' ? 'IMPORTED' : dshCode);
+    const error = ok ? null : (health.failedSources.map(f => '[' + f.source + '] ' + (f.lastError || f.code)).join('; ')
+      || v4?.error || rec.error || code);
+    return { ...rec, dshCode, ok, code, error: error?.slice(0, 420) || null,
+      ...(failed && failed.kind === 'v4' ? { stage: 'v4' } : {}),
+      health, bySource: snapshotBySource(), ...(v4 ? {v4} : {}) };
   }
 
   function recordSourceResult(sourceKey, kind, result) {
@@ -551,7 +670,7 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
 
       // ★ v4.3.2 自愈护栏：若子进程报 APPEND_COUNT_MISMATCH / APPEND_GAP（例如自定义/旧脚本未内部自愈），
       //   在防死循环护栏允许下自动单次降级为该单源 --full-rebuild 干净重导。
-      if (r.ok === false && isAppendMismatchFailure(r.code, r.error || r.message)) {
+      if (r.ok === false && !r.recoveryAttempted && isAppendMismatchFailure(r.code, r.error || r.message)) {
         const sigKey = String(v4Sig || 'v4') + ':' + sourceKey;
         if (canAttemptAppendRecovery(sourceKey, sigKey)) {
           markAppendRecoveryAttempt(sourceKey, sigKey);
@@ -783,9 +902,15 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
   /**
    * 独立执行 v4(agy) 源同步：与 DSH 源彻底解耦，仅在 v4 目录签名变化时短时获取写锁。
    */
+  let v4SchemaRetryAt = 0;
   async function runV4SyncIsolated(forceCheck = false) {
     if (stopped || !hasV4SourceConfigured()) return null;
-    const v4Sig = computeSourceDirSignature(v4SessionsRoot);
+    if (!forceCheck && nowFn() < v4SchemaRetryAt) {
+      return { ...stats.lastV4, ok: false, code: 'SCHEMA_TOO_NEW',
+        skipped: 'schema-backoff', retryAt: new Date(v4SchemaRetryAt).toISOString(), wrote: false };
+    }
+    const v4Sig = await computeSourceDirSignatureAsync(v4SessionsRoot);
+    if (stopped) return null;
     if (!forceCheck && v4Sig === 'EMPTY:0') return null;
     if (!forceCheck && lastV4Signature !== null && v4Sig === lastV4Signature) return null;
 
@@ -811,18 +936,15 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
       const v4Res = await runV4Sync(v4Sig);
       if (v4Res) {
         stats.lastV4 = v4Res;
+        // A new frame cannot fix an incompatible reader. Keep manual checks
+        // available; a compatible restart immediately clears the local timer.
+        v4SchemaRetryAt = v4Res.failedSources?.some(f => f.code === 'SCHEMA_TOO_NEW') ? nowFn() + 15 * 60_000 : 0;
+        stats.v4SchemaRetryAt = v4SchemaRetryAt ? new Date(v4SchemaRetryAt).toISOString() : null;
         if (v4Res.ok === true) lastV4Signature = v4Sig;
         try {
-          const cur = lastReceipt() || {};
-          const health = deriveOverallHealth();
-          cur.v4 = v4Res;
-          cur.bySource = snapshotBySource();
-          cur.health = health;
-          // 顶层健康由 ALL sources 派生：只要任一源失败，绝不显示 ok:true 掩盖故障
-          cur.ok = health.ok;
-          if (!health.ok && !cur.error) {
-            cur.error = v4Res.error || health.failedSources.map((f) => '[' + f.source + '] ' + (f.lastError || f.code)).join('; ');
-          }
+          const cur = projectHealth(lastReceipt() || {}, v4Res);
+          stats.lastCode = cur.code;
+          stats.lastError = cur.error;
           writeReceipt(cur);
         } catch {}
         if (v4Res.ok && v4Res.code === 'IMPORTED') {
@@ -847,13 +969,22 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
     if (running) return { skipped: 'busy' };
     if (!dbPath || !sourceRoot || !scriptPath) return { skipped: 'unconfigured' };
 
+    // Reserve the round before the first await. Concurrent directory scans can
+    // finish out of order, and must never exchange the caller and the follower.
+    running = true;
+    try { return await runReservedRound(why); }
+    finally { running = false; }
+  }
+
+  async function runReservedRound(why) {
     const now = nowFn();
     const isManualForce = why === 'manual' || why === 'force';
 
-    // ★ P1-1：获取 meta.sqlite.write.lock 之前先做廉价只读源目录签名预检。
+    // ★ P1-1：获取 meta.sqlite.write.lock 之前先做廉价只读源目录签名预检（异步零阻塞）。
     //   1. 若上次报 E_UNEXPECTED / E_NO_SESSIONS 空源错误且目录签名已变，立即重置退避恢复同步；
     //   2. 若目录签名未变且仍在退避期内，直接跳过 DSH 同步且**绝不拿写锁**（v4 源如有变动独立短锁同步）。
-    const currentSourceSig = computeSourceDirSignature(sourceRoot);
+    const currentSourceSig = await computeSourceDirSignatureAsync(sourceRoot);
+    if (stopped) return { skipped: 'stopped' };
     if (dshEmptyBackoff.failures > 0) {
       if (dshEmptyBackoff.failedSignature !== null && currentSourceSig !== dshEmptyBackoff.failedSignature) {
         resetEmptySourceBackoff('source-changed');
@@ -861,15 +992,10 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
         stats.emptyBackoffSkips += 1;
         let v4Res = null;
         if (hasV4SourceConfigured()) {
-          running = true;
-          try {
-            v4Res = await runV4SyncIsolated(false);
-            if (v4Res && v4Res.ok && graphPath && syncGraphOn) scheduleGraphSync();
-            if (v4Res && v4Res.ok && v4Res.code === 'IMPORTED' && windowVectorizeScriptPath) {
-              scheduleWindowizeAsync('v4-imported-backoff');
-            }
-          } finally {
-            running = false;
+          v4Res = await runV4SyncIsolated(false);
+          if (v4Res && v4Res.ok && graphPath && syncGraphOn) scheduleGraphSync();
+          if (v4Res && v4Res.ok && v4Res.code === 'IMPORTED' && windowVectorizeScriptPath) {
+            scheduleWindowizeAsync('v4-imported-backoff');
           }
         }
         return {
@@ -889,19 +1015,16 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
     if (why === 'timer' && stats.consecutiveFailures >= 2 && now < nextTimerAllowedAt) {
       return { skipped: 'failure-backoff', retryAt: new Date(nextTimerAllowedAt).toISOString(), lockAcquired: false };
     }
-    running = true;
 
     // ★ 2026-12-02 加固：进入写库子进程前先拿跨进程 meta.sqlite 单写者锁，避免与 db-sync.mjs 撞出 SQLITE_BUSY。
     let metaLock = null;
     try {
       metaLock = await acquireMetaWriteLock(dbPath, 'echo-live', { waitMs: lockWaitMs });
     } catch (e) {
-      running = false;
       log('[echo-live] 获取写锁异常（本轮跳过）：' + String((e && e.message) || e).slice(0, 160));
       return { skipped: 'meta-lock-error', error: String((e && e.message) || e) };
     }
     if (!metaLock.ok) {
-      running = false;
       stats.lockSkipped += 1;
       const holder = metaLock.holder ? (metaLock.holder.owner + '#' + metaLock.holder.pid) : 'other';
       log('[echo-live] meta.sqlite 写锁被 ' + holder + ' 占用，跳过本轮（避免 SQLITE_BUSY）');
@@ -909,7 +1032,6 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
     }
     if (stopped) {
       releaseMetaWriteLock(metaLock);
-      running = false;
       return { skipped: 'stopped' };
     }
     activeMetaLock = metaLock;
@@ -1014,7 +1136,7 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
           }
         }
         try { setPhase('running'); } catch { /* ignore */ }
-        writeReceipt(rec);
+        writeReceipt(projectHealth(rec));
         if (!dshOk) log('[echo-live] ' + (rec.code || 'FAILED') + '（' + (rec.stage || '?') + '，' + ms + 'ms）：' + String(rec.error || '').slice(0, 200));
         else if (rec.code === 'IMPORTED') log('[echo-live] 第 ' + rec.generation + ' 代 · ' + rec.words + ' 词 · 读 ' + rec.bytesRead + 'B · ' + ms + 'ms');
 
@@ -1033,27 +1155,22 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
                   writeReceipt(cur);
                 } catch { /* ignore */ }
               }
-              runV4SyncIsolated(false)
+              runV4SyncIsolated(isManualForce && v4SchemaRetryAt > 0)
                 .catch((v4Err) => {
                   const errMsg = String((v4Err && v4Err.message) || v4Err || 'v4 sync rejected').slice(0, 200);
                   log('[echo-live] v4 同步异常：' + errMsg);
                   return { ok: false, code: 'V4_SYNC_ERROR', error: errMsg };
                 })
                 .then((v4Res) => {
-                  running = false;
-                  const finalHealth = deriveOverallHealth();
                   const shouldGraphSync = Boolean((rec && rec.dshOk) || (v4Res && v4Res.ok));
                   if (shouldGraphSync && graphPath && syncGraphOn) scheduleGraphSync();
                   if (v4Res && v4Res.ok && v4Res.code === 'IMPORTED' && windowVectorizeScriptPath) {
                     scheduleWindowizeAsync('v4-imported');
                   }
-                  const enriched = Object.assign({}, finalPayload, {
-                    ok: finalHealth.ok,
-                    error: finalPayload.error || (!finalHealth.ok && v4Res && v4Res.error ? v4Res.error : null),
-                    bySource: snapshotBySource(),
-                    health: finalHealth,
-                    ...(v4Res ? { v4: v4Res } : {}),
-                  });
+                  const enriched = projectHealth(finalPayload, v4Res);
+                  stats.lastCode = enriched.code;
+                  stats.lastError = enriched.error;
+                  writeReceipt(projectHealth(lastReceipt() || finalPayload, v4Res));
                   resolve(enriched);
                 });
             });

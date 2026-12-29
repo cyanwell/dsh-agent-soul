@@ -2711,15 +2711,22 @@ export function createEchoGraphHmmTracker(opts = {}) {
     sessionId,
     origins = null,
     stamp,
+    restart = false,
     limit = 16,
     reopen,
     nowMs = Date.now(),
   } = {}) {
     const tsNow = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
     const session = touchSession(sessionId, tsNow);
-    if (origins != null || !session.coldSweepCursor || session.coldSweepCursor.stats().stamp !== stamp) {
+    // Re-supplying the same snapshot each turn must not starve the tail.
+    // A new stamp requires a new list, never a fictitiously complete empty one.
+    if (restart===true || !session.coldSweepCursor || session.coldSweepCursor.stats().stamp !== stamp) {
       if (session.coldSweepCursor) session.coldSweepCursor.invalidate();
-      session.coldSweepCursor = beginSweep(origins || [], stamp, { maxOrigins: 4096 });
+      session.coldSweepCursor=null;
+      if(!Array.isArray(origins)||typeof stamp!=='string'||!stamp) {
+        return {ok:false,state:'invalidated',reason:'snapshot-required',examined:0,refs:[],automaticPush:false};
+      }
+      session.coldSweepCursor = beginSweep(origins, stamp, { maxOrigins: 4096 });
     }
     const stepLimit = Number.isSafeInteger(limit) && limit > 0 ? Math.min(64, limit) : 16;
     const res = session.coldSweepCursor.step(stepLimit, stamp, reopen);

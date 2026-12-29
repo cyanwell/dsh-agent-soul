@@ -144,13 +144,16 @@ export const ECHO_QUERY_WRITE_ROUTES = Object.freeze({
   'POST /api/echo/event-diagnose': 'ECHO 4.5 只读事件世界与因果边界诊断（纯内存零落盘，不影响召回排序）',
 });
 
+export const ECHO_QUERY_POST_READ_ROUTES = Object.freeze(['/api/echo/evidence-review']);
 export const ECHO_QUERY_ROUTES = Object.freeze([
   ...ECHO_QUERY_READ_ROUTES.map((r) => 'GET ' + r),
+  ...ECHO_QUERY_POST_READ_ROUTES.map((r) => 'POST ' + r),
   ...Object.keys(ECHO_QUERY_WRITE_ROUTES),
 ]);
 
 const ECHO_QUERY_PATH_SET = new Set([
   ...ECHO_QUERY_READ_ROUTES,
+  ...ECHO_QUERY_POST_READ_ROUTES,
   ...Object.keys(ECHO_QUERY_WRITE_ROUTES).map((k) => k.replace(/^[A-Z]+\s+/, '')),
 ]);
 
@@ -651,6 +654,8 @@ function readWordNeighbors(metaDb, echoSourceId, namespace, session, seq, radius
 
 import { pulseReply, buildPulseAtlasProjection } from '../memory/echo-pulse-review.mjs';
 import { resolveDurabilityOverlay } from '../memory/echo-durability-handles.mjs';
+import { ledgerSupersededSql } from '../db/ledger-validity.mjs';
+import { reviewEvidenceWindow } from '../memory/echo-scoped-review.mjs';
 import { reviewColdOrigins } from '../memory/echo-cold-review.mjs';
 
 function readColdSnapshot(store,options){
@@ -1689,9 +1694,39 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   }
 
   // ── 12. ECHO v3.0 统一神经记忆总线与 Darwin-ECHO 观测/控制路由 ─────────────
+  if(p==='/api/echo/evidence-review'){
+    // POST keeps private search text out of request URLs. This handler is
+    // read-only even when AGS is not in read-only mode.
+    if(method!=='POST')return rejectMethod(res,'POST');
+    if(!checkAuth(req,res,url,deps,{requireAuth:true}))return true;
+    res.setHeader?.('Cache-Control','no-store');
+    const viewer=Object.hasOwn(deps,'viewer') ? resolveViewerOrDefault(deps.viewer)
+      : {role:'owner',scene:'direct'};
+    if(!isPrivilegedViewer(viewer)||deps.authorized===false){
+      sendJson(res,403,{ok:false,code:'SCOPE_FORBIDDEN',error:'此处需要有权核对原话的用户'});
+      return true;
+    }
+    const parsed=await readBodyOr400(req,res);
+    if(!parsed.ok)return true;
+    const opened=openReadonlyMeta(deps,metaDbPath);
+    if(!opened.store){sendJson(res,503,{ok:false,code:opened.code,error:'索引暂不可用'});return true;}
+    try{
+      const allow=word=>allowed(typeof deps.recordAudienceResolver==='function'
+        ?deps.recordAudienceResolver(word,'word'):inferAudienceFromStorageRow(word),viewer);
+      const result=reviewEvidenceWindow(opened.store,parsed.body,{viewer,allow});
+      sendJson(res,200,result);
+    }catch{
+      sendJson(res,400,{ok:false,code:'SCOPE_UNAVAILABLE',error:'请重新选择可读原件并确认查询范围'});
+    }finally{if(opened.owned)opened.store.close();}
+    return true;
+  }
   if(p==='/api/echo/cold-review'){
     if(!isGetOrHead)return rejectMethod(res,'GET');
     if(!checkAuth(req,res,url,deps))return true;
+    if(deps.authorized===false||(Object.hasOwn(deps,'viewer')&&!isPrivilegedViewer(resolveViewerOrDefault(deps.viewer)))){
+      sendJson(res,403,{ok:false,code:'SCOPE_FORBIDDEN',error:'当前访问者无权核对原话'},isHead);
+      return true;
+    }
     res.setHeader?.('Cache-Control','no-store');
     const opened=openReadonlyMeta(deps,metaDbPath);
     if(!opened.store){sendJson(res,503,{ok:false,code:opened.code,error:opened.error},isHead);return true;}
@@ -2460,9 +2495,9 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         return true;
       }
       const hasVis = Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='mo_ledger_visibility'").get());
-      const sql = hasVis
-        ? 'SELECT m.row_id, m.t, m.type, m.text, m.by, m.ref, m.feel, v.audience, v.scene FROM mo_ledger m LEFT JOIN mo_ledger_visibility v ON v.row_id = m.row_id ORDER BY m.row_id DESC LIMIT ?'
-        : 'SELECT m.row_id, m.t, m.type, m.text, m.by, m.ref, m.feel FROM mo_ledger m ORDER BY m.row_id DESC LIMIT ?';
+      const sql = 'SELECT m.row_id, m.t, m.type, m.text, m.by, m.ref, m.feel, '+ledgerSupersededSql(db)+
+        (hasVis ? ', v.audience, v.scene FROM mo_ledger m LEFT JOIN mo_ledger_visibility v ON v.row_id = m.row_id'
+          : ' FROM mo_ledger m')+' ORDER BY m.row_id DESC LIMIT ?';
       const rawRows = db.prepare(sql).all(limit).reverse();
       const nonOwner = !isPrivilegedViewer(viewer);
       const authorizedRows = [];
@@ -2470,7 +2505,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         const policyRow = { audience: r.audience || 'self', scene: r.scene || 'direct' };
         if (!allowed(policyRow, viewer)) continue;
         authorizedRows.push({
-          rowId: Number(r.row_id),
+          rowId: Number(r.row_id),superseded:r.superseded===1,
           t: r.t,
           type: r.type,
           text: nonOwner ? redactForViewer(r.text, viewer) : r.text,
@@ -2478,15 +2513,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
           feel: nonOwner && r.feel != null ? redactForViewer(r.feel, viewer) : r.feel,
         });
       }
-      const supersededMap = new Set();
-      try {
-        const hasSup = Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='mo_ledger_supersede'").get());
-        if (hasSup) {
-          for (const sr of db.prepare('SELECT old_row_id FROM mo_ledger_supersede').all()) {
-            if (sr && sr.old_row_id != null) supersededMap.add(Number(sr.old_row_id));
-          }
-        }
-      } catch { /* ignore */ }
+      const supersededMap=new Set(authorizedRows.filter(x=>x.superseded).map(x=>x.rowId));
       const card = buildTopicCardFromLedger(authorizedRows, {
         authorized: true,
         topic,
@@ -2495,8 +2522,8 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
       // P1-1: Attach read-only Durability Lattice overlay (strictly grantsPermission: false, never leaks denied IDs)
       let durabilityOverlay = null;
       try {
-        const atParam = Number(url.searchParams.get('at'));
-        const overlayAt = Number.isSafeInteger(atParam) ? atParam : Date.now();
+        const atParam = url.searchParams.has('at')?Number(url.searchParams.get('at')):NaN;
+        const overlayAt = Number.isSafeInteger(atParam) && atParam>=0 ? atParam : Date.now();
         const resolvedTopic = topic || 'general';
         const overlayRecords = [];
         for (const r of authorizedRows) {
@@ -2511,7 +2538,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
               slice: 'default',
               durability: 'stable',
               action: 'assert',
-              start: Number.isSafeInteger(Number(r.t)) ? Number(r.t) : 0,
+              start: Number.isSafeInteger(Number(r.t)) ? Number(r.t) : (Date.parse(r.t)||0),
               end: null,
               value: { rowId: r.rowId, type: r.type || 'fact' },
             });

@@ -21,6 +21,7 @@ import { peekPriorTail, compareToPrior } from './echo-live-sync.mjs';
 import { runImport, charLen } from './echo-index-import.mjs';
 import { SESSION_TAIL_VERSION, ECHO_INDEX_VERSION } from './echo-source-build.mjs';
 import { extractText } from '../src/session/frame.mjs';
+import { isMachineUser } from '../src/memory/huanqi/history-archive.mjs';
 import { openDatabase, configureConnection } from '../src/db/engine.mjs';
 
 const ROLE_KIND_MAP = Object.freeze({
@@ -57,8 +58,8 @@ function parseArgs(argv) {
 
 function isAppendMismatchError(err) {
   const code = String((err && err.code) || '').trim().toUpperCase();
-  if (code === 'APPEND_COUNT_MISMATCH' || code === 'APPEND_GAP') return true;
-  return /APPEND_COUNT_MISMATCH|APPEND_GAP/i.test(String((err && err.message) || ''));
+  if (['APPEND_COUNT_MISMATCH','APPEND_GAP','APPEND_WITHOUT_BASE'].includes(code)) return true;
+  return /APPEND_COUNT_MISMATCH|APPEND_GAP|APPEND_WITHOUT_BASE|append mode needs an already-committed generation/i.test(String((err && err.message) || ''));
 }
 
 export function listV4SessionFiles(sessionsRoot, prefix = 'agy-') {
@@ -224,10 +225,12 @@ function readNewFramesFromFile(file, sid, sinceSeq) {
     const rawText = String(frame.text != null ? frame.text : extractText(frame) || '').trim();
     if (!rawText) continue;
 
-    const rk = ROLE_KIND_MAP[frame.type] || { role: 'tool', kind: String(frame.type || 'event') };
+    if (frame.deleted || frame.revoked || frame.redacted || frame.accessDenied || frame.readable === false) continue;
+    const rk = isMachineUser(frame) ? {role:'system',kind:'automation'}
+      : ROLE_KIND_MAP[frame.type] || { role: 'tool', kind: String(frame.type || 'event') };
     const fullLen = charLen(rawText);
     const MAX_LEN = 16000;
-    const truncated = fullLen > MAX_LEN;
+    const truncated = fullLen > MAX_LEN || frame.truncated===true;
     const text = truncated ? Array.from(rawText).slice(0, MAX_LEN).join('') : rawText;
 
     words.push({
@@ -511,11 +514,13 @@ export function runV4EchoSync(options) {
 
   // ★ 兜底自愈：针对历史旧版本已产生库内/游标偏差触发 APPEND_COUNT_MISMATCH 的情况，
   //   安全降级为该单源一次干净全量重导（_recoveryRetry 防止任何无限递归）。
-  return runV4EchoSync(Object.assign({}, o, {
-    fullRebuild: true,
-    _recoveryRetry: true,
-    _recoveryReason: (appendMismatchErr && appendMismatchErr.code) || 'APPEND_COUNT_MISMATCH',
-  }));
+  try {
+    return runV4EchoSync({ ...o, fullRebuild: true, _recoveryRetry: true,
+      _recoveryReason: appendMismatchErr?.code || 'APPEND_COUNT_MISMATCH' });
+  } catch (error) {
+    error.recoveryAttempted = true;
+    throw error;
+  }
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
@@ -527,7 +532,7 @@ if (isMain) {
     else console.log(`[echo-v4-sync] ${res.code} words=${res.tail?.words || 0} ms=${res.ms}`);
     process.exit(res.ok ? 0 : 1);
   } catch (e) {
-    const errObj = { ok: false, code: e?.code || 'E_UNEXPECTED', message: e?.message || String(e) };
+    const errObj = { ok: false, code: e?.code || 'E_UNEXPECTED', message: e?.message || String(e), recoveryAttempted: e?.recoveryAttempted === true };
     if (args.json) console.log(JSON.stringify(errObj));
     else console.error('[echo-v4-sync]', errObj.message);
     process.exit(1);

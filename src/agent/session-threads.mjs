@@ -7,6 +7,7 @@
 //   - 严格贯彻「双判据一致才开新线索」「候选转正防闲聊漂移」「A→B→A 回归同线索」「HMM 衰减权重与里程碑版本链」；
 //   - sidecar 持久化至 <dataDir>/sessions/<sid>/threads.json（不碰 frames.jsonl，丢失可无损重建）。
 
+import { isMachineUser } from '../memory/huanqi/history-archive.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FRAME } from '../session/frame.mjs';
@@ -87,6 +88,7 @@ function jaccardSet(a, b) {
 
 /** 清理对话正文，去除注入块与宿主 XML 包裹标签、保留纯图提示。 */
 export function cleanDialogFrameText(frame) {
+  if (isMachineUser(frame)) return '';
   if (!frame || typeof frame !== 'object') return '';
   const type = String(frame.type || '');
   if (type === FRAME.USER || type === FRAME.ASSISTANT) {
@@ -770,6 +772,36 @@ export function saveThreadSidecar(store, sessionId, state) {
   }
 }
 
+function loadFramesForThreadSync(store, sid, existingState) {
+  if (!store || !sid) return [];
+  if (typeof store.exists === 'function' && !store.exists(sid)) return [];
+
+  const lastSeq = existingState ? Number(existingState.lastSeq || 0) : -1;
+  if (existingState && typeof store.tailFrames === 'function') {
+    for (const win of [200, 1000]) {
+      const tailed = store.tailFrames(sid, win);
+      if (!tailed || !Array.isArray(tailed.frames)) return [];
+      const list = tailed.frames;
+      const maxSeq = list.reduce((m, f) => Math.max(m, Number(f && f.seq) || 0), 0);
+      if (lastSeq > maxSeq) {
+        // sidecar lastSeq 超前（例如文件被回滚/截断），需要全量重建
+        break;
+      }
+      if (!tailed.truncated) return list;
+      const firstSeq = list.length ? Number(list[0] && list[0].seq) : NaN;
+      if (Number.isFinite(firstSeq) && firstSeq <= lastSeq + 1) {
+        return list;
+      }
+    }
+  }
+
+  if (typeof store.load === 'function') {
+    const loaded = store.load(sid);
+    return loaded && Array.isArray(loaded.frames) ? loaded.frames : [];
+  }
+  return [];
+}
+
 /**
  * 读取或从 frames.jsonl 自动重建线索状态，并追平到最新帧（可选落盘）。
  */
@@ -785,14 +817,13 @@ export async function syncSessionThreads({
   const sid = String(sessionId || '').trim();
   if (!sid) return createEmptyThreadState('');
 
+  let state = loadThreadSidecar(store, sid);
   let allFrames = Array.isArray(frames) ? frames : null;
-  if (!allFrames && store && typeof store.load === 'function') {
-    const loaded = store.load(sid);
-    allFrames = loaded && Array.isArray(loaded.frames) ? loaded.frames : [];
+  if (!allFrames) {
+    allFrames = loadFramesForThreadSync(store, sid, state);
   }
   allFrames = allFrames || [];
 
-  let state = loadThreadSidecar(store, sid);
   // sidecar 丢失、损坏，或记录的 lastSeq 超过当前帧最大 seq 时，无损从全量帧重建
   const maxFrameSeq = allFrames.reduce((m, f) => Math.max(m, Number(f && f.seq) || 0), 0);
   if (!state || Number(state.lastSeq || 0) > maxFrameSeq) {
@@ -820,14 +851,13 @@ export function syncSessionThreadsSync({
   const sid = String(sessionId || '').trim();
   if (!sid) return createEmptyThreadState('');
 
+  let state = loadThreadSidecar(store, sid);
   let allFrames = Array.isArray(frames) ? frames : null;
-  if (!allFrames && store && typeof store.load === 'function') {
-    const loaded = store.load(sid);
-    allFrames = loaded && Array.isArray(loaded.frames) ? loaded.frames : [];
+  if (!allFrames) {
+    allFrames = loadFramesForThreadSync(store, sid, state);
   }
   allFrames = allFrames || [];
 
-  let state = loadThreadSidecar(store, sid);
   const maxFrameSeq = allFrames.reduce((m, f) => Math.max(m, Number(f && f.seq) || 0), 0);
   if (!state || Number(state.lastSeq || 0) > maxFrameSeq) {
     state = createEmptyThreadState(sid);

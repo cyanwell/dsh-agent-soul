@@ -1294,8 +1294,7 @@
     bottom: 0;
     width: min(700px, 96vw);
     z-index: 85;
-    transform: translateX(104%);
-    transition: transform 280ms var(--ease-silk);
+    pointer-events: none;
     background: var(--bg-surface-strong);
     border-left: 1px solid var(--border-glow);
     border-radius: 0;
@@ -1304,7 +1303,42 @@
     flex-direction: column;
     overflow: hidden;
   }
-  .evidence-drawer.open { transform: translateX(0); }
+  .evidence-drawer.open { pointer-events:auto; }
+  .evidence-drawer[aria-hidden="true"]{display:none!important;pointer-events:none}
+  @keyframes echo-drawer-in {from{transform:translateX(32px);opacity:.15}to{transform:none;opacity:1}}
+  @media (prefers-reduced-motion:no-preference) {
+    html:not([data-motion="reduced"],[data-motion="off"]) .evidence-drawer.open {animation:echo-drawer-in .22s cubic-bezier(.2,.8,.2,1) both}
+  }
+  .echo-start { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px; margin-block:10px; }
+  .echo-start .echo-step {
+    --hint:var(--accent-ice,#68d8e1);
+    display:flex; flex-direction:column; align-items:start; justify-content:flex-start;
+    font:inherit; line-height:1.55; text-align:left; text-decoration:none; white-space:normal;
+    border:1px solid var(--border-subtle); color:var(--text-primary);
+    background:var(--bg-elevated); padding:clamp(16px,2.3vw,29px);
+    min-block-size:182px; border-radius:17px; cursor:pointer; position:relative;overflow:hidden;
+    transition:border-color .16s ease-out, background-color .2s;
+  }
+  .echo-start .echo-step:nth-child(2){--hint:var(--accent-primary,#9cafed)}
+  .echo-start .echo-step:nth-child(3){--hint:var(--accent-gold,#f6c98a)}
+  html[data-theme="agentsoul-ion"] .echo-start .echo-step {
+    background:radial-gradient(circle at 94% -30%,color-mix(in srgb,var(--hint) 18%,transparent),transparent 72%),var(--bg-elevated);
+    box-shadow:inset 0 1px 0 #d4ecff10;
+  }
+  .echo-step .step-code { color:var(--hint); font:600 12px/1.4 var(--font-mono,monospace); letter-spacing:.12em; }
+  .echo-step .step-code::after { content:"↗"; position:absolute; right:20px; top:18px; font-size:18px }
+  .echo-step b {font-size:clamp(16px,1.6vw,20px);margin:28px 0 7px;font-weight:650}
+  .echo-step small {font-size:14px; color:var(--text-secondary)}
+  .echo-start .echo-step:is(:hover,:focus-visible){border-color:var(--hint)}
+  .echo-start .echo-step:focus-visible {outline:2px solid var(--hint);outline-offset:3px}
+  @media(max-width:780px){
+    .echo-start{grid-template-columns:1fr;gap:10px}
+    .echo-start .echo-step{min-block-size:0;padding:15px}
+    .echo-step b{margin:10px 0 2px}
+    .evidence-drawer .ev-head{flex-wrap:wrap;gap:8px}
+    .evidence-drawer .ev-head > div:first-child{flex-basis:100%!important}
+    .evidence-drawer .ev-head > div:last-child{flex-wrap:wrap}
+  }
   .ev-head {
     padding: 14px 18px;
     border-bottom: 1px solid var(--border-subtle);
@@ -1659,10 +1693,11 @@
       <div>
         <h1>
           <span>ECHO 记忆中枢</span>
-          <span class="as-pill info" style="font-size:11.5px;font-family:var(--font-mono);font-variant-numeric:tabular-nums">ECHO　/　4.6.2</span>
+          <span class="as-pill info" style="font-size:11.5px;font-family:var(--font-mono);font-variant-numeric:tabular-nums">AGS　/　4.6.4</span>
         </h1>
         <div class="echo-hero-sub">
           查原话、追溯更正，或到「记忆观测台」看看本轮对话为什么想起了它。
+          <a href="/memory-decathlon" class="as-btn as-btn-sm" style="margin:4px 0" target="_blank" rel="noopener noreferrer">记忆十项全能 · 回声湾 01 ↗</a>
         </div>
       </div>
       <div class="scope-switch" role="tablist" aria-label="检索引擎切换">
@@ -1686,7 +1721,7 @@
     </div>
 
     <div class="search-bar-row">
-      <input class="as-input" id="echoSearchInput" type="search" placeholder="在真 ECHO 词句与压缩摘要索引中检索关键词、决定或门牌线索，回车即查…" autocomplete="off">
+      <input class="as-input" id="echoSearchInput" type="search" aria-label="检索记忆" placeholder="输入人物、项目、原话或决定，按回车搜索…" autocomplete="off">
       <button class="as-btn as-btn-primary" id="btnEchoSearch" type="button" style="height:44px;padding:0 22px">检索记忆</button>
     </div>
 
@@ -1740,13 +1775,22 @@
   <!-- Tab 1: 记忆检索结果 -->
   <section class="tab-panel active" id="panel-search">
     <div id="searchResults">
-      <div class="as-card">
-        <div class="as-empty">
-          <strong>4 路真实检索引擎已就位</strong>
-          <div style="font-size:12.5px;max-width:600px;line-height:1.65">
-            默认直查 <code>/api/echo/search</code>（真 ECHO 词句 + 摘要 FTS 索引）；可一键切换 <code>/api/echo/graph</code>（图联想扩展与采纳次数）、<code>/api/search</code>（会话帧库）或 Rust 2-gram 会话帧。点击任意 <code>ptr</code> 门牌，即刻触发 <code>/api/echo/open?ack=1</code> 拉出原文与上下句证据抽屉。
-          </div>
-        </div>
+      <div class="echo-start" aria-label="选择下一步">
+        <button type="button" class="echo-step" id="echoStartQuery">
+          <span class="step-code">01　/　SEARCH</span>
+          <b>找回当时那句话</b>
+          <small>从人名或关键词开始。点开结果，连同前后几句一起读。</small>
+        </button>
+        <button type="button" class="echo-step" id="echoStartReview">
+          <span class="step-code">02　/　REVIEW</span>
+          <b>核对一项旧约定</b>
+          <small>查看尚待确认的线索。只有点明的更正才会替代原约定。</small>
+        </button>
+        <a class="echo-step" href="/memory-decathlon" target="_blank" rel="noopener noreferrer">
+          <span class="step-code">03　/　LAB</span>
+          <b>回声湾的 150 轮</b>
+          <small>从一次撤回的靠泊安排，看找回原话与答对问题有何差别。</small>
+        </a>
       </div>
     </div>
   </section>
@@ -2208,7 +2252,7 @@
 
 <!-- 只读原文证据与双向溯源抽屉 -->
 <div class="drawer-mask" id="evMask"></div>
-<aside class="evidence-drawer" id="evDrawer" aria-hidden="true">
+<aside class="evidence-drawer" id="evDrawer" role="dialog" aria-modal="true" aria-labelledby="evTitle" aria-hidden="true" inert>
   <div class="ev-head">
     <div style="min-width:0;flex:1">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
@@ -2778,7 +2822,9 @@ function renderSessionsResults(q, r) {
 /* ═══════════════════════════════════════════════════════════════════════════
    2. 真原文门牌抽屉（优先 GET /api/echo/open?ptr=...，优雅回退本地帧）
    ═══════════════════════════════════════════════════════════════════════════ */
+let returnToEvidenceTrigger=null;
 function openDrawerShell(title, ptr, ackHtml = '') {
+  if(!$('evDrawer').classList.contains('open'))returnToEvidenceTrigger=document.activeElement;
   S.currentPtr = ptr || '';
   if (ptr && ptr !== '未知门牌') {
     S.lastOpenedPtr = ptr;
@@ -2788,8 +2834,18 @@ function openDrawerShell(title, ptr, ackHtml = '') {
   $('evAckBadge').innerHTML = ackHtml;
   $('evPtrLine').textContent = ptr || '—';
   $('evMask').classList.add('open');
-  $('evDrawer').classList.add('open');
-  $('evDrawer').setAttribute('aria-hidden', 'false');
+  const drawer=$('evDrawer');
+  drawer.inert=false;
+  drawer.setAttribute('aria-hidden', 'false');
+  drawer.classList.add('open');
+  const focusClose=()=>{
+    if(drawer.classList.contains('open')&&!drawer.contains(document.activeElement))
+      $('btnCloseEv').focus({preventScroll:true});
+  };
+  focusClose();
+  // Chromium may still report an inert subtree until the first style pass.
+  requestAnimationFrame(focusClose);
+  if(!drawer.contains(document.activeElement))setTimeout(focusClose,80);
 }
 
 let drawerEpoch=0;
@@ -2797,7 +2853,10 @@ function closeEvidenceDrawer() {
   drawerEpoch++;
   $('evMask').classList.remove('open');
   $('evDrawer').classList.remove('open');
+  $('evDrawer').inert=true;
   $('evDrawer').setAttribute('aria-hidden', 'true');
+  if(returnToEvidenceTrigger?.isConnected)returnToEvidenceTrigger.focus?.({preventScroll:true});
+  returnToEvidenceTrigger=null;
 }
 
 function syncLastPtrButton() {
@@ -2900,6 +2959,42 @@ async function openEvidenceDrawer(hit) {
             pulseReviewController.browse(anchor);
           };
           $('evBody').prepend(inspect);
+          const section=document.createElement('section');
+          section.className='ev-frame';
+          const field=document.createElement('input');
+          field.type='search';field.maxLength=512;field.className='as-input';
+          field.placeholder='补查同会话里可能相关的用户原话';
+          field.setAttribute('aria-label','限定当前原件所在会话的补查问题');
+          field.value=String($('echoSearchInput')?.value||'').slice(0,512);
+          const action=document.createElement('button');
+          action.className='as-btn as-btn-primary as-btn-sm';action.type='button';
+          action.textContent='补查证据';action.style.marginBlock='8px';
+          const status=document.createElement('p');status.setAttribute('role','status');
+          status.textContent='只在这段会话前后最多 96 条用户原话里寻找候选。不会自动采纳。';
+          const links=document.createElement('div');
+          action.onclick=async()=>{
+            const query=field.value.trim();
+            if(!query){status.textContent='请先写下要核对的问题。';field.focus();return}
+            action.disabled=true;field.disabled=true;links.replaceChildren();status.textContent='核对原件版本与可读范围…';
+            const result=unwrapPayload(await apiPost('/api/echo/evidence-review',{...anchor,query},{timeoutMs:8500}).catch(()=>null));
+            if(version!==drawerEpoch||!section.isConnected)return;
+            action.disabled=false;field.disabled=false;
+            if(!result?.ok){status.textContent='补查暂不可用，请先核实原件和权限。';return}
+            status.textContent=(result.partial?'已核对局部范围。':'')+
+              (result.items.length?'这些原话可能相关，因果关系仍需核实。':'这个范围里没有找到足够线索。');
+            for(const row of result.items){
+              const label=({withdraw:'涉及撤回',conflict:'尚待确认',revise:'涉及修订'})[row.transition]||
+               ({attributed:'提到了原因','narrated-order':'仅有先后',denied:'含有否定',tentative:'推测'})[row.attribution]||
+               (row.via==='bridge'?'间接关联':'词语重合');
+              const jump=document.createElement('button');
+              jump.type='button';jump.className='as-btn as-btn-ghost as-btn-sm';
+              jump.textContent=label+' · #'+row.ptr.split('#seq=').at(-1);
+              jump.onclick=()=>openEvidenceDrawer({ptr:row.ptr,echoSourceId:anchor.sourceId});
+              links.append(jump);
+            }
+          };
+          field.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();action.click()}});
+          section.append(field,action,status,links);$('evBody').append(section);
         }
         bindEvJumpButtons(eo.source?.echoSourceId || echoSourceId);
         return;
@@ -5244,11 +5339,22 @@ $('diaryFilter').addEventListener('input', (e) => {
   renderDiaryList();
 });
 
+$('echoStartQuery')?.addEventListener('click',()=>$('echoSearchInput').focus());
+$('echoStartReview')?.addEventListener('click',()=>switchTab('review'));
+
 // 原文证据抽屉事件
 $('btnCloseEv').addEventListener('click', closeEvidenceDrawer);
 $('evMask').addEventListener('click', closeEvidenceDrawer);
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && $('evDrawer').classList.contains('open')) closeEvidenceDrawer();
+  const drawer=$('evDrawer');
+  if(!drawer.classList.contains('open'))return;
+  if(e.key==='Escape'){e.preventDefault();closeEvidenceDrawer();return}
+  if(e.key!=='Tab')return;
+  const focusable=Array.from(drawer.querySelectorAll('a[href],button:not([disabled]),input:not([disabled]),[tabindex="0"]')).filter(n=>n.getClientRects().length);
+  const edge=e.shiftKey?focusable[0]:focusable.at(-1);
+  if(focusable.length && (document.activeElement===edge || !drawer.contains(document.activeElement))){
+    e.preventDefault();(e.shiftKey?focusable.at(-1):focusable[0]).focus();
+  }
 });
 $('btnCopyPtr').addEventListener('click', async () => {
   if (!S.currentPtr) return;

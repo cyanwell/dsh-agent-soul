@@ -146,6 +146,10 @@ pub const CHAT_PANEL_UI_LABELS: &[&str] = &[
     "无限续航",
     "停止",
     "发送",
+    "Tab 采纳",
+    "增强",
+    "增强中...",
+    "撤回原稿",
     "插话纠偏",
     "立即插话",
     "加入排队",
@@ -1872,6 +1876,7 @@ impl ChatPanelState {
             api.fetch_questions();
             api.fetch_models();
             api.fetch_harness_presets();
+            api.fetch_config();
             if let Some(sid) = self.selected_session_id.clone() {
                 self.engine_loading = true;
                 api.fetch_harness_engine(sid.clone());
@@ -2235,6 +2240,7 @@ impl ChatPanelState {
         }
         self.save_active_draft_to_index();
         self.save_current_to_stream_cache();
+        self.composer_ui.on_session_or_stream_change();
         self.viewing_archived_session = None;
         self.selected_session_id = Some(target_id.clone());
         self.project_index.resume.last_session_id = Some(target_id.clone());
@@ -2373,6 +2379,8 @@ impl ChatPanelState {
         self.ensure_loaded(api);
         self.save_active_draft_to_index();
         self.save_current_to_stream_cache();
+        self.composer_ui.on_session_or_stream_change();
+        self.composer_ui.pre_enhance_draft = None;
         self.viewing_archived_session = None;
         self.selected_provider = None;
         self.selected_model = None;
@@ -3516,6 +3524,68 @@ impl ChatPanelState {
                 }
                 None
             }
+
+            ApiExtEvent::Config(Ok(view)) => {
+                self.composer_ui.sync_beta_config_from_view(view);
+                None
+            }
+
+            ApiExtEvent::ComposerPredicted {
+                req_id,
+                session_id,
+                result,
+            } => {
+                let cur_sid = self.selected_session_id.as_deref().unwrap_or("");
+                let eligible = self.composer_ui.intent_predict_enabled
+                    && !self.streaming
+                    && self.viewing_archived_session.is_none()
+                    && cur_sid == session_id.as_str()
+                    && !ComposerUiState::is_slash_or_mention_open(&self.input_text);
+                let sug = match result {
+                    Ok(r) if r.ok => Some(r.suggestion.clone()),
+                    _ => None,
+                };
+                self.composer_ui
+                    .apply_predict_response(*req_id, sug, self.input_text.is_empty(), eligible);
+                None
+            }
+
+            ApiExtEvent::ComposerEnhanced { req_id, result } => match result {
+                Ok(r) if r.ok => {
+                    if self.composer_ui.apply_enhance_response(
+                        *req_id,
+                        r.original.clone(),
+                        r.enhanced.clone(),
+                        &mut self.input_text,
+                    ) {
+                        self.save_active_draft_to_index();
+                        Some(("提示词已增强，可点击「撤回原稿」一键恢复".to_string(), true))
+                    } else {
+                        None
+                    }
+                }
+                Ok(r) => {
+                    if *req_id == self.composer_ui.enhance_req_id {
+                        self.composer_ui.enhance_busy = false;
+                        let err = r
+                            .error
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "提示词增强未返回有效结果".to_string());
+                        Some((format!("提示词增强失败: {err}"), false))
+                    } else {
+                        None
+                    }
+                }
+                Err(e) => {
+                    if *req_id == self.composer_ui.enhance_req_id {
+                        self.composer_ui.enhance_busy = false;
+                        Some((format!("提示词增强失败: {e}"), false))
+                    } else {
+                        None
+                    }
+                }
+            },
 
             ApiExtEvent::ContextHuanqi(res) => {
                 self.huanqi_busy = false;
@@ -5207,6 +5277,8 @@ impl ChatPanelState {
         text: String,
         drained_pending: Vec<PendingImage>,
     ) {
+        self.composer_ui.on_session_or_stream_change();
+        self.composer_ui.pre_enhance_draft = None;
         self.retry_draft = Some(text.clone());
         self.retry_notice = None;
         self.step_limit_banner = None;
@@ -6991,12 +7063,12 @@ fn render_center_column(
                     ui.add_space(4.0);
                 }
                 let target_label = state.sending_target_label();
-                let disconnected_reason = if let Some(err) = state.models_error.as_deref() {
-                    Some(format!("模型服务连接异常：{err}"))
+                let disconnected_reason = if health.is_some_and(|h| !h.ok) {
+                    Some("Core 当前离线，请检查本地服务".to_string())
+                } else if let Some(err) = state.models_error.as_deref() {
+                    Some(format!("未能读取本地模型列表 · {err}"))
                 } else if let Some(err) = state.sessions_error.as_deref() {
-                    Some(format!("本地服务未连通：{err}"))
-                } else if health.is_some_and(|h| !h.ok) {
-                    Some("Core 服务当前离线，请检查模型或服务连接".to_string())
+                    Some(format!("未能读取会话列表 · {err}"))
                 } else {
                     None
                 };
@@ -7039,6 +7111,45 @@ fn render_center_column(
                 } else {
                     effective_vitals
                 };
+                // Wave 9：输入框意图预测 (Beta) 空闲防抖推进（(session_id, frame_count) 缓存去重）
+                let predict_eligible = state.composer_ui.intent_predict_enabled
+                    && !state.streaming
+                    && state.viewing_archived_session.is_none()
+                    && state.input_text.is_empty()
+                    && !ComposerUiState::is_slash_or_mention_open(&state.input_text)
+                    && disconnected_reason.is_none();
+                let predict_sid = state.selected_session_id.as_deref().unwrap_or("");
+                let predict_frames = state.messages.len();
+                let (fire_predict_req, wait_ms) = state.composer_ui.tick_intent_prediction(
+                    std::time::Instant::now(),
+                    predict_eligible,
+                    predict_sid,
+                    predict_frames,
+                );
+                if let Some(req_id) = fire_predict_req {
+                    let ws_hint = current_workspace
+                        .as_ref()
+                        .and_then(|wid| {
+                            state
+                                .left_rail_ui
+                                .workspaces
+                                .iter()
+                                .find(|w| w.id == *wid)
+                                .and_then(|w| w.path.clone())
+                        })
+                        .unwrap_or_default();
+                    api.predict_composer_intent(
+                        req_id,
+                        predict_sid.to_string(),
+                        ws_hint,
+                        state.composer_ui.intent_predict_provider.clone(),
+                        state.composer_ui.intent_predict_model.clone(),
+                    );
+                } else if let Some(ms) = wait_ms {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(ms));
+                }
+
                 composer_actions = render_composer(
                     ui,
                     &mut state.input_text,
@@ -7134,6 +7245,20 @@ fn render_center_column(
             ComposerAction::DismissSteeringStatus => {
                 state.pending_steer_session_id = None;
                 state.composer_ui.steering_state = composer::SteeringState::Idle;
+            }
+            ComposerAction::RefreshCatalogues => {
+                if !state.models_loading {
+                    state.models_loading = true;
+                    api.fetch_models();
+                }
+                if !state.sessions_loading {
+                    state.sessions_loading = true;
+                    if state.show_archived {
+                        api.fetch_archived_sessions();
+                    } else {
+                        api.fetch_sessions();
+                    }
+                }
             }
             ComposerAction::OpenConnectModel => {
                 api.fetch_models();
@@ -7288,6 +7413,37 @@ fn render_center_column(
             }
             ComposerAction::ShowNotice { text, ok } => {
                 state.pending_companion_toast = Some((text, ok));
+            }
+            ComposerAction::TriggerPromptEnhance => {
+                if let Some(req_id) = state.composer_ui.begin_prompt_enhance(&state.input_text) {
+                    let sid = state.selected_session_id.clone().unwrap_or_default();
+                    let ws_hint = current_workspace
+                        .as_ref()
+                        .and_then(|wid| {
+                            state
+                                .left_rail_ui
+                                .workspaces
+                                .iter()
+                                .find(|w| w.id == *wid)
+                                .and_then(|w| w.path.clone())
+                        })
+                        .unwrap_or_default();
+                    api.enhance_composer_prompt(
+                        req_id,
+                        state.input_text.clone(),
+                        sid,
+                        ws_hint,
+                        state.composer_ui.prompt_enhance_provider.clone(),
+                        state.composer_ui.prompt_enhance_model.clone(),
+                    );
+                }
+            }
+            ComposerAction::RevertPromptEnhance => {
+                if state.composer_ui.revert_enhanced_draft(&mut state.input_text) {
+                    state.save_active_draft_to_index();
+                    state.pending_companion_toast =
+                        Some(("已撤回并恢复增强前原稿".to_string(), true));
+                }
             }
         }
     }

@@ -20,6 +20,7 @@ import path from 'node:path';
 import { openMetaStore, parsePtr } from '../db/index.mjs';
 import { clampInt } from '../util/clamp-int.mjs';
 import { withMetaWriteLock } from '../db/meta-lock.mjs';
+import { ledgerSupersededSql } from '../db/ledger-validity.mjs';
 import { inspectLedgerMigration, isJsonlRetired, readRetiredReceipt, retiredReceiptPathFor } from '../db/ledger-migration.mjs';
 import { TYPES, LABEL, normId, localIso } from './ledger.mjs';
 import {
@@ -208,6 +209,7 @@ function mapRow(r) {
     legacyLine,
     importBatchId,
     imported: importBatchId !== null || legacyLine !== null,
+    ...(r.superseded===1||r.superseded===true?{superseded:true}:{}),
     audience,
     scene,
   };
@@ -394,11 +396,12 @@ export function createLedgerService({
   }
 
   function selectFromWithVisibility(db) {
+    const fields=selectColumns(db,'m')+', '+ledgerSupersededSql(db);
     if (hasVisibilityTable(db)) {
-      return 'SELECT ' + selectColumns(db, 'm') + ', v.audience AS audience, v.scene AS scene'
+      return 'SELECT ' + fields + ', v.audience AS audience, v.scene AS scene'
         + ' FROM mo_ledger m LEFT JOIN mo_ledger_visibility v ON v.row_id = m.row_id';
     }
-    return 'SELECT ' + selectColumns(db, 'm') + ' FROM mo_ledger m';
+    return 'SELECT ' + fields + ' FROM mo_ledger m';
   }
 
   function loadVisibilityMap(db) {
@@ -528,6 +531,17 @@ export function createLedgerService({
       const rows = service.list(options);
       const totalCount = service.list({ ...options, limit: 100000 }).length;
       return { items: rows, totalCount, returnedCount: rows.length, truncated: rows.length < totalCount };
+    },
+
+    /** Stream every visible row in stable row_id order. No list limit or legacy-line lookup. */
+    *scanRows({ viewer } = {}) {
+      const db = ensureStore().db;
+      const stmt = db.prepare(selectFromWithVisibility(db) + ' ORDER BY m.row_id ASC');
+      for (const raw of stmt.iterate()) {
+        const row = mapRow(raw);
+        if (viewer !== undefined && !allowed(row, viewer)) continue;
+        yield viewer === undefined ? row : redactRowForNonOwner(row, viewer);
+      }
     },
 
     /** 全量账本条目（按 row_id 升序；兼容 yantai 等全量消费者，支持可选 viewer 过滤与脱敏）。 */

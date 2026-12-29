@@ -75,6 +75,50 @@ test('MMU 默认硬顶为 128 MiB 内存 / 512 MiB 磁盘，且严格按内存 L
   assert.deepEqual(symRes.ptrs, ['corpus:c2#p=00002', 'corpus:c2#p=00006']);
 });
 
+test('simultaneous sync and async reloads keep a single charged, pinned object',async t=>{
+ const cacheDir=makeTmpDir(t,'mmu-late-');
+ const mmu=new CorpusMMU({cacheDir,maxMemoryBytes:8*1024*1024,maxDiskBytes:16*1024*1024});
+ mmu.putIndex('fixture',{pageCount:12,symbols:{item:[2]},quantizedVectors:Buffer.alloc(1024*1024,4)});
+ assert.ok(mmu.evictFromMemory('fixture'));
+ let release;
+ const io=new Promise(r=>{release=r});
+ const pending=mmu.loadCorpusAsync('fixture',{readFileFn:async file=>{
+   const raw=fs.readFileSync(file);await io;return raw
+ }});
+ const twin=mmu.loadCorpusAsync('fixture');
+ const focus=mmu.acquireLease('fixture');
+ release();
+ for(const result of await Promise.all([pending,twin])){
+   assert.equal(result.entry,focus.entry);
+   assert.ok(result.deduped);
+   assert.equal(result.entry.refCount,1);
+ }
+ assert.equal(mmu.stats().memoryBytesUsed,focus.memoryBytes);
+ assert.equal(mmu.stats().inFlightCount,0);
+ assert.equal(mmu.evictFromMemory('fixture'),false);
+ focus.release();assert.equal(mmu.evictFromMemory('fixture'),true);
+ assert.equal(mmu.stats().memoryBytesUsed,0);
+});
+test('a synchronous read error is retryable and an unexpected file length is never mounted',async t=>{
+ const cacheDir=makeTmpDir(t,'mmu-interrupt-');
+ const mmu=new CorpusMMU({cacheDir,maxMemoryBytes:1024*1024,maxDiskBytes:8*1024*1024});
+ mmu.putIndex('fixture',{pageCount:2,quantizedVectors:Buffer.alloc(32768,2)});
+ mmu.evictFromMemory('fixture');
+ await assert.rejects(mmu.loadCorpusAsync('fixture',{readFileFn(){throw Error('simulated read failure')}}),/simulated/);
+ assert.equal(mmu.stats().inFlightCount,0);
+ assert.equal((await mmu.loadCorpusAsync('fixture')).tier,'cold');
+ assert.ok(mmu.evictFromMemory('fixture'));
+ const p=path.join(cacheDir,'fixture.rbqcache');
+ const length=fs.statSync(p).size;
+ fs.appendFileSync(p,Buffer.alloc(2*1024*1024));
+ assert.throws(()=>mmu.switchCorpus('fixture'),{code:MMU_ERROR_CODES.INDEX_CORRUPTED});
+ await assert.rejects(mmu.loadCorpusAsync('fixture'),{code:MMU_ERROR_CODES.INDEX_CORRUPTED});
+ assert.equal(mmu.stats().memoryBytesUsed,0);
+ assert.equal(mmu.stats().inFlightCount,0);
+ fs.truncateSync(p,length);
+ assert.equal((await mmu.loadCorpusAsync('fixture')).entry.quantizedVectors.length,32768);
+});
+
 test('MMU 磁盘 LRU 配额严格淘汰最旧冷库并物理删除对应缓存文件', (t) => {
   const dir = makeTmpDir(t);
   const cacheDir = path.join(dir, 'disk-lru');
