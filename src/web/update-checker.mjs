@@ -576,8 +576,11 @@ export function createUpdateChecker(opts = {}) {
       return release.prerelease === true && (target === 'v4main' || isCommitShaTarget(target));
     }
     if (!isStableFormalRelease(release)) return false;
-    // stable 轨正式版允许 target_commitish 为 ASstable、空字符串或 7~40 位 commit SHA（如 gh release create --target <sha>），
-    // 同时仍排除 target_commitish === 'v4main' 等显式开发分支，防止预览/开发分支误混入稳定轨。
+    // v4main 同时发布正式版和预览版，正式版需核对发布标记和版本号。
+    if (target === 'v4main') {
+      const version = parseSemver(release.tag_name || release.name || '');
+      return release.prerelease === false && version?.prerelease.length === 0;
+    }
     if (strictTarget) {
       return target === 'asstable'
         || (!target && release.prerelease === false)
@@ -601,13 +604,12 @@ export function createUpdateChecker(opts = {}) {
         && typeof release.prerelease !== 'boolean' && !String(release.target_commitish || '').trim());
     if (!Array.isArray(payload)) {
       if (strictMatches(payload)) return payload;
-      if (allowFallbackTarget && channel === 'stable' && isStableFormalRelease(payload)) {
+      if (allowFallbackTarget && channel === 'stable' && releaseMatchesChannel(payload, channel, { strictTarget: false })) {
         return payload;
       }
       return null;
     }
-    // stable 轨优先匹配 target_commitish === 'ASstable' 的正式版；若列表中无 ASstable 命中，
-    // 回退匹配 draft===false && prerelease===false 的最高 SemVer 正式版，不因单条或分支标签漏版本。
+    // 统一比较所有受支持来源的正式版，避免旧 ASstable 版本遮蔽新版。
     const strictHits = payload.filter(strictMatches);
     if (strictHits.length > 0) {
       return sortReleasesBySemverDesc(strictHits)[0] || null;
@@ -741,7 +743,7 @@ export function createUpdateChecker(opts = {}) {
 
         const responseData = await res.json();
         let releaseData = selectChannelRelease(responseData, channel, releaseUrl, { allowFallbackTarget: false });
-        // 当 stable 轨请求的是单条 /releases/latest 且未严格命中 ASstable 时，自动回退拉取 /releases?per_page=100 列表过滤
+        // 当 stable 轨请求的是单条 /releases/latest 且未匹配正式版 时，自动回退拉取 /releases?per_page=100 列表过滤
         if (!releaseData && channel === 'stable' && !Array.isArray(responseData) && /\/releases\/latest(?:\?.*)?$/i.test(releaseUrl)) {
           try {
             const listUrl = releaseUrl.replace(/\/releases\/latest(?:\?.*)?$/i, '/releases?per_page=100');
