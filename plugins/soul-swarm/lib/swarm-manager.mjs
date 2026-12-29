@@ -1,3 +1,4 @@
+import { RoomServer } from './codex-room-server.mjs';
 // swarm-manager.mjs —— soul-swarm 通用多路并发核心服务。
 // 整合：board.jsonl 公共板 + roster 花名册 + 三道硬限流调度器（并发上限/最大深度/预算）+ 7 类 attention 监视器 + 跨宿主执行适配器。
 import crypto from 'node:crypto';
@@ -2832,6 +2833,24 @@ export class SwarmManager {
             `现在轮到你发言，请直接给出自然、简洁、有针对性的回复（只输出回复正文）。`,
           ].join('\n\n');
 
+          const effort = /详细分析|深入分析|代码审查|严谨推导/.test(recent.at(-1)?.text || '') ? 'medium' : 'low';
+          if (this.codexEngine.binary?.found && this.codexEngine.binary.kind !== 'cmd' && !this._roomServerDisabled) {
+            this._roomServer ??= new RoomServer(this.codexEngine);
+            try {
+              const runId = await this._roomServer.chat(permit.roomId,codexPrompt,effort,text=>{
+                this.post(permit.roomId,{
+                  agent:permit.memberId,turnId:permit.turnId,generation:permit.generation,
+                  text:text || '（Codex 本轮未能生成回复，请稍后重新点名。）',
+                  autoWake:Boolean(text) && this.chatRoomStore.listMembers(permit.roomId).length>1
+                }).catch(()=>console.warn('Codex room reply failed'));
+              });
+              return {delivered:true,modelStarted:true,runId};
+            } catch (err) {
+              if (err.message === 'Codex busy') return {delivered:false,modelStarted:false,error:err.message};
+              this._roomServerDisabled=true;
+              console.warn('Codex app-server unavailable before dispatch; using CLI');
+            }
+          }
           let agent = this._codexRoomAgents.get(permit.roomId) || null;
           const prevSummary = (agent && agent.id && typeof this.codexEngine.getAgent === 'function')
             ? this.codexEngine.getAgent(agent.id)
@@ -2842,7 +2861,7 @@ export class SwarmManager {
                 name: `Soul 群聊 · ${room?.title || permit.roomId}`,
                 title: `Soul 群聊 · ${room?.title || permit.roomId}`,
                 rolePreset: 'coder',
-                provider: 'official',
+                provider: 'official', reasoningEffort: effort,
                 cwd: process.cwd(),
                 prompt: codexPrompt,
                 permissionPreset: 'readonly',
@@ -2989,6 +3008,7 @@ export class SwarmManager {
   async deleteChatRoom(roomId) {
     const res = this.chatRoomStore.deleteRoom(roomId);
     if (!res.ok) return res;
+    this._roomServer?.cancel(roomId);
     this.swarms.delete(roomId);
     await this._saveIndex();
     return res;
@@ -3019,6 +3039,7 @@ export class SwarmManager {
       expectedRoomRevision,
       params,
     });
+    if (res.ok && res.cancelledTurnId) this._roomServer?.cancel(swarmId);
     if (res.ok && action === 'resume') {
       res.scheduled = await this.chatRoomScheduler.scheduleRoom(swarmId, { trigger: 'owner_resume' });
     }
@@ -3026,6 +3047,7 @@ export class SwarmManager {
   }
 
   async dispose() {
+    this._roomServer?.close(true);
     if (this._monitorTimer) {
       clearInterval(this._monitorTimer);
       this._monitorTimer = null;

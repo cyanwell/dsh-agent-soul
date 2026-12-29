@@ -488,3 +488,41 @@ test('Codex uses recent room context, reuses one agent and never posts logs or s
   assert.match(last(), /未能生成回复/);
   assert.equal(engine.listenerCount('state'), 0);
 });
+
+test('Codex room server isolates threads, handles early events and ignores duplicates and cancelled turns', async () => {
+  const { RoomServer } = await import('../plugins/soul-swarm/lib/codex-room-server.mjs');
+  const server = new RoomServer({ _redact: text => text });
+  const replies = [];
+  const efforts = [];
+  let threads = 0;
+  const done = (threadId, id, text) => server.event({
+    method: 'turn/completed',
+    params: { threadId, turn: { id, status: 'completed', items: [{ type: 'agentMessage', text }] } },
+  });
+  server.start = async () => {};
+  server.rpc = async (method, params) => {
+    if (method === 'thread/start') return { thread: { id: String(++threads) } };
+    if (method === 'turn/start') {
+      efforts.push(params.effort);
+      const id = String(efforts.length);
+      if (id === '3') done(params.threadId, id, 'early');
+      return { turn: { id } };
+    }
+  };
+  const ask = (room, effort = 'low') => server.chat(room, 'test', effort, text => replies.push([room, text]));
+  const a = await ask('A');
+  const b = await ask('B');
+  assert.notEqual(a, b);
+  done(b, '1', 'wrong thread');
+  done(b, '2', 'second');
+  done(a, '1', 'first');
+  done(a, '1', 'duplicate');
+  assert.equal(await ask('A', 'medium'), a);
+  await ask('B');
+  server.cancel('B');
+  done(b, '4', 'late');
+  assert.deepEqual(efforts, ['low', 'low', 'medium', 'low']);
+  assert.deepEqual(replies, [['B', 'second'], ['A', 'first'], ['A', 'early']]);
+  assert.equal(server.active.size, 0);
+  server.close(true);
+});
