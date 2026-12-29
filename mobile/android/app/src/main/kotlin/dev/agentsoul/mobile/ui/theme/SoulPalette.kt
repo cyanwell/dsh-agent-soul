@@ -3,7 +3,7 @@ package dev.agentsoul.mobile.ui.theme
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 
-// 12 套主题的色板，逐个抄自电脑端原生桌面 native/agent-soul-desktop/src/theme.rs 的 ThemePalette（2.5.0 的 8 套，2.6.0 加 3 套，v4.2.3 加 Tide R2）。
+// 旗舰主题色板，参照电脑端原生桌面 native/agent-soul-desktop/src/theme.rs 的 ThemePalette（2.5.0 的 8 套，2.6.0 加 3 套，v4.2.3 加 Tide R2）。
 // 色值以 theme.rs 为准（顶层 themes/*/manifest.json 的个别值和它不一致，不用）。
 // 只取手机用得上的字段；名字和 theme.rs 一一对应（snake_case → camelCase）。
 
@@ -24,11 +24,12 @@ enum class SoulThemeId(val slug: String, val displayName: String, val shortLabel
     HorizonVoid("horizon-void", "事件视界 · Horizon Void", "事件视界"),
 
     // v4.2.3–4.2.4 新增（theme.rs ThemeId::TideLetterR2，旗舰十二曜第 12 套）
-    TideLetterR2("tide-letter-r2", "潮汐来信 · Tide R2", "潮汐来信");
+    TideLetterR2("tide-letter-r2", "潮汐来信 · Tide R2", "潮汐来信"),
+    IonTide("agentsoul-ion", "月蝶星潮 · ION", "月蝶星潮");
 
     companion object {
-        /** 电脑端默认主题是深海鲸歌。 */
-        val DEFAULT = Abyssal
+        /** Corresponds to the shared ION theme. Existing slugs remain stable. */
+        val DEFAULT = IonTide
 
         fun fromSlug(s: String?): SoulThemeId? = entries.firstOrNull { it.slug == s }
     }
@@ -117,9 +118,23 @@ object SoulPalettes {
         SoulThemeId.HorizonPorcelain -> HORIZON_PORCELAIN
         SoulThemeId.HorizonVoid -> HORIZON_VOID
         SoulThemeId.TideLetterR2 -> TIDE_LETTER_R2
+        SoulThemeId.IonTide -> ION_TIDE
     }
 
     val all: List<SoulPalette> get() = SoulThemeId.entries.map(::of)
+
+    // contracts/theme-tokens-ssot.json — ION
+    private val ION_TIDE = SoulPalette(
+        id = SoulThemeId.IonTide, isLight = false,
+        surface0 = rgb(0x040D22), surface1 = rgb(0x0A1C36), surface2 = rgb(0x102949), surface3 = rgb(0x173455), surface4 = rgb(0x22426A),
+        bgDeep = rgb(0x040D22), bgInput = rgb(0x06152D), bgGlass = rgba(10,28,54,224), bgGlassStrong = rgba(16,41,73,242),
+        hairline = rgb(0x294766), borderGlass = rgb(0x385D7C), borderGlow = rgb(0x55C9D6),
+        accentPrimary = rgb(0x55F4F1), accentSecondary = rgb(0x8FAEFF), accentHighlight = rgb(0xADFFFC), accentWarm = rgb(0xFFCC80),
+        ok = rgb(0x66E6BB), warn = rgb(0xFFCC80), err = rgb(0xFF95A1), info = rgb(0x8FAEFF), sealRed = rgb(0xFF958E),
+        codeBg = rgb(0x06132A), codeText = rgb(0xDCF6FF),
+        textPrimary = rgb(0xEFF8FF), textSecondary = rgb(0xB5CCE5), textMuted = rgb(0xA8BACB),
+        cardRadius = 18f, borderWidth = 1f, chamfer = null, doubleBorderInset = 0f, glassRefraction = 0.28f,
+    )
 
     // theme.rs:674-725
     private val ABYSSAL = SoulPalette(

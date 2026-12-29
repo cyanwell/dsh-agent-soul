@@ -459,6 +459,7 @@ export function createOutbox (opts = {}) {
   const correlations = [] // Bounded volatile event/session/outboxMessageId trace; never written to disk.
   const correlationParts = new Map()
   const entries = new Map()       // 幂等表：key → { at, ok, retcode, messageId }
+  const inFlightByKey = new Map() // 在途幂等键合并表：key → Promise<receipt>（防并发重复 POST）
   const unconfirmedRecords = new Map() // unconfirmedId → 终态待核对记录（严禁自动重试）
   const unconfirmedByKey = new Map()   // send 幂等键 → unconfirmedId
   let unconfirmedSeq = 0
@@ -744,111 +745,143 @@ export function createOutbox (opts = {}) {
       entries.delete(key)
     }
 
-    const init = {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ [target.field]: target.targetId, message: segs }),
+    // 并发在途去重：同一 (chatId, digest, idempotencyKey) 在等待 ACK 期间只发起一次 POST
+    const activeFlight = inFlightByKey.get(key)
+    if (activeFlight) {
+      const shared = await activeFlight
+      if (shared && shared.ok === true) {
+        counters.deduped += 1
+        recordCorrelation(sendOpts.correlation, shared.messageId, true)
+        log('[outbox] 并发在途幂等命中 ' + target.action + ' ' + target.chatId + '（共享在途请求，不重发）')
+        const delivery = shared.delivery || buildDeliveryClassification({
+          ok: true,
+          status: shared.messageId != null ? OUTBOX_DELIVERY_STATES.CONFIRMED : OUTBOX_DELIVERY_STATES.UNCONFIRMED,
+          messageId: shared.messageId,
+        })
+        return attachReceiptDeliveryMeta(
+          { ok: true, retcode: shared.retcode, messageId: shared.messageId, deduped: true },
+          delivery,
+        )
+      }
+      return shared
     }
-    if (token) init.headers.authorization = 'Bearer ' + token
 
-    // ★ 超时**按次可覆盖**：迁移过来的调用方（Aurabot 的 OneBot client）本来默认 30s，
-    //   落进这里的 8s 默认就是「同一句话迁移后更容易被判超时」—— 一个不会报错的行为回归。
-    //   ★ 超时与 close() 共用同一个 abort —— 两套取消机制会让「关掉了还在发」成为可能
-    const ctrl = new AbortController()
-    let timedOut = false
-    const dispatchedAt = now()
-    inflight.add(ctrl)
-    const timer = setTimeout(() => { timedOut = true; try { ctrl.abort() } catch { /* 已结束 */ } }, resolveTimeout(sendOpts.timeoutMs))
-    init.signal = ctrl.signal
+    const executeSend = async () => {
+      const init = {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ [target.field]: target.targetId, message: segs }),
+      }
+      if (token) init.headers.authorization = 'Bearer ' + token
 
-    let res
-    try {
-      res = await fetchImpl(baseUrl + '/' + target.action, init)
-    } catch (e) {
-      // ★ 只报 message 会得到一句没用的 'fetch failed' —— 把 cause 的 code 带上，
-      //   否则「连不上」和「被掐断」在日志里一模一样。
-      const cause = e && e.cause && (e.cause.code || e.cause.message)
-      const errText = '网络错误：' + String((e && e.message) || e) + (cause ? '（' + String(cause) + '）' : '')
-      if (isAmbiguousTransportError(e, { timedOut, abortedByClose: closed })) {
+      // ★ 超时**按次可覆盖**：迁移过来的调用方（Aurabot 的 OneBot client）本来默认 30s，
+      //   落进这里的 8s 默认就是「同一句话迁移后更容易被判超时」—— 一个不会报错的行为回归。
+      //   ★ 超时与 close() 共用同一个 abort —— 两套取消机制会让「关掉了还在发」成为可能
+      const ctrl = new AbortController()
+      let timedOut = false
+      const dispatchedAt = now()
+      inflight.add(ctrl)
+      const timer = setTimeout(() => { timedOut = true; try { ctrl.abort() } catch { /* 已结束 */ } }, resolveTimeout(sendOpts.timeoutMs))
+      init.signal = ctrl.signal
+
+      let res
+      try {
+        res = await fetchImpl(baseUrl + '/' + target.action, init)
+      } catch (e) {
+        // ★ 只报 message 会得到一句没用的 'fetch failed' —— 把 cause 的 code 带上，
+        //   否则「连不上」和「被掐断」在日志里一模一样。
+        const cause = e && e.cause && (e.cause.code || e.cause.message)
+        const errText = '网络错误：' + String((e && e.message) || e) + (cause ? '（' + String(cause) + '）' : '')
+        if (isAmbiguousTransportError(e, { timedOut, abortedByClose: closed })) {
+          return markUnconfirmed(target.chatId, target.action, errText, {
+            key,
+            idempotencyKey: idem,
+            digest,
+            dispatchedAt,
+            reason: timedOut ? 'post-dispatch-timeout' : (closed ? 'aborted-on-close' : 'post-dispatch-transport-drop'),
+            preview: previewOf(segs),
+          })
+        }
+        return fail(target.chatId, target.action, errText, { preview: previewOf(segs), retryable: true })
+      } finally {
+        clearTimeout(timer)
+        inflight.delete(ctrl)
+      }
+
+      let text = ''
+      try {
+        text = await res.text()
+      } catch (e) {
+        const cause = e && e.cause && (e.cause.code || e.cause.message)
+        const errText = '网络错误：响应体读取中断（' + String((e && e.message) || e) + (cause ? ' / ' + String(cause) : '') + '）'
         return markUnconfirmed(target.chatId, target.action, errText, {
           key,
           idempotencyKey: idem,
           digest,
           dispatchedAt,
-          reason: timedOut ? 'post-dispatch-timeout' : (closed ? 'aborted-on-close' : 'post-dispatch-transport-drop'),
+          reason: 'response-stream-dropped',
           preview: previewOf(segs),
         })
       }
-      return fail(target.chatId, target.action, errText, { preview: previewOf(segs), retryable: true })
-    } finally {
-      clearTimeout(timer)
-      inflight.delete(ctrl)
-    }
+      let body = null
+      try { body = text ? JSON.parse(text) : null } catch { body = null }
 
-    let text = ''
-    try {
-      text = await res.text()
-    } catch (e) {
-      const cause = e && e.cause && (e.cause.code || e.cause.message)
-      const errText = '网络错误：响应体读取中断（' + String((e && e.message) || e) + (cause ? ' / ' + String(cause) : '') + '）'
-      return markUnconfirmed(target.chatId, target.action, errText, {
-        key,
-        idempotencyKey: idem,
-        digest,
-        dispatchedAt,
-        reason: 'response-stream-dropped',
+      const retcode = body && body.retcode != null && Number.isFinite(Number(body.retcode)) ? Number(body.retcode) : null
+      const status = body && typeof body.status === 'string' ? body.status.trim().toLowerCase() : ''
+      const wording = body && (body.wording || body.msg || body.message) ? String(body.wording || body.msg || body.message) : ''
+
+      if (!res.ok) return fail(target.chatId, target.action, 'HTTP ' + res.status + (wording ? '：' + wording : ''), { retcode, preview: previewOf(segs) })
+      if (!body || typeof body !== 'object') return fail(target.chatId, target.action, '网关回的不是 JSON', { retcode, preview: previewOf(segs) })
+      // ★★ OneBot 的成功语义：status === 'ok' **或** retcode === 0（与 aurabot 的 OneBot client 逐字同源）。
+      //   有的网关只回 { status:'ok', data:{ message_id } }，**不带 retcode**。
+      //   旧代码把「缺 retcode」当失败 —— 于是消息真的到群里了，记账却写「没发出去」，
+      //   调用方还会把它当失败去重试。这一条是迁移后最不该保留的差异，比 8s/30s 更隐蔽。
+      //   ★ 反过来也不许放宽：什么都不给（status 缺失、retcode 缺失）= 失败，不默认成功。
+      if (status !== 'ok' && retcode !== 0) {
+        return fail(target.chatId, target.action, 'retcode=' + String(retcode) + (status ? ' status=' + status : '') + (wording ? '：' + wording : ''), { retcode, preview: previewOf(segs) })
+      }
+
+      const messageId = body.data && body.data.message_id != null ? body.data.message_id : null
+      const deliveryStatus = messageId != null ? OUTBOX_DELIVERY_STATES.CONFIRMED : OUTBOX_DELIVERY_STATES.UNCONFIRMED
+      const delivery = buildDeliveryClassification({ ok: true, status: deliveryStatus, messageId })
+      counters.sent += 1
+      if (delivery.searchableByDefault) counters.spoken += 1
+      else counters.attempts += 1
+      counters.lastAt = iso(now())
+      entries.set(key, { at: now(), ok: true, retcode: 0, messageId })
+      recordCorrelation(sendOpts.correlation, messageId, false)
+      prune()
+      record({
+        at: counters.lastAt,
+        chatId: target.chatId,
+        action: target.action,
+        ok: true,
+        status: deliveryStatus,
+        state: deliveryStatus,
+        speechState: delivery.state,
+        searchableByDefault: delivery.searchableByDefault,
+        delivery,
+        retcode: 0,
+        messageId,
+        deduped: false,
+        len: textOf(segs).length,
         preview: previewOf(segs),
       })
-    }
-    let body = null
-    try { body = text ? JSON.parse(text) : null } catch { body = null }
-
-    const retcode = body && body.retcode != null && Number.isFinite(Number(body.retcode)) ? Number(body.retcode) : null
-    const status = body && typeof body.status === 'string' ? body.status.trim().toLowerCase() : ''
-    const wording = body && (body.wording || body.msg || body.message) ? String(body.wording || body.msg || body.message) : ''
-
-    if (!res.ok) return fail(target.chatId, target.action, 'HTTP ' + res.status + (wording ? '：' + wording : ''), { retcode, preview: previewOf(segs) })
-    if (!body || typeof body !== 'object') return fail(target.chatId, target.action, '网关回的不是 JSON', { retcode, preview: previewOf(segs) })
-    // ★★ OneBot 的成功语义：status === 'ok' **或** retcode === 0（与 aurabot 的 OneBot client 逐字同源）。
-    //   有的网关只回 { status:'ok', data:{ message_id } }，**不带 retcode**。
-    //   旧代码把「缺 retcode」当失败 —— 于是消息真的到群里了，记账却写「没发出去」，
-    //   调用方还会把它当失败去重试。这一条是迁移后最不该保留的差异，比 8s/30s 更隐蔽。
-    //   ★ 反过来也不许放宽：什么都不给（status 缺失、retcode 缺失）= 失败，不默认成功。
-    if (status !== 'ok' && retcode !== 0) {
-      return fail(target.chatId, target.action, 'retcode=' + String(retcode) + (status ? ' status=' + status : '') + (wording ? '：' + wording : ''), { retcode, preview: previewOf(segs) })
+      log('[outbox] 已发 ' + target.action + ' ' + target.chatId + ' → message_id=' + String(messageId))
+      return attachReceiptDeliveryMeta(
+        { ok: true, retcode: 0, messageId, deduped: false },
+        delivery,
+      )
     }
 
-    const messageId = body.data && body.data.message_id != null ? body.data.message_id : null
-    const deliveryStatus = messageId != null ? OUTBOX_DELIVERY_STATES.CONFIRMED : OUTBOX_DELIVERY_STATES.UNCONFIRMED
-    const delivery = buildDeliveryClassification({ ok: true, status: deliveryStatus, messageId })
-    counters.sent += 1
-    if (delivery.searchableByDefault) counters.spoken += 1
-    else counters.attempts += 1
-    counters.lastAt = iso(now())
-    entries.set(key, { at: now(), ok: true, retcode: 0, messageId })
-    recordCorrelation(sendOpts.correlation, messageId, false)
-    prune()
-    record({
-      at: counters.lastAt,
-      chatId: target.chatId,
-      action: target.action,
-      ok: true,
-      status: deliveryStatus,
-      state: deliveryStatus,
-      speechState: delivery.state,
-      searchableByDefault: delivery.searchableByDefault,
-      delivery,
-      retcode: 0,
-      messageId,
-      deduped: false,
-      len: textOf(segs).length,
-      preview: previewOf(segs),
+    let flightPromise = null
+    flightPromise = executeSend().finally(() => {
+      if (inFlightByKey.get(key) === flightPromise) {
+        inFlightByKey.delete(key)
+      }
     })
-    log('[outbox] 已发 ' + target.action + ' ' + target.chatId + ' → message_id=' + String(messageId))
-    return attachReceiptDeliveryMeta(
-      { ok: true, retcode: 0, messageId, deduped: false },
-      delivery,
-    )
+    inFlightByKey.set(key, flightPromise)
+    return flightPromise
   }
 
   /**

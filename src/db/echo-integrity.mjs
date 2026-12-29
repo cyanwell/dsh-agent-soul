@@ -68,6 +68,8 @@
 //      事实一点没丢：JSON 坏掉时这条 problem 里的 cursor 就是 null。
 // ============================================================================
 
+import { echoSourceIdFor } from './schema.mjs';
+
 // 缺表判定用的七张表。顺序只影响报错文本里的列法，不影响判据。
 export const ECHO_INTEGRITY_TABLES = Object.freeze([
   'echo_index_sources', 'echo_words', 'echo_summaries',
@@ -439,8 +441,63 @@ function echoIndexWithoutDeclarations(info) {
 // ── 审计面：代次 / state / 游标 / 构建记录（每来源一行）─────────────────────
 // ★ 排序与计数面同一套（source_path, source_version），这样 problems 的顺序
 //   和 echoStats().sources 的顺序对得上 —— 人拿着两段输出对照时不用再排序。
+/**
+ * A native live source has no imported file or batch generations. Its fixed
+ * generation identifies the append stream, and the changing watermark is
+ * checked against actual rows. Never infer live semantics from a v4log
+ * namespace alone. Never insert backdated build rows to repair a read.
+ *
+ * Old writers left exactly "{}". Verify the indexed max and count before
+ * accepting that representation. Current writers include the ordinal of a
+ * row witnessing the global maximum seq (seq alone is local to a session).
+ * With that receipt, ordinary reads use two indexed probes. Deep checks
+ * always recalculate the maximum and count as well.
+ */
+export function auditNativeEchoSource(db, sid, { deep = false } = {}) {
+  const row = db.prepare([
+    'SELECT s.*, (SELECT COUNT(*) FROM echo_source_builds b WHERE b.echo_source_id = s.echo_source_id) AS builds',
+    'FROM echo_index_sources s WHERE s.echo_source_id = ?',
+  ].join(' ')).get(sid);
+  if (!row || row.source_version !== 'v4-self-live') return null;
+  const legacy = row.cursor_json === '{}';
+  const mode = legacy ? 'native-live-index' : 'native-live-cursor';
+  const invalid = { mode, valid:false, legacy };
+  const n = Number(row.words_count);
+  const seq = Number(row.cursor_seq);
+  if (row.importer !== row.source_version || row.namespace !== 'v4log'
+      || row.state !== 'committed' || Number(row.generation) !== 1 || Number(row.builds) !== 0
+      || row.source_sha256 !== '0'.repeat(64) || Number(row.source_bytes) !== 0
+      || sid !== echoSourceIdFor(row.source_path, row.source_version)
+      || Number(row.summaries_count) !== 0 || Number(row.src_seq_count) !== 0
+      || !Number.isSafeInteger(n) || n <= 0 || !Number.isSafeInteger(seq) || seq < 0) return invalid;
+
+  const last = db.prepare('SELECT word_ord FROM echo_words WHERE echo_source_id=? ORDER BY word_ord DESC LIMIT 1').get(sid);
+  if (!last || Number(last.word_ord) !== n - 1) return invalid;
+  let at;
+  if (legacy || deep) {
+    const count = db.prepare('SELECT COUNT(*) AS n, MAX(seq) AS m FROM echo_words WHERE echo_source_id=?').get(sid);
+    if (Number(count.n) !== n || Number(count.m) !== seq) return invalid;
+    const start = db.prepare('SELECT word_ord FROM echo_words WHERE echo_source_id=? ORDER BY word_ord LIMIT 1').get(sid);
+    if (!start || Number(start.word_ord) !== 0) return invalid;
+  }
+  if (legacy) {
+    const witness = db.prepare('SELECT word_ord FROM echo_words WHERE echo_source_id=? AND seq=? LIMIT 1').get(sid,seq);
+    if (!witness) return invalid;
+    at = Number(witness.word_ord);
+  } else {
+    let cursor;
+    try { cursor = JSON.parse(row.cursor_json); } catch { return invalid; }
+    if (cursor?.kind !== row.source_version || cursor.seq !== seq || cursor.words !== n
+        || !Number.isSafeInteger(cursor.at) || cursor.at < 0 || cursor.at >= n) return invalid;
+    at = cursor.at;
+    const witness = db.prepare('SELECT seq FROM echo_words WHERE echo_source_id=? AND word_ord=?').get(sid,at);
+    if (!witness || Number(witness.seq) !== seq) return invalid;
+  }
+  return { mode, valid:true, legacy, seq, at, words:n };
+}
+
 const ECHO_SOURCE_AUDIT_SQL = [
-  'SELECT s.echo_source_id AS sid, s.generation AS generation, s.state AS state,',
+  'SELECT s.echo_source_id AS sid, s.source_version AS version, s.generation AS generation, s.state AS state,',
   '  s.cursor_seq AS cursor_seq, s.cursor_json AS cursor_json,',
   '  (SELECT COUNT(*) FROM echo_source_builds b WHERE b.echo_source_id = s.echo_source_id) AS builds,',
   '  (SELECT MAX(b.generation) FROM echo_source_builds b WHERE b.echo_source_id = s.echo_source_id) AS max_build_generation',
@@ -524,7 +581,8 @@ export function analyzeEchoIntegrity(db) {
     //   ★ 判据该问的是：**最新一代有没有审计行**。那正是 maxBuildGeneration === generation。
     //   历史缺行是真事实，不能靠补写假行来消掉（补写 = 伪造「当时那一代长什么样」）。
     //   所以 builds 数只作展示，不作判据；判据只认 max。
-    if (maxBuildGeneration !== generation) {
+    const live = r.version === 'v4-self-live' ? auditNativeEchoSource(db, sid, {deep:true}) : null;
+    if (live ? !live.valid : maxBuildGeneration !== generation) {
       problems.push({ echoSourceId: sid, kind: 'generation-vs-builds', generation, builds, maxBuildGeneration });
     }
     if (r.state !== 'committed') problems.push({ echoSourceId: sid, kind: 'state', state: r.state });
@@ -532,7 +590,7 @@ export function analyzeEchoIntegrity(db) {
     //   cursor 落成 null —— 调用方看见这个 null 就知道是「读不出来」，不是「读出来但 seq 不同」。
     let cursor = null;
     try { cursor = JSON.parse(r.cursor_json); } catch (_) { cursor = null; }
-    if (!cursor || typeof cursor !== 'object' || Number(cursor.seq) !== Number(r.cursor_seq)) {
+    if (live ? !live.valid : (!cursor || typeof cursor !== 'object' || Number(cursor.seq) !== Number(r.cursor_seq))) {
       problems.push({ echoSourceId: sid, kind: 'cursor-seq-json-mismatch', cursorSeq: Number(r.cursor_seq), cursor });
     }
   }

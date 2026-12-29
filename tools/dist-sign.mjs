@@ -72,7 +72,12 @@ export function signFiles(files, cfg, { signtool = findSigntool(), log = () => {
     "$ErrorActionPreference = 'Stop'",
     "$cert = $null",
     "if ($env:AS_SIGN_MODE -eq 'thumbprint') {",
-    "  $cert = Get-ChildItem Cert:\\CurrentUser\\My,Cert:\\LocalMachine\\My -CodeSigningCert -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -ieq $env:AS_SIGN_THUMB } | Select-Object -First 1",
+    // Search each certificate provider scope in order, preferring a
+    // user certificate that has the requested thumbprint and a private key.
+    "  foreach ($store in @('Cert:\\CurrentUser\\My', 'Cert:\\LocalMachine\\My')) {",
+    "    $cert = Get-ChildItem -Path $store -CodeSigningCert -ErrorAction SilentlyContinue | Where-Object { $_.HasPrivateKey -and $_.Thumbprint -ieq $env:AS_SIGN_THUMB } | Select-Object -First 1",
+    "    if ($cert) { break }",
+    "  }",
     "} elseif ($env:AS_SIGN_MODE -eq 'pfx') {",
     "  $sec = if ($env:AS_SIGN_PASS) { ConvertTo-SecureString -String $env:AS_SIGN_PASS -AsPlainText -Force } else { $null }",
     "  $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($env:AS_SIGN_PFX, $sec)",
@@ -83,11 +88,17 @@ export function signFiles(files, cfg, { signtool = findSigntool(), log = () => {
     "if ($sig.Status -eq 'HashMismatch' -or $sig.Status -eq 'NotSigned') { throw ('签名状态异常: ' + $sig.Status) }",
   ].join('\n');
 
+  // PowerShell 7 exports its PSModulePath to Node. Inheriting that value
+  // in Windows PowerShell 5.1 can hide its Security module, including the
+  // Cert: drive and Set-AuthenticodeSignature. Restore child defaults only.
+  const windowsEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'psmodulepath')
+  );
   for (const f of files) {
     try {
       exec('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psScript], {
         env: {
-          ...process.env,
+          ...windowsEnv,
           AS_SIGN_MODE: cfg.mode,
           AS_SIGN_THUMB: cfg.thumbprint || '',
           AS_SIGN_PFX: cfg.pfx || '',

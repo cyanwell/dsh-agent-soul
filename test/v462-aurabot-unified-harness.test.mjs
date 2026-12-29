@@ -486,8 +486,11 @@ test('5. No silent bypass to llm.chat() on harness/loop failure; post-draw abort
     const loopPostDrawAbort = {
       llm,
       async turn(_sid, _emit, opts) {
+        assert.equal(opts.recallBudgetMs,1500);
+        assert.equal(opts.hasPendingImageReply(),false);
         const dr = await opts.tools.execute('qq_draw_image', { prompt: '星空小屋' });
         assert.equal(dr.ok, true);
+        assert.equal(opts.hasPendingImageReply(),true);
         await new Promise((resolve) => {
           if (opts.signal.aborted) return resolve();
           opts.signal.addEventListener('abort', resolve, { once: true });
@@ -517,6 +520,8 @@ test('5. No silent bypass to llm.chat() on harness/loop failure; post-draw abort
       });
       assert.equal(rDraw.ok, true);
       assert.equal(rDraw.postDrawFastFinish, true);
+      assert.equal(rDraw.deliveryState,'queued');
+      assert.equal(rDraw.completion,'image-ready-tail-timeout');
       assert.equal(rDraw.generatedImages.length, 1);
       assert.equal(directChatCalls, 0);
       const drawFrames = store.load('ab-rust-group-draw1').frames;

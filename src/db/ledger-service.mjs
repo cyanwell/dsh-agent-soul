@@ -183,13 +183,14 @@ export function resolveSupersedeTarget(supersededMap, moId, maxHops = 16) {
     const rec = supersededMap.get(cur);
     if (!rec) break;
     if (rec.newMoId === null || rec.newMoId === undefined) return null;
-    if (visited.has(rec.newMoId)) return target;
+    if (visited.has(rec.newMoId)) return null;
     visited.add(rec.newMoId);
     target = rec.newMoId;
     cur = rec.newMoId;
     if (!supersededMap.has(cur)) return target;
   }
-  return target;
+  // A cycle or hop limit is not a verified terminal replacement.
+  return null;
 }
 
 function mapLedgerRow(r, supRec) {

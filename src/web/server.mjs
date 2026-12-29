@@ -84,6 +84,7 @@ import { handleLedgerHttp } from './ledger-http.mjs';
 import { isEchoQueryPath, handleEchoQueryHttp } from './echo-query-http.mjs';
 import { isHuanqiRoutePath, handleHuanqiRoutes } from './routes/huanqi-routes.mjs';
 import { isSystemV3RoutePath, handleSystemV3Routes } from './routes/system-v3-routes.mjs';
+import { isComposerAssistRoutePath, handleComposerAssistRoutes } from './routes/composer-assist-routes.mjs';
 import { handleRerankerHttp } from './reranker-http.mjs';
 import { isArtifactsPath, handleArtifactsHttp, redactArtifactText } from './artifacts-http.mjs';
 import { isCodingApiPath, handleCodingApi, createCodingController, CODING_WRITE_ROUTES } from '../harness/coding-http.mjs';
@@ -775,10 +776,11 @@ const CFG_RESTART_WHY = {
   harness: 'harness.maxSteps、loopRepeatLimit、parallelReadOnlyTools 每轮动态读取配置（可热生效）；harness.bridgeSoulTools 在启动注册阶段一次性拍快照，修改后需重启生效。',
   hmm: 'hmm.enabled 动态读取配置（可热生效）；hmm.milestoneDeltaThreshold 在启动构建 tracker 时拍快照，当前无 reconfigure() 回调，修改后需重启生效。',
   update: 'update.channel 与双轨更新偏好 update-prefs.json 保持单一真相源双向同步，修改后即时生效。',
+  composer: '输入框意图预测与提示词增强配置全部支持热生效，保存后即时生效，无需重启。',
 };
 
 /** 精确字段级热生效判定 —— 消除整组误报热生效，确保 GET /api/config 与 POST /api/config 口径 100% 一致。 */
-const HOT_RELOAD_GROUPS = new Set(['llm', 'context', 'huanqi', 'autonomy', 'update']);
+const HOT_RELOAD_GROUPS = new Set(['llm', 'context', 'huanqi', 'autonomy', 'update', 'composer']);
 const HOT_RELOAD_FIELD_ALLOW = new Set([
   'organs.huanqi.enabled',
   'harness.maxSteps',
@@ -1085,6 +1087,26 @@ const CFG_GROUPS = [
         note: '开启后在对话与灵境中计算图记忆关联脉冲（默认开启，热生效）。' },
       { key: 'hmm.milestoneDeltaThreshold', label: '里程碑跃迁阈值', type: 'float', min: 0.05, max: 0.90, step: 0.02, restart: true,
         note: '主题概率变化超过该阈值时记为认知里程碑并可触发主动提示（默认 0.22）。启动时构建 tracker 拍快照，修改后需重启生效。' },
+    ],
+  },
+  {
+    id: 'composer', name: '输入框智能辅助 (Beta)',
+    note: '控制对话输入框的意图预测与提示词一键增强开关、模型选择与空闲延迟（全部支持热生效）。',
+    fields: [
+      { key: 'composer.intentPredict.enabled', label: '启用输入框意图预测 (Beta)', type: 'bool', restart: false,
+        note: '输入框为空且停止操作一小段时间后，结合会话上下文预测下一句续写建议并灰字提示（按 Tab 采纳）。默认开启。' },
+      { key: 'composer.intentPredict.provider', label: '意图预测供应商', type: 'string', allowNull: true, restart: false,
+        note: '留空 = 跟随当前生效供应商；可指定独立轻量模型供应商。' },
+      { key: 'composer.intentPredict.model', label: '意图预测模型', type: 'string', allowNull: true, restart: false,
+        note: '留空 = 跟随当前生效模型；支持 modelId 或 provider/modelId 格式。' },
+      { key: 'composer.intentPredict.idleDelayMs', label: '意图预测空闲延迟', type: 'int', min: 200, max: 5000, unit: 'ms', restart: false,
+        note: '输入框为空且空闲多少毫秒后发起预测请求（默认 650ms，范围 200..5000）。' },
+      { key: 'composer.promptEnhance.enabled', label: '启用输入框提示词增强 (Beta)', type: 'bool', restart: false,
+        note: '在发送按钮旁显示「增强」按钮并启用 Alt+Shift+E 快捷键，将草稿一键润色为可执行提示词。默认关闭。' },
+      { key: 'composer.promptEnhance.provider', label: '提示词增强供应商', type: 'string', allowNull: true, restart: false,
+        note: '留空 = 跟随当前生效供应商；可指定独立模型供应商。' },
+      { key: 'composer.promptEnhance.model', label: '提示词增强模型', type: 'string', allowNull: true, restart: false,
+        note: '留空 = 跟随当前生效模型；支持 modelId 或 provider/modelId 格式。' },
     ],
   },
 ];
@@ -2969,6 +2991,14 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
         html = injectPageForReq(html, req);
         return sendBody(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) }, html, isHead);
       }
+      // Self-contained public fixture only. Do not inject app credentials into the report.
+      if (isGetOrHead && (p === '/memory-decathlon' || p === '/memory-decathlon.html')) {
+        const html = await readStaticFileCached(path.join(HERE, 'memory-decathlon.html'), { asUtf8: true });
+        if (html == null) return json(res, 404, { error: '缺少记忆十项全能报告' });
+        return sendBody(res, 200, { 'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': Buffer.byteLength(html), 'Referrer-Policy': 'no-referrer',
+          'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'" }, html, isHead);
+      }
       if (isGetOrHead && p === '/chat') {
         const rawShell = await readStaticFileCached(path.join(HERE, 'shell.html'), { asUtf8: true });
         if (rawShell == null) return json(res, 404, { error: '页面文件缺失：src/web/shell.html' });
@@ -3637,7 +3667,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           } catch { /* fail-closed */ }
           return null;
         };
-        const vaultTicketSecret = resolveVaultTicketSecret();
+        const vaultTicketSecret = p==='/api/echo/evidence-review' ? null : resolveVaultTicketSecret();
         // 统一鉴权口径：与 /api/echo/v31/overview 一致，对观测端点强制要求有效 token
         if ((p === '/api/echo/kernel/status' || p === '/api/echo/darwin/status' || p === '/api/echo/hmm/state') && !auth.ok(req, url)) {
           return json(res, 401, {
@@ -4138,11 +4168,21 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           const TTL = 10 * 60 * 1000;
           const c = globalThis.__diagCache;
           if (!c || Date.now() - c.at > TTL) {
-            const list = store.list();
-            const target = [...list].sort((x, y) => (y.mtime || 0) - (x.mtime || 0))[0];
-            if (!target) return { name: '换气诊断', key: 'diagnose', value: '—', note: '没有会话', level: 'ok' };
-            // 文件过大时不阻塞请求线程：异步后台计算，立即先返回缓存或提示
-            if ((target.bytes || 0) >= 16 * 1048576) {
+            const list = Array.isArray(store.listCache) ? store.listCache : null;
+            if (!list) {
+              if (typeof store.listAsync === 'function' && !globalThis.__diagListBgRunning) {
+                globalThis.__diagListBgRunning = true;
+                store.listAsync({ eventLoopGuard }).catch(() => {}).finally(() => {
+                  globalThis.__diagListBgRunning = false;
+                });
+              }
+              if (!c) {
+                return { name: '换气诊断', key: 'diagnose', value: '扫描中…', note: '会话目录后台索引中', level: 'ok' };
+              }
+            } else {
+              const target = [...list].sort((x, y) => (y.mtime || 0) - (x.mtime || 0))[0];
+              if (!target) return { name: '换气诊断', key: 'diagnose', value: '—', note: '没有会话', level: 'ok' };
+              // 始终后台异步诊断，杜绝在请求线程同步 store.load() 阻塞事件循环
               if (!globalThis.__diagBgRunning) {
                 globalThis.__diagBgRunning = true;
                 setImmediate(() => {
@@ -4155,12 +4195,15 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
                 });
               }
               if (!c) {
-                return { name: '换气诊断', key: 'diagnose', value: '扫描中…', note: '大会话后台诊断中（' + Math.round((target.bytes || 0) / 1048576) + 'MB）', level: 'ok' };
+                const mb = Math.round((target.bytes || 0) / 1048576);
+                return {
+                  name: '换气诊断',
+                  key: 'diagnose',
+                  value: '扫描中…',
+                  note: mb > 0 ? ('会话后台诊断中（' + mb + 'MB）') : '会话后台诊断中',
+                  level: 'ok',
+                };
               }
-            } else {
-              const st = store.load(target.id);
-              const r = diag(st && st.frames ? st.frames : []);
-              globalThis.__diagCache = { at: Date.now(), r, sid: target.id };
             }
           }
           const cc = globalThis.__diagCache;
@@ -5712,6 +5755,20 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           loop,
           echoKernel: globalThis.__echoKernel || null,
           json,
+        });
+        if (handled) return;
+      }
+
+      // —— Wave 9 输入框智能辅助路由（routes/composer-assist-routes.mjs） ——
+      if (isComposerAssistRoutePath(p)) {
+        const handled = await handleComposerAssistRoutes(req, res, url, {
+          config,
+          store,
+          loop,
+          auth,
+          isLoopbackReq,
+          json,
+          readBody,
         });
         if (handled) return;
       }

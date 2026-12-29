@@ -275,6 +275,9 @@ pub struct TurnSnapshot {
     pub filtered_message_ids: HashSet<String>,
     pub started_at_ms: u64,
     pub prompt_text: String,
+    /// Single unfiltered human utterance. Offset counts UTF-16 code units
+    /// for the JS bridge, never UTF-8 bytes or Unicode scalar values.
+    pub authored_start_utf16: Option<usize>,
     pub media_segments: Vec<InboundMediaSegment>,
 }
 
@@ -450,6 +453,7 @@ impl ChatHub {
                     .filter_map(|m| m.message_id.map(|id| id.to_string()))
                     .collect();
                 let media_segments = collect_bucket_media_segments(&bucket.messages);
+                let authored_start_utf16 = single_author_start(&bucket, &prompt_text);
                 let snap = TurnSnapshot {
                     session_id: session_id.clone(),
                     chat: bucket.chat,
@@ -460,6 +464,7 @@ impl ChatHub {
                     filtered_message_ids,
                     started_at_ms: now_ms,
                     prompt_text,
+                    authored_start_utf16,
                     media_segments,
                 };
                 guard.active_turns.insert(session_id, snap.clone());
@@ -588,6 +593,77 @@ impl ChatHub {
 
         self.record_self_message(&turn.chat, &cfg.bot_qq, &cleaned, mid, now_millis());
         Ok(mid)
+    }
+}
+
+// A debounce bucket can contain several people or several distinct messages
+// from one person. In either case there is no single addressable statement.
+// Derive the offset from the original frame, never by parsing its nickname.
+fn single_author_start(bucket: &DebounceBucket, prompt: &str) -> Option<usize> {
+    let [message] = bucket.messages.as_slice() else {
+        return None;
+    };
+    if bucket.chat.kind != ChatKind::Group
+        || message.is_self
+        || message.filtered_title.is_some()
+        || message.sender_id.trim().is_empty()
+        || message.text.trim().is_empty()
+        || bucket.senders.len() != 1
+        || !bucket.senders.contains(&message.sender_id)
+    {
+        return None;
+    }
+    let prefix = prompt.strip_suffix(message.text.as_str())?;
+    Some(prefix.encode_utf16().count())
+}
+
+#[cfg(test)]
+mod single_author_tests {
+    use super::*;
+
+    #[test]
+    fn require_one_unfiltered_message_and_measure_utf16_not_bytes() {
+        let msg = BufferedMessage {
+            message_id: Some(1),
+            sender_id: "s1".into(),
+            sender_name: "水手 🌙 [2]".into(),
+            text: "更正 #seq=1 端口为 4400。".into(),
+            timestamp_ms: 10,
+            is_self: false,
+            from_owner: false,
+            filtered_title: None,
+            images: vec![],
+            stickers: vec![],
+        };
+        let mut bucket = DebounceBucket {
+            chat: ChatTarget::group("room", "潮汐 🌊"),
+            first_at_ms: 10,
+            last_at_ms: 10,
+            messages: vec![msg.clone()],
+            senders: HashSet::from([msg.sender_id.clone()]),
+            has_owner: false,
+            from_filtered_title: None,
+        };
+        let prompt = build_turn_prompt(&bucket);
+        let offset = single_author_start(&bucket, &prompt).unwrap();
+        let text =
+            String::from_utf16(&prompt.encode_utf16().skip(offset).collect::<Vec<_>>()).unwrap();
+        assert_eq!(text, msg.text);
+        assert_eq!(single_author_start(&bucket, "missing"), None);
+        bucket.messages[0].filtered_title = Some("bot".into());
+        assert_eq!(single_author_start(&bucket, &prompt), None);
+        bucket.messages[0].filtered_title = None;
+        bucket.messages.push(msg);
+        assert_eq!(
+            single_author_start(&bucket, &build_turn_prompt(&bucket)),
+            None
+        );
+        bucket.messages[1].sender_id = "s2".into();
+        bucket.senders.insert("s2".into());
+        assert_eq!(
+            single_author_start(&bucket, &build_turn_prompt(&bucket)),
+            None
+        );
     }
 }
 

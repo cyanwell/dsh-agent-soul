@@ -102,8 +102,48 @@ pub struct KernelHealth {
     pub built: Option<bool>,
     #[serde(default)]
     pub building: Option<bool>,
+    #[serde(rename = "lastPingMs", default)]
+    pub last_ping_ms: Option<f64>,
     #[serde(default)]
     pub last_error: Option<String>,
+}
+
+/// Wave 9：输入框意图预测响应 (`POST /api/composer/predict`)。
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposerPredictResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub suggestion: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub took_ms: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Wave 9：输入框提示词增强响应 (`POST /api/composer/enhance`)。
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposerEnhanceResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub original: String,
+    #[serde(default)]
+    pub enhanced: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub took_ms: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

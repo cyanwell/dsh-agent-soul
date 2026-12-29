@@ -40,6 +40,9 @@ import { classifyHuanqiTargetSession } from '../organs/huanqi-native-compact.mjs
 import { readonlyEnabled } from '../security/write-manifest.mjs';
 import { createProcessGuard } from './process-guard.mjs';
 import { HuanqiBreak } from '../llm/client.mjs';
+import { finishDelegatedReply } from '../companion/delegated-reply.mjs';
+import { DELEGATE_TOOL_NAME, resolveCompanionTurnProfile } from '../companion/profile.mjs';
+import { createStreamingActionTagFilter, parseCompanionReply } from '../companion/reply-parser.mjs';
 import { DeclWindow } from './decl-window.mjs';
 import {
   extractToolDigest,
@@ -123,6 +126,25 @@ export const ACTIVE_TURN_OUTPUT_MAX_BYTES = 64 * 1024 * 1024;
 /** 压缩失败退避上限 */
 export const COMPACT_BACKOFF_BASE_MS = 5000;
 export const COMPACT_BACKOFF_MAX_MS = 60000;
+
+// Keep diagnostic receipts useful after the UI disconnects. No excerpts,
+// paths, provider payloads, prompts or reason text go into the receipt.
+export function compactFailureCounters(result) {
+  const d=result?.fidelityBlockDetails??result?.fidelity??{};
+  const counts={};
+  for(const key of ['conflictCount','missingCriticalCount','exactRestoreRequiredCount','obligationCount',
+    'missingObligationCount','restoreBudget','restoredAnchors','restoreBudgetRemaining',
+    'archivedToolCount','archiveFailedCount','retention','criticalRetention','scanCount']){
+    if(Number.isFinite(d[key])&&d[key]>=0)counts[key]=d[key];
+  }
+  const t=result?.telemetry;
+  if(t?.auditExecution==='worker'||t?.auditExecution==='local')counts.auditExecution=t.auditExecution;
+  if(Number.isFinite(t?.auditWorkerMs))counts.auditWorkerMs=t.auditWorkerMs;
+  if(Number.isFinite(result?.proposedSavedTokens))counts.proposedSavedTokens=result.proposedSavedTokens;
+  return counts;
+}
+
+const logCompactAttempt = st => st && (st.reasonChanged || [1,2,4,8,16,32,64].includes(st.consecutiveFailures));
 /** 进程内完整工具输出 LRU 总字节上限（16 MiB，DS7 W6-J） */
 
 export const SOCIAL_CHANNEL_RE = /(?:qq|onebot|social|group|guild|external|aurabot|telegram|discord|webhook|wechat|dingtalk|federation)/iu;
@@ -604,6 +626,7 @@ function splitStaticAndLiveSelf(sl, env, wantLive = false) {
 }
 
 export class AgentLoop {
+  get handlesCompanionDelegation() { return true; }
   constructor({ store, llm, tools, config, pinNativePressure = false }) {
     this.store = store;
     this.llm = llm;
@@ -1170,7 +1193,9 @@ export class AgentLoop {
       cooldownSteps,
       details: details || null,
     };
+    this.__compactBackoff.delete(sid);
     this.__compactBackoff.set(sid, next);
+    if (this.__compactBackoff.size>256) this.__compactBackoff.delete(this.__compactBackoff.keys().next().value);
     return next;
   }
 
@@ -1185,7 +1210,10 @@ export class AgentLoop {
     if (!sid || !(this.__compactBackoff instanceof Map)) return null;
     const st = this.__compactBackoff.get(sid);
     if (!st) return null;
-    if (Date.now() >= st.cooldownUntilMs) return null;
+    if (Date.now() >= st.cooldownUntilMs) {
+      if(Date.now()-st.cooldownUntilMs>COMPACT_BACKOFF_MAX_MS)this.__compactBackoff.delete(sid);
+      return null;
+    }
     return st;
   }
 
@@ -1584,8 +1612,21 @@ export class AgentLoop {
    */
   async turn(sessionId, onEvent, turnOpts = {}) {
     const emit = (e) => { try { onEvent && onEvent(e); } catch { /* 不让 UI 错误毁掉回合 */ } };
-    const activeTools = (turnOpts && turnOpts.tools) || this.tools;
-    const toolLoadMode = resolveToolLoadMode(turnOpts, this.config);
+    const baseTools = (turnOpts && turnOpts.tools) || this.tools;
+    let companion=null;
+    if(turnOpts?.profile==='companion'){
+      const profile=typeof this.llm?.resolveProfile==='function'
+        ? this.llm.resolveProfile({...turnOpts.llmCall,...(turnOpts.provider?{provider:turnOpts.provider}:{}),
+            ...(turnOpts.model?{model:turnOpts.model}:{})}) : this.llm;
+      companion=resolveCompanionTurnProfile({config:this.config,baseTools,effectiveProfile:profile,turnOpts});
+      const {temperature,maxTokens,reasoningEffort}=companion.llmParams;
+      turnOpts={...turnOpts,maxSteps:companion.maxSteps,reasoningEffort,
+        llmCall:{...turnOpts.llmCall,temperature,maxTokens,reasoningEffort}};
+    }
+    const privateCompanion=Boolean(companion&&!companion.inheritMainPersona);
+    const waitForDelegation=companion?.toolPolicy==='delegate-only';
+    const activeTools=companion?.tools||baseTools;
+    const toolLoadMode = companion?'full':resolveToolLoadMode(turnOpts, this.config);
     const sessionActiveToolGroups = this.getSessionActivatedToolGroups(sessionId);
     const listTurnToolGroups = () => {
       if (activeTools && typeof activeTools.listToolGroups === 'function') {
@@ -2150,7 +2191,7 @@ export class AgentLoop {
       || (pluginHost && typeof pluginHost.getService === 'function'
         ? pluginHost.getService('dejavuContinuity')
         : null);
-    if (continuitySvc && typeof continuitySvc.consume === 'function' && sessionId) {
+    if (!privateCompanion && continuitySvc && typeof continuitySvc.consume === 'function' && sessionId) {
       try {
         const existing = this.store.recent(sessionId, 40);
         const hasAssistant = existing.some((f) => f && f.type === FRAME.ASSISTANT);
@@ -2185,9 +2226,13 @@ export class AgentLoop {
       try {
         this.store.append(sessionId, FRAME.EVENT, {
           kind: 'turn-aborted',
+          turnId: currentTurnId,
           step: steps,
           stage,
           reason,
+          terminationClass: reason==='post_draw_deadline' ? 'post-draw-tail'
+            : reason==='turn_budget_exceeded' ? 'budget-exceeded'
+              : /timeout|deadline/i.test(reason) ? 'timeout' : 'cancelled',
         });
       } catch { /* ignore */ }
       emit({ kind: 'aborted', type: 'aborted', sessionId, step: steps, maxSteps, stage, reason });
@@ -2381,7 +2426,7 @@ export class AgentLoop {
     };
     let turnAnchorUserSeq = findLatestUserSeq();
     const turnFrozenAt = new Date();
-    const frozenEphemeralTail = this.#buildSixSlotParts(sessionId, {
+    const frozenEphemeralTail = privateCompanion ? '' : this.#buildSixSlotParts(sessionId, {
       tools: activeTools,
       preset: (turnOpts && turnOpts.preset) || null,
       computeEphemeralTail: true,
@@ -2957,8 +3002,22 @@ export class AgentLoop {
       const steerTailNote = steerNoteFor(lateSteerCount + await applySteers(steps));
       lateSteerCount = 0;
 
-      // ★ v4.3 P0-05：回合开始创建唯一单一代际预算快照，贯通 ECHO recall -> prepareHarnessContext -> 最终发送前一次性提交
+      // ★ v4.3 P0-05 / v4.6.4：回合步骤 1 并发执行 Pre-LLM 召回 DAG（ECHO + HMM + PluginTail）
+      //   共享单一代际预算快照与通道截止时间（recallDeadlineMs），超时干净降级为空段，绝不串行叠卡
       if (steps === 1) {
+        let latestUserText = '';
+        let tailForEcho = [];
+        try {
+          tailForEcho = this.store.recent(sessionId, 24);
+          for (let i = tailForEcho.length - 1; i >= 0; i--) {
+            const f = tailForEcho[i];
+            if (f && f.type === FRAME.USER && f.text) {
+              latestUserText = String(f.text);
+              break;
+            }
+          }
+        } catch { tailForEcho = []; }
+
         try {
           if (!this.__pagedOutRegistry) this.__pagedOutRegistry = createPagedOutRegistry();
           const liveParamsForGen = resolveLiveCtxParams();
@@ -2976,8 +3035,6 @@ export class AgentLoop {
             safetyMargin: liveParamsForGen.ctxCfg.safetyMargin,
           });
 
-          const tailForEcho = this.store.recent(sessionId, 24);
-          let latestUserText = '';
           const pagedOutExactSet = new Set(this.__pagedOutRegistry.list(sessionId));
           const mergedActive = new Set(this.__pagedOutRegistry.getActivePtrs(sessionId));
           // 仅合并最近检查点之后的热帧门牌，并避让已换出到冷库的门牌
@@ -2988,20 +3045,15 @@ export class AgentLoop {
               break;
             }
           }
-          for (let i = tailForEcho.length - 1; i >= 0; i--) {
+          for (let i = tailForEcho.length - 1; i >= startIdxAfterCk; i--) {
             const f = tailForEcho[i];
             if (!f) continue;
-            if (!latestUserText && f.type === FRAME.USER && f.text) {
-              latestUserText = String(f.text);
+            if (f.toolPtr && !pagedOutExactSet.has(String(f.toolPtr))) {
+              mergedActive.add(String(f.toolPtr));
             }
-            if (i >= startIdxAfterCk) {
-              if (f.toolPtr && !pagedOutExactSet.has(String(f.toolPtr))) {
-                mergedActive.add(String(f.toolPtr));
-              }
-              if (f.seq != null) {
-                const v4p = `v4log:${sessionId}#seq=${f.seq}`;
-                if (!pagedOutExactSet.has(v4p)) mergedActive.add(v4p);
-              }
+            if (f.seq != null) {
+              const v4p = `v4log:${sessionId}#seq=${f.seq}`;
+              if (!pagedOutExactSet.has(v4p)) mergedActive.add(v4p);
             }
           }
           this.__pagedOutRegistry.setActivePtrs(sessionId, Array.from(mergedActive));
@@ -3018,118 +3070,249 @@ export class AgentLoop {
             tokenizerId: turnOpts?.tokenizerId || 'estimate-tokens-v1',
             caps: genCaps,
           });
+        } catch { /* 预算代际快照异常绝不阻断主对话 */ }
 
-          // ★ v3.0 / v4.3：ECHO 统一神经记忆总线（共享同一预算代际、完整 pagedOutBindings 与暂存回页通道）
-          if (this.__echoKernel && typeof this.__echoKernel.recall === 'function'
-            && latestUserText.trim() && !isRuntimeInjectionText(latestUserText) && !isShortGreetingOrNoise(latestUserText)) {
-            // Only explicit session links qualify. Selection never sends a
-            // notification or constitutes a successful user-facing reminder.
-            try {
-              preparedFollowUp = this.__echoKernel.pulseReview?.nominate(sessionId,latestUserText,currentTurnId);
-            } catch { /* an unavailable review store cannot interrupt a turn */ }
-            const kRes = await Promise.resolve(this.__echoKernel.recall({
-              sessionId,
-              query: latestUserText,
-              stage: 'auto',
-              limit: 4,
-              generationId: turnBudgetSnapshot.generationId,
-              budgetGeneration: turnBudgetSnapshot.budgetGeneration,
-              activePtrSnapshot: turnBudgetSnapshot.activePtrSnapshot,
-              pagedOutPtrSnapshot: turnBudgetSnapshot.pagedOutPtrSnapshot,
-              pagedOutBindings: turnBudgetSnapshot.pagedOutBindings,
-              activePtrs: turnBudgetSnapshot.activePtrSnapshot,
-              pagedOutPtrs: turnBudgetSnapshot.pagedOutPtrSnapshot,
-              ...(turnOpts?.aclScope != null ? { aclScope: turnOpts.aclScope } : {}),
-              signal,
-            })).catch(() => null);
-            if (signal?.aborted) return finishAborted('during-recall');
-            if (kRes && kRes.ok) {
-              turnEchoTraceId = kRes.traceId || null;
-              turnEchoTrace = kRes.trace || null;
-              turnEchoRecallResult = kRes;
-              turnEchoQuery = latestUserText;
-              turnEchoEventDiagnostics = kRes.eventDiagnostics || null;
-              turnEchoStage = kRes.stage || null;
-              turnEchoMs = Number(kRes.ms || 0);
-              turnStagedPageIns = Array.isArray(kRes.stagedPageIns) ? kRes.stagedPageIns.slice() : [];
-              turnEchoAcceptedCount = Array.isArray(kRes.results) ? kRes.results.length : 0;
-              turnEchoAtomicGroups = Array.isArray(kRes.atomicGroups) ? kRes.atomicGroups : null;
-              turnEchoPairCouplings = Array.isArray(kRes.pairCouplings) ? kRes.pairCouplings : null;
-              if (kRes.trace) {
-                emit({
-                  kind: 'echo_trace',
-                  type: 'echo_trace',
-                  sessionId,
-                  step: steps,
-                  trace: kRes.trace,
-                  ...(kRes.eventDiagnostics ? { eventDiagnostics: kRes.eventDiagnostics } : {}),
-                });
-              }
-              // P0-05: 冷回页只走 stagedPageIns 统一预算结算通道，绝不通过固定 frozenEchoKernelSection 重复注入！
-              turnRejectedPages = Array.isArray(kRes.rejectedColdPageIns) ? kRes.rejectedColdPageIns : [];
-              const useNaturalAsideGate = turnOpts?.naturalAside === true
-                || kRes.naturalAside === true
-                || kRes.stage === 'ASIDE';
-              const sec = useNaturalAsideGate
-                ? selectNaturalAside(kRes, {
-                    query: latestUserText,
-                    excludeStagedColdPageIns: true,
-                    evidenceOut: turnPresentedEvidence,
-                    allowRecheck: Boolean(this.__echoKernel?.turnRecheck),
-                  })
-                : formatReflexTailSection(kRes, {
-                    excludeStagedColdPageIns: true,
-                    evidenceOut: turnPresentedEvidence,
-                    allowRecheck: Boolean(this.__echoKernel?.turnRecheck),
-                  });
-              turnEchoAsideSelected = useNaturalAsideGate
-                ? Boolean(sec)
-                : Boolean(selectNaturalAside(kRes, { query: latestUserText, excludeStagedColdPageIns: true }));
-              if (sec) frozenEchoKernelSection = sec;
+        const recallDeadlineMs = Number(turnOpts?.recallBudgetMs) > 0
+          ? Math.trunc(Number(turnOpts.recallBudgetMs))
+          : (turnOpts?.channel === 'qq' ? 1500 : 0);
+        const RECALL_TIMEOUT_SENTINEL = Symbol('recall_deadline_exceeded');
+        let recallAbortController = null;
+        let recallSignal = signal;
+        let deadlineTimer = null;
+        let deadlinePromise = null;
+        const onParentAbort = () => {
+          try { recallAbortController?.abort(signal?.reason); } catch {}
+        };
+        if (recallDeadlineMs > 0) {
+          recallAbortController = new AbortController();
+          recallSignal = recallAbortController.signal;
+          if (signal?.aborted) {
+            recallAbortController.abort(signal.reason);
+          } else if (signal && typeof signal.addEventListener === 'function') {
+            signal.addEventListener('abort', onParentAbort, { once: true });
+          }
+          deadlinePromise = new Promise((resolve) => {
+            deadlineTimer = setTimeout(() => {
+              try { recallAbortController?.abort(new Error('recall_deadline_exceeded')); } catch {}
+              resolve(RECALL_TIMEOUT_SENTINEL);
+            }, recallDeadlineMs);
+            if (deadlineTimer && typeof deadlineTimer.unref === 'function') deadlineTimer.unref();
+          });
+        }
+        const raceRecallTask = (taskPromise) => (
+          deadlinePromise ? Promise.race([taskPromise, deadlinePromise]) : taskPromise
+        );
+
+        const recallEligibleText = Boolean(
+          !privateCompanion && latestUserText.trim()
+          && !isRuntimeInjectionText(latestUserText)
+          && !isShortGreetingOrNoise(latestUserText),
+        );
+
+        let echoTask = Promise.resolve(null);
+        if (turnBudgetSnapshot && this.__echoKernel && typeof this.__echoKernel.recall === 'function' && recallEligibleText) {
+          // Only explicit session links qualify. Selection never sends a
+          // notification or constitutes a successful user-facing reminder.
+          try {
+            preparedFollowUp = this.__echoKernel.pulseReview?.nominate(sessionId, latestUserText, currentTurnId);
+          } catch { /* an unavailable review store cannot interrupt a turn */ }
+          const rawEchoPromise = Promise.resolve().then(() => this.__echoKernel.recall({
+            sessionId,
+            query: latestUserText,
+            stage: 'auto',
+            limit: 4,
+            channel: turnOpts?.channel || null,
+            ...(recallDeadlineMs > 0 ? { budgetMs: recallDeadlineMs } : {}),
+            generationId: turnBudgetSnapshot.generationId,
+            budgetGeneration: turnBudgetSnapshot.budgetGeneration,
+            activePtrSnapshot: turnBudgetSnapshot.activePtrSnapshot,
+            pagedOutPtrSnapshot: turnBudgetSnapshot.pagedOutPtrSnapshot,
+            pagedOutBindings: turnBudgetSnapshot.pagedOutBindings,
+            activePtrs: turnBudgetSnapshot.activePtrSnapshot,
+            pagedOutPtrs: turnBudgetSnapshot.pagedOutPtrSnapshot,
+            ...(turnOpts?.aclScope != null ? { aclScope: turnOpts.aclScope } : {}),
+            signal: recallSignal,
+          })).catch(() => null);
+          echoTask = raceRecallTask(rawEchoPromise);
+        }
+
+        let hmmTask = Promise.resolve(null);
+        if (typeof this.__hmmObserver === 'function' && recallEligibleText) {
+          const rawHmmPromise = Promise.resolve()
+            .then(() => this.__hmmObserver({ sessionId, text: latestUserText, signal: recallSignal }))
+            .catch(() => null);
+          hmmTask = raceRecallTask(rawHmmPromise);
+        }
+
+        let pluginTailTask = Promise.resolve(null);
+        const hasPluginTailProvider = Boolean(!privateCompanion && pluginHost && typeof pluginHost.collectRuntimeTailSections === 'function');
+        if (hasPluginTailProvider) {
+          const rawPluginTailPromise = Promise.resolve().then(() => pluginHost.collectRuntimeTailSections({
+            sessionId,
+            latestUserText,
+            signal: recallSignal,
+          }));
+          // 防止超时被 race 丢弃后迟来的 reject 触发 unhandledRejection
+          rawPluginTailPromise.catch(() => {});
+          pluginTailTask = raceRecallTask(rawPluginTailPromise);
+        }
+
+        let echoSettled;
+        let hmmSettled;
+        let pluginTailSettled;
+        try {
+          [echoSettled, hmmSettled, pluginTailSettled] = await Promise.allSettled([
+            echoTask,
+            hmmTask,
+            pluginTailTask,
+          ]);
+        } finally {
+          if (deadlineTimer) clearTimeout(deadlineTimer);
+          if (signal && typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', onParentAbort);
+          }
+        }
+
+        if (signal?.aborted) return finishAborted('during-recall');
+
+        // 1) ECHO 统一神经记忆总线结果落地
+        try {
+          const kRes = echoSettled && echoSettled.status === 'fulfilled' && echoSettled.value !== RECALL_TIMEOUT_SENTINEL
+            ? echoSettled.value
+            : null;
+          if (kRes && kRes.ok) {
+            turnEchoTraceId = kRes.traceId || null;
+            turnEchoTrace = kRes.trace || null;
+            turnEchoRecallResult = kRes;
+            turnEchoQuery = latestUserText;
+            turnEchoEventDiagnostics = kRes.eventDiagnostics || null;
+            turnEchoStage = kRes.stage || null;
+            turnEchoMs = Number(kRes.ms || 0);
+            turnStagedPageIns = Array.isArray(kRes.stagedPageIns) ? kRes.stagedPageIns.slice() : [];
+            turnEchoAcceptedCount = Array.isArray(kRes.results) ? kRes.results.length : 0;
+            turnEchoAtomicGroups = Array.isArray(kRes.atomicGroups) ? kRes.atomicGroups : null;
+            turnEchoPairCouplings = Array.isArray(kRes.pairCouplings) ? kRes.pairCouplings : null;
+            if (kRes.trace) {
+              emit({
+                kind: 'echo_trace',
+                type: 'echo_trace',
+                sessionId,
+                step: steps,
+                trace: kRes.trace,
+                ...(kRes.eventDiagnostics ? { eventDiagnostics: kRes.eventDiagnostics } : {}),
+              });
             }
+            // P0-05: 冷回页只走 stagedPageIns 统一预算结算通道，绝不通过固定 frozenEchoKernelSection 重复注入！
+            turnRejectedPages = Array.isArray(kRes.rejectedColdPageIns) ? kRes.rejectedColdPageIns : [];
+            const useNaturalAsideGate = turnOpts?.naturalAside === true
+              || kRes.naturalAside === true
+              || kRes.stage === 'ASIDE';
+            const sec = useNaturalAsideGate
+              ? selectNaturalAside(kRes, {
+                  query: latestUserText,
+                  excludeStagedColdPageIns: true,
+                  evidenceOut: turnPresentedEvidence,
+                  allowRecheck: Boolean(this.__echoKernel?.turnRecheck),
+                })
+              : formatReflexTailSection(kRes, {
+                  excludeStagedColdPageIns: true,
+                  evidenceOut: turnPresentedEvidence,
+                  allowRecheck: Boolean(this.__echoKernel?.turnRecheck),
+                });
+            turnEchoAsideSelected = useNaturalAsideGate
+              ? Boolean(sec)
+              : Boolean(selectNaturalAside(kRes, { query: latestUserText, excludeStagedColdPageIns: true }));
+            if (sec) frozenEchoKernelSection = sec;
           }
         } catch { /* ECHO 神经反射异常绝不阻断主对话 */ }
-      }
 
-      // ★ v1.5.0：图记忆 HMM 会话级临时权重主动联想（每轮仅步骤 1 计算一次并在整轮内冻结，避免步 2 消失破缓存）
-      if (steps === 1 && typeof this.__hmmObserver === 'function') {
+        // 2) 图记忆 HMM 会话级临时权重主动联想结果落地（整轮冻结）
         try {
-          const tailForHmm = this.store.recent(sessionId, 24);
-          let latestUserText = '';
-          for (let i = tailForHmm.length - 1; i >= 0; i--) {
-            if (tailForHmm[i] && tailForHmm[i].type === FRAME.USER && tailForHmm[i].text) {
-              latestUserText = String(tailForHmm[i].text);
-              break;
+          const pulse = hmmSettled && hmmSettled.status === 'fulfilled' && hmmSettled.value !== RECALL_TIMEOUT_SENTINEL
+            ? hmmSettled.value
+            : null;
+          if (pulse && pulse.pushed) {
+            const p = pulse.pushed;
+            // 活跃推理链已经在包尾里（hmm-chain 段）时不重复推送同一条记忆
+            const chainAlreadyInTail = Boolean(
+              this.__hmmDispatcher
+              && typeof this.__hmmDispatcher.getLoadedChainBlock === 'function'
+              && String(this.__hmmDispatcher.getLoadedChainBlock(sessionId) || '').trim()
+            );
+            if (!chainAlreadyInTail) {
+              const traceLines = Array.isArray(p.reasoningTrace) && p.reasoningTrace.length
+                ? p.reasoningTrace.slice(0, 6).map((s, idx) =>
+                    `  ${idx + 1}. [轮#${s.turn ?? '?'}] ${s.nodeId || ''}${s.viaEdge ? ' --(' + s.viaEdge + ')-->' : ''} ${s.ptr || ''}${s.terms && s.terms.length ? ' {' + s.terms.slice(0, 3).join(',') + '}' : ''}`
+                  ).join('\n')
+                : '  (直达种子高权激活)';
+              frozenProactiveMemoryBlock = [
+                '===== ECHO 图记忆主动联想（Top-1 专注单推） =====',
+                `门牌：${p.ptr || p.nodeId}（会话临时权重 ${Number(p.ephemeralWeight || 0).toFixed(2)}，连续 ${p.turnsAccumulated || 1} 轮抬升）`,
+                p.snippet ? `关联原文摘要：${String(p.snippet).slice(0, 280)}` : '',
+                '可追溯推理链：\n' + traceLines,
+                '（提示：本轮仅推送 1 条最强相关记忆以保持专注；如需回溯完整上下文请按门牌调用 soul_echo_open。）',
+              ].filter(Boolean).join('\n');
             }
-          }
-          if (latestUserText.trim() && !isRuntimeInjectionText(latestUserText) && !isShortGreetingOrNoise(latestUserText)) {
-            const pulse = await Promise.resolve(this.__hmmObserver({ sessionId, text: latestUserText })).catch(() => null);
-            if (pulse && pulse.pushed) {
-              const p = pulse.pushed;
-              // 活跃推理链已经在包尾里（hmm-chain 段）时不重复推送同一条记忆
-              const chainAlreadyInTail = Boolean(
-                this.__hmmDispatcher
-                && typeof this.__hmmDispatcher.getLoadedChainBlock === 'function'
-                && String(this.__hmmDispatcher.getLoadedChainBlock(sessionId) || '').trim()
-              );
-              if (!chainAlreadyInTail) {
-                const traceLines = Array.isArray(p.reasoningTrace) && p.reasoningTrace.length
-                  ? p.reasoningTrace.slice(0, 6).map((s, idx) =>
-                      `  ${idx + 1}. [轮#${s.turn ?? '?'}] ${s.nodeId || ''}${s.viaEdge ? ' --(' + s.viaEdge + ')-->' : ''} ${s.ptr || ''}${s.terms && s.terms.length ? ' {' + s.terms.slice(0, 3).join(',') + '}' : ''}`
-                    ).join('\n')
-                  : '  (直达种子高权激活)';
-                frozenProactiveMemoryBlock = [
-                  '===== ECHO 图记忆主动联想（Top-1 专注单推） =====',
-                  `门牌：${p.ptr || p.nodeId}（会话临时权重 ${Number(p.ephemeralWeight || 0).toFixed(2)}，连续 ${p.turnsAccumulated || 1} 轮抬升）`,
-                  p.snippet ? `关联原文摘要：${String(p.snippet).slice(0, 280)}` : '',
-                  '可追溯推理链：\n' + traceLines,
-                  '（提示：本轮仅推送 1 条最强相关记忆以保持专注；如需回溯完整上下文请按门牌调用 soul_echo_open。）',
-                ].filter(Boolean).join('\n');
-              }
-              emit({ kind: 'echo_proactive_push', type: 'echo_proactive_push', sessionId, step: steps, pushed: p, topicShifted: Boolean(pulse.topicShifted) });
-            }
+            emit({ kind: 'echo_proactive_push', type: 'echo_proactive_push', sessionId, step: steps, pushed: p, topicShifted: Boolean(pulse.topicShifted) });
           }
         } catch { /* 图脉冲异常绝不影响主对话 */ }
+
+        // 3) 插件 <runtime_tail> 包尾提供者结果落地（整轮冻结为 frozenPluginTailSections）
+        if (hasPluginTailProvider) {
+          if (pluginTailSettled && pluginTailSettled.status === 'fulfilled') {
+            const collectedPluginSections = pluginTailSettled.value === RECALL_TIMEOUT_SENTINEL
+              ? []
+              : pluginTailSettled.value;
+            frozenPluginTailSections = Array.isArray(collectedPluginSections) ? collectedPluginSections.slice() : [];
+            if (frozenPluginTailSections.length > 0) {
+              const dejavuHits = frozenPluginTailSections.filter((s) => (
+                s && typeof s === 'object'
+                && (s.id === 'dejavu-card' || s.pluginId === 'dejavu' || String(s.id || '').startsWith('dejavu'))
+                && String(s.text || '').trim().length > 0
+              ));
+              if (dejavuHits.length > 0) {
+                const rawPreview = String(dejavuHits[0].text || '')
+                  .replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s:'"]+/gi, '<USER_HOME>')
+                  .replace(/\/(?:Users|home)\/[^/\s:'"]+/g, '<USER_HOME>')
+                  .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,})\b/gi, '<REDACTED>')
+                  .replace(/\s+/g, ' ')
+                  .trim();
+                const preview = rawPreview.length > 120 ? rawPreview.slice(0, 120) + '…' : rawPreview;
+                emit({
+                  kind: 'dejavu_hit',
+                  type: 'dejavu_hit',
+                  sessionId,
+                  step: steps,
+                  count: dejavuHits.length,
+                  preview,
+                });
+              }
+            }
+          } else if (pluginTailSettled && pluginTailSettled.status === 'rejected') {
+            const tailErr = pluginTailSettled.reason;
+            frozenPluginTailSections = [];
+            const errCode = String((tailErr && tailErr.code) || (tailErr && tailErr.name) || 'PLUGIN_TAIL_ERROR');
+            const safeMsg = String((tailErr && tailErr.message) || tailErr || 'unknown')
+              .replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s:'"]+/gi, '<USER_HOME>')
+              .replace(/\/(?:Users|home)\/[^/\s:'"]+/g, '<USER_HOME>')
+              .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,})\b/gi, '<REDACTED>')
+              .slice(0, 180);
+            this._pluginTailErrorCount = (this._pluginTailErrorCount || 0) + 1;
+            this._lastPluginTailError = {
+              at: new Date().toISOString(),
+              sessionId: String(sessionId || ''),
+              code: errCode,
+              message: safeMsg,
+            };
+            if (!this._pluginTailErrLogged) this._pluginTailErrLogged = new Set();
+            if (this._pluginTailErrLogged.size > 200) this._pluginTailErrLogged.clear();
+            const dedupKey = `${String(sessionId || '')}:${errCode}:${safeMsg.slice(0, 64)}`;
+            if (!this._pluginTailErrLogged.has(dedupKey)) {
+              this._pluginTailErrLogged.add(dedupKey);
+              console.warn(`[agent-loop] pluginTailSections 采集异常（已降级跳过）session=${String(sessionId || '').slice(0, 24)} code=${errCode} err=${safeMsg}`);
+            }
+          }
+        }
       }
 
       // ★ 近限温柔提醒（有限步数模式，剩余 3 步时触发一次性轻提示）
@@ -3245,7 +3428,12 @@ export class AgentLoop {
         cachedToolsKey = toolsKey;
         cachedCanonicalSpecs = canonicalSpecs;
       }
-      const headerSlots = this.#buildSixSlotParts(sessionId, {
+      const headerSlots = companion ? {
+        slotPersona: companion.inheritMainPersona ? this.personaText() : companion.slotPersonaText,
+        slotManual: companion.slotManualText,
+        slotIndex: String(rawExtraCtx || ''),
+        tailSections: [],
+      } : this.#buildSixSlotParts(sessionId, {
         tools: activeTools,
         toolLoadMode,
         visibleToolNames,
@@ -3284,71 +3472,7 @@ export class AgentLoop {
         watchdogHintBlock,
       ].filter((s) => s && String(s).trim()).join('\n\n');
 
-      // ★ 插件 <runtime_tail> 包尾提供者接线（Step 1 采集后整轮冻结为 frozenPluginTailSections，
-      //   避免 Step 2 起丢失 dejavu-card / 情绪尾注，同时不破坏正文前缀缓存）
-      if (steps === 1 && pluginHost && typeof pluginHost.collectRuntimeTailSections === 'function') {
-        try {
-          const recentForTail = this.store.recent(sessionId, 20);
-          let latestUserText = '';
-          for (let i = recentForTail.length - 1; i >= 0; i--) {
-            if (recentForTail[i] && recentForTail[i].type === FRAME.USER) {
-              latestUserText = String(recentForTail[i].text || '');
-              break;
-            }
-          }
-          const collectedPluginSections = await pluginHost.collectRuntimeTailSections({
-            sessionId,
-            latestUserText,
-          });
-          frozenPluginTailSections = Array.isArray(collectedPluginSections) ? collectedPluginSections.slice() : [];
-          if (frozenPluginTailSections.length > 0) {
-            const dejavuHits = frozenPluginTailSections.filter((s) => (
-              s && typeof s === 'object'
-              && (s.id === 'dejavu-card' || s.pluginId === 'dejavu' || String(s.id || '').startsWith('dejavu'))
-              && String(s.text || '').trim().length > 0
-            ));
-            if (dejavuHits.length > 0) {
-              const rawPreview = String(dejavuHits[0].text || '')
-                .replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s:'"]+/gi, '<USER_HOME>')
-                .replace(/\/(?:Users|home)\/[^/\s:'"]+/g, '<USER_HOME>')
-                .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,})\b/gi, '<REDACTED>')
-                .replace(/\s+/g, ' ')
-                .trim();
-              const preview = rawPreview.length > 120 ? rawPreview.slice(0, 120) + '…' : rawPreview;
-              emit({
-                kind: 'dejavu_hit',
-                type: 'dejavu_hit',
-                sessionId,
-                step: steps,
-                count: dejavuHits.length,
-                preview,
-              });
-            }
-          }
-        } catch (tailErr) {
-          frozenPluginTailSections = [];
-          const errCode = String((tailErr && tailErr.code) || (tailErr && tailErr.name) || 'PLUGIN_TAIL_ERROR');
-          const safeMsg = String((tailErr && tailErr.message) || tailErr || 'unknown')
-            .replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s:'"]+/gi, '<USER_HOME>')
-            .replace(/\/(?:Users|home)\/[^/\s:'"]+/g, '<USER_HOME>')
-            .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,})\b/gi, '<REDACTED>')
-            .slice(0, 180);
-          this._pluginTailErrorCount = (this._pluginTailErrorCount || 0) + 1;
-          this._lastPluginTailError = {
-            at: new Date().toISOString(),
-            sessionId: String(sessionId || ''),
-            code: errCode,
-            message: safeMsg,
-          };
-          if (!this._pluginTailErrLogged) this._pluginTailErrLogged = new Set();
-          if (this._pluginTailErrLogged.size > 200) this._pluginTailErrLogged.clear();
-          const dedupKey = `${String(sessionId || '')}:${errCode}:${safeMsg.slice(0, 64)}`;
-          if (!this._pluginTailErrLogged.has(dedupKey)) {
-            this._pluginTailErrLogged.add(dedupKey);
-            console.warn(`[agent-loop] pluginTailSections 采集异常（已降级跳过）session=${String(sessionId || '').slice(0, 24)} code=${errCode} err=${safeMsg}`);
-          }
-        }
-      }
+      // ★ 插件 <runtime_tail> 包尾提供者已前置并入 Step 1 并发召回 DAG（结果冻结为 frozenPluginTailSections）
 
       // ★ 换气 v3.1 FocusState（全程 $0 零云端 LLM 维护：目标/硬约束/活跃文件/当前步，只读零写盘）
       let stepFocusRender = { text: '', tokens: 0, truncated: false, pinnedCount: 0, hash: '' };
@@ -3621,7 +3745,15 @@ export class AgentLoop {
       });
 
       const activeCompactBackoff = shrunkByModelSwitch ? null : this.getCompactBackoff(sessionId);
+      // Preserve the full overflow protection. Only defer a speculative
+      // watermark checkpoint while a completed image awaits its closing reply.
+      const pendingImage=turnOpts?.origin==='aurabot' && typeof turnOpts.hasPendingImageReply==='function'
+        && turnOpts.hasPendingImageReply()===true;
+      const deferOptionalCheckpoint=pendingImage && !shrunkByModelSwitch &&
+        calibratedWatermark<1 && Number(prepared.watermarkRatio??calibratedWatermark)<1;
+      if (pendingImage) stepCheckpointOpts.modelFill=false;
       const canRunAutoCompact = turnOpts?.autoCompact !== false
+        && !deferOptionalCheckpoint
         && !readonlyEnabled()
         && epochGate.allow
         && !activeCompactBackoff
@@ -3640,7 +3772,8 @@ export class AgentLoop {
               ? (epochGate.reason || 'gate_rejected')
               : (activeCompactBackoff
                 ? 'backoff_cooldown'
-                : (prepared.frames.length <= keepTailCfg ? 'below_min_frames' : 'not_invoked')))),
+                : (deferOptionalCheckpoint ? 'pending_image_reply' :
+                  (prepared.frames.length <= keepTailCfg ? 'below_min_frames' : 'not_invoked'))))),
         threshold: watermarkRatioCfg,
         calibratedWatermark,
         budgetTokens: stepBudgetTokens,
@@ -3708,6 +3841,17 @@ export class AgentLoop {
             autoCompactTelemetry,
             error: compactErr ? String(compactErr.message || compactErr) : (cRes && cRes.error ? String(cRes.error) : errCode),
           });
+          if(logCompactAttempt(backoff)) {
+            try {
+              this.store.append(sessionId,FRAME.EVENT,{
+                kind:'context-compact-skipped',turnId:currentTurnId,step:steps,
+                skippedReason:/^[A-Za-z0-9_.-]{1,60}$/u.test(errCode)?errCode:'compact_commit_error',
+                consecutiveFailures:backoff.consecutiveFailures,cooldownMs:backoff.cooldownMs,
+                watermark:Number(calibratedWatermark.toFixed(4)),compactCounters:compactFailureCounters(cRes),
+                autoCompactTelemetry:{...autoCompactTelemetry,reasonCode:'compact_commit_error',errorCode:'compact_commit_error'}
+              });
+            } catch { /* a diagnostic cannot interrupt the turn */ }
+          }
         } else if (cRes.compacted) {
           asyncCompacted = cRes;
           this.clearCompactBackoff(sessionId);
@@ -3788,7 +3932,7 @@ export class AgentLoop {
             ...(cRes && cRes.error ? { error: String(cRes.error) } : {}),
           };
           emit(diagPayload);
-          if (backoff && (backoff.consecutiveFailures === 1 || backoff.reasonChanged)) {
+          if (logCompactAttempt(backoff)) {
             console.warn(
               `[AgentSoul] compactNativeSessionAsync skipped (sid=${sessionId}, step=${steps}, reason=${skipReason}, watermark=${(calibratedWatermark * 100).toFixed(1)}%, backoff=${backoff.cooldownMs}ms)`
             );
@@ -3801,6 +3945,7 @@ export class AgentLoop {
                 consecutiveFailures: backoff.consecutiveFailures,
                 cooldownMs: backoff.cooldownMs,
                 watermark: Number(calibratedWatermark.toFixed(4)),
+                compactCounters: compactFailureCounters(cRes),
                 autoCompactTelemetry,
               });
             } catch { /* 诊断帧写入失败绝不打断主对话 */ }
@@ -3995,8 +4140,21 @@ export class AgentLoop {
         : null;
 
       const invokeLlmOnce = async (reqMessages, reqTail) => {
+        let announced=false;
+        const announce=({action,shy,source})=>{
+          if(announced||signal?.aborted||!(source==='tag'?companion?.enableActionTag:companion?.enableMood))return;
+          announced=true;
+          emit({kind:'companion_action',sessionId,action,shy,source});
+        };
+        const tagFilter=companion?createStreamingActionTagFilter(announce):null;
         const res = await callLlmWithAbort(reqMessages, canonicalSpecs, (ch) => {
           if (signal && signal.aborted) return;
+          if(waitForDelegation && ch.type==='text'){obs.text+=ch.delta;return}
+          if(tagFilter&&ch.type==='text'){
+            const delta=tagFilter.push(ch.delta);
+            if(!delta)return;
+            ch={...ch,delta};
+          }
           if (ch.type === 'text') obs.text += ch.delta;
           if (ch.type === 'reasoning') obs.reasoning += ch.delta;
           emit({ kind: 'delta', ...ch });
@@ -4009,6 +4167,25 @@ export class AgentLoop {
             }
           }
         }, reqTail);
+        if(companion && res && !signal?.aborted){
+          const delta=tagFilter.flush();
+          if(delta){obs.text+=delta;emit({kind:'delta',type:'text',delta})}
+          const parsed=parseCompanionReply(res.text || obs.text,{maxBubbleChars:companion.llmParams.softMaxChars*2});
+          const handedOff=waitForDelegation&&Array.isArray(res.toolCalls)&&res.toolCalls.some(tc=>tc?.name===DELEGATE_TOOL_NAME);
+          if(!handedOff&&parsed.cleanText){
+            announce(parsed);
+            if(waitForDelegation)emit({kind:'delta',type:'text',delta:parsed.cleanText});
+          }
+          // An injected executor must not let unadvertised commands cross
+          // from companion mode into the engineering tool registry.
+          for(const call of Array.isArray(res.toolCalls)?res.toolCalls:[]){
+            if(!visibleToolNames.includes(call.name)||(call.name==='soul_ledger'&&
+                !['list','stats'].includes(String(call.args?.action||'list').toLowerCase()))) {
+              throw Object.assign(Error('陪伴轨拒绝未授权工具调用'),{code:'TOOL_DISABLED_IN_COMPANION'});
+            }
+          }
+          obs.text=handedOff?'':parsed.cleanText;
+        }
         if (prepared?.budgetSettlement?.ok === true) {
           try { settleDeliveredPages(); } catch {
             emit({kind:'echo_pagein_not_committed',sessionId,step:steps});
@@ -4033,7 +4210,7 @@ export class AgentLoop {
           const vf = guard.final();
           if (vf && vf.shouldBreak) throw new HuanqiBreak(vf);
         }
-        return res;
+        return companion && res ? {...res,text:obs.text} : res;
       };
 
       let result;
@@ -4164,7 +4341,7 @@ export class AgentLoop {
           });
 
           // ★ 换气双栖自愈：流式过程判据掐断时，若为原生内嵌会话则原地检查点压缩隔离污染段
-          let nativeCompact = null;
+          let nativeCompact = null, nativeCompactSkip = null;
           try {
             if (
               turnOpts?.autoCompactOnHuanqiBreak !== false
@@ -4195,6 +4372,10 @@ export class AgentLoop {
                   ptr: cRes.ptr || null,
                   reason: 'huanqi-break',
                 });
+              } else {
+                nativeCompactSkip={ reason:'huanqi-break',skippedReason:cRes?.skippedReason||'unavailable',
+                  savedTokens:0,counts:compactFailureCounters(cRes) };
+                emit({kind:'context_compact_skipped',type:'context_compact_skipped',sessionId,step:steps,...nativeCompactSkip});
               }
             }
           } catch { /* 自愈压缩失败绝不掩盖原始 huanqiBreak */ }
@@ -4207,6 +4388,7 @@ export class AgentLoop {
             maxSteps,
             huanqiBreak: d,
             ...(nativeCompact ? { nativeCompact } : {}),
+            ...(nativeCompactSkip ? {nativeCompactSkip} : {}),
           };
         }
         const msg = String((e && e.message) || e);
@@ -4447,6 +4629,13 @@ export class AgentLoop {
           });
         }
         return finishAborted('after-llm', (result && result.text) || '');
+      }
+
+      if(waitForDelegation && Array.isArray(result?.toolCalls)){
+        const call=result.toolCalls.find(tc=>tc?.name===DELEGATE_TOOL_NAME);
+        if(call){
+          return finishDelegatedReply({store:this.store,sid:sessionId,turnId:currentTurnId,turnOpts,emit,call,signal,usage:result?.usage});
+        }
       }
 
       if (!obs.reasoning && result && result.reasoning) {

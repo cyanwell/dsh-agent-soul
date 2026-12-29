@@ -121,6 +121,7 @@ export function pickLedger(config, opts = {}) {
   const cands = [];
   const lf = config && config.ledger && config.ledger.file;
   if (lf) cands.push({ file: lf, source: 'config.ledger.file' });
+  if (config?.integrations?.ledgerFile) cands.push({file:config.integrations.ledgerFile,source:'config.integrations.ledgerFile'});
   const soul = config && config.soul && config.soul.root;
   if (soul) cands.push({ file: path.join(soul, '02-墨.jsonl'), source: 'config.soul.root + 02-墨.jsonl' });
   if (config && config.dataDir) cands.push({ file: path.join(config.dataDir, 'ledger.jsonl'), source: 'config.dataDir + ledger.jsonl' });
@@ -297,7 +298,9 @@ export function readWater(ctx) {
 
   // 另一把尺子：全帧（不截断）。只做对照，不做判据。
   let usedAll = null;
-  try { usedAll = sid ? usedTokens(ctx.store, sid, personaText) : null; } catch { usedAll = null; }
+  if (sid && ctx.includeFullComparison !== false) {
+    try { usedAll = usedTokens(ctx.store, sid, personaText); } catch { usedAll = null; }
+  }
 
   // ★ 过线只指一个动作。这里的措辞就是 MOTTO 的落地：不写「请压缩」，不写「节省」。
   const verdict = !wm ? '还没到该想它的水位 —— 不用缩，也不用为它做什么。'

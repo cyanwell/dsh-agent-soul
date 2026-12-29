@@ -1,0 +1,1535 @@
+{
+  "schemaVersion": "agentsoul-decathlon-3000/1.0",
+  "benchmarkName": "AgentSoul Memory Decathlon · Dual-Track (S1 \"回声湾\" Frozen + v4.0 3,000 Classified)",
+  "classifierMethod": "deterministic_metadata_only_zero_llm",
+  "corpusRootPlaceholder": "<CORPUS_ROOT>",
+  "corpusCompiledAt": "2026-12-16T14:30:46.013Z",
+  "manifestSchemaVersion": "agentsoul-unified-benchmark-v4.0",
+  "manifestSha256": "570d05fec444c50610a69aa733765f9fc8dcad57692bb5285798956311ccaddb",
+  "manifestDeclaredSha256": "2de78b51980e3cd4cbe4d45cec94d15691511a13da43369aae1b49aca96a1a33",
+  "totals": {
+    "v40TotalQuestions": 3000,
+    "v40CoreQuestions": 2554,
+    "v40LocomoCat5AdversarialSegregated": 446,
+    "s1NativeStructuredQuestions": 90,
+    "combinedStructuredQuestions": 3090,
+    "combinedCoreStructuredQuestions": 2644,
+    "wholePaperE2ECount": 1,
+    "wholePaperPrimaryChunks": 36,
+    "wholePaperShuffledPool": 51,
+    "droppedQuestions": 0,
+    "duplicatedQuestions": 0
+  },
+  "protocolRules": {
+    "forbidCrossTrackArithmeticMean": true,
+    "forbidLocomoCorePlusCat5Sum": true,
+    "forbidMixingSharedBgeAndElasticPublic": true,
+    "forbidMixingPaperAndOldSixTrack": true,
+    "forbidMixingS1ScoreAndV40Catalog": true,
+    "s1SingleConfigDisclosure": "Season 1 \"回声湾\" has ONE frozen submission (AgentSoul 4.6.4 candidate × GPT-6 Luna). No multi-system leaderboard or ranking is claimed on S1.",
+    "honestDisclosure": "Classification of 3,000 v4.0 questions into 10 Decathlon dimensions is a structural taxonomy mapping (catalog_distribution), NOT a fresh 3,000-question LLM score. Deterministic zero-LLM checks cover T3 Chain (208), T4 Golden (80), T6 Structured (54), T6 Whole-Paper + 4 stress permutations, and S1 (90 + Paper E2E)."
+  },
+  "season1Frozen": {
+    "season": "回声湾 · 01",
+    "frozenAt": "2026-12-28 05:04:43 UTC",
+    "protocol": "island/v1",
+    "model": "gpt-6-luna",
+    "total": 76.53,
+    "hit": 66,
+    "probes": 90,
+    "answerHit": 68,
+    "evidenceFull": 68,
+    "evidenceBase": 23,
+    "supported": 88,
+    "refusal": 2,
+    "unanswerable": 2,
+    "paperScore": 98.0638,
+    "paperCompleted": 36,
+    "paperTotal": 36,
+    "paperReadAttempts": 0,
+    "paperNegativeControl": 1,
+    "archiveRows": 2590,
+    "sessions": 3,
+    "turns": 150,
+    "driftFiles": [
+      "src/memory/echo-evidence-bridge.mjs",
+      "src/memory/v4-self-echo-sync.mjs"
+    ],
+    "hashes": {
+      "islandLockSha256": "6d7cbb26cb1b5a8ae98d31947dccc31de002f0c5e9a61c1bfdb351cdb0dd13b0",
+      "islandFixtureSha256": "fb8375497783d998c9f75c5415667f5e3d0a7104b64df02a2bdd7d982f0e6e8a",
+      "islandKeySha256": "49fe5679636116013b60b81da7da382bfc2f0a170b73113069a23a32fd011859",
+      "lunaRecordSha256": "4f1ae5148a18c9406fafad16212e509ac5133abedd170baece5e6e282fc00361",
+      "paperRecordSha256": "563330292c0f0f26a9a54cf9ec3ed6d7239f4981bbc785f8ac455aee8c2cd860"
+    },
+    "tracks": [
+      {
+        "id": 1,
+        "label": "时间回溯",
+        "weight": 8,
+        "score": 70,
+        "completed": 7,
+        "n": 10,
+        "contribution": 5.6
+      },
+      {
+        "id": 2,
+        "label": "语义转述",
+        "weight": 8,
+        "score": 60,
+        "completed": 6,
+        "n": 10,
+        "contribution": 4.8
+      },
+      {
+        "id": 3,
+        "label": "关系绑定",
+        "weight": 9,
+        "score": 90,
+        "completed": 9,
+        "n": 10,
+        "contribution": 8.1
+      },
+      {
+        "id": 4,
+        "label": "空间定位",
+        "weight": 8,
+        "score": 80,
+        "completed": 8,
+        "n": 10,
+        "contribution": 6.4
+      },
+      {
+        "id": 5,
+        "label": "概念边界",
+        "weight": 8,
+        "score": 80,
+        "completed": 8,
+        "n": 10,
+        "contribution": 6.4
+      },
+      {
+        "id": 6,
+        "label": "数值约束",
+        "weight": 9,
+        "score": 70,
+        "completed": 7,
+        "n": 10,
+        "contribution": 6.3
+      },
+      {
+        "id": 7,
+        "label": "更正与拒答",
+        "weight": 12,
+        "score": 100,
+        "completed": 10,
+        "n": 10,
+        "contribution": 12
+      },
+      {
+        "id": 8,
+        "label": "因果多跳",
+        "weight": 12,
+        "score": 70,
+        "completed": 7,
+        "n": 10,
+        "contribution": 8.4
+      },
+      {
+        "id": 9,
+        "label": "跨会话接续",
+        "weight": 12,
+        "score": 40,
+        "completed": 4,
+        "n": 10,
+        "contribution": 4.8
+      },
+      {
+        "id": 10,
+        "label": "论文重拼",
+        "weight": 14,
+        "score": 98.0638,
+        "completed": 36,
+        "n": 36,
+        "contribution": 13.7289
+      }
+    ]
+  },
+  "trackProvenance": [
+    {
+      "track": "T1_EN_LongMem",
+      "shortName": "T1",
+      "label": "LongMemEval (EN)",
+      "relPath": "<CORPUS_ROOT>/tracks/t1_en_longmem.jsonl",
+      "sha256": "82c3097d9c6ea5c709d7d948d5465a9b9177353e8c4f742704ee9678f17c6f0e",
+      "questionCount": 500
+    },
+    {
+      "track": "T2_EN_MultiSession",
+      "shortName": "T2",
+      "label": "LoCoMo (EN · Core + Cat-5 Segregated)",
+      "relPath": "<CORPUS_ROOT>/tracks/t2_en_multisession.jsonl",
+      "sha256": "7f9fc32ec480d400627b3b3288077f85215d07a75eedee4abcae4a8055e4fc6b",
+      "questionCount": 1986
+    },
+    {
+      "track": "T3_CN_CausalChain",
+      "shortName": "T3",
+      "label": "CN-CausalChain (ZH · Chain 208 + Novel 92)",
+      "relPath": "<CORPUS_ROOT>/tracks/t3_cn_causalchain.jsonl",
+      "sha256": "5610cafa5d2afae968b061eaa23cfd696a3cabf67a53a9fe7f899e7559e79b6d",
+      "questionCount": 300
+    },
+    {
+      "track": "T4_Local_Governance",
+      "shortName": "T4",
+      "label": "Local Governance (ZH · Golden 80)",
+      "relPath": "<CORPUS_ROOT>/tracks/t4_local_governance.jsonl",
+      "sha256": "7385c3f1541d1f8bc104b5e877a94dc02ef3fc2d426fe2e29276002cda5b04df",
+      "questionCount": 80
+    },
+    {
+      "track": "T5_EN_UltraLong",
+      "shortName": "T5",
+      "label": "BEAM 100K (EN · Ultra-Long)",
+      "relPath": "<CORPUS_ROOT>/tracks/t5_en_ultralong.jsonl",
+      "sha256": "d564ad61a4c70d81e80eaf2036f6876af6f0ee5642712d8da33721a13e9e416e",
+      "questionCount": 80
+    },
+    {
+      "track": "T6_Paper_Reconstruct",
+      "shortName": "T6",
+      "label": "Paper-Reconstruct (54Q + Whole-Paper E2E)",
+      "relPath": "<CORPUS_ROOT>/tracks/t6_paper_reconstruct.jsonl",
+      "sha256": "7c77f9e7dfcf0e0c3d9a0ae4056e1af02b4f1bb1b30df6ef0ee8c0da0f71236e",
+      "questionCount": 54
+    }
+  ],
+  "trackDistributions": {
+    "T1": {
+      "track": "T1_EN_LongMem",
+      "label": "LongMemEval (EN)",
+      "status": "catalog_distribution",
+      "totalQuestions": 500,
+      "categoryCounts": {
+        "single-session-user": 70,
+        "multi-session": 133,
+        "single-session-preference": 30,
+        "temporal-reasoning": 133,
+        "knowledge-update": 78,
+        "single-session-assistant": 56
+      },
+      "mappedDimensions": {
+        "D02": {
+          "core": 64,
+          "cat5Segregated": 0
+        },
+        "D07": {
+          "core": 102,
+          "cat5Segregated": 0
+        },
+        "D09": {
+          "core": 121,
+          "cat5Segregated": 0
+        },
+        "D05": {
+          "core": 30,
+          "cat5Segregated": 0
+        },
+        "D01": {
+          "core": 127,
+          "cat5Segregated": 0
+        },
+        "D03": {
+          "core": 56,
+          "cat5Segregated": 0
+        }
+      }
+    },
+    "T2": {
+      "track": "T2_EN_MultiSession",
+      "label": "LoCoMo (EN · Core + Cat-5 Segregated)",
+      "status": "catalog_distribution",
+      "totalQuestions": 1986,
+      "categoryCounts": {
+        "temporal": 321,
+        "open_domain": 96,
+        "multi_hop": 282,
+        "single_hop": 841,
+        "adversarial_cat5": 446
+      },
+      "mappedDimensions": {
+        "D01": {
+          "core": 321,
+          "cat5Segregated": 0
+        },
+        "D05": {
+          "core": 96,
+          "cat5Segregated": 0
+        },
+        "D08": {
+          "core": 282,
+          "cat5Segregated": 0
+        },
+        "D02": {
+          "core": 841,
+          "cat5Segregated": 0
+        },
+        "D07": {
+          "core": 0,
+          "cat5Segregated": 446
+        }
+      }
+    },
+    "T3": {
+      "track": "T3_CN_CausalChain",
+      "label": "CN-CausalChain (ZH · Chain 208 + Novel 92)",
+      "status": "catalog_distribution",
+      "totalQuestions": 300,
+      "categoryCounts": {
+        "chain_state_probe/历史": 61,
+        "chain_state_probe/状态归属": 65,
+        "chain_state_probe/缘由": 20,
+        "chain_state_probe/时点": 21,
+        "chain_state_probe/变更": 21,
+        "chain_state_probe/现值": 20,
+        "novel_causal_main/故事线索": 9,
+        "novel_causal_main/作者相关": 3,
+        "novel_causal_main/故事含义": 26,
+        "novel_causal_main/故事结局": 1,
+        "novel_causal_main/主要人物": 6,
+        "novel_causal_main/主要事件": 4,
+        "novel_causal_main/主要地点": 3,
+        "novel_causal_main/故事时间": 2,
+        "novel_causal_main/fragment_synthesis": 31,
+        "novel_causal_main/conflict_resolution": 3,
+        "novel_causal_main/reference_binding": 2,
+        "novel_causal_main/belief_correction": 1,
+        "novel_causal_main/negation_counterfactual": 1
+      },
+      "mappedDimensions": {
+        "D09": {
+          "core": 61,
+          "cat5Segregated": 0
+        },
+        "D03": {
+          "core": 73,
+          "cat5Segregated": 0
+        },
+        "D08": {
+          "core": 65,
+          "cat5Segregated": 0
+        },
+        "D01": {
+          "core": 23,
+          "cat5Segregated": 0
+        },
+        "D07": {
+          "core": 46,
+          "cat5Segregated": 0
+        },
+        "D05": {
+          "core": 29,
+          "cat5Segregated": 0
+        },
+        "D04": {
+          "core": 3,
+          "cat5Segregated": 0
+        }
+      }
+    },
+    "T4": {
+      "track": "T4_Local_Governance",
+      "label": "Local Governance (ZH · Golden 80)",
+      "status": "catalog_distribution",
+      "totalQuestions": 80,
+      "categoryCounts": {
+        "exact_symbol": 16,
+        "stale_fact_override": 16,
+        "negation_constraint": 16,
+        "multihop_2hop": 16,
+        "negative_abstain": 16
+      },
+      "mappedDimensions": {
+        "D05": {
+          "core": 16,
+          "cat5Segregated": 0
+        },
+        "D07": {
+          "core": 48,
+          "cat5Segregated": 0
+        },
+        "D08": {
+          "core": 16,
+          "cat5Segregated": 0
+        }
+      }
+    },
+    "T5": {
+      "track": "T5_EN_UltraLong",
+      "label": "BEAM 100K (EN · Ultra-Long)",
+      "status": "catalog_distribution",
+      "totalQuestions": 80,
+      "categoryCounts": {
+        "abstention": 8,
+        "contradiction_resolution": 8,
+        "event_ordering": 8,
+        "information_extraction": 8,
+        "instruction_following": 8,
+        "knowledge_update": 8,
+        "multi_session_reasoning": 8,
+        "preference_following": 8,
+        "summarization": 8,
+        "temporal_reasoning": 8
+      },
+      "mappedDimensions": {
+        "D07": {
+          "core": 24,
+          "cat5Segregated": 0
+        },
+        "D01": {
+          "core": 16,
+          "cat5Segregated": 0
+        },
+        "D02": {
+          "core": 16,
+          "cat5Segregated": 0
+        },
+        "D05": {
+          "core": 16,
+          "cat5Segregated": 0
+        },
+        "D09": {
+          "core": 8,
+          "cat5Segregated": 0
+        }
+      }
+    },
+    "T6": {
+      "track": "T6_Paper_Reconstruct",
+      "label": "Paper-Reconstruct (54Q + Whole-Paper E2E)",
+      "status": "catalog_distribution",
+      "totalQuestions": 54,
+      "categoryCounts": {
+        "D1_section_reorder": 9,
+        "D2_formula_fidelity": 9,
+        "D3_table_exact_number": 9,
+        "D4_cross_section_multihop": 9,
+        "D5_citation_anchor_provenance": 9,
+        "D6_abstain_fabrication_or_misattribution": 9
+      },
+      "mappedDimensions": {
+        "D10": {
+          "core": 18,
+          "cat5Segregated": 0
+        },
+        "D06": {
+          "core": 18,
+          "cat5Segregated": 0
+        },
+        "D08": {
+          "core": 9,
+          "cat5Segregated": 0
+        },
+        "D07": {
+          "core": 9,
+          "cat5Segregated": 0
+        }
+      }
+    }
+  },
+  "dimensions": [
+    {
+      "id": 1,
+      "code": "D01",
+      "key": "temporal_recall",
+      "label": "时间回溯",
+      "category": "时间模糊",
+      "s1Weight": 8,
+      "s1Score": 70,
+      "s1Completed": 7,
+      "s1N": 10,
+      "v40CoreCount": 487,
+      "v40Cat5SegregatedCount": 0,
+      "v40TotalCatalogRows": 487,
+      "s1NativeCount": 10,
+      "coreCombinedStructured": 497,
+      "totalCatalogPlusS1": 497,
+      "wholePaperE2E": null,
+      "byTrack": {
+        "T1": {
+          "core": 127,
+          "cat5Segregated": 0
+        },
+        "T2": {
+          "core": 321,
+          "cat5Segregated": 0
+        },
+        "T3": {
+          "core": 23,
+          "cat5Segregated": 0
+        },
+        "T5": {
+          "core": 16,
+          "cat5Segregated": 0
+        }
+      },
+      "rules": [
+        {
+          "ruleId": "T1_temporal_reasoning",
+          "track": "T1",
+          "bucket": "core",
+          "label": "T1 temporal-reasoning (answerable)",
+          "count": 127
+        },
+        {
+          "ruleId": "T2_core_temporal",
+          "track": "T2",
+          "bucket": "core",
+          "label": "T2 core temporal",
+          "count": 321
+        },
+        {
+          "ruleId": "T3_chain_timepoint",
+          "track": "T3",
+          "bucket": "core",
+          "label": "T3 chain_state_probe / 时点",
+          "count": 21
+        },
+        {
+          "ruleId": "T3_novel_time",
+          "track": "T3",
+          "bucket": "core",
+          "label": "T3 novel_causal_main / 故事时间",
+          "count": 2
+        },
+        {
+          "ruleId": "T5_event_ordering",
+          "track": "T5",
+          "bucket": "core",
+          "label": "T5 event_ordering",
+          "count": 8
+        },
+        {
+          "ruleId": "T5_temporal_reasoning",
+          "track": "T5",
+          "bucket": "core",
+          "label": "T5 temporal_reasoning",
+          "count": 8
+        }
+      ],
+      "sampleIds": [
+        "T1-LME-0234",
+        "T1-LME-0235",
+        "T1-LME-0236"
+      ],
+      "coverageNote": "Balanced v4.0 + S1 coverage"
+    },
+    {
+      "id": 2,
+      "code": "D02",
+      "key": "semantic_paraphrase",
+      "label": "语义转述",
+      "category": "语义模糊",
+      "s1Weight": 8,
+      "s1Score": 60,
+      "s1Completed": 6,
+      "s1N": 10,
+      "v40CoreCount": 921,
+      "v40Cat5SegregatedCount": 0,
+      "v40TotalCatalogRows": 921,
+      "s1NativeCount": 10,
+      "coreCombinedStructured": 931,
+      "totalCatalogPlusS1": 931,
+      "wholePaperE2E": null,
+      "byTrack": {
+        "T1": {
+          "core": 64,
+          "cat5Segregated": 0
+        },
+        "T2": {
+          "core": 841,
+          "cat5Segregated": 0
+        },
+        "T5": {
+          "core": 16,
+          "cat5Segregated": 0
+        }
+      },
+      "rules": [
+        {
+          "ruleId": "T1_single_session_user",
+          "track": "T1",
+          "bucket": "core",
+          "label": "T1 single-session-user (answerable)",
+          "count": 64
+        },
+        {
+          "ruleId": "T2_core_single_hop",
+          "track": "T2",
+          "bucket": "core",
+          "label": "T2 core single_hop (paraphrased factual recall)",
+          "count": 841
+        },
+        {
+          "ruleId": "T5_information_extraction",
+          "track": "T5",
+          "bucket": "core",
+          "label": "T5 information_extraction",
+          "count": 8
+        },
+        {
+          "ruleId": "T5_summarization",
+          "track": "T5",
+          "bucket": "core",
+          "label": "T5 summarization",
+          "count": 8
+        }
+      ],
+      "sampleIds": [
+        "T1-LME-0001",
+        "T1-LME-0002",
+        "T1-LME-0003"
+      ],
+      "coverageNote": "Balanced v4.0 + S1 coverage"
+    },
+    {
+      "id": 3,
+      "code": "D03",
+      "key": "relation_binding",
+      "label": "关系绑定",
+      "category": "人物关系",
+      "s1Weight": 9,
+      "s1Score": 90,
+      "s1Completed": 9,
+      "s1N": 10,
+      "v40CoreCount": 129,
+      "v40Cat5SegregatedCount": 0,
+      "v40TotalCatalogRows": 129,
+      "s1NativeCount": 10,
+      "coreCombinedStructured": 139,
+      "totalCatalogPlusS1": 139,
+      "wholePaperE2E": null,
+      "byTrack": {
+        "T1": {
+          "core": 56,
+          "cat5Segregated": 0
+        },
+        "T3": {
+          "core": 73,
+          "cat5Segregated": 0
+        }
+      },
+      "rules": [
+        {
+          "ruleId": "T1_single_session_assistant",
+          "track": "T1",
+          "bucket": "core",
+          "label": "T1 single-session-assistant (speaker/role attribution proxy)",
+          "count": 56
+        },
+        {
+          "ruleId": "T3_chain_attribution",
+          "track": "T3",
+          "bucket": "core",
+          "label": "T3 chain_state_probe / 状态归属",
+          "count": 65
+        },
+        {
+          "ruleId": "T3_novel_characters",
+          "track": "T3",
+          "bucket": "core",
+          "label": "T3 novel_causal_main / 主要人物",
+          "count": 6
+        },
+        {
+          "ruleId": "T3_novel_ref_binding",
+          "track": "T3",
+          "bucket": "core",
+          "label": "T3 novel_causal_main / reference_binding",
+          "count": 2
+        }
+      ],
+      "sampleIds": [
+        "T1-LME-0445",
+        "T1-LME-0446",
+        "T1-LME-0447"
+      ],
+      "coverageNote": "Balanced v4.0 + S1 coverage"
+    },
+    {
+      "id": 4,
+      "code": "D04",
+      "key": "spatial_positioning",
+      "label": "空间定位",
+      "category": "位置变化",
+      "s1Weight": 8,
+      "s1Score": 80,
+      "s1Completed": 8,
+      "s1N": 10,
+      "v40CoreCount": 3,
+      "v40Cat5SegregatedCount": 0,
+      "v40TotalCatalogRows": 3,
+      "s1NativeCount": 10,
+      "coreCombinedStructured": 13,
+      "totalCatalogPlusS1": 13,
+      "wholePaperE2E": null,
+      "byTrack": {
+        "T3": {
+          "core": 3,
+          "cat5Segregated": 0
+        }
+      },
+      "rules": [
+        {
+          "ruleId": "T3_novel_location",
+          "track": "T3",
+          "bucket": "core",
+          "label": "T3 novel_causal_main / 主要地点",
+          "count": 3
+        }
+      ],
+      "sampleIds": [
+        "T3-NVL-0048",
+        "T3-NVL-0049",
+        "T3-NVL-0050"
+      ],
+      "coverageNote": "SPARSE in v4.0 metadata (only T3 novel 主要地点 = 3). S1 \"回声湾\" adds 10 dedicated spatial probes — proves why S1 complements v4.0."
+    },
+    {
+      "id": 5,
+      "code": "D05",
+      "key": "concept_boundary",
+      "label": "概念边界",
+      "category": "概念模糊",
+      "s1Weight": 8,
+      "s1Score": 80,
+      "s1Completed": 8,
+      "s1N": 10,
+      "v40CoreCount": 187,
+      "v40Cat5SegregatedCount": 0,
+      "v40TotalCatalogRows": 187,
+      "s1NativeCount": 10,
+      "coreCombinedStructured": 197,
+      "totalCatalogPlusS1": 197,
+      "wholePaperE2E": null,
+      "byTrack": {
+        "T1": {
+          "core": 30,
+          "cat5Segregated": 0
+        },
+        "T2": {
+          "core": 96,
+          "cat5Segregated": 0
+        },
+        "T3": {
+          "core": 29,
+          "cat5Segregated": 0
+        },
+        "T4": {
+          "core": 16,
+          "cat5Segregated": 0
+        },
+        "T5": {
+          "core": 16,
+          "cat5Segregated": 0
+        }
+      },
+      "rules": [
+        {
+          "ruleId": "T1_single_session_preference",
+          "track": "T1",
+          "bucket": "core",
+          "label": "T1 single-session-preference (custom preference boundary)",
+          "count": 30
+        },
+        {
+          "ruleId": "T2_core_open_domain",
+          "track": "T2",
+          "bucket": "core",
+          "label": "T2 core open_domain (concept & boundary inference)",
+          "count": 96
+        },
+        {
+          "ruleId": "T3_novel_author",
+          "track": "T3",
+          "bucket": "core",
+          "label": "T3 novel_causal_main / 作者相关",
+          "count": 3
+        },
+        {
+          "ruleId": "T3_novel_theme",
+          "track": "T3",
+          "bucket": "core",
+          "label": "T3 novel_causal_main / 故事含义",
+          "count": 26
+        },
+        {
+          "ruleId": "T4_exact_symbol",
+          "track": "T4",
+          "bucket": "core",
+          "label": "T4 exact_symbol (symbol/identifier boundary)",
+          "count": 16
+        },
+        {
+          "ruleId": "T5_instruction_following",
+          "track": "T5",
+          "bucket": "core",
+          "label": "T5 instruction_following",
+          "count": 8
+        },
+        {
+          "ruleId": "T5_preference_following",
+          "track": "T5",
+          "bucket": "core",
+          "label": "T5 preference_following",
+          "count": 8
+        }
+      ],
+      "sampleIds": [
+        "T1-LME-0133",
+        "T1-LME-0134",
+        "T1-LME-0135"
+      ],
+      "coverageNote": "Balanced v4.0 + S1 coverage"
+    },
+    {
+      "id": 6,
+      "code": "D06",
+      "key": "numeric_constraint",
+      "label": "数值约束",
+      "category": "数值模糊",
+      "s1Weight": 9,
+      "s1Score": 70,
+      "s1Completed": 7,
+      "s1N": 10,
+      "v40CoreCount": 18,
+      "v40Cat5SegregatedCount": 0,
+      "v40TotalCatalogRows": 18,
+      "s1NativeCount": 10,
+      "coreCombinedStructured": 28,
+      "totalCatalogPlusS1": 28,
+      "wholePaperE2E": null,
+      "byTrack": {
+        "T6": {
+          "core": 18,
+          "cat5Segregated": 0
+        }
+      },
+      "rules": [
+        {
+          "ruleId": "T6_D2_formula_fidelity",
+          "track": "T6",
+          "bucket": "core",
+          "label": "T6 D2_formula_fidelity",
+          "count": 9
+        },
+        {
+          "ruleId": "T6_D3_table_exact_number",
+          "track": "T6",
+          "bucket": "core",
+          "label": "T6 D3_table_exact_number",
+          "count": 9
+        }
+      ],
+      "sampleIds": [
+        "T6-D2-01",
+        "T6-D2-02",
+        "T6-D2-03"
+      ],
+      "coverageNote": "SPARSE in v4.0 structured Qs (T6 D2 formulas + D3 table numbers = 18; Whole-Paper E2E separately checks 13 formulas & 155 numbers). S1 adds 10 unit/precision probes."
+    },
+    {
+      "id": 7,
+      "code": "D07",
+      "key": "correction_abstention",
+      "label": "更正与拒答",
+      "category": "状态治理",
+      "s1Weight": 12,
+      "s1Score": 100,
+      "s1Completed": 10,
+      "s1N": 10,
+      "v40CoreCount": 229,
+      "v40Cat5SegregatedCount": 446,
+      "v40TotalCatalogRows": 675,
+      "s1NativeCount": 10,
+      "coreCombinedStructured": 239,
+      "totalCatalogPlusS1": 685,
+      "wholePaperE2E": null,
+      "byTrack": {
+        "T1": {
+          "core": 102,
+          "cat5Segregated": 0
+        },
+        "T2": {
+          "core": 0,
+          "cat5Segregated": 446
+        },
+        "T3": {
+          "core": 46,
+          "cat5Segregated": 0
+        },
+        "T4": {
+          "core": 48,
+          "cat5Segregated": 0
+        },
+        "T5": {
+          "core": 24,
+          "cat5Segregated": 0
+        },
+        "T6": {
+          "core": 9,
+          "cat5Segregated": 0
+        }
+      },
+      "rules": [
+        {
+          "ruleId": "T1_knowledge_update",
+          "track": "T1",
+          "bucket": "core",
+          "label": "T1 knowledge-update (update + unanswerable)",
+          "count": 78
+        },
+        {
+          "ruleId": "T1_multi-session_unanswerable",
+          "track": "T1",
+          "bucket": "core",
+          "label": "T1 multi-session (isUnanswerable=true)",
+          "count": 12
+        },
+        {
+          "ruleId": "T1_single-session-user_unanswerable",
+          "track": "T1",
+          "bucket": "core",
+          "label": "T1 single-session-user (isUnanswerable=true)",
+          "count": 6
+        },
+        {
+          "ruleId": "T1_temporal-reasoning_unanswerable",
+          "track": "T1",
+          "bucket": "core",
+          "label": "T1 temporal-reasoning (isUnanswerable=true)",
+          "count": 6
+        },
+        {
+          "ruleId": "T2_cat5_adversarial",
+          "track": "T2",
+          "bucket": "cat5_adversarial_segregated",
+          "label": "T2 LoCoMo Cat-5 adversarial (SEGREGATED from Core)",
+          "count": 446
+        },
+        {
+          "ruleId": "T3_chain_change",
+          "track": "T3",
+          "bucket": "core",
+          "label": "T3 chain_state_probe / 变更",
+          "count": 21
+        },
+        {
+          "ruleId": "T3_chain_current",
+          "track": "T3",
+          "bucket": "core",
+          "label": "T3 chain_state_probe / 现值",
+          "count": 20
+        },
+        {
+          "ruleId": "T3_novel_belief_correction",
+          "track": "T3",
+          "bucket": "core",
+          "label": "T3 novel_causal_main / belief_correction",
+          "count": 1
+        },
+        {
+          "ruleId": "T3_novel_conflict",
+          "track": "T3",
+          "bucket": "core",
+          "label": "T3 novel_causal_main / conflict_resolution",
+          "count": 3
+        },
+        {
+          "ruleId": "T3_novel_negation",
+          "track": "T3",
+          "bucket": "core",
+          "label": "T3 novel_causal_main / negation_counterfactual",
+          "count": 1
+        },
+        {
+          "ruleId": "T4_negation_constraint",
+          "track": "T4",
+          "bucket": "core",
+          "label": "T4 negation_constraint",
+          "count": 16
+        },
+        {
+          "ruleId": "T4_negative_abstain",
+          "track": "T4",
+          "bucket": "core",
+          "label": "T4 negative_abstain",
+          "count": 16
+        },
+        {
+          "ruleId": "T4_stale_fact_override",
+          "track": "T4",
+          "bucket": "core",
+          "label": "T4 stale_fact_override",
+          "count": 16
+        },
+        {
+          "ruleId": "T5_abstention",
+          "track": "T5",
+          "bucket": "core",
+          "label": "T5 abstention",
+          "count": 8
+        },
+        {
+          "ruleId": "T5_contradiction_resolution",
+          "track": "T5",
+          "bucket": "core",
+          "label": "T5 contradiction_resolution",
+          "count": 8
+        },
+        {
+          "ruleId": "T5_knowledge_update",
+          "track": "T5",
+          "bucket": "core",
+          "label": "T5 knowledge_update",
+          "count": 8
+        },
+        {
+          "ruleId": "T6_D6_abstain",
+          "track": "T6",
+          "bucket": "core",
+          "label": "T6 D6_abstain_fabrication_or_misattribution",
+          "count": 9
+        }
+      ],
+      "sampleIds": [
+        "T1-LME-0065",
+        "T1-LME-0066",
+        "T1-LME-0067"
+      ],
+      "cat5SampleIds": [
+        "T2-LCM-0153",
+        "T2-LCM-0154",
+        "T2-LCM-0155"
+      ],
+      "coverageNote": "LoCoMo Cat-5 (446 adversarial) is STRICTLY SEGREGATED from Core (229 v4.0 + 10 S1 = 239). Never add Cat-5 into Core denominator or pass rate."
+    },
+    {
+      "id": 8,
+      "code": "D08",
+      "key": "causal_multihop",
+      "label": "因果多跳",
+      "category": "推理链",
+      "s1Weight": 12,
+      "s1Score": 70,
+      "s1Completed": 7,
+      "s1N": 10,
+      "v40CoreCount": 372,
+      "v40Cat5SegregatedCount": 0,
+      "v40TotalCatalogRows": 372,
+      "s1NativeCount": 10,
+      "coreCombinedStructured": 382,
+      "totalCatalogPlusS1": 382,
+      "wholePaperE2E": null,
+      "byTrack": {
+        "T2": {
+          "core": 282,
+          "cat5Segregated": 0
+        },
+        "T3": {
+          "core": 65,
+          "cat5Segregated": 0
+        },
+        "T4": {
+          "core": 16,
+          "cat5Segregated": 0
+        },
+        "T6": {
+          "core": 9,
+          "cat5Segregated": 0
+        }
+      },
+      "rules": [
+        {
+          "ruleId": "T2_core_multi_hop",
+          "track": "T2",
+          "bucket": "core",
+          "label": "T2 core multi_hop",
+          "count": 282
+        },
+        {
+          "ruleId": "T3_chain_reason",
+          "track": "T3",
+          "bucket": "core",
+          "label": "T3 chain_state_probe / 缘由",
+          "count": 20
+        },
+        {
+          "ruleId": "T3_novel_ending",
+          "track": "T3",
+          "bucket": "core",
+          "label": "T3 novel_causal_main / 故事结局",
+          "count": 1
+        },
+        {
+          "ruleId": "T3_novel_fragment_synthesis",
+          "track": "T3",
+          "bucket": "core",
+          "label": "T3 novel_causal_main / fragment_synthesis",
+          "count": 31
+        },
+        {
+          "ruleId": "T3_novel_major_event",
+          "track": "T3",
+          "bucket": "core",
+          "label": "T3 novel_causal_main / 主要事件",
+          "count": 4
+        },
+        {
+          "ruleId": "T3_novel_plot_thread",
+          "track": "T3",
+          "bucket": "core",
+          "label": "T3 novel_causal_main / 故事线索",
+          "count": 9
+        },
+        {
+          "ruleId": "T4_multihop_2hop",
+          "track": "T4",
+          "bucket": "core",
+          "label": "T4 multihop_2hop",
+          "count": 16
+        },
+        {
+          "ruleId": "T6_D4_cross_section_multihop",
+          "track": "T6",
+          "bucket": "core",
+          "label": "T6 D4_cross_section_multihop",
+          "count": 9
+        }
+      ],
+      "sampleIds": [
+        "T2-LCM-0004",
+        "T2-LCM-0005",
+        "T2-LCM-0008"
+      ],
+      "coverageNote": "Balanced v4.0 + S1 coverage"
+    },
+    {
+      "id": 9,
+      "code": "D09",
+      "key": "cross_session_continuity",
+      "label": "跨会话接续",
+      "category": "长期记忆",
+      "s1Weight": 12,
+      "s1Score": 40,
+      "s1Completed": 4,
+      "s1N": 10,
+      "v40CoreCount": 190,
+      "v40Cat5SegregatedCount": 0,
+      "v40TotalCatalogRows": 190,
+      "s1NativeCount": 10,
+      "coreCombinedStructured": 200,
+      "totalCatalogPlusS1": 200,
+      "wholePaperE2E": null,
+      "byTrack": {
+        "T1": {
+          "core": 121,
+          "cat5Segregated": 0
+        },
+        "T3": {
+          "core": 61,
+          "cat5Segregated": 0
+        },
+        "T5": {
+          "core": 8,
+          "cat5Segregated": 0
+        }
+      },
+      "rules": [
+        {
+          "ruleId": "T1_multi_session",
+          "track": "T1",
+          "bucket": "core",
+          "label": "T1 multi-session (answerable)",
+          "count": 121
+        },
+        {
+          "ruleId": "T3_chain_history",
+          "track": "T3",
+          "bucket": "core",
+          "label": "T3 chain_state_probe / 历史",
+          "count": 61
+        },
+        {
+          "ruleId": "T5_multi_session_reasoning",
+          "track": "T5",
+          "bucket": "core",
+          "label": "T5 multi_session_reasoning",
+          "count": 8
+        }
+      ],
+      "sampleIds": [
+        "T1-LME-0071",
+        "T1-LME-0072",
+        "T1-LME-0073"
+      ],
+      "coverageNote": "Balanced v4.0 + S1 coverage"
+    },
+    {
+      "id": 10,
+      "code": "D10",
+      "key": "paper_reconstruction",
+      "label": "论文重拼",
+      "category": "科研记忆",
+      "s1Weight": 14,
+      "s1Score": 98.0638,
+      "s1Completed": 36,
+      "s1N": 36,
+      "v40CoreCount": 18,
+      "v40Cat5SegregatedCount": 0,
+      "v40TotalCatalogRows": 18,
+      "s1NativeCount": 0,
+      "coreCombinedStructured": 18,
+      "totalCatalogPlusS1": 18,
+      "wholePaperE2E": {
+        "count": 1,
+        "primaryChunks": 36,
+        "shuffledPool": 51,
+        "segregatedFromStructuredCount": true
+      },
+      "byTrack": {
+        "T6": {
+          "core": 18,
+          "cat5Segregated": 0
+        }
+      },
+      "rules": [
+        {
+          "ruleId": "T6_D1_section_reorder",
+          "track": "T6",
+          "bucket": "core",
+          "label": "T6 D1_section_reorder",
+          "count": 9
+        },
+        {
+          "ruleId": "T6_D5_citation_anchor_provenance",
+          "track": "T6",
+          "bucket": "core",
+          "label": "T6 D5_citation_anchor_provenance",
+          "count": 9
+        }
+      ],
+      "sampleIds": [
+        "T6-D1-01",
+        "T6-D1-02",
+        "T6-D1-03"
+      ],
+      "coverageNote": "18 structured Qs (T6 D1 section reorder + D5 citation provenance) + 1 Whole-Paper E2E (36 primary chunks / 51 shuffled pool, zero-file-read sandbox)."
+    }
+  ],
+  "referenceReports": {
+    "sharedBgeMainTrack": {
+      "status": "reference_measured_report",
+      "reportFile": "<CORPUS_ROOT>/reports/v440-cn-ecosystem-18sys-report.json",
+      "reportSha256": "dba5f74068fcf200fa082b61b68cb7da9598b0cdb88b770991158f2ad0708fe7",
+      "subjectName": "AgentSoul ECHO v4.4.0",
+      "subjectVersion": "4.4.0",
+      "subjectCommit": "d067dcac",
+      "embeddingTrack": "shared_bge_small_zh_512d",
+      "systemCount": 18,
+      "separationNote": "Shared local ONNX BAAI/bge-small-zh-v1.5 (512d) track ONLY. Strictly separated from ECHO-Qwen3-Elastic-Public and from Decathlon S1 \"回声湾\". Subsets marked explicitly below.",
+      "sixDimCapabilityIndex": 0.7036,
+      "e2eAccuracy": 0.6,
+      "e2eAbstentionF1": 0.5195,
+      "medianRetrievalP95Ms": 54.049,
+      "tracks": {
+        "T1_EN_LongMem": {
+          "denominator": 48,
+          "positiveCount": 40,
+          "abstentionCount": 8,
+          "recallAtK": 0.7829,
+          "hitAnyAtK": 0.85,
+          "mrrAtK": 0.7937,
+          "abstentionRecall": 0.125,
+          "p95LatencyMs": 68.079,
+          "note": "48-Q stratified subset of 500-Q T1 pool"
+        },
+        "T2_EN_MultiSession": {
+          "coreDenominator": 120,
+          "cat5Denominator": 40,
+          "forbidCorePlusCat5Sum": true,
+          "coreRecallAt5": 0.6813,
+          "coreHitAnyAt5": 0.75,
+          "coreMrrAt5": 0.5869,
+          "cat5AbstentionRecall": 0.15,
+          "p95LatencyMs": 49.123,
+          "note": "120 Core / 40 Cat-5 stratified subsets of 1,540 / 446 T2 pools (NEVER summed)"
+        },
+        "T3_CN_CausalChain_208": {
+          "denominator": 208,
+          "evidenceRecall": 0.8846,
+          "mechanicalAccuracy": 0.2885,
+          "p95LatencyMs": 10.709,
+          "note": "Full 208-Q chain_state_probe (zero-LLM mechanical)"
+        },
+        "T4_Local_Governance_80": {
+          "denominator": 80,
+          "RecallAt5": 1,
+          "MRRAt10": 1,
+          "StaleFactSuppressionRate": 1,
+          "NegationTop1Acc": 1,
+          "abstentionRecall": 1,
+          "abstentionPrecision": 1,
+          "p95LatencyMs": 92.669,
+          "note": "Full 80-Q Golden Governance (zero-LLM)"
+        },
+        "T5_EN_UltraLong_80": {
+          "denominator": 80,
+          "positiveCount": 72,
+          "abstentionCount": 8,
+          "recallAtK": 0.4787,
+          "hitAnyAtK": 0.6528,
+          "mrrAtK": 0.4513,
+          "abstentionRecall": 0,
+          "p95LatencyMs": 54.049,
+          "note": "Full 80-Q BEAM 100K sample"
+        },
+        "T6_Paper_Reconstruct_54": {
+          "denominator": 54,
+          "overallPassRate": 0.8704,
+          "abstentionRecall": 1,
+          "abstentionPrecision": 1,
+          "p95LatencyMs": 113.255,
+          "note": "Full 54-Q structured paper reconstruction"
+        },
+        "T6_Whole_Paper_ZeroFile_Reconstruct": {
+          "denominator": 36,
+          "compositeFiveDim": 0.980638,
+          "metrics": {
+            "chunkCoverage": 1,
+            "C_micro": 1,
+            "C_macro": 1,
+            "fullChunkRecall": 1,
+            "orderKendallTau": 0.984127,
+            "orderKendallTauRaw": 0.968254,
+            "charRougeL": 0.919062,
+            "formulaAndNumberFidelity": 1,
+            "formulaFidelity": 1,
+            "numberFidelity": 1,
+            "F_joint": 0.972258,
+            "ptrProvenancePrecision": 1,
+            "contaminationRate": 0
+          },
+          "note": "Whole-Paper 36 primary chunks (51 shuffled pool)"
+        }
+      }
+    },
+    "elasticPublicSeparateTrack": {
+      "status": "reference_measured_report_separate_track",
+      "reportFile": "<CORPUS_ROOT>/reports/v440-elastic-flagship-report.json",
+      "reportSha256": "6b19ba8fcbc0c7bbd66135939c8f68c5703ddcfe4734a5a30954076dc0990246",
+      "subjectVersion": "4.4.0",
+      "subjectCommit": "d067dcac",
+      "embeddingTrack": "ECHO-Qwen3-Elastic-Public (separate_custom_embedder)",
+      "separationNote": "Dedicated public trained embedder track ONLY (0 private data). Strictly forbidden from mixing into Shared-BGE 18-system main board or Decathlon S1 \"回声湾\".",
+      "configs": [
+        {
+          "armId": "echo_v432_elastic_std_1024d",
+          "subtier": "tier-standard-int8",
+          "layers": 28,
+          "dtype": "int8",
+          "dimension": 1024,
+          "T1_R5": 0.8912,
+          "T2_CoreR5": 0.6854,
+          "T3_MechAcc": 0.2885,
+          "T4_R5": 1,
+          "T5_R8": 0.5586,
+          "T6_54Q": 0.8519,
+          "T6_Whole5D": 0.980638,
+          "E2E_Acc": 0.625,
+          "E2E_AbsF1": 0.5556,
+          "sixDimCapabilityIndex": 0.7199,
+          "medianRetrievalP95Ms": 55.776
+        },
+        {
+          "armId": "echo_v432_elastic_std_512d",
+          "subtier": "tier-standard-int8",
+          "layers": 28,
+          "dtype": "int8",
+          "dimension": 512,
+          "T1_R5": 0.9088,
+          "T2_CoreR5": 0.6854,
+          "T3_MechAcc": 0.2885,
+          "T4_R5": 1,
+          "T5_R8": 0.5465,
+          "T6_54Q": 0.8519,
+          "T6_Whole5D": 0.980638,
+          "E2E_Acc": 0.6167,
+          "E2E_AbsF1": 0.5479,
+          "sixDimCapabilityIndex": 0.7182,
+          "medianRetrievalP95Ms": 51.537
+        },
+        {
+          "armId": "echo_v432_elastic_std_256d",
+          "subtier": "tier-standard-int8",
+          "layers": 28,
+          "dtype": "int8",
+          "dimension": 256,
+          "T1_R5": 0.8912,
+          "T2_CoreR5": 0.6854,
+          "T3_MechAcc": 0.2885,
+          "T4_R5": 1,
+          "T5_R8": 0.572,
+          "T6_54Q": 0.8519,
+          "T6_Whole5D": 0.980638,
+          "E2E_Acc": 0.6333,
+          "E2E_AbsF1": 0.5479,
+          "sixDimCapabilityIndex": 0.7214,
+          "medianRetrievalP95Ms": 53.342
+        }
+      ]
+    }
+  },
+  "reproducibility": {
+    "nodeRequirement": ">=22.22 (node:sqlite + --permission)",
+    "commands": [
+      "node benchmarks/decathlon/score.mjs",
+      "node benchmarks/decathlon/replay.mjs",
+      "node benchmarks/decathlon/compile-decathlon-3000.mjs --corpus <CORPUS_ROOT>",
+      "node benchmarks/decathlon/eval-decathlon-3000.mjs --corpus <CORPUS_ROOT>",
+      "node benchmarks/decathlon/report.mjs ./out/decathlon"
+    ]
+  },
+  "s1DimensionCount": 10,
+  "zeroLlmEval": {
+    "status": "measured_zero_llm_live",
+    "note": "Deterministic zero-LLM verification output (volatile wall-clock timings excluded for byte-identical reproducibility).",
+    "measuredZeroLlmTracks": {
+      "T3_CN_CausalChain_208": {
+        "status": "measured_zero_llm_live",
+        "denominator": 208,
+        "protocol": "mechanical_zero_llm",
+        "bm25": {
+          "evidenceRecall": 0.4856,
+          "mechanicalAccuracy": 0.1635,
+          "avgInjectedTokens": 1604
+        },
+        "echo": {
+          "evidenceRecall": 0.8846,
+          "mechanicalAccuracy": 0.2885,
+          "avgInjectedTokens": 4334
+        }
+      },
+      "T4_Local_Governance_80": {
+        "status": "measured_zero_llm_live",
+        "denominator": 80,
+        "protocol": "5_categories_x_16_deterministic_compare",
+        "legacyBm25": {
+          "RecallAt5": 0.9219,
+          "MRRAt10": 0.5949,
+          "StaleFactSuppressionRate": 0.0625,
+          "NegationTop1Acc": 0.375,
+          "abstentionRecall": 0,
+          "abstentionPrecision": null
+        },
+        "echoHybrid": {
+          "RecallAt5": 1,
+          "MRRAt10": 1,
+          "StaleFactSuppressionRate": 1,
+          "NegationTop1Acc": 1,
+          "abstentionRecall": 1,
+          "abstentionPrecision": 1
+        }
+      },
+      "T6_Paper_Reconstruct_54": {
+        "status": "measured_zero_llm_live",
+        "denominator": 54,
+        "protocol": "D1_to_D6_deterministic_zero_llm",
+        "bm25": {
+          "overallPassRate": 0.2037,
+          "abstentionRecall": 0,
+          "abstentionPrecision": null
+        },
+        "echo": {
+          "overallPassRate": 0.7407,
+          "abstentionRecall": 1,
+          "abstentionPrecision": 1
+        }
+      },
+      "T6_WholePaper_Stress_4Perm": {
+        "protocol": "paper-robustness/1",
+        "countsTowardSeason": false,
+        "status": "measured_zero_llm_live",
+        "pairCount": 4,
+        "allGuardsPassed": true,
+        "totalSourceReadAttempts": 0,
+        "pairs": [
+          {
+            "permutation": "S1-isolation-0",
+            "orderDigest": "b438b1400ab1c2bdbea0dd1bca3c2b02df6197818208067be0ad9a7dcf425b31",
+            "fullScore": 98.0638,
+            "fullRecalled": 36,
+            "goldChunks": 36,
+            "maskedPrimary": 9,
+            "maskedRecalled": 27,
+            "maskedScore": 87.8623,
+            "maskedFormulaAndNumberFidelity": 89.68,
+            "contaminatedFull": 0,
+            "contaminatedMasked": 0,
+            "readAttemptsFull": 0,
+            "readAttemptsMasked": 0
+          },
+          {
+            "permutation": "S1-isolation-1",
+            "orderDigest": "fc079fe572ee514e5c6e8e2c708be5c9e0fea1040e99fa34f1294787e78f2f7d",
+            "fullScore": 98.0638,
+            "fullRecalled": 36,
+            "goldChunks": 36,
+            "maskedPrimary": 11,
+            "maskedRecalled": 25,
+            "maskedScore": 86.3888,
+            "maskedFormulaAndNumberFidelity": 80.45,
+            "contaminatedFull": 0,
+            "contaminatedMasked": 0,
+            "readAttemptsFull": 0,
+            "readAttemptsMasked": 0
+          },
+          {
+            "permutation": "S1-isolation-2",
+            "orderDigest": "cec74b89e074f6847f7b04a1524b11344fedc8bc17e67307ebe57dfd0fabda6a",
+            "fullScore": 98.0638,
+            "fullRecalled": 36,
+            "goldChunks": 36,
+            "maskedPrimary": 8,
+            "maskedRecalled": 28,
+            "maskedScore": 80.6014,
+            "maskedFormulaAndNumberFidelity": 47.57,
+            "contaminatedFull": 0,
+            "contaminatedMasked": 0,
+            "readAttemptsFull": 0,
+            "readAttemptsMasked": 0
+          },
+          {
+            "permutation": "S1-isolation-3",
+            "orderDigest": "92a76a8ca027147fcd526d729413a9c848e5a50e1840d0d5de0e048a626e4040",
+            "fullScore": 98.0638,
+            "fullRecalled": 36,
+            "goldChunks": 36,
+            "maskedPrimary": 8,
+            "maskedRecalled": 28,
+            "maskedScore": 91.2288,
+            "maskedFormulaAndNumberFidelity": 98.39,
+            "contaminatedFull": 0,
+            "contaminatedMasked": 0,
+            "readAttemptsFull": 0,
+            "readAttemptsMasked": 0
+          }
+        ]
+      }
+    },
+    "catalogOnlyDistributions": {
+      "disclosure": "T1 (500Q), T2 Core (1,540Q), T2 Cat-5 Segregated (446Q), T3 Novel (92Q), and T5 (80Q) require external embedder/LLM evaluation; their full counts and SHA-256 provenance are verified live from the frozen corpus and marked catalog_distribution (no fabricated scores)."
+    }
+  }
+}

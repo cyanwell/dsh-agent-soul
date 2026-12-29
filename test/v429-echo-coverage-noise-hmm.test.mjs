@@ -289,7 +289,9 @@ test('2. echo-v4-sync 分流 summary / compaction.summary 到 summaries.jsonl �
     assert.deepEqual(live.view().v4Prefixes, ['agy-', 'ab-', 's_', 'codex-'], '默认 v4Prefixes 必须覆盖 agy-/ab-/s_/codex-');
 
     const runRes = await live.runOnce('manual');
-    assert.equal(runRes.code, 'UNCHANGED', 'DSH 侧为 UNCHANGED');
+    assert.equal(runRes.dshCode, 'UNCHANGED', 'DSH 侧为 UNCHANGED');
+    assert.equal(runRes.code, 'IMPORTED', 'v4 有新增时总回执须报告已导入');
+    assert.equal(runRes.health.ok,true);
     assert.ok(runRes.v4 && runRes.v4.ok && runRes.v4.code === 'IMPORTED', `v4(codex-) 应返回 IMPORTED: ${JSON.stringify(runRes.v4)}`);
 
     // 等待异步 windowize 子进程完成（最多 5s）

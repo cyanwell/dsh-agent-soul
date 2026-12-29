@@ -42,6 +42,7 @@ fun SoulThemeId.backdropRes(): Int = when (this) {
     SoulThemeId.HorizonVoid -> R.drawable.backdrop_spatial_astral_study
     // Tide R2 电脑端也没有专属背景（backdrop_filename 为空），走 v22 共享回退里天青那张（theme.rs:764-771 @v4.2.4-preview.1）
     SoulThemeId.TideLetterR2 -> R.drawable.backdrop_neo_celadon_editorial
+    SoulThemeId.IonTide -> R.drawable.backdrop_agentsoul_ion
 }
 
 /**

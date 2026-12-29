@@ -1,6 +1,7 @@
 package dev.agentsoul.mobile.ui.harness
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
@@ -26,6 +27,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,6 +38,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.text.KeyboardOptions
@@ -72,6 +76,23 @@ private fun windowSourceLabel(s: WindowSource): String = when (s) {
     WindowSource.DEFAULT -> "默认"
 }
 
+/** The FFI limits its scheduling ratio to 1.5. The display retains the
+ * actual excess, and clamps only the length of the drawn bar. */
+internal data class LungReading(val ratio: Double, val label: String) {
+    val fill: Float get() = ratio.coerceIn(0.0, 1.0).toFloat()
+}
+internal fun lungReading(used: ULong, budget: ULong): LungReading? {
+    if (budget == 0uL) return null
+    val ratio = used.toDouble() / budget.toDouble()
+    val label = when {
+        used > budget && ratio < 1.01 -> "超出预算"
+        ratio > 99.99 -> ">9999%"
+        used < budget && ratio > 0.995 -> "<100%"
+        else -> (ratio * 100).roundToInt().toString() + "%"
+    }
+    return LungReading(ratio, label)
+}
+
 /** 1234567 → 1.23M；45678 → 45.7K。 */
 fun compactTokens(n: ULong): String {
     val v = n.toDouble()
@@ -104,14 +125,24 @@ fun LungBar(
     onFocus: (() -> Unit)? = null,
 ) {
     val p = Soul.palette
-    val (color, speed, label) = levelLook(v.level, p)
-    val pulse by motionPulse(speed)
-    var open by rememberSaveable { mutableStateOf(false) }
-    val ratio = v.usageRatio.toFloat().coerceIn(0f, 1f)
+    val reading = lungReading(v.estimatedTokens, v.budgetTokens)
+    val (levelColor, speed, label) = levelLook(v.level, p)
+    val color = if (reading == null) p.textMuted else if (reading.ratio > 1.0) p.err else levelColor
+    val pulse = if (reading != null && v.level == ContextLevel.EMERGENCY) motionPulse(speed).value else 0.8f
+    var open by rememberSaveable(v.sessionId) { mutableStateOf(false) }
+    val ratio = key(v.sessionId, reading != null) {
+        animateFloatAsState(
+            targetValue = reading?.fill ?: 0f, animationSpec = motionTween(Soul.motion, 180),
+            label = "ion_context_usage",
+        ).value
+    }
+    val displayed = reading?.label ?: "待检测"
     val parts = stats?.let { lungParts(it) }
     Column(modifier.fillMaxWidth().padding(horizontal = 14.dp).testTag("lung_bar")) {
         // 点这一行展开 / 收起明细（标签 lung_toggle，同 iOS、鸿蒙）
-        Row(Modifier.fillMaxWidth().clickable { open = !open }.padding(vertical = 6.dp).testTag("lung_toggle"), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().semantics {
+            stateDescription = "上下文占用 " + displayed + if (open) "，已展开" else "，已收起"
+        }.clickable { open = !open }.padding(vertical = 6.dp).testTag("lung_toggle"), verticalAlignment = Alignment.CenterVertically) {
             BoxWithConstraints(Modifier.weight(1f).height(8.dp)) {
                 val w = maxWidth
                 // 轨道
@@ -142,12 +173,12 @@ fun LungBar(
                 Box(Modifier.align(Alignment.CenterStart).offset(x = w * mark).width(1.dp).height(8.dp).background(p.textMuted))
             }
             Text(
-                "  肺活量 ${(v.usageRatio * 100).roundToInt()}%",
+                "  肺活量 $displayed",
                 style = Soul.type.micro.copy(color = color, fontFamily = FontFamily.Monospace),
                 modifier = Modifier.testTag("lung_pct"),
             )
             // 缓存护盾：上一轮请求的前缀缓存命中率
-            stats?.cacheHitRatio?.let { hit ->
+            stats?.cacheHitRatio?.takeIf { it.isFinite() && it.toDouble() in 0.0..1.0 }?.let { hit ->
                 Text(
                     " · 缓存 ${(hit * 100).roundToInt()}%",
                     style = Soul.type.micro.copy(color = p.ok, fontFamily = FontFamily.Monospace),
@@ -173,10 +204,10 @@ fun LungBar(
             Column(Modifier.padding(bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 val t = Soul.type.micro
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    SemanticBadge(label, color)
+                    SemanticBadge(if (reading == null) "待检测" else label, color)
                     Text("${v.provider} / ${v.model}", style = t)
                 }
-                Text("估算 ${compactTokens(v.estimatedTokens)} / 窗口 ${compactTokens(v.windowTokens)}（${windowSourceLabel(v.windowSource)}）· ${v.frameCount} 帧" + if (v.calibrated) " · 已按真实用量校准" else " · 未校准", style = t)
+                Text("估算 ${compactTokens(v.estimatedTokens)} / 有效预算 ${reading?.let { compactTokens(v.budgetTokens) } ?: "—"} · 窗口 ${compactTokens(v.windowTokens)}（${windowSourceLabel(v.windowSource)}）· ${v.frameCount} 帧" + if (v.calibrated) " · 已按真实用量校准" else " · 未校准", style = t)
                 parts?.let { s ->
                     Text(
                         "三段：前缀 ${compactTokens(s.prefixTokens)}（人格、手册、索引、工具）· 正文 ${compactTokens(s.bodyTokens)} · 包尾 ${compactTokens(s.tailTokens)}" +

@@ -20,7 +20,15 @@ function Build-One([string]$name, [string]$outName, [string[]]$refs, [string]$ta
     & $csc $args
     if ($LASTEXITCODE -ne 0) { throw ("csc 失败：" + $name + " exit=" + $LASTEXITCODE) }
     $fi = Get-Item $out
-    Write-Host ("  {0,-20} {1,10} B  sha256={2}" -f $outName, $fi.Length, (Get-FileHash $out -Algorithm SHA256).Hash.Substring(0,16))
+    # Some Windows PowerShell hosts inherit a module path from PowerShell 7
+    # that lacks Get-FileHash. The .NET stream path also works in that case.
+    $digest = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($out)
+        try { $hex = [System.BitConverter]::ToString($digest.ComputeHash($stream)).Replace("-", "") }
+        finally { $stream.Dispose() }
+    } finally { $digest.Dispose() }
+    Write-Host ("  {0,-20} {1,10} B  sha256={2}" -f $outName, $fi.Length, $hex.Substring(0,16))
     return $out
 }
 

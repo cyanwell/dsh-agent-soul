@@ -681,6 +681,110 @@ pub(super) fn render_model_core_tab(ui: &mut Ui, api: &ApiHub, state: &mut Setti
 
     ui.add_space(12.0);
 
+    // ── 2c. Wave 9 输入框 Beta 能力：意图预测 + 提示词增强（全部热生效） ──
+    let selectable_pairs = collect_composer_beta_model_options(state);
+    glass_section_box(ui, tp.accent_primary, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            paint_icon(ui.painter(), ir.center(), 14.0, IconKind::Sparkles, tp.accent_primary, elapsed);
+            ui.label(crate::ui_kit::bold_text(
+                "输入框意图预测 (Beta)",
+                14.0,
+                tp.text_primary,
+            ));
+            mini_badge(ui, "热生效", tp.semantic_ok);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                toggle_pill_switch(
+                    ui,
+                    &mut state.composer_intent_predict_enabled,
+                    "开启意图预测",
+                    tp.accent_primary,
+                );
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "默认开启。空闲且输入框为空时在行内显示续写建议，按 Tab 采纳；可在下方配置预测模型（留空跟随当前生效模型）。",
+            )
+            .size(12.2)
+            .color(tp.text_secondary),
+        );
+        ui.add_space(8.0);
+        render_composer_beta_model_picker(
+            ui,
+            "settings_composer_intent_predict_model",
+            "预测模型",
+            &mut state.composer_intent_predict_provider,
+            &mut state.composer_intent_predict_model,
+            &selectable_pairs,
+            tp.accent_primary,
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("空闲触发延迟:")
+                    .size(12.0)
+                    .color(tp.text_muted),
+            );
+            for (ms, lbl) in [(400_u64, "400ms"), (650_u64, "650ms (默认)"), (1000_u64, "1000ms")] {
+                if mini_chip(
+                    ui,
+                    lbl,
+                    state.composer_intent_predict_idle_delay_ms == ms,
+                    tp.accent_primary,
+                )
+                .clicked()
+                {
+                    state.composer_intent_predict_idle_delay_ms = ms;
+                }
+            }
+        });
+    });
+
+    ui.add_space(10.0);
+
+    glass_section_box(ui, tp.accent_secondary, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            paint_icon(ui.painter(), ir.center(), 14.0, IconKind::Sparkles, tp.accent_secondary, elapsed);
+            ui.label(crate::ui_kit::bold_text(
+                "输入框提示词增强 (Beta)",
+                14.0,
+                tp.text_primary,
+            ));
+            mini_badge(ui, "热生效", tp.semantic_ok);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                toggle_pill_switch(
+                    ui,
+                    &mut state.composer_prompt_enhance_enabled,
+                    "开启提示词增强",
+                    tp.accent_secondary,
+                );
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "默认关闭。开启后在发送按钮旁显示一键增强按钮（Alt+Shift+E），结合项目与会话上下文增强提示词；可在下方配置增强模型。",
+            )
+            .size(12.2)
+            .color(tp.text_secondary),
+        );
+        ui.add_space(8.0);
+        render_composer_beta_model_picker(
+            ui,
+            "settings_composer_prompt_enhance_model",
+            "增强模型",
+            &mut state.composer_prompt_enhance_provider,
+            &mut state.composer_prompt_enhance_model,
+            &selectable_pairs,
+            tp.accent_secondary,
+        );
+    });
+
+    ui.add_space(12.0);
+
     // ── 3. 核心运行参数 ─────────────────────────────────────────────────────
     glass_section_box(ui, tp.accent_primary, |ui| {
         ui.label(crate::ui_kit::bold_text(
@@ -1109,4 +1213,126 @@ fn render_provider_pill(
     };
     let resp = resp.on_hover_text(hover_tip);
     (resp, del_clicked)
+}
+
+/// 汇总已配置/免 Key 供应商下可选的 `(provider_id, provider_name, model_id)` 列表供输入框 Beta 模型选择器使用。
+fn collect_composer_beta_model_options(
+    state: &SettingsPanelState,
+) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    let mut push_unique = |pid: &str, pname: &str, mid: &str| {
+        let p = pid.trim();
+        let m = mid.trim();
+        if p.is_empty() || m.is_empty() {
+            return;
+        }
+        if !out
+            .iter()
+            .any(|(ep, _, em)| ep.eq_ignore_ascii_case(p) && em == m)
+        {
+            let lbl = if pname.trim().is_empty() { p } else { pname.trim() };
+            out.push((p.to_string(), lbl.to_string(), m.to_string()));
+        }
+    };
+    for p in &state.providers {
+        if !(p.configured || p.keyless || p.active) {
+            continue;
+        }
+        if !p.default_model.trim().is_empty() {
+            push_unique(&p.id, &p.name, &p.default_model);
+        }
+        for m in &p.models {
+            push_unique(&p.id, &p.name, m);
+        }
+    }
+    for m in &state.models {
+        if !m.provider.trim().is_empty() && !m.id.trim().is_empty() {
+            push_unique(&m.provider, &m.provider, &m.id);
+        }
+    }
+    if !state.selected_provider.trim().is_empty() && !state.model.trim().is_empty() {
+        push_unique(
+            &state.selected_provider,
+            &state.selected_provider,
+            &state.model,
+        );
+    }
+    out
+}
+
+/// 渲染输入框 Beta 功能的模型胶囊选择器（遵循设计系统规范，禁用原生 ComboBox；首项「跟随当前生效模型」+ 已配置可选模型列表）。
+fn render_composer_beta_model_picker(
+    ui: &mut Ui,
+    id_salt: &str,
+    label: &str,
+    provider: &mut String,
+    model: &mut String,
+    options: &[(String, String, String)],
+    accent: Color32,
+) {
+    let tp = active_palette();
+    let is_follow = provider.trim().is_empty() && model.trim().is_empty();
+    let selected_text = if is_follow {
+        "跟随当前生效模型".to_string()
+    } else if provider.trim().is_empty() {
+        model.trim().to_string()
+    } else if model.trim().is_empty() {
+        format!("{} (默认模型)", provider.trim())
+    } else {
+        format!("{} / {}", provider.trim(), model.trim())
+    };
+    let open_id = ui.make_persistent_id(id_salt).with("picker_open");
+    let mut is_open = ui.ctx().data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        ui.label(RichText::new(format!("{label}:")).size(12.2).color(tp.text_secondary));
+        if mini_chip(ui, "跟随当前生效模型", is_follow, accent).clicked() {
+            provider.clear();
+            model.clear();
+            is_open = false;
+        }
+        let toggle_lbl = format!(
+            "{}  {}",
+            truncate_chars(&selected_text, 30),
+            if is_open { "收起" } else { "选择模型" }
+        );
+        if mini_chip(ui, &toggle_lbl, !is_follow || is_open, accent).clicked() {
+            is_open = !is_open;
+        }
+    });
+
+    if is_open {
+        ui.add_space(6.0);
+        Frame::NONE
+            .fill(palette::mix_color(tp.bg_input, tp.surface_2, 0.35, 224))
+            .stroke(Stroke::new(1.0_f32, palette::with_alpha(accent, 120)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                if options.is_empty() {
+                    ui.label(
+                        RichText::new("暂未检测到已配置的模型，将自动跟随当前生效模型。")
+                            .size(12.0)
+                            .color(tp.text_muted),
+                    );
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        for (pid, pname, mid) in options {
+                            let chosen = provider.trim().eq_ignore_ascii_case(pid)
+                                && model.trim() == mid.as_str();
+                            let chip_lbl = truncate_chars(&format!("{pname} / {mid}"), 34);
+                            if mini_chip(ui, &chip_lbl, chosen, accent).clicked() {
+                                *provider = pid.clone();
+                                *model = mid.clone();
+                                is_open = false;
+                            }
+                        }
+                    });
+                }
+            });
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(open_id, is_open));
 }

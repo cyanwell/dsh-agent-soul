@@ -329,11 +329,35 @@ function decodeAndVerifyIndexBlob(fileBuf, expectedCorpusId, expectedSha256 = nu
   };
 }
 
-function readFileExactSync(filePath) {
+function requireExpectedBytes(size,expected) {
+  if(!Number.isSafeInteger(size) || size<HEADER_BYTES || size!==expected){
+    fail(MMU_ERROR_CODES.INDEX_CORRUPTED,'corpus size changed before reload',{expected,actual:size});
+  }
+}
+
+async function readFileBounded(filePath,expected) {
+  const file=await fs.promises.open(filePath,'r');
+  try{
+    const {size}=await file.stat();
+    requireExpectedBytes(size,expected);
+    const buffer=size<=8192?Buffer.allocUnsafeSlow(size):Buffer.allocUnsafe(size);
+    for(let offset=0;offset<size;){
+      const n=Math.min(1024*1024,size-offset);
+      const {bytesRead}=await file.read(buffer,offset,n,offset);
+      if(!bytesRead)fail(MMU_ERROR_CODES.INDEX_CORRUPTED,'corpus file ended during reload');
+      offset+=bytesRead;
+    }
+    requireExpectedBytes((await file.stat()).size,expected);
+    return buffer;
+  }finally{await file.close()}
+}
+
+function readFileExactSync(filePath,expected) {
   const fd = fs.openSync(filePath, 'r');
   try {
     const st = fs.fstatSync(fd);
     const size = st.size;
+    requireExpectedBytes(size,expected);
     // 小文件（<= 8 KiB）用 allocUnsafeSlow 脱离 Node 8 KiB Slab Pool；大文件用 allocUnsafe（原生独立分配且复用页缓存更快）
     const buf = size <= 8192 ? Buffer.allocUnsafeSlow(size) : Buffer.allocUnsafe(size);
     let offset = 0;
@@ -342,6 +366,7 @@ function readFileExactSync(filePath) {
       if (n <= 0) break;
       offset += n;
     }
+    requireExpectedBytes(fs.fstatSync(fd).size,expected);
     return offset === size ? buf : buf.subarray(0, offset);
   } finally {
     fs.closeSync(fd);
@@ -1038,7 +1063,7 @@ export class CorpusMMU {
 
     let hotEntry;
     try {
-      const fileBuf = readFileExactSync(fp);
+      const fileBuf = readFileExactSync(fp,diskEntry.fileBytes);
       const decoded = decodeAndVerifyIndexBlob(fileBuf, id, diskEntry.payloadSha256, expectedCacheKey);
       if (decoded.memoryBytes > this.maxMemoryBytes) {
         fail(
@@ -1080,7 +1105,7 @@ export class CorpusMMU {
     const id = assertValidCorpusId(corpusId);
     const expectedCacheKey = opts.expectedCacheKey || null;
     const allowStreamFallback = opts.allowStreamFallback !== false;
-    const readFileFn = typeof opts.readFileFn === 'function' ? opts.readFileFn : ((p) => fs.promises.readFile(p));
+    const readFileFn = typeof opts.readFileFn === 'function' ? opts.readFileFn : null;
     const t0 = performance.now();
 
     if (this._hot.has(id)) {
@@ -1154,7 +1179,13 @@ export class CorpusMMU {
 
     const loadPromise = (async () => {
       try {
-        const fileBuf = await readFileFn(fp);
+        let fileBuf;
+        try {
+          fileBuf=await (readFileFn ? readFileFn(fp) : readFileBounded(fp,diskEntry.fileBytes));
+        } catch(err) {
+          if(this._getGeneration(id)===capturedGen && this._disk.get(id)===diskEntry)throw err;
+          // A concurrent replacement is handled by the generation fence.
+        }
 
         const currentDisk = this._disk.get(id);
         if (
@@ -1176,7 +1207,20 @@ export class CorpusMMU {
           };
         }
 
+        requireExpectedBytes(fileBuf?.length,diskEntry.fileBytes);
+        if(Buffer.isBuffer(fileBuf) && fileBuf.buffer.byteLength>estMemBytes)fileBuf=detachTightBuffer(fileBuf);
         const decoded = decodeAndVerifyIndexBlob(fileBuf, id, capturedSha, expectedCacheKey);
+        const mounted=this._hot.get(id);
+        if (mounted && mounted.generation===capturedGen && mounted.cacheKey===capturedKey &&
+            mounted.payloadSha256===capturedSha) {
+          // A synchronous page-in won this race. Keep the existing object,
+          // its lease count and its single charge against the memory limit.
+          this._metrics.dedupHits+=1;
+          this._touchDiskEntry(id);
+          return {corpusId:id,tier:'hot',deduped:true,cacheKey:mounted.cacheKey,
+            elapsedMs:Math.round((performance.now()-t0)*1000)/1000,
+            memoryBytes:mounted.memoryBytes,payloadSha256:mounted.payloadSha256,entry:mounted};
+        }
         const hotEntry = {
           ...decoded,
           generation: capturedGen,
@@ -1218,13 +1262,18 @@ export class CorpusMMU {
         };
       } finally {
         memRes.release();
-        this._inFlightLoads.delete(flightKey);
         this._recordPeaks();
       }
     })();
 
     this._inFlightLoads.set(flightKey, loadPromise);
-    return await loadPromise;
+    try {
+      return await loadPromise;
+    } finally {
+      // An injected reader may throw before its first await. Its inner
+      // finally then runs before registration. Unregister only our job here.
+      if(this._inFlightLoads.get(flightKey)===loadPromise)this._inFlightLoads.delete(flightKey);
+    }
   }
 
   verifyDiskIntegrity(corpusId) {
@@ -1234,7 +1283,7 @@ export class CorpusMMU {
       fail(MMU_ERROR_CODES.INDEX_NOT_FOUND, 'corpus index not found on disk: ' + id, { corpusId: id });
     }
     const fp = this._cacheFilePath(id);
-    const fileBuf = readFileExactSync(fp);
+    const fileBuf = readFileExactSync(fp,diskEntry.fileBytes);
     const decoded = decodeAndVerifyIndexBlob(fileBuf, id, diskEntry.payloadSha256, diskEntry.cacheKey || null);
     return {
       ok: true,

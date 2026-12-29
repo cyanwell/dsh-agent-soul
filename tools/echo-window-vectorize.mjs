@@ -143,6 +143,24 @@ const resume = args.includes('--resume') || incremental || backfillGaps;
 // model: it worked from the source checkout only, and nobody would notice until the
 // realtime stage silently failed. echo-embed already solved exactly this (three
 // candidates + expected error text); reuse it rather than re-deriving the path.
+// Check an existing empty index before loading the encoder or opening
+// a writable vector store. The production path and lock guards above still
+// apply. Re-read sources under the normal path when there is work.
+if (fs.existsSync(DB)) {
+  const checked=openMetaStore({path:DB,mode:'readonly'});
+  let empty=false;
+  try {
+    if (checked.state.ready) {
+      empty=!checked.db.prepare("SELECT 1 FROM echo_index_sources WHERE state='committed' LIMIT 1").get();
+    }
+  } finally { checked.close(); }
+  if (empty) {
+    console.log(JSON.stringify({ok:true,ms:0,tier,dimension:null,modelKey:null,
+      skipped:'no-committed-sources',sourcesProcessed:0,wordsScanned:0,windowsWritten:0,inDb:0}));
+    process.exit(0);
+  }
+}
+
 const explicitModelDir = getArg('--model-dir', null);
 const encoderOptions = {
   tier, modelDir:explicitModelDir, dataDir:process.env.AGENT_SOUL_DATA || null,

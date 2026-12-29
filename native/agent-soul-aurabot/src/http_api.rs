@@ -40,7 +40,7 @@ use crate::chat::group_policy::{
 use crate::chat::hub::ChatHub;
 use crate::chat::outbound_guard::clean_outbound_text;
 use crate::chat::title_filter::TitleFilter;
-use crate::companion::{DiaryStore, MoodStore, StickerLibrary};
+use crate::companion::{load_turn_ref_image_by_token, DiaryStore, MoodStore, StickerLibrary};
 use crate::config::{pre_normalize_config_json, redact_secrets, AurabotConfig, TitleFilterConfig};
 use crate::onebot::{now_millis, OneBotClient, OneBotEvent, OneBotSegment, OneBotSender};
 use crate::persona::{safe_persona_id, PersonaDoc, PersonaStore};
@@ -239,6 +239,8 @@ pub fn api_subrouter(state: Arc<AurabotApiState>) -> Router {
             post(post_test_send).layer(DefaultBodyLimit::max(MAX_TEST_SEND_BODY_BYTES)),
         )
         .route("/stickers", get(get_stickers))
+        .route("/turn-refs", get(get_turn_refs))
+        .route("/turn-ref", get(get_turn_ref_by_query))
         .route("/modules", get(get_modules))
         .route("/modules/reload", post(post_modules_reload))
         .route("/mood", get(get_mood))
@@ -1297,6 +1299,8 @@ struct TestSendBody {
     user_id: Option<String>,
     #[serde(default)]
     image_base64: Option<String>,
+    #[serde(default)]
+    allow_group_image: bool,
 }
 
 fn detect_safe_test_send_image_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -1432,12 +1436,14 @@ async fn post_test_send(
 
     let validated_image = if let Some(raw_b64) = raw_image_b64 {
         let owner = cfg.owner_qq.trim();
-        if is_group || owner.is_empty() || target_str != owner {
+        let allow_owner_private = !is_group && !owner.is_empty() && target_str == owner;
+        let allow_authorized_group = is_group && req.allow_group_image;
+        if !(allow_owner_private || allow_authorized_group) {
             state.log_event(
                 "warn",
                 "chat",
                 "TEST_SEND_IMAGE_DENIED",
-                &format!("拦截非主人私聊 test-send 传图请求 -> {target_label}"),
+                &format!("拦截未授权 test-send 传图请求 -> {target_label}"),
                 None,
             );
             return (
@@ -1445,8 +1451,17 @@ async fn post_test_send(
                 Json(json!({
                     "ok": false,
                     "code": "IMAGE_OWNER_PRIVATE_ONLY",
-                    "error": "安全隔离：test-send 传图仅允许发送至 ownerQq 本人私聊",
+                    "error": "安全隔离：test-send 传图仅允许发送至 ownerQq 本人私聊，或显式携带 allowGroupImage=true 发往群聊",
                 })),
+            );
+        }
+        if allow_authorized_group {
+            state.log_event(
+                "info",
+                "chat",
+                "TEST_SEND_GROUP_IMAGE_ALLOWED",
+                &format!("放行本机已认证自主接管群发图请求 -> {target_label}"),
+                None,
             );
         }
         match validate_test_send_image_base64(raw_b64) {
@@ -1880,4 +1895,135 @@ async fn post_tts_test(
             )
         }
     }
+}
+
+// ────────────────────────── 只读入站参考图（turn-refs）查询 ──────────────────────────
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnRefsListQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnRefTokenQuery {
+    #[serde(default)]
+    token: String,
+}
+
+fn is_valid_turn_ref_token(tok: &str) -> bool {
+    let t = tok.trim();
+    t.len() >= 8
+        && t.len() <= 64
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+async fn get_turn_refs(
+    State(state): State<Arc<AurabotApiState>>,
+    Query(q): Query<TurnRefsListQuery>,
+) -> Json<Value> {
+    let limit = q.limit.unwrap_or(20).clamp(1, 100);
+    let mut items: Vec<(u64, Value)> = Vec::new();
+    if let Some(dir) = state.data_dir() {
+        let refs_dir = dir.join("cache").join("turn-refs");
+        if let Ok(rd) = std::fs::read_dir(&refs_dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !is_valid_turn_ref_token(stem) {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let modified_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                items.push((
+                    modified_ms,
+                    json!({
+                        "token": stem,
+                        "ext": ext,
+                        "bytes": meta.len(),
+                        "modifiedMs": modified_ms,
+                    }),
+                ));
+            }
+        }
+    }
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    let out: Vec<Value> = items.into_iter().take(limit).map(|(_, v)| v).collect();
+    Json(json!({
+        "ok": true,
+        "count": out.len(),
+        "items": out,
+    }))
+}
+
+async fn get_turn_ref_by_query(
+    State(state): State<Arc<AurabotApiState>>,
+    Query(q): Query<TurnRefTokenQuery>,
+) -> (StatusCode, Json<Value>) {
+    let tok = q.token.trim();
+    if !is_valid_turn_ref_token(tok) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "ok": false,
+                "code": "TURN_REF_NOT_FOUND",
+                "error": "非法的参考图 token 或缓存已过期",
+            })),
+        );
+    }
+    let Some(dir) = state.data_dir() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "ok": false,
+                "code": "TURN_REF_NOT_FOUND",
+                "error": "未配置 AuraBot 数据目录",
+            })),
+        );
+    };
+    let Some(img) = load_turn_ref_image_by_token(&dir, tok) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "ok": false,
+                "code": "TURN_REF_NOT_FOUND",
+                "error": "参考图不存在或已过期",
+            })),
+        );
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&img.bytes);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "token": tok,
+            "filename": img.filename,
+            "mime": img.mime,
+            "bytes": img.bytes.len(),
+            "base64": b64,
+        })),
+    )
 }

@@ -597,6 +597,12 @@ function normalizePrebuiltUnit(u, idx, opts) {
  *   }
  */
 export function extractInformationUnits(input, opts = {}) {
+  return extractUnits(input, opts, null);
+}
+
+// Exact-clause reuse is scoped to one directed comparison. Never cache
+// evidence, user text or scores across requests, viewers or revisions.
+function extractUnits(input, opts, sharedClauses) {
   const options = { ...DEFAULT_OPTIONS, ...opts };
   const tokenFn = typeof options.estimateTokens === 'function' ? options.estimateTokens : estimateTokensLite;
   const configuredMaxTextChars = safeNumber(options.maxTextChars);
@@ -661,7 +667,8 @@ export function extractInformationUnits(input, opts = {}) {
   const unitMap = new Map();
   let seq = 0;
 
-  const addUnit = (draft) => {
+  let recording = null;
+  const addUnit = (draft, position = draft.clauseIndex) => {
     const weight = normalizeUnitWeight(draft.type, options.weights, options.equalWeights);
     const unit = {
       id: `u_${seq++}`,
@@ -676,9 +683,10 @@ export function extractInformationUnits(input, opts = {}) {
       raw: draft.raw || '',
       terms: draft.terms && draft.terms.length ? draft.terms : extractContentTerms(draft.raw || `${draft.subject || ''} ${draft.value || ''}`),
       transitionKind: draft.transitionKind || null,
-      clauseIndex: draft.clauseIndex ?? 0,
+      clauseIndex: position ?? 0,
       isHistoricalSource: draft.isHistoricalSource === true,
     };
+    if (recording) recording.push(unit);
     const prev = unitMap.get(unit.key);
     if (!prev) {
       unitMap.set(unit.key, unit);
@@ -690,7 +698,7 @@ export function extractInformationUnits(input, opts = {}) {
     }
   };
 
-  clauses.forEach((clause, clauseIndex) => {
+  const scanClause = (clause, clauseIndex) => {
     const transitionKind = detectTransitionKind(clause);
     // A machine receipt carries an explicit truth value and an operation.
     // Two different tools can both fail for different reasons. A generic
@@ -785,10 +793,13 @@ export function extractInformationUnits(input, opts = {}) {
     }
 
     // ── 1. Explicit Port Transition (non-arrow) ──────────────────────────────
+    // Every numeric grammar below requires an ASCII digit, even for
+    // Chinese units. Non-numeric clauses can bypass those scans exactly.
+    const hasDigit = /\d/.test(clause);
     let portHandled = false;
     PORT_TRANSITION_RE.lastIndex = 0;
     let m;
-    while ((m = PORT_TRANSITION_RE.exec(clause))) {
+    while (hasDigit && (m = PORT_TRANSITION_RE.exec(clause))) {
       const fromP = m[1];
       const toP = m[2];
       if (fromP !== toP) {
@@ -812,7 +823,7 @@ export function extractInformationUnits(input, opts = {}) {
 
     if (!portHandled) {
       PORT_RE.lastIndex = 0;
-      while ((m = PORT_RE.exec(clause))) {
+      while (hasDigit && (m = PORT_RE.exec(clause))) {
         const portVal = m[1];
         const subj = inferSubjectBefore(clause, m.index, 'port');
         const effectiveSubj = subj && subj !== 'port' ? `${subj}:port` : 'port';
@@ -883,8 +894,9 @@ export function extractInformationUnits(input, opts = {}) {
 
     // ── 3. File Paths & Filenames ────────────────────────────────────────────
     const seenBasenames = new Set();
+    const hasBackslash = clause.includes('\\');
     WIN_PATH_RE.lastIndex = 0;
-    while ((m = WIN_PATH_RE.exec(clause))) {
+    while (hasBackslash && (m = WIN_PATH_RE.exec(clause))) {
       const norm = normalizePath(m[0]);
       seenBasenames.add(pathBasename(norm));
       addUnit({
@@ -901,8 +913,9 @@ export function extractInformationUnits(input, opts = {}) {
       structuredCount++;
       markCovered(m[0]);
     }
+    const hasSlash = clause.includes('/');
     UNIX_PATH_RE.lastIndex = 0;
-    while ((m = UNIX_PATH_RE.exec(clause))) {
+    while (hasSlash && (m = UNIX_PATH_RE.exec(clause))) {
       const candidate = m[1];
       if (/^\d{4}\/\d{1,2}/.test(candidate)) continue; // skip dates like 2026/12/18
       // Transfer sizes and line ranges in a tool receipt are not file names.
@@ -923,8 +936,9 @@ export function extractInformationUnits(input, opts = {}) {
       structuredCount++;
       markCovered(candidate);
     }
+    const hasDot = clause.includes('.');
     BARE_FILE_RE.lastIndex = 0;
-    while ((m = BARE_FILE_RE.exec(clause))) {
+    while (hasDot && (m = BARE_FILE_RE.exec(clause))) {
       const norm = normalizePath(m[1]);
       if (seenBasenames.has(norm)) continue;
       addUnit({
@@ -944,7 +958,7 @@ export function extractInformationUnits(input, opts = {}) {
 
     // ── 4. Versions & Dates ──────────────────────────────────────────────────
     VERSION_RE.lastIndex = 0;
-    while ((m = VERSION_RE.exec(clause))) {
+    while (hasDigit && (m = VERSION_RE.exec(clause))) {
       const ver = m[1].toLowerCase();
       const subj = inferSubjectBefore(clause, m.index, 'version');
       addUnit({
@@ -963,7 +977,7 @@ export function extractInformationUnits(input, opts = {}) {
     }
 
     DATE_ISO_RE.lastIndex = 0;
-    while ((m = DATE_ISO_RE.exec(clause))) {
+    while (hasDigit && (m = DATE_ISO_RE.exec(clause))) {
       const y = m[1];
       const mo = m[2].padStart(2, '0');
       const d = m[3] ? m[3].padStart(2, '0') : null;
@@ -984,7 +998,7 @@ export function extractInformationUnits(input, opts = {}) {
       markCovered(m[0]);
     }
     DATE_ZH_RE.lastIndex = 0;
-    while ((m = DATE_ZH_RE.exec(clause))) {
+    while (hasDigit && (m = DATE_ZH_RE.exec(clause))) {
       const y = m[1];
       const mo = m[2].padStart(2, '0');
       const d = m[3] ? m[3].padStart(2, '0') : null;
@@ -1024,7 +1038,7 @@ export function extractInformationUnits(input, opts = {}) {
 
     // ── 5. Numeric Metrics / Thresholds ──────────────────────────────────────
     METRIC_RE.lastIndex = 0;
-    while ((m = METRIC_RE.exec(clause))) {
+    while (hasDigit && (m = METRIC_RE.exec(clause))) {
       const metricKey = normalizeSubject(m[1]);
       if (!metricKey || metricKey === 'port' || EN_STOP_WORDS.has(metricKey)) continue;
       const op = m[2].toLowerCase();
@@ -1046,7 +1060,7 @@ export function extractInformationUnits(input, opts = {}) {
       markCovered(m[0]);
     }
     METRIC_ZH_RE.lastIndex = 0;
-    while ((m = METRIC_ZH_RE.exec(clause))) {
+    while (hasDigit && (m = METRIC_ZH_RE.exec(clause))) {
       const metricKey = normalizeSubject(m[1]);
       if (!metricKey || metricKey === '端口' || metricKey === 'port' || ZH_STOP_WORDS.has(metricKey)) continue;
       // An ordinal such as 第 8 轮 is sequence context, not a threshold.
@@ -1168,8 +1182,9 @@ export function extractInformationUnits(input, opts = {}) {
       structuredCount++;
       markCovered(m[0]);
     }
+    const hasFlagPrefix = clause.includes('--');
     CLI_FLAG_RE.lastIndex = 0;
-    while ((m = CLI_FLAG_RE.exec(clause))) {
+    while (hasFlagPrefix && (m = CLI_FLAG_RE.exec(clause))) {
       const flag = m[1].toLowerCase();
       addUnit({
         key: `identifier:flag:${flag}`,
@@ -1299,7 +1314,31 @@ export function extractInformationUnits(input, opts = {}) {
         });
       }
     }
-  });
+  };
+
+  if (!sharedClauses) {
+    clauses.forEach(scanClause);
+  } else {
+    // Capture *before* deduplication. A repeated clause in a new position
+    // must consume the original sequence numbers even for discarded units.
+    for (let i = 0; i < clauses.length; i++) {
+      const clause = clauses[i];
+      const cached = sharedClauses.get(clause);
+      if (cached) {
+        for (const draft of cached) addUnit(draft, i);
+        continue;
+      }
+      // Bound temporary storage only. All clauses still get evaluated.
+      if (sharedClauses.size < 256 && clause.length <= 512) {
+        recording = [];
+        scanClause(clause, i);
+        sharedClauses.set(clause, recording);
+        recording = null;
+      } else {
+        scanClause(clause, i);
+      }
+    }
+  }
 
   const units = [...unitMap.values()];
   const totalWeight = units.reduce((acc, u) => acc + u.weight, 0);
@@ -1316,8 +1355,8 @@ export function extractInformationUnits(input, opts = {}) {
 
 // ── Fast Inverted Index for Target Units ─────────────────────────────────────
 
-function buildTargetIndex(extractedB) {
-  const byKey = new Map();
+function buildTargetIndex(extractedB, exactIndex = null) {
+  const byKey = exactIndex || new Map();
   const byTypeSubject = new Map();
   const bySubject = new Map();
   const byType = new Map();
@@ -1326,7 +1365,7 @@ function buildTargetIndex(extractedB) {
   const allTerms = new Set();
 
   for (const u of extractedB.units) {
-    byKey.set(u.key, u);
+    if (!exactIndex) byKey.set(u.key, u);
 
     const tsKey = `${u.type}\u0000${u.subject}`;
     if (!byTypeSubject.has(tsKey)) byTypeSubject.set(tsKey, []);
@@ -1828,8 +1867,18 @@ function evaluateOneWay(extractedA, extractedB, options) {
     };
   }
 
-  const targetIdx = buildTargetIndex(extractedB);
   const customResolver = typeof options.supportResolver === 'function' ? options.supportResolver : null;
+  // Exact matches (including negated ones) need only the key and original
+  // clause. Defer the other five indexes until the first miss. External
+  // resolvers always receive the same complete index as before.
+  let targetIdx;
+  if (customResolver) {
+    targetIdx = buildTargetIndex(extractedB);
+  } else {
+    const byKey = new Map();
+    for (const u of extractedB.units) byKey.set(u.key, u);
+    targetIdx = { byKey, clauses: extractedB.clauses };
+  }
 
   let weightedSupport = 0;
   let weightedConflict = 0;
@@ -1850,6 +1899,9 @@ function evaluateOneWay(extractedA, extractedB, options) {
   };
 
   for (const unitA of unitsA) {
+    if (!customResolver && !targetIdx.byType && !targetIdx.byKey.has(unitA.key)) {
+      targetIdx = buildTargetIndex(extractedB, targetIdx.byKey);
+    }
     const rawEvalRes = customResolver
       ? customResolver(unitA, extractedB, targetIdx)
       : evaluateUnitAgainstTarget(unitA, targetIdx, options);
@@ -1978,11 +2030,15 @@ export function computeInformationDensity(input, opts = {}) {
  */
 export function computeDirectedInheritance(sourceA, targetB, opts = {}) {
   const options = { ...DEFAULT_OPTIONS, ...opts };
-  return scorePreparedInheritance(extractInformationUnits(sourceA, options), targetB, options);
+  // User-supplied resolvers can inspect and mutate units. Preserve their
+  // independent object identities, including nested term arrays.
+  const shared = typeof options.supportResolver !== 'function' &&
+    typeof sourceA === 'string' && typeof targetB === 'string' ? new Map() : null;
+  return scorePreparedInheritance(extractUnits(sourceA, options, shared), targetB, options, shared);
 }
 
-function scorePreparedInheritance(extractedA, targetB, options) {
-  const extractedB = extractInformationUnits(targetB, options);
+function scorePreparedInheritance(extractedA, targetB, options, shared = null) {
+  const extractedB = extractUnits(targetB, options, shared);
 
   const forward = evaluateOneWay(extractedA, extractedB, options);
   const reverse = options.skipReverse === true

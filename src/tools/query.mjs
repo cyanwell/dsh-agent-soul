@@ -15,7 +15,7 @@
 //      错的地址比没有更坏：它会返回错误内容，而且在形式上与正确结果无法区分。
 //
 // ★ 指针（这一版最需要说清的地方）：
-//   · 账本    `墨:<文件行号>` —— 用**行号**不用时间。
+//   · 账本    `墨:<标识>` 使用 SQL row_id。仅纯文件兼容源使用原始文件行号。
 //            只追加账本里行号是稳定的；而同一秒能写进多条（批量写入实测有），
 //            时间撞了就不唯一，不唯一的门牌等于猜。原版 index.mjs 选 `ledger:<i>` 正是同一判据。
 //   · 会话帧  `log:<sessionId>#seq=<n>` —— 与项目里压缩摘要的门牌同构。
@@ -232,6 +232,9 @@ export class Query {
   constructor(store, ledger, opts = {}) {
     this.store = store || null;
     this.ledgerSource = ledger || null;
+    this.ledgerService = opts.ledgerService || ledger?.service ||
+      (typeof ledger?.getByRowId === 'function' ? ledger : null);
+    this.ledgerView = opts.viewer === undefined ? {} : { viewer: opts.viewer };
     this.soul = opts.soul || null;
     this.limit = Number.isFinite(opts.limit) && opts.limit > 0 ? opts.limit : DEFAULT_LIMIT;
     this.cache = null;   // { file, key, rows } —— 账本读缓存
@@ -244,6 +247,8 @@ export class Query {
    */
   #ledgerFile() {
     const src = this.ledgerSource;
+    if (this.ledgerService) return { file:null, backend:'sqlite' };
+    if (src?.why) return {file:null,why:src.why,backend:src.backend};
     if (!src) return { file: null, why: '没有接账本（构造第二个参数为空）' };
     if (typeof src === 'string') return { file: src };
     if (typeof src.file === 'string' && src.file) return { file: src.file };
@@ -274,13 +279,27 @@ export class Query {
     return rows;
   }
 
+  *#sqlRows() {
+    const svc = this.ledgerService;
+    const rows = typeof svc.scanRows === 'function' ? svc.scanRows(this.ledgerView) : svc.all(this.ledgerView);
+    for (const row of rows) {
+      const line = row.rowId ?? row.row_id;
+      if (!Number.isSafeInteger(line) || line < 1) throw new Error('无有效的 SQLite 账本 row_id');
+      yield {row, line};
+    }
+  }
+
   /** 这一版能看见哪几层。★ 搜不到之前先看它 —— 「没接上」和「没有」是两件事。 */
   coverage() {
     const lf = this.#ledgerFile();
     let ledger = false;
     let ledgerRows = 0;
     let ledgerError = lf.why || null;
-    if (lf.file) {
+    if (this.ledgerService) {
+      ledger = true;
+      ledgerRows = this.ledgerView.viewer === undefined
+        ? this.ledgerService.stats().total : null;
+    } else if (lf.file) {
       const rows = this.#rows(lf.file);
       if (rows) { ledger = true; ledgerRows = rows.length; }
       else ledgerError = '账本文件读不到：' + lf.file;
@@ -289,6 +308,7 @@ export class Query {
       ledger,
       log: Boolean(this.store && typeof this.store.searchAll === 'function'),
       soul: Boolean(this.soul && typeof this.soul.search === 'function'),
+      ledgerBackend: lf.backend || (lf.file ? 'jsonl' : null),
       ledgerFile: lf.file,
       ledgerRows,
       ledgerError,
@@ -324,7 +344,7 @@ export class Query {
 
     // ① 账本 —— 每条都是可裁决的一手记录
     if (connected.ledger) {
-      const rows = this.#rows(connected.ledgerFile) || [];
+      const rows = this.ledgerService ? this.#sqlRows() : (this.#rows(connected.ledgerFile) || []);
       for (const { row, line } of rows) {
         const text = bodyOf(row);
         if (!text) continue;
@@ -341,7 +361,8 @@ export class Query {
         if (!all) continue;
         scanned.ledger++;
         hits.push({
-          layer: 'ledger', label: '一手·账本',
+          layer: 'ledger', label: row.superseded?'历史·已废止':'一手·账本',
+          ...(row.superseded?{superseded:true}:{}),
           ptr: '墨:' + line,
           when: row.t || '', type: row.type || '',
           snippet: clipAt(text, firstAt < 0 ? 0 : firstAt),
@@ -410,7 +431,7 @@ export class Query {
     const rank = { ledger: 0, log: 1, soul: 2 };
     const byLayer = { ledger: [], log: [], soul: [] };
     for (const h of hits) (byLayer[h.layer] || (byLayer[h.layer] = [])).push(h);
-    for (const k of Object.keys(byLayer)) byLayer[k].sort((a, b) => b.score - a.score);
+    for (const k of Object.keys(byLayer)) byLayer[k].sort((a, b) => Number(!!a.superseded)-Number(!!b.superseded) || b.score - a.score);
 
     const page = [];
     const used = { ledger: 0, log: 0, soul: 0 };
@@ -450,6 +471,16 @@ export class Query {
     let m = ptr.match(/^墨:(\d+)$/);
     if (m) {
       const lf = this.#ledgerFile();
+      if (this.ledgerService) {
+        const n = Number(m[1]);
+        if (!Number.isSafeInteger(n) || n < 1) return {ok:false,code:'NO_SUCH_LINE',hint:'无效的 SQLite row_id'};
+        const row = this.ledgerService.getByRowId(n,this.ledgerView);
+        if (!row || (row.rowId ?? row.row_id) !== n)
+          return {ok:false,code:'NO_SUCH_LINE',hint:'SQLite 墨中没有可见的该 row_id，未回退旧文件'};
+        return {ok:true,ptr,kind:'ledger',ledgerBackend:'sqlite',when:row.t || '',type:row.type || '',
+          ...(row.superseded?{superseded:true}:{}),
+          by:row.by || null,text:bodyOf(row),ref:row.ref || null,feel:row.feel || null};
+      }
       if (!lf.file) return { ok: false, code: 'NO_LEDGER', hint: lf.why || '没有接账本' };
       const rows = this.#rows(lf.file);
       if (!rows) return { ok: false, code: 'NO_LEDGER_FILE', hint: '账本文件读不到：' + lf.file };
@@ -461,7 +492,7 @@ export class Query {
         };
       }
       return {
-        ok: true, ptr, kind: 'ledger',
+        ok: true, ptr, kind: 'ledger', ledgerBackend: 'jsonl',
         when: hit.row.t || '', type: hit.row.type || '', by: hit.row.by || null,
         text: bodyOf(hit.row), ref: hit.row.ref || null, feel: hit.row.feel || null,
       };
@@ -532,8 +563,23 @@ export class Query {
    */
   now() {
     const lf = this.#ledgerFile();
-    const out = { at: localIso(), epochMs: Date.now(), ledger: null, log: null, hint: null };
-    if (!lf.file) {
+    const out = { at: localIso(), epochMs: Date.now(), ledger: null, log: null, hint: null,
+      ledgerBackend: lf.backend || (lf.file ? 'jsonl' : null) };
+    if (this.ledgerService) {
+      let total=0, retired=0, open=0, last=null;
+      const openRecent=[];
+      for (const {row,line} of this.#sqlRows()) {
+        total++;
+        if(row.superseded){retired++;continue}
+        last = {ptr:'墨:'+line,when:row.t || '',type:row.type || '',text:bodyOf(row).slice(0,70)};
+        if (row.type==='promise' || row.type==='shelved') {
+          open++;
+          openRecent.push({when:row.t || '',type:row.type,text:bodyOf(row).slice(0,66)});
+          if (openRecent.length>3) openRecent.shift();
+        }
+      }
+      out.ledger={total,open,last,openRecent,...(retired?{retired}:{})};
+    } else if (!lf.file) {
       out.hint = lf.why || '没有接账本';
     } else {
       const rows = this.#rows(lf.file);

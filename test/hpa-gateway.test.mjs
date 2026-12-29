@@ -267,13 +267,42 @@ test('snapshot 含限流状态', async () => {
 test('性能：1000 次同步工具调用 < 100ms（inline，HPA §11 P 指标）', async () => {
   const { gateway } = await setup();
   // 预热，避免把首次 JIT 算进去
-  for (let i = 0; i < 50; i++) await gateway.callTool('gw_echo', { text: 'warm' });
-
+  for (let i = 0; i < 50; i++) assert.equal((await gateway.callTool('gw_echo', { text: 'warm' })).ok, true);
+  // Warmup consumes the real guard too. Check actual successes, not just
+  // resolved promises that may include rate-limit denials.
+  gateway.resetRateLimit();
+  let successes = 0;
   const t0 = process.hrtime.bigint();
-  for (let i = 0; i < 1000; i++) await gateway.callTool('gw_echo', { text: 'x' });
+  for (let i = 0; i < 1000; i++) {
+    const r = await gateway.callTool('gw_echo', { text: 'x' });
+    if (r.ok && r.value?.echo === 'x') successes++;
+  }
   const ms = Number(process.hrtime.bigint() - t0) / 1e6;
-
+  assert.equal(successes, 1000);
   assert.ok(ms < 100, `1000 次调用用了 ${ms.toFixed(1)}ms，超过 100ms 门槛`);
+  const excess = await gateway.callTool('gw_echo', { text: 'over' });
+  assert.equal(excess.code, ERROR_CODES.RATE_LIMITED);
+});
+
+test('滑动窗口在部分过期、整批过期、重置后与逐次计数完全相同', async () => {
+  let now = 10;
+  const maxCalls = 151, windowMs = 190;
+  const { gateway } = await setup({ gateway: { now: () => now, rateLimit: { maxCalls, windowMs } } });
+  let times = [];
+  for (let i=0; i<3200; i++) {
+    now += i%701===0 ? 220 : i%17===0 ? 3 : i%2;
+    if (i%1031 === 1030) { gateway.resetRateLimit(); times=[]; }
+    times = times.filter(t=>t>now-windowMs);
+    const allowed = times.length < maxCalls;
+    const result = await gateway.callTool('gw_echo', {text:'x'});
+    assert.equal(result.ok, allowed);
+    if(allowed) times.push(now);
+    else {
+      assert.equal(result.code, ERROR_CODES.RATE_LIMITED);
+      assert.equal(result.retryAfterMs, times[0]+windowMs-now);
+    }
+    assert.equal(gateway.limiter.snapshot().used,times.length);
+  }
 });
 
 test('网关不吞掉 host 的配额与熔断错误码', async () => {

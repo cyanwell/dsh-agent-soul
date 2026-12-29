@@ -1,0 +1,25 @@
+{
+  "at": "2026-12-28 05:04:43 UTC",
+  "protocol": "island/v1",
+  "model": "gpt-6-luna",
+  "budget": {
+    "turns": 150,
+    "sessions": 3,
+    "historyPairs": 3,
+    "archive": 2590,
+    "base": 6,
+    "supplement": 3,
+    "maxResponse": 1024
+  },
+  "files": {
+    "benchmarks/decathlon/fixtures/island.jsonl": "fb8375497783d998c9f75c5415667f5e3d0a7104b64df02a2bdd7d982f0e6e8a",
+    "benchmarks/decathlon/judge/island-key.json": "49fe5679636116013b60b81da7da382bfc2f0a170b73113069a23a32fd011859",
+    "benchmarks/decathlon/PROTOCOL.md": "ac51c2c6e07e71dd891bfe19db12cae8292b62d0374f930215651ff50779e518",
+    "benchmarks/decathlon/island.mjs": "6684afe87a3c47c7079c4f420663f09148e002bf79e65f80e4546351b1341843",
+    "src/memory/echo-evidence-bridge.mjs": "6415b2503b2bc3e72b781f1298e508b0c786d507e7345b9ce5305d9494671a0b",
+    "src/db/echo-hybrid-search.mjs": "9c95d0679949537d004c8d2859d1f80429c7e88dbd8925dedc26a978f55b585f",
+    "src/memory/v4-self-echo-sync.mjs": "61a27560f700556be31b19f5064673de6a0a022f013475f704b821ac8850715e",
+    "src/db/echo.mjs": "3da1870bf8a30a22ed3805e514e2966cfd0b9995dd1c555502b78d677ae924a2",
+    "src/llm/client.mjs": "175049f2ba23993a5a94f5393670fb5ba83f881f853827d2d6bde1c5930d364b"
+  }
+}

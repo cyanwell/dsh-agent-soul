@@ -23,6 +23,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { readJsonWith } from '../web/runtime-status.mjs';
 import { resolveHeartbeatEndpoint } from './dsh-origin.mjs';
+import { openLedgerRead } from './ledger-read.mjs';
 
 /** 目标从哪来 */
 export const TARGET_SOURCE = Object.freeze({
@@ -186,7 +187,7 @@ export function createLeadTargetResolver(opts) {
   const ledgerFile = String(o.ledgerFile || it.ledgerFile || '');
   const metaStore = o.metaStore || null;
   const fallbackLogFile = String(o.fallbackLogFile || (ledgerFile ? path.join(path.dirname(ledgerFile), 'lead-target-degrade.jsonl') : ''));
-  const ledgerFallback = it.ledgerFallback === true;
+  const ledgerFallback = it.ledgerFallback === true || (it.ledgerFallback === undefined && Boolean(o.ledgerFile));
 
   const stats = { refreshes: 0, fetches: 0 };
   let lastEndpointKey = null;
@@ -203,7 +204,10 @@ export function createLeadTargetResolver(opts) {
     try { sess = sessionsProvider() || []; } catch { sess = []; }
     const useJsonl = (reason) => {
       const degradedReason = String(reason || 'MetaStore 未注入').slice(0, WHY_SLICE);
-      const led = ledgerFile ? leadFromLedger(ledgerFile, sess) : { ok: false, why: '没有配置 JSONL 账本路径' };
+      if (!ledgerFallback || !ledgerFile || fs.existsSync(ledgerFile + '.retired.json')) {
+        return {...failAt(t,'JSONL 已退役、未配置或不允许兜底'),backend:'none',leadSource:'none',degraded:true,degradedReason};
+      }
+      const led = leadFromLedger(ledgerFile, sess);
       try {
         if (fallbackLogFile) {
           fs.mkdirSync(path.dirname(fallbackLogFile), { recursive: true });
@@ -215,10 +219,19 @@ export function createLeadTargetResolver(opts) {
       return { ok: true, source: TARGET_SOURCE.LEAD, sessionId: led.sessionId, candidates: 1, leadSource: 'jsonl:last-lead', backend: 'jsonl', degraded: true, degradedReason, atMs: t, by: led.by, at: led.at, why: '降级读取 JSONL 最后一条 lead（' + led.why + '）' };
     };
 
-    if (!ledgerFile && !metaStore) return last = { ...failAt(t, '没有 MetaStore 或 JSONL 账本路径'), leadSource: 'none', backend: 'none', degraded: true, degradedReason: '配置缺失' };
-    if (!metaStore) return last = useJsonl('MetaStore 未注入');
+    let selected;
     try {
-      const row = metaStore.latestLead();
+      // A startup race may have left the metadata reader unbound. Resolve the
+      // configured SQLite source again before consulting any legacy archive.
+      if (!metaStore) {
+        selected = openLedgerRead(config);
+        if (!selected.service) {
+          if (selected.backend === 'disabled' || selected.blocked)
+            return last = {...failAt(t,selected.why),backend:'none',leadSource:'none',degraded:true};
+          return last = useJsonl('无 SQLite 账本');
+        }
+      }
+      const row = metaStore ? metaStore.latestLead() : selected.service.currentLead();
       if (!row) return last = { ...failAt(t, 'SQL mo_ledger 没有 live lead'), leadSource: 'mo_ledger:live', backend: 'sqlite', degraded: false };
       const by = String(row.by || '').trim();
       const hits = sess.filter((s) => by && String((s && s.id) || '').includes(by));
@@ -228,7 +241,16 @@ export function createLeadTargetResolver(opts) {
       if (lastSessionKey !== last.sessionId) { lastSessionKey = last.sessionId; log('当前 lead = ' + last.sessionId + '（SQL mo_ledger live lead）'); }
       return last;
     } catch (e) {
-      return last = useJsonl((e && e.code ? e.code + ': ' : '') + String((e && e.message) || e));
+      // Only compatibility adapters without a backing SQL store may report
+      // a missing table and opt in to legacy JSONL. Busy, version and I/O
+      // failures are not an invitation to route to an old contact.
+      if (metaStore && !metaStore.path && !metaStore.db && /missing table|no such table/i.test(e?.message || '')) {
+        return last = useJsonl(String(e.message));
+      }
+      return last = {...failAt(t,'SQL 主导暂不可用：' + (e?.code || 'READ_ERROR')),
+        leadSource:'mo_ledger:live',backend:'sqlite',degraded:true};
+    } finally {
+      selected?.close?.();
     }
   }
 

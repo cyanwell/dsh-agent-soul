@@ -71,3 +71,4 @@ export { isStreamFingerprint, assertStreamFingerprint, STREAM_FINGERPRINT_SCHEME
 export { MetaStoreError, CODES, isMetaStoreError, translateSqliteError } from './errors.mjs';
 export const LEDGER_TYPES = Object.freeze(['lead','promise','fact','shelved','gain','loss','persona','container']);
 export { classifyEchoWordContent, ECHO_CONTENT_CLASSES, ECHO_INJECTION_PREFIXES } from './echo-content-class.mjs';
+export { ensureModelOnlyWindowIndex, MODEL_ONLY_WINDOW_INDEX_NAME, MODEL_ONLY_WINDOW_INDEX_SQL } from './migration-016.mjs';

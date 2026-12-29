@@ -449,6 +449,7 @@ function sanitizeWorktreeView(wt) {
     branch: sanitizeDisplayText(wt.branch || 'detached', 120),
     baseRef: sanitizeDisplayText(wt.baseRef || 'main', 120),
     workspaceRel: sanitizeRelPath(wt.workspaceRel || `worktrees/${wt.id || 'unknown'}`),
+    metadataOnly: wt.metadata?.mode === 'metadata' || wt.metadataOnly === true,
     dirty: Boolean(wt.dirty),
     locked: Boolean(wt.locked),
     lockReason: wt.lockReason ? sanitizeDisplayText(wt.lockReason, 120) : null,
@@ -1339,11 +1340,15 @@ export function createCodingController(opts = {}) {
       createdAt: now,
       updatedAt: now,
     };
+    if(body.realWorktree===true && typeof worktreeAdapter?.create !== 'function' && (!repoRoot||!worktreeManager)){
+      return {ok:false,status:409,code:'WORKTREE_UNAVAILABLE',error:'没有可用的 Git 项目和工作区管理器，未创建隔离工作区。'};
+    }
     if (worktreeAdapter && typeof worktreeAdapter.create === 'function') {
       const created = await worktreeAdapter.create({ id, branch, baseRef, taskId });
       if (created && created.ok === false) return created;
-      wt = { ...wt, ...(created && created.worktree ? created.worktree : created) };
-    } else if (worktreeManager && repoRoot && body.realWorktree !== false) {
+      if (!created || typeof created!=='object') return {ok:false,status:409,code:'WORKTREE_CREATE_FAILED',error:'创建端没有返回工作区记录。'};
+      wt = { ...wt,metadata:{mode:'adapter'}, ...(created && created.worktree ? created.worktree : created) };
+    } else if (worktreeManager && repoRoot && body.realWorktree === true) {
       let isGitRepo = false;
       let resolvedBaseSha = null;
       try {
@@ -1353,42 +1358,45 @@ export function createCodingController(opts = {}) {
           try {
             resolvedBaseSha = await gitService.revParse(info.topLevel, baseRef);
           } catch {
+            if (body.baseRef) return {ok:false,status:409,code:'WORKTREE_BASE_UNAVAILABLE',error:'指定的基线不可用，未创建工作区。'};
             resolvedBaseSha = info.headSha;
+            wt.baseRef = info.branch || 'HEAD';
           }
         }
       } catch {
         isGitRepo = false;
       }
 
-      if (isGitRepo && body.realWorktree === true) {
-        try {
-          const created = await worktreeManager.createTaskWorktree({
-            repoRoot,
-            runId: wt.runId || taskId || id,
-            agentId: body.agentId || 'coding-ctrl',
-            taskId,
-            workspaceId: id,
-            branchName: branch,
-            baseSha: resolvedBaseSha || undefined,
-            writeScopes: Array.isArray(body.writeScopes) ? body.writeScopes : undefined,
-          });
-          wt = {
-            ...wt,
-            branch: created.branch,
-            worktreePath: created.worktreePath,
-            status: created.status || 'active',
-            locked: Boolean(created.lease),
-            lockReason: created.lease ? 'active-ownership-lease' : null,
-            metadata: { mode: 'git-worktree', baseSha: created.baseSha, leaseId: created.leaseId || null },
-          };
-        } catch (err) {
-          return {
-            ok: false,
-            status: 409,
-            code: err?.code || 'WORKTREE_CREATE_FAILED',
-            error: sanitizeDisplayText(err?.message || '创建隔离 Worktree 失败', 200),
-          };
-        }
+      if (!isGitRepo || !resolvedBaseSha) {
+        return {ok:false,status:409,code:'WORKTREE_UNAVAILABLE',error:'未能读取 Git 项目与基线，未创建隔离工作区。'};
+      }
+      try {
+        const created = await worktreeManager.createTaskWorktree({
+          repoRoot,
+          runId: wt.runId || taskId || id,
+          agentId: body.agentId || 'coding-ctrl',
+          taskId,
+          workspaceId: id,
+          branchName: branch,
+          baseSha: resolvedBaseSha || undefined,
+          writeScopes: Array.isArray(body.writeScopes) ? body.writeScopes : undefined,
+        });
+        wt = {
+          ...wt,
+          branch: created.branch,
+          worktreePath: created.worktreePath,
+          status: created.status || 'active',
+          locked: Boolean(created.lease),
+          lockReason: created.lease ? 'active-ownership-lease' : null,
+          metadata: { mode: 'git-worktree', baseSha: created.baseSha, leaseId: created.leaseId || null },
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          status: 409,
+          code: err?.code || 'WORKTREE_CREATE_FAILED',
+          error: sanitizeDisplayText(err?.message || '创建隔离 Worktree 失败', 200),
+        };
       }
       const rs = tryInitRunStore(true);
       if (rs && !rs.readOnly) {
@@ -1430,7 +1438,10 @@ export function createCodingController(opts = {}) {
         error: 'Worktree 处于锁定状态，请先解锁或显式确认强制回收',
       };
     }
-    if (worktreeManager && worktreeManager.getRecord(id)) {
+    const managed=Boolean(worktreeManager?.getRecord(id));
+    if (!managed && (found.metadata?.mode==='git-worktree'||found.worktreePath))
+      return {ok:false,status:409,code:'WORKTREE_UNBOUND',error:'真实工作区当前未绑定管理器，已保留登记和文件。'};
+    if (managed) {
       const mgrClean = await worktreeManager.cleanupWorktree(id, { force });
       if (!mgrClean || mgrClean.ok === false) {
         return {
@@ -1446,7 +1457,7 @@ export function createCodingController(opts = {}) {
     } else {
       worktrees.delete(id);
     }
-    return { ok: true, cleaned: true, worktreeId: id, reclaimedBytes: Number(found.diskBytes) || 0 };
+    return { ok: true, cleaned: true, metadataOnly:!managed, worktreeId: id, reclaimedBytes: managed ? Number(found.diskBytes)||0 : 0 };
   }
 
   async function integrateWorktree(id, body = {}) {
@@ -1475,7 +1486,7 @@ export function createCodingController(opts = {}) {
         targetBranch: body && body.targetBranch ? String(body.targetBranch).trim() : undefined,
         approved: Boolean(body && body.approved === true),
       });
-      if (!mergeRes || mergeRes.ok === false) {
+      if (!mergeRes || mergeRes.ok !== true || !mergeRes.mergedSha) {
         found.status = 'blocked';
         found.updatedAt = nowFn();
         if (rs && !rs.readOnly) rs.saveWorktreeRecord(found);
@@ -1490,14 +1501,12 @@ export function createCodingController(opts = {}) {
       found.updatedAt = nowFn();
       found.metadata = { ...(found.metadata || {}), mergedSha: mergeRes.mergedSha || null };
       if (rs && !rs.readOnly) rs.saveWorktreeRecord(found);
-      return { ok: true, integrated: true, mergedSha: mergeRes.mergedSha || null, worktree: sanitizeWorktreeView(found) };
+      return { ok: true, integrated: true, noOp:!!mergeRes.noOp, mergedSha:mergeRes.mergedSha, worktree: sanitizeWorktreeView(found) };
     }
-    found.status = 'integrated';
-    found.updatedAt = nowFn();
-    if (rs && !rs.readOnly) {
-      rs.saveWorktreeRecord(found);
-    }
-    return { ok: true, integrated: true, worktree: sanitizeWorktreeView(found) };
+    const metadataOnly=found.metadata?.mode==='metadata';
+    return {ok:false,status:409,integrated:false,metadataOnly,
+      code:metadataOnly?'WORKTREE_METADATA_ONLY':'WORKTREE_UNBOUND',
+      error:metadataOnly?'此项只有登记信息，未创建 Git 工作区，无法合并。':'找不到对应的受管工作区，未合并任何改动。'};
   }
 
   async function getWorktreeHunks(id) {
