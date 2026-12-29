@@ -537,7 +537,7 @@ export class ChatRoomStore {
         return { ok: false, code: 'NO_ACTIVE_MEMBERS' };
       }
 
-      // 选人逻辑：directed_qa 最多连续插队 maxConsecutiveDirected 次（默认 1 次），否则回轮询
+      // 选人逻辑：有明确 @点名（directedCandidateId）时优先插队（主人点名必插队，不再被 round_robin 吞掉）
       let chosen = null;
       let usedDirected = false;
       let nextCursor = room.roundRobinCursor;
@@ -545,9 +545,8 @@ export class ChatRoomStore {
 
       if (
         allowDirectedQa &&
-        room.schedulePolicy !== 'round_robin' &&
         directedCandidateId &&
-        room.consecutiveDirectedCount < room.maxConsecutiveDirected
+        room.consecutiveDirectedCount < Math.max(1, room.maxConsecutiveDirected)
       ) {
         const cand = activeMembers.find((m) => m.memberId === directedCandidateId);
         if (cand) {
@@ -988,10 +987,11 @@ export class ChatRoomStore {
               active_source_artifact_hash = ?,
               next_speaker_member_id = ?,
               burst_used = CASE WHEN ? = 1 THEN 0 ELSE burst_used END,
+              consecutive_directed_count = CASE WHEN ? = 1 THEN 0 ELSE consecutive_directed_count END,
               updated_at = ?
           WHERE room_id = ?
         `)
-        .run(roomSeq, nextArtifactId, nextBaseHash, nextSourceHash, nextSpeaker, isOwnerMessage ? 1 : 0, ts, roomId);
+        .run(roomSeq, nextArtifactId, nextBaseHash, nextSourceHash, nextSpeaker, isOwnerMessage ? 1 : 0, isOwnerMessage ? 1 : 0, ts, roomId);
 
       // 测试/故障注入钩子：若抛出异常，整个事务自动 ROLLBACK，无任何可见消息
       if (typeof beforeCommitHook === 'function') {

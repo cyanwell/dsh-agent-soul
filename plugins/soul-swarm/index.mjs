@@ -808,8 +808,40 @@ export async function activate(ctx) {
   });
 
   // ── 群聊室（Federation Chat Room）专用本机回环 HTTP API ──────────────
+  function getDefaultMemberNames() {
+    try {
+      const all = typeof manager._loadDynamicHosts === 'function' ? manager._loadDynamicHosts() : {};
+      const raw = (all && all._defaultMemberNames && typeof all._defaultMemberNames === 'object')
+        ? all._defaultMemberNames
+        : {};
+      return { ...raw };
+    } catch { return {}; }
+  }
+
+  function setDefaultMemberNames(names = {}) {
+    const all = typeof manager._loadDynamicHosts === 'function' ? manager._loadDynamicHosts() : {};
+    const cur = (all && all._defaultMemberNames && typeof all._defaultMemberNames === 'object')
+      ? { ...all._defaultMemberNames }
+      : {};
+    for (const [k, v] of Object.entries(names || {})) {
+      const id = String(k || '').trim();
+      if (!id) continue;
+      const val = String(v ?? '').trim();
+      if (val) cur[id] = val.slice(0, 32);
+      else delete cur[id];
+    }
+    all._defaultMemberNames = cur;
+    fs.mkdirSync(path.dirname(manager.chatRoomHostsPath), { recursive: true });
+    fs.writeFileSync(manager.chatRoomHostsPath, JSON.stringify(all, null, 2), 'utf8');
+    return cur;
+  }
+
   function detectPersonaDisplayName(hostId) {
     try {
+      const savedDefaults = getDefaultMemberNames();
+      if (savedDefaults && savedDefaults[hostId]) {
+        return savedDefaults[hostId];
+      }
       if (hostId === 'soul') {
         const candidates = [
           path.join(path.dirname(manager.dataDir), 'SELF.md'),
@@ -834,6 +866,29 @@ export async function activate(ctx) {
     } catch { /* ignore */ }
     return hostId;
   }
+
+  ctx.registerRoute('GET', '/api/p/soul-swarm/chat-rooms/default-names', (req, res) => {
+    if (rejectNonLoopback(req, res)) return;
+    const saved = getDefaultMemberNames();
+    const effective = {
+      soul: saved.soul || detectPersonaDisplayName('soul') || 'soul',
+      antigravity: saved.antigravity || detectPersonaDisplayName('antigravity') || 'antigravity',
+      codex: saved.codex || 'codex',
+      claude: saved.claude || 'claude',
+      dsh: saved.dsh || 'dsh',
+      ...saved,
+    };
+    return { ok: true, names: saved, effective };
+  });
+
+  ctx.registerRoute('POST', '/api/p/soul-swarm/chat-rooms/default-names', (req, res, routeCtx) => {
+    if (rejectNonLoopback(req, res)) return;
+    const body = (routeCtx && routeCtx.body && typeof routeCtx.body === 'object')
+      ? routeCtx.body
+      : (req.body && typeof req.body === 'object' ? req.body : {});
+    const saved = setDefaultMemberNames(body.names || body);
+    return { ok: true, names: saved };
+  });
 
   ctx.registerRoute('GET', '/api/p/soul-swarm/chat-rooms/discover-agents', (req, res) => {
     if (rejectNonLoopback(req, res)) return;
@@ -905,6 +960,10 @@ export async function activate(ctx) {
       source: agyAutoReady ? 'dynamic_host' : (fs.existsSync(agyCfg) ? 'mcp_config' : 'preset'),
     });
 
+    const codexReady = Boolean(
+      manager.codexEngine
+      && (typeof manager.codexEngine.isAvailable !== 'function' || manager.codexEngine.isAvailable()),
+    );
     const claudeCfg = path.join(os.homedir(), '.claude.json');
     pushAgent({
       id: 'claude',
@@ -919,12 +978,14 @@ export async function activate(ctx) {
     const codexCfg = path.join(os.homedir(), '.codex', 'config.toml');
     pushAgent({
       id: 'codex',
-      label: fs.existsSync(codexCfg) ? 'codex (已检测到 MCP 配置)' : 'codex',
-      host: 'external',
-      executionMode: 'manual',
-      status: fs.existsSync(codexCfg) ? 'connected' : 'available',
+      label: codexReady
+        ? 'codex (原生引擎已就绪 · 自动发言)'
+        : (fs.existsSync(codexCfg) ? 'codex (已检测到 MCP 配置)' : 'codex'),
+      host: codexReady ? 'codex' : 'external',
+      executionMode: codexReady ? 'auto' : 'manual',
+      status: (codexReady || fs.existsSync(codexCfg)) ? 'connected' : 'available',
       persona: '全局人设',
-      source: fs.existsSync(codexCfg) ? 'mcp_config' : 'preset',
+      source: codexReady ? 'native_codex_engine' : (fs.existsSync(codexCfg) ? 'mcp_config' : 'preset'),
     });
 
     pushAgent({
@@ -1003,9 +1064,10 @@ export async function activate(ctx) {
     for (const m of members) {
       if (!m || !m.name) continue;
       const mName = String(m.name).trim();
+      const rawDisp = String(m.displayName || '').trim();
       const ar = await manager.addMember(created.swarmId, {
         name: mName,
-        displayName: String(m.displayName || '').trim() || detectPersonaDisplayName(mName),
+        displayName: (rawDisp && rawDisp !== mName) ? rawDisp : detectPersonaDisplayName(mName),
         host: String(m.host || 'soul').trim(),
         role: String(m.role || 'member').trim(),
         executionMode: m.executionMode || (m.host === 'antigravity' || m.host === 'external' ? 'manual' : 'auto'),
@@ -1042,9 +1104,10 @@ export async function activate(ctx) {
       ? routeCtx.body
       : (req.body && typeof req.body === 'object' ? req.body : {});
     const mName = String(body.name || '').trim();
+    const rawDisp = String(body.displayName || '').trim();
     const r = await manager.addMember(id, {
       name: mName,
-      displayName: String(body.displayName || '').trim() || detectPersonaDisplayName(mName),
+      displayName: (rawDisp && rawDisp !== mName) ? rawDisp : detectPersonaDisplayName(mName),
       host: String(body.host || 'soul').trim(),
       role: String(body.role || 'member').trim(),
       executionMode: body.executionMode || undefined,
@@ -1117,6 +1180,9 @@ export async function activate(ctx) {
       : (req.body && typeof req.body === 'object' ? req.body : {});
     const r = manager.chatRoomStore.renameMember(id, memberId, body.displayName);
     if (!r.ok) return sendJson(res, 400, r);
+    if (body.saveAsDefault !== false && String(body.displayName || '').trim()) {
+      setDefaultMemberNames({ [memberId]: String(body.displayName).trim() });
+    }
     return r;
   });
 
