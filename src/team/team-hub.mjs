@@ -2496,4 +2496,3 @@ export function createTeamHub(deps = {}) {
     dispose,
   };
 }
-

@@ -443,3 +443,48 @@ test('用例 27：普通协作板与 chat_room 群聊并存 → 普通板行为�
   assert.equal(mgr.chatRoomStore.getRoom('chat_27').turnsConsumed, 1);
   assert.equal(mgr.getSwarm('normal_board').board.entries.length, 1);
 });
+
+test('Codex uses recent room context, reuses one agent and never posts logs or stale replies', async t => {
+  const { EventEmitter } = await import('node:events');
+  const engine = new EventEmitter();
+  const prompts = [];
+  engine.spawnAgent = ({ prompt }) => {
+    prompts.push(prompt);
+    return { id: 'cx' };
+  };
+  engine.getAgent = id => ({ id, status: 'done', lastMessage: 'stale' });
+  engine.steerAgent = (id, prompt) => {
+    assert.equal(id, 'cx');
+    prompts.push(prompt);
+  };
+  engine.getTurnReply = () => 'clean reply';
+  const dir = makeTempDir('soul-chatroom-codex-');
+  const mgr = new SwarmManager({ dataDir: dir, codexEngine: engine, monitorIntervalMs: 0 });
+  t.after(async () => {
+    await mgr.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  await mgr.init();
+  const id = 'codex-room';
+  await mgr.createSwarm({ id, mode: 'chat_room', sharedTurnLimit: 10 });
+  mgr.chatRoomStore.addMember(id, {
+    memberId: 'codex', memberInstanceId: 'codex:codex', host: 'codex',
+    executionMode: 'auto', displayName: '小助手',
+  });
+  const send = (text, autoWake = true) => mgr.post(id, { agent: 'owner', isOwnerMessage: true, text, autoWake });
+  for (let i = 0; i < 35; i++) await send('history-' + i, false);
+  const last = () => mgr.chatRoomStore.readMessages(id, {}).at(-1).text;
+  await send('@小助手 latest');
+  engine.emit('output', { id: 'cx', text: 'Warning: private log' });
+  engine.emit('state', { id: 'cx', status: 'done' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(prompts[0], /@小助手 latest/);
+  assert.doesNotMatch(prompts[0], /history-10/);
+  assert.equal(last(), 'clean reply');
+  await send('@小助手 again');
+  engine.emit('state', { id: 'cx', status: 'error' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(prompts[1], /clean reply/);
+  assert.match(last(), /未能生成回复/);
+  assert.equal(engine.listenerCount('state'), 0);
+});

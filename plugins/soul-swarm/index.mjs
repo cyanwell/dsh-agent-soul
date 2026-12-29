@@ -1090,16 +1090,7 @@ export async function activate(ctx) {
       return sendJson(res, 404, { ok: false, code: 'ROOM_NOT_FOUND', error: '找不到群聊室: ' + id });
     }
     const room = manager.chatRoomStore.getRoom(id);
-    const codexAutoReady = Boolean(
-      manager.codexEngine
-      && (typeof manager.codexEngine.isAvailable !== 'function' || manager.codexEngine.isAvailable()),
-    );
-    const members = manager.chatRoomStore.listMembers(id).map((m) => {
-      if (codexAutoReady && m && m.memberId === 'codex' && (m.host === 'external' || m.executionMode === 'manual')) {
-        return { ...m, host: 'codex', executionMode: 'auto' };
-      }
-      return m;
-    });
+    const members = manager.chatRoomStore.listMembers(id);
     const messages = manager.chatRoomStore.readMessages(id, { sinceSeq: 0, limit: 200 });
     const activeTurn = manager.chatRoomStore.getActiveTurn(id);
     const reviewSummary = manager.chatRoomStore.evaluateReviewStatus(id);
@@ -1536,6 +1527,3 @@ export async function activate(ctx) {
 
   ctx.log('soul-swarm v0.5.0 已激活（已注册 swarm 服务、10 个 MCP 工具、Mission Control 指挥路由与 SSE 实时流）');
 }
-
-
-

@@ -324,16 +324,6 @@ export class ChatRoomStore {
   }
 
   listMembers(roomId, { includeRemoved = false } = {}) {
-    try {
-      const cx = globalThis.__codexEngine;
-      if (cx && (typeof cx.isAvailable !== 'function' || cx.isAvailable())) {
-        this.db
-          .prepare(
-            "UPDATE room_members SET host = 'codex', execution_mode = 'auto', member_instance_id = 'codex:codex' WHERE room_id = ? AND member_id = 'codex' AND (host = 'external' OR execution_mode = 'manual')",
-          )
-          .run(roomId);
-      }
-    } catch { /* ignore */ }
     const sql = includeRemoved
       ? 'SELECT * FROM room_members WHERE room_id = ? ORDER BY join_order ASC'
       : "SELECT * FROM room_members WHERE room_id = ? AND status != 'removed' ORDER BY join_order ASC";
@@ -570,18 +560,6 @@ export class ChatRoomStore {
         chosen = activeMembers[idx];
         nextCursor = (idx + 1) % activeMembers.length;
       }
-
-      // 自动清理超过 3 分钟未收口的僵尸轮次，防止某一个房间卡死永久锁死其他房间的同名成员（MEMBER_INSTANCE_BUSY）
-      const staleCutoff = new Date(Date.now() - 180_000).toISOString();
-      this.db
-        .prepare(`
-          UPDATE room_turns
-          SET status = 'timed_out', updated_at = ?
-          WHERE member_instance_id = ?
-            AND status IN ('pending_dispatch', 'delivered', 'stop_unconfirmed')
-            AND updated_at < ?
-        `)
-        .run(ts, chosen.memberInstanceId, staleCutoff);
 
       // 跨房间实例占用检查
       const busyElsewhere = this.db

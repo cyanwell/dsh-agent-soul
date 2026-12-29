@@ -3855,6 +3855,11 @@ export class CodexEngine extends EventEmitter {
     return lines.slice(-maxLines).join('\n');
   }
 
+  getTurnReply(agentId) {
+    const agent = this.agents.get(agentId);
+    return agent?.status === 'done' ? String(agent._turnLastMessage || '').trim() : '';
+  }
+
   getAgent(agentId) {
     const agent = this.agents.get(agentId);
     if (!agent) return null;
