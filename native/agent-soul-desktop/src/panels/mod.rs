@@ -1939,6 +1939,7 @@ pub struct PanelsState {
     pub plugins_error: Option<String>,
     pub plugin_busy: bool,
     pub expanded_plugin_details: HashSet<String>,
+    pub pending_delete_plugin: Option<(String, String)>,
 
     // ── Harness & 双核自愈 & MCP Client Hub 状态 ───────────────────────────
     pub harness_status: Option<HarnessStatusResponse>,
@@ -2203,6 +2204,7 @@ impl Default for PanelsState {
             plugins_error: None,
             plugin_busy: false,
             expanded_plugin_details: HashSet::new(),
+            pending_delete_plugin: None,
 
             harness_status: None,
             dsh_turbo: None,

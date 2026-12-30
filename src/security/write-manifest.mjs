@@ -400,6 +400,7 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/themes/import': '校验并导入自定义主题包与图片资产：写 <dataDir>/themes/<id>/',
   // ★ v1.4.0：插件微内核 / 原生 Harness / 跨平台联邦 / 双核自愈与 Rust 代理写面
   'POST /api/plugins/discover': '重新扫描并登记用户插件目录',
+  'POST /api/plugins/import-zip': '从本地 ZIP 压缩包安全导入用户插件至 <dataDir>/plugins/<id>/ 并可选立即启用',
   'POST /api/plugins/scaffold': '在 <dataDir>/plugins/<id>/ 下创建热加载插件脚手架',
   'POST /api/plugins/snapshots': '拍摄灵魂时光机插件快照并写 snapshots.json',
   'POST /api/plugins/rollback': '按时光机快照回滚插件启用状态并写 state.json',

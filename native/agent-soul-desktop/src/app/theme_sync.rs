@@ -1621,7 +1621,26 @@ impl crate::AgentSoulApp {
         let is_local_http = clean.starts_with("http://") && validate_target_url(clean).is_ok();
         let safe_url_owned = if is_local_http {
             match validate_target_url(clean) {
-                Ok(u) => u,
+                Ok(origin) => {
+                    if let Ok(parsed) = url::Url::parse(clean) {
+                        let mut full = origin;
+                        let p = parsed.path();
+                        if !p.is_empty() && p != "/" {
+                            full.push_str(p);
+                        }
+                        if let Some(q) = parsed.query() {
+                            full.push('?');
+                            full.push_str(q);
+                        }
+                        if let Some(f) = parsed.fragment() {
+                            full.push('#');
+                            full.push_str(f);
+                        }
+                        full
+                    } else {
+                        origin
+                    }
+                }
                 Err(e) => {
                     self.show_toast(format!("已拦截非法本机链接: {e}"), false);
                     return;
