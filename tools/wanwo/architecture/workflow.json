@@ -1,0 +1,3650 @@
+{
+  "schema": "swarm-circuit/3",
+  "version": "9.1",
+  "canvas": [
+    4320,
+    2900
+  ],
+  "nodes": [
+    {
+      "id": "E01",
+      "kind": "human",
+      "x": 216,
+      "y": 940,
+      "title": "机主提愿望",
+      "detail": "目标、产物与边界",
+      "sheet": "E",
+      "ports": {
+        "o": {
+          "dir": "out",
+          "type": "目标"
+        },
+        "i": {
+          "dir": "in",
+          "type": "申请"
+        },
+        "a": {
+          "dir": "out",
+          "type": "答复"
+        },
+        "x": {
+          "dir": "out",
+          "type": "停止"
+        },
+        "q": {
+          "dir": "in",
+          "type": "复述"
+        }
+      }
+    },
+    {
+      "id": "E02",
+      "kind": "action",
+      "x": 702,
+      "y": 940,
+      "title": "回读意图与拆步",
+      "detail": "目标、交付、边界、验收",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "目标"
+        },
+        "o": {
+          "dir": "out",
+          "type": "工作单"
+        },
+        "q": {
+          "dir": "out",
+          "type": "核对项"
+        },
+        "r": {
+          "dir": "in",
+          "type": "续办单"
+        }
+      }
+    },
+    {
+      "id": "E03",
+      "kind": "decision",
+      "x": 1188,
+      "y": 940,
+      "title": "本步获准？",
+      "detail": "按原许可与政策核对",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "工作单"
+        },
+        "y": {
+          "dir": "out",
+          "type": "许可"
+        },
+        "n": {
+          "dir": "out",
+          "type": "缺口"
+        },
+        "a": {
+          "dir": "in",
+          "type": "答复"
+        },
+        "f": {
+          "dir": "in",
+          "type": "退修单"
+        },
+        "x": {
+          "dir": "out",
+          "type": "限制"
+        },
+        "k": {
+          "dir": "in",
+          "type": "重核单"
+        }
+      }
+    },
+    {
+      "id": "E04",
+      "kind": "action",
+      "x": 1674,
+      "y": 940,
+      "title": "并行派工",
+      "detail": "按就绪与资源分批",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "许可"
+        },
+        "c": {
+          "dir": "out",
+          "type": "接口工单"
+        },
+        "f": {
+          "dir": "in",
+          "type": "差异单"
+        },
+        "d0": {
+          "dir": "out",
+          "type": "课题"
+        },
+        "d1": {
+          "dir": "out",
+          "type": "场景"
+        },
+        "d2": {
+          "dir": "out",
+          "type": "暂定字段"
+        },
+        "d3": {
+          "dir": "out",
+          "type": "边界"
+        },
+        "r": {
+          "dir": "out",
+          "type": "科研工单"
+        }
+      }
+    },
+    {
+      "id": "E05",
+      "kind": "store",
+      "x": 2160,
+      "y": 940,
+      "title": "正式接口",
+      "detail": "版本、字段与约束",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "接口工单"
+        },
+        "o": {
+          "dir": "out",
+          "type": "真接口"
+        }
+      }
+    },
+    {
+      "id": "E06",
+      "kind": "decision",
+      "x": 2646,
+      "y": 940,
+      "title": "逐支对得上？",
+      "detail": "缺接口只等本步",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "真接口"
+        },
+        "y": {
+          "dir": "out",
+          "type": "匹配凭据"
+        },
+        "n": {
+          "dir": "out",
+          "type": "差异单"
+        },
+        "d0": {
+          "dir": "in",
+          "type": "草稿"
+        },
+        "d1": {
+          "dir": "in",
+          "type": "原型"
+        },
+        "d2": {
+          "dir": "in",
+          "type": "替身"
+        },
+        "d3": {
+          "dir": "in",
+          "type": "夹具"
+        },
+        "r": {
+          "dir": "in",
+          "type": "研究回执"
+        }
+      }
+    },
+    {
+      "id": "E22",
+      "kind": "action",
+      "x": 3132,
+      "y": 940,
+      "title": "合入并复测",
+      "detail": "按需汇合必需项",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "匹配凭据"
+        },
+        "o": {
+          "dir": "out",
+          "type": "同版产物"
+        },
+        "q": {
+          "dir": "out",
+          "type": "查单"
+        },
+        "b": {
+          "dir": "in",
+          "type": "原证"
+        }
+      }
+    },
+    {
+      "id": "E07",
+      "kind": "decision",
+      "x": 3618,
+      "y": 940,
+      "title": "独审通过？",
+      "detail": "非作者核同版证据",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "同版产物"
+        },
+        "y": {
+          "dir": "out",
+          "type": "结论"
+        },
+        "n": {
+          "dir": "out",
+          "type": "退修单"
+        }
+      }
+    },
+    {
+      "id": "E08",
+      "kind": "store",
+      "x": 4104,
+      "y": 940,
+      "title": "总控记账",
+      "detail": "同单去重，只计已验",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "结论"
+        },
+        "s": {
+          "dir": "out",
+          "type": "状态"
+        },
+        "o": {
+          "dir": "out",
+          "type": "待发候选"
+        }
+      }
+    },
+    {
+      "id": "E09",
+      "kind": "action",
+      "x": 702,
+      "y": 612,
+      "title": "总控归集",
+      "detail": "只列未覆盖项",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "缺口"
+        },
+        "o": {
+          "dir": "out",
+          "type": "申请"
+        }
+      }
+    },
+    {
+      "id": "E11",
+      "kind": "terminal",
+      "x": 702,
+      "y": 336,
+      "title": "停受限步骤",
+      "detail": "保留其他获准支线",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "停止"
+        },
+        "d": {
+          "dir": "in",
+          "type": "限制"
+        }
+      }
+    },
+    {
+      "id": "E12",
+      "kind": "decision",
+      "x": 3132,
+      "y": 452,
+      "title": "原单已成？",
+      "detail": "先查目标端",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "查单"
+        },
+        "y": {
+          "dir": "out",
+          "type": "原证"
+        },
+        "n": {
+          "dir": "out",
+          "type": "疑单"
+        },
+        "z": {
+          "dir": "out",
+          "type": "重核单"
+        }
+      }
+    },
+    {
+      "id": "E13",
+      "kind": "terminal",
+      "x": 3618,
+      "y": 452,
+      "title": "停写待核",
+      "detail": "失联不自动重发",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "疑单"
+        }
+      }
+    },
+    {
+      "id": "E14",
+      "kind": "store",
+      "x": 4104,
+      "y": 452,
+      "title": "只读看板",
+      "detail": "证据时间与已验数",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "状态"
+        }
+      }
+    },
+    {
+      "id": "E20",
+      "kind": "action",
+      "x": 565,
+      "y": 1320,
+      "title": "复述与澄清",
+      "detail": "先对齐则等确认",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "核对项"
+        },
+        "o": {
+          "dir": "out",
+          "type": "复述"
+        }
+      }
+    },
+    {
+      "id": "E23",
+      "kind": "action",
+      "x": 2160,
+      "y": 427,
+      "title": "调研与文书",
+      "detail": "列来源，先写结构",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "课题"
+        },
+        "o": {
+          "dir": "out",
+          "type": "草稿"
+        }
+      }
+    },
+    {
+      "id": "E24",
+      "kind": "action",
+      "x": 2160,
+      "y": 680,
+      "title": "美术与交互",
+      "detail": "画流程和状态草图",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "场景"
+        },
+        "o": {
+          "dir": "out",
+          "type": "原型"
+        }
+      }
+    },
+    {
+      "id": "E25",
+      "kind": "action",
+      "x": 2160,
+      "y": 1200,
+      "title": "前后端替身",
+      "detail": "用假数据联调",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "暂定字段"
+        },
+        "o": {
+          "dir": "out",
+          "type": "替身"
+        }
+      }
+    },
+    {
+      "id": "E26",
+      "kind": "action",
+      "x": 2160,
+      "y": 1460,
+      "title": "测试与集成",
+      "detail": "准备夹具和边界用例",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "边界"
+        },
+        "o": {
+          "dir": "out",
+          "type": "夹具"
+        }
+      }
+    },
+    {
+      "id": "E15",
+      "kind": "decision",
+      "x": 4104,
+      "y": 2070,
+      "title": "允许发布？",
+      "detail": "原授权与平台均满足",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "待发候选"
+        },
+        "p": {
+          "dir": "in",
+          "type": "授权依据"
+        },
+        "y": {
+          "dir": "out",
+          "type": "交接单"
+        },
+        "n": {
+          "dir": "out",
+          "type": "停发"
+        },
+        "q": {
+          "dir": "out",
+          "type": "待补项"
+        }
+      }
+    },
+    {
+      "id": "E16",
+      "kind": "terminal",
+      "x": 4104,
+      "y": 2675,
+      "title": "交给发布岗",
+      "detail": "获准可自动发版",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "交接单"
+        }
+      }
+    },
+    {
+      "id": "E17",
+      "kind": "terminal",
+      "x": 3684,
+      "y": 2675,
+      "title": "保留候选",
+      "detail": "未通过就不发",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "停发"
+        }
+      }
+    },
+    {
+      "id": "E18",
+      "kind": "store",
+      "x": 3254,
+      "y": 2070,
+      "title": "许可与政策",
+      "detail": "原范围内持续复用",
+      "sheet": "E",
+      "ports": {
+        "o": {
+          "dir": "out",
+          "type": "授权依据"
+        },
+        "i": {
+          "dir": "in",
+          "type": "答复"
+        }
+      }
+    },
+    {
+      "id": "E19",
+      "kind": "action",
+      "x": 3424,
+      "y": 2450,
+      "title": "总控归集",
+      "detail": "只报未覆盖项",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "待补项"
+        },
+        "o": {
+          "dir": "out",
+          "type": "申请"
+        }
+      }
+    },
+    {
+      "id": "E21",
+      "kind": "human",
+      "x": 2874,
+      "y": 2450,
+      "title": "机主答复",
+      "detail": "按项决定或拒绝",
+      "sheet": "E",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "申请"
+        },
+        "o": {
+          "dir": "out",
+          "type": "答复"
+        }
+      }
+    },
+    {
+      "id": "E27",
+      "kind": "store",
+      "x": 964,
+      "y": 1320,
+      "title": "恢复原任务",
+      "detail": "角色、在途、证据与余项",
+      "sheet": "E",
+      "ports": {
+        "o": {
+          "dir": "out",
+          "type": "续办单"
+        }
+      }
+    },
+    {
+      "id": "R01",
+      "kind": "action",
+      "x": 216,
+      "y": 810,
+      "title": "接研究问题",
+      "detail": "目标、边界与资源",
+      "sheet": "R",
+      "ports": {
+        "j": {
+          "dir": "in",
+          "type": "科研工单"
+        },
+        "o": {
+          "dir": "out",
+          "type": "目标"
+        }
+      }
+    },
+    {
+      "id": "R02",
+      "kind": "action",
+      "x": 702,
+      "y": 810,
+      "title": "界定待解问题",
+      "detail": "已有结论与剩余疑点",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "目标"
+        },
+        "o": {
+          "dir": "out",
+          "type": "来源单"
+        },
+        "n": {
+          "dir": "in",
+          "type": "保留原目标，按新证据修订下一轮"
+        }
+      }
+    },
+    {
+      "id": "R03",
+      "kind": "decision",
+      "x": 1188,
+      "y": 810,
+      "title": "本步合规？",
+      "detail": "安全、伦理、授权",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "来源单"
+        },
+        "y": {
+          "dir": "out",
+          "type": "许可"
+        },
+        "n": {
+          "dir": "out",
+          "type": "限制"
+        },
+        "s": {
+          "dir": "out",
+          "type": "检索范围"
+        }
+      }
+    },
+    {
+      "id": "R04",
+      "kind": "decision",
+      "x": 1674,
+      "y": 810,
+      "title": "可干预？",
+      "detail": "允许且能操纵因素",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "许可"
+        },
+        "y": {
+          "dir": "out",
+          "type": "干预选项"
+        },
+        "n": {
+          "dir": "out",
+          "type": "替代"
+        }
+      }
+    },
+    {
+      "id": "R05",
+      "kind": "action",
+      "x": 2160,
+      "y": 810,
+      "title": "组合研究方法",
+      "detail": "证据、风险与成本",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "干预选项"
+        },
+        "o": {
+          "dir": "out",
+          "type": "方法组合"
+        },
+        "n": {
+          "dir": "in",
+          "type": "观察等"
+        },
+        "s": {
+          "dir": "in",
+          "type": "可行依据"
+        }
+      }
+    },
+    {
+      "id": "R06",
+      "kind": "store",
+      "x": 2646,
+      "y": 810,
+      "title": "锁定方案",
+      "detail": "判据、预算与停止规则",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "方法组合"
+        },
+        "o": {
+          "dir": "out",
+          "type": "方案"
+        },
+        "c": {
+          "dir": "out",
+          "type": "预试方案"
+        }
+      }
+    },
+    {
+      "id": "R07",
+      "kind": "action",
+      "x": 3132,
+      "y": 810,
+      "title": "执行与监测",
+      "detail": "跟踪误差、代价与偏离",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "方案"
+        },
+        "o": {
+          "dir": "out",
+          "type": "取证记录"
+        },
+        "c": {
+          "dir": "out",
+          "type": "核查请求"
+        },
+        "p": {
+          "dir": "in",
+          "type": "预试记录"
+        },
+        "t": {
+          "dir": "out",
+          "type": "监测信号"
+        }
+      }
+    },
+    {
+      "id": "R08",
+      "kind": "decision",
+      "x": 3618,
+      "y": 810,
+      "title": "足以判读？",
+      "detail": "核实证据与反例",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "取证记录"
+        },
+        "y": {
+          "dir": "out",
+          "type": "判断依据"
+        },
+        "c": {
+          "dir": "in",
+          "type": "复核结果"
+        },
+        "n": {
+          "dir": "out",
+          "type": "疑点"
+        }
+      }
+    },
+    {
+      "id": "R09",
+      "kind": "store",
+      "x": 4104,
+      "y": 810,
+      "title": "记录结果",
+      "detail": "零结果、失败同样留证",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "判断依据"
+        },
+        "o": {
+          "dir": "out",
+          "type": "结果包"
+        }
+      }
+    },
+    {
+      "id": "R10",
+      "kind": "terminal",
+      "x": 1188,
+      "y": 1080,
+      "title": "暂停受限项",
+      "detail": "其余合规分支继续",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "限制"
+        }
+      }
+    },
+    {
+      "id": "R11",
+      "kind": "action",
+      "x": 1674,
+      "y": 1080,
+      "title": "非干预方法",
+      "detail": "说明可推断范围",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "替代"
+        },
+        "o": {
+          "dir": "out",
+          "type": "观察等"
+        }
+      }
+    },
+    {
+      "id": "R12",
+      "kind": "decision",
+      "x": 3132,
+      "y": 1540,
+      "title": "继续探索？",
+      "detail": "价值、预算与授权",
+      "sheet": "R",
+      "ports": {
+        "n": {
+          "dir": "out",
+          "type": "归档单"
+        },
+        "y": {
+          "dir": "out",
+          "type": "保留原目标，按新证据修订下一轮"
+        },
+        "i": {
+          "dir": "in",
+          "type": "分支账"
+        },
+        "f": {
+          "dir": "in",
+          "type": "漏项单"
+        }
+      }
+    },
+    {
+      "id": "R13",
+      "kind": "action",
+      "x": 3618,
+      "y": 413,
+      "title": "独立反证与复核",
+      "detail": "按方法选取检验方式",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "核查请求"
+        },
+        "o": {
+          "dir": "out",
+          "type": "复核结果"
+        }
+      }
+    },
+    {
+      "id": "R14",
+      "kind": "store",
+      "x": 4104,
+      "y": 1540,
+      "title": "核全再归档",
+      "detail": "对齐计划、结果与偏离",
+      "sheet": "R",
+      "ports": {
+        "r": {
+          "dir": "out",
+          "type": "研究回执"
+        },
+        "i": {
+          "dir": "in",
+          "type": "结果包"
+        },
+        "f": {
+          "dir": "in",
+          "type": "归档单"
+        },
+        "x": {
+          "dir": "out",
+          "type": "漏项单"
+        }
+      }
+    },
+    {
+      "id": "R15",
+      "kind": "action",
+      "x": 1188,
+      "y": 413,
+      "title": "检索与核原文",
+      "detail": "论文、方法与失败记录",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "检索范围"
+        },
+        "o": {
+          "dir": "out",
+          "type": "证据卡"
+        },
+        "b": {
+          "dir": "in",
+          "type": "补查单"
+        }
+      }
+    },
+    {
+      "id": "R16",
+      "kind": "action",
+      "x": 1674,
+      "y": 413,
+      "title": "预演失败",
+      "detail": "建议先找失效信号",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "证据卡"
+        },
+        "o": {
+          "dir": "out",
+          "type": "风险清单"
+        }
+      }
+    },
+    {
+      "id": "R17",
+      "kind": "action",
+      "x": 2160,
+      "y": 413,
+      "title": "核可行性",
+      "detail": "竞争解释、数据与预算",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "风险清单"
+        },
+        "o": {
+          "dir": "out",
+          "type": "可行依据"
+        },
+        "f": {
+          "dir": "out",
+          "type": "补查单"
+        }
+      }
+    },
+    {
+      "id": "R18",
+      "kind": "action",
+      "x": 2646,
+      "y": 413,
+      "title": "按需做最小预试",
+      "detail": "先查测量与可操作性",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "预试方案"
+        },
+        "o": {
+          "dir": "out",
+          "type": "预试记录"
+        }
+      }
+    },
+    {
+      "id": "R19",
+      "kind": "action",
+      "x": 216,
+      "y": 1540,
+      "title": "识别瓶颈",
+      "detail": "锁定异常与原参照",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "疑点"
+        },
+        "m": {
+          "dir": "in",
+          "type": "监测信号"
+        },
+        "o": {
+          "dir": "out",
+          "type": "问题单"
+        }
+      }
+    },
+    {
+      "id": "R20",
+      "kind": "action",
+      "x": 702,
+      "y": 1540,
+      "title": "按证据分诊",
+      "detail": "测量、实现与假设",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "问题单"
+        },
+        "o": {
+          "dir": "out",
+          "type": "查证方向"
+        }
+      }
+    },
+    {
+      "id": "R21",
+      "kind": "action",
+      "x": 1188,
+      "y": 1540,
+      "title": "主动拓展检索",
+      "detail": "原文、负结果与邻域",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "查证方向"
+        },
+        "o": {
+          "dir": "out",
+          "type": "备选解释"
+        },
+        "u": {
+          "dir": "out",
+          "type": "无法判别时记为未知"
+        }
+      }
+    },
+    {
+      "id": "R22",
+      "kind": "action",
+      "x": 1674,
+      "y": 1540,
+      "title": "并行判别小试",
+      "detail": "各写可推翻的预测",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "备选解释"
+        },
+        "o": {
+          "dir": "out",
+          "type": "判别证据"
+        }
+      }
+    },
+    {
+      "id": "R23",
+      "kind": "action",
+      "x": 2160,
+      "y": 1540,
+      "title": "同口径复核",
+      "detail": "重现、反证与代价",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "判别证据"
+        },
+        "o": {
+          "dir": "out",
+          "type": "核验结论"
+        }
+      }
+    },
+    {
+      "id": "R24",
+      "kind": "store",
+      "x": 2646,
+      "y": 1540,
+      "title": "写回探索记录",
+      "detail": "保留、换路或未知",
+      "sheet": "R",
+      "ports": {
+        "i": {
+          "dir": "in",
+          "type": "核验结论"
+        },
+        "o": {
+          "dir": "out",
+          "type": "分支账"
+        },
+        "u": {
+          "dir": "in",
+          "type": "无法判别时记为未知"
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "A01",
+      "src": "E01.o",
+      "dst": "E02.i",
+      "payload": "目标",
+      "gate": "按项目转派",
+      "kind": "control",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      },
+      "via": "always_on_agent"
+    },
+    {
+      "id": "A02",
+      "src": "E02.o",
+      "dst": "E03.i",
+      "payload": "工作单",
+      "gate": "目标已对齐",
+      "kind": "control",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "A03",
+      "src": "E03.y",
+      "dst": "E04.i",
+      "payload": "许可",
+      "gate": "一处一写手",
+      "kind": "permission",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "A04",
+      "src": "E04.c",
+      "dst": "E05.i",
+      "payload": "接口工单",
+      "gate": "责任人确认",
+      "kind": "control",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "A05",
+      "src": "E05.o",
+      "dst": "E06.i",
+      "payload": "真接口",
+      "gate": "版本已确认",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "A06",
+      "src": "E06.y",
+      "dst": "E22.i",
+      "payload": "匹配凭据",
+      "gate": "必需项已齐",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "A07",
+      "src": "E22.o",
+      "dst": "E07.i",
+      "payload": "同版产物",
+      "gate": "复测已留证",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "A08",
+      "src": "E03.n",
+      "dst": "E09.i",
+      "payload": "缺口",
+      "gate": "允许申请",
+      "kind": "permission",
+      "loop": null,
+      "wire": {
+        "side": [
+          "t-50",
+          "r"
+        ],
+        "bends": [
+          [
+            1138,
+            612
+          ]
+        ],
+        "label": [
+          1002,
+          612
+        ]
+      }
+    },
+    {
+      "id": "A09",
+      "src": "E09.o",
+      "dst": "E01.i",
+      "payload": "申请",
+      "gate": "经常驻助手",
+      "kind": "permission",
+      "loop": "L1",
+      "wire": {
+        "side": [
+          "l",
+          "t"
+        ],
+        "bends": [
+          [
+            216,
+            612
+          ]
+        ],
+        "label": [
+          387,
+          612
+        ]
+      },
+      "via": "always_on_agent"
+    },
+    {
+      "id": "A10",
+      "src": "E01.a",
+      "dst": "E03.a",
+      "payload": "答复",
+      "gate": "回原单核对获准项",
+      "kind": "permission",
+      "loop": null,
+      "wire": {
+        "side": [
+          "b-55",
+          "b"
+        ],
+        "bends": [
+          [
+            161,
+            1530
+          ],
+          [
+            1188,
+            1530
+          ]
+        ],
+        "label": [
+          662,
+          1530
+        ]
+      },
+      "via": "always_on_agent"
+    },
+    {
+      "id": "A11",
+      "src": "E01.x",
+      "dst": "E11.i",
+      "payload": "停止",
+      "gate": "机主随时叫停",
+      "kind": "permission",
+      "loop": null,
+      "wire": {
+        "side": [
+          "l",
+          "l"
+        ],
+        "bends": [
+          [
+            30,
+            940
+          ],
+          [
+            30,
+            336
+          ]
+        ],
+        "label": [
+          302,
+          336
+        ]
+      },
+      "via": "always_on_agent"
+    },
+    {
+      "id": "A12",
+      "src": "E07.y",
+      "dst": "E08.i",
+      "payload": "结论",
+      "gate": "审核通过",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "A13",
+      "src": "E06.n",
+      "dst": "E04.f",
+      "payload": "差异单",
+      "gate": "只返工受影响的原支线，重新核对版本",
+      "kind": "control",
+      "loop": "L2",
+      "wire": {
+        "side": [
+          "b126",
+          "b-120"
+        ],
+        "bends": [
+          [
+            2772,
+            1640
+          ],
+          [
+            1554,
+            1640
+          ]
+        ],
+        "label": [
+          2180,
+          1640
+        ]
+      }
+    },
+    {
+      "id": "A14",
+      "src": "E07.n",
+      "dst": "E03.f",
+      "payload": "退修单",
+      "gate": "回原线核权，重验受影响的下游",
+      "kind": "control",
+      "loop": "L3",
+      "wire": {
+        "side": [
+          "b",
+          "b65"
+        ],
+        "bends": [
+          [
+            3618,
+            1784
+          ],
+          [
+            1253,
+            1784
+          ]
+        ],
+        "label": [
+          2260,
+          1784
+        ]
+      }
+    },
+    {
+      "id": "A15",
+      "src": "E22.q",
+      "dst": "E12.i",
+      "payload": "查单",
+      "gate": "失联或恢复先核对",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "t-60",
+          "b-60"
+        ],
+        "bends": [],
+        "label": [
+          3050,
+          755,
+          "l"
+        ]
+      }
+    },
+    {
+      "id": "A16",
+      "src": "E12.y",
+      "dst": "E22.b",
+      "payload": "原证",
+      "gate": "只补回执",
+      "kind": "data",
+      "loop": "L4",
+      "wire": {
+        "side": [
+          "b60",
+          "t60"
+        ],
+        "bends": [],
+        "label": [
+          3213,
+          730,
+          "r"
+        ]
+      }
+    },
+    {
+      "id": "A17",
+      "src": "E12.n",
+      "dst": "E13.i",
+      "payload": "疑单",
+      "gate": "结果不明",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "A18",
+      "src": "E08.s",
+      "dst": "E14.i",
+      "payload": "状态",
+      "gate": "只读不回写",
+      "kind": "status",
+      "loop": null,
+      "wire": {
+        "side": [
+          "t",
+          "b"
+        ],
+        "bends": [],
+        "label": [
+          4082,
+          688,
+          "l"
+        ]
+      }
+    },
+    {
+      "id": "A19",
+      "src": "E08.o",
+      "dst": "E15.i",
+      "payload": "待发候选",
+      "gate": "独审通过且版本未变",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "b",
+          "t"
+        ],
+        "bends": [],
+        "label": [
+          4078,
+          1512,
+          "l"
+        ]
+      }
+    },
+    {
+      "id": "A20",
+      "src": "E18.o",
+      "dst": "E15.p",
+      "payload": "授权依据",
+      "gate": "原许可适用，未撤回且政策允许",
+      "kind": "permission",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "A21",
+      "src": "E15.y",
+      "dst": "E16.i",
+      "payload": "交接单",
+      "gate": "许可和独审齐全",
+      "kind": "permission",
+      "loop": null,
+      "wire": {
+        "side": [
+          "b",
+          "t"
+        ],
+        "bends": [],
+        "label": [
+          4082,
+          2505,
+          "l"
+        ]
+      }
+    },
+    {
+      "id": "A22",
+      "src": "E15.n",
+      "dst": "E17.i",
+      "payload": "停发",
+      "gate": "拒绝或无需发",
+      "kind": "permission",
+      "loop": null,
+      "wire": {
+        "side": [
+          "b-65",
+          "t"
+        ],
+        "bends": [
+          [
+            4039,
+            2350
+          ],
+          [
+            3684,
+            2350
+          ]
+        ],
+        "label": [
+          3867,
+          2350
+        ]
+      }
+    },
+    {
+      "id": "A23",
+      "src": "E03.x",
+      "dst": "E11.d",
+      "payload": "限制",
+      "gate": "撤回、越权或拒绝",
+      "kind": "permission",
+      "loop": null,
+      "wire": {
+        "side": [
+          "t60",
+          "r"
+        ],
+        "bends": [
+          [
+            1248,
+            336
+          ]
+        ],
+        "label": [
+          1053,
+          336
+        ]
+      }
+    },
+    {
+      "id": "A24",
+      "src": "E12.z",
+      "dst": "E03.k",
+      "payload": "重核单",
+      "gate": "证实未执行才回原单验权",
+      "kind": "control",
+      "loop": "L5",
+      "wire": {
+        "side": [
+          "t",
+          "t124"
+        ],
+        "bends": [
+          [
+            3132,
+            224
+          ],
+          [
+            1312,
+            224
+          ]
+        ],
+        "label": [
+          2180,
+          288,
+          "c"
+        ]
+      }
+    },
+    {
+      "id": "A25",
+      "src": "E02.q",
+      "dst": "E20.i",
+      "payload": "核对项",
+      "gate": "先对齐或有关键歧义",
+      "kind": "control",
+      "loop": null,
+      "wire": {
+        "side": [
+          "b-116",
+          "t21"
+        ],
+        "bends": [],
+        "label": [
+          563,
+          1137,
+          "l"
+        ]
+      }
+    },
+    {
+      "id": "A26",
+      "src": "E20.o",
+      "dst": "E01.q",
+      "payload": "复述",
+      "gate": "只问必要项",
+      "kind": "control",
+      "loop": "L6",
+      "wire": {
+        "side": [
+          "l",
+          "b55"
+        ],
+        "bends": [
+          [
+            271,
+            1320
+          ]
+        ],
+        "label": [
+          351,
+          1320
+        ]
+      },
+      "via": "always_on_agent"
+    },
+    {
+      "id": "A27",
+      "src": "E15.q",
+      "dst": "E19.i",
+      "payload": "待补项",
+      "gate": "许可未覆盖且可申请",
+      "kind": "permission",
+      "loop": null,
+      "wire": {
+        "side": [
+          "b-122",
+          "t"
+        ],
+        "bends": [
+          [
+            3982,
+            2245
+          ],
+          [
+            3424,
+            2245
+          ]
+        ],
+        "label": [
+          3617,
+          2245
+        ]
+      }
+    },
+    {
+      "id": "A28",
+      "src": "E19.o",
+      "dst": "E21.i",
+      "payload": "申请",
+      "gate": "合并后转达",
+      "kind": "permission",
+      "loop": null,
+      "wire": {
+        "side": [
+          "l",
+          "r"
+        ],
+        "bends": [],
+        "label": null
+      },
+      "via": "always_on_agent"
+    },
+    {
+      "id": "A29",
+      "src": "E21.o",
+      "dst": "E18.i",
+      "payload": "答复",
+      "gate": "按实际决定记录",
+      "kind": "permission",
+      "loop": "L7",
+      "wire": {
+        "side": [
+          "t",
+          "l"
+        ],
+        "bends": [
+          [
+            2874,
+            2070
+          ]
+        ],
+        "label": [
+          2895,
+          2258,
+          "r"
+        ]
+      },
+      "via": "always_on_agent"
+    },
+    {
+      "id": "A30",
+      "src": "E04.d0",
+      "dst": "E23.i",
+      "payload": "课题",
+      "gate": "范围清楚",
+      "kind": "soft",
+      "loop": null,
+      "wire": {
+        "side": [
+          "t-65",
+          "l"
+        ],
+        "bends": [
+          [
+            1609,
+            427
+          ]
+        ],
+        "label": [
+          1810,
+          427
+        ]
+      }
+    },
+    {
+      "id": "A31",
+      "src": "E23.o",
+      "dst": "E06.d0",
+      "payload": "草稿",
+      "gate": "临时未验",
+      "kind": "soft",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "t64"
+        ],
+        "bends": [
+          [
+            2710,
+            427
+          ]
+        ],
+        "label": [
+          2505,
+          427
+        ]
+      }
+    },
+    {
+      "id": "A32",
+      "src": "E04.d1",
+      "dst": "E24.i",
+      "payload": "场景",
+      "gate": "目标清楚",
+      "kind": "soft",
+      "loop": null,
+      "wire": {
+        "side": [
+          "t65",
+          "l"
+        ],
+        "bends": [
+          [
+            1739,
+            680
+          ]
+        ],
+        "label": [
+          1882,
+          680
+        ]
+      }
+    },
+    {
+      "id": "A33",
+      "src": "E24.o",
+      "dst": "E06.d1",
+      "payload": "原型",
+      "gate": "临时未验",
+      "kind": "soft",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "t-64"
+        ],
+        "bends": [
+          [
+            2582,
+            680
+          ]
+        ],
+        "label": [
+          2444,
+          680
+        ]
+      }
+    },
+    {
+      "id": "A34",
+      "src": "E04.d2",
+      "dst": "E25.i",
+      "payload": "暂定字段",
+      "gate": "假设可撤",
+      "kind": "soft",
+      "loop": null,
+      "wire": {
+        "side": [
+          "b65",
+          "l"
+        ],
+        "bends": [
+          [
+            1739,
+            1200
+          ]
+        ],
+        "label": [
+          1882,
+          1200
+        ]
+      }
+    },
+    {
+      "id": "A35",
+      "src": "E25.o",
+      "dst": "E06.d2",
+      "payload": "替身",
+      "gate": "临时未验",
+      "kind": "soft",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "b-64"
+        ],
+        "bends": [
+          [
+            2582,
+            1200
+          ]
+        ],
+        "label": [
+          2444,
+          1200
+        ]
+      }
+    },
+    {
+      "id": "A36",
+      "src": "E04.d3",
+      "dst": "E26.i",
+      "payload": "边界",
+      "gate": "验收已定",
+      "kind": "soft",
+      "loop": null,
+      "wire": {
+        "side": [
+          "b-65",
+          "l"
+        ],
+        "bends": [
+          [
+            1609,
+            1460
+          ]
+        ],
+        "label": [
+          1810,
+          1460
+        ]
+      }
+    },
+    {
+      "id": "A37",
+      "src": "E26.o",
+      "dst": "E06.d3",
+      "payload": "夹具",
+      "gate": "临时未验",
+      "kind": "soft",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "b64"
+        ],
+        "bends": [
+          [
+            2710,
+            1460
+          ]
+        ],
+        "label": [
+          2505,
+          1460
+        ]
+      }
+    },
+    {
+      "id": "A38",
+      "src": "E27.o",
+      "dst": "E02.r",
+      "payload": "续办单",
+      "gate": "核现权与新要求",
+      "kind": "control",
+      "loop": null,
+      "wire": {
+        "side": [
+          "t-120",
+          "b120"
+        ],
+        "bends": [
+          [
+            844,
+            1110
+          ],
+          [
+            822,
+            1110
+          ]
+        ],
+        "label": [
+          867,
+          1125,
+          "r"
+        ]
+      }
+    },
+    {
+      "id": "X01",
+      "src": "E04.r",
+      "dst": "R01.j",
+      "payload": "科研工单",
+      "gate": "已获准研究",
+      "kind": "control",
+      "loop": null,
+      "portal": {
+        "E": [
+          "t-120",
+          308,
+          255,
+          548,
+          "l"
+        ],
+        "R": [
+          "t",
+          349,
+          260,
+          562,
+          "r"
+        ]
+      }
+    },
+    {
+      "id": "X02",
+      "src": "R14.r",
+      "dst": "E06.r",
+      "payload": "研究回执",
+      "gate": "同单同版核证",
+      "kind": "data",
+      "loop": null,
+      "portal": {
+        "E": [
+          "t120",
+          308,
+          255,
+          550,
+          "r"
+        ],
+        "R": [
+          "b",
+          1820,
+          255,
+          1715,
+          "l"
+        ]
+      }
+    },
+    {
+      "id": "B01",
+      "src": "R01.o",
+      "dst": "R02.i",
+      "payload": "目标",
+      "gate": "范围清楚",
+      "kind": "control",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "B02",
+      "src": "R02.o",
+      "dst": "R03.i",
+      "payload": "来源单",
+      "gate": "逐项核查",
+      "kind": "permission",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "B03",
+      "src": "R03.y",
+      "dst": "R04.i",
+      "payload": "许可",
+      "gate": "核准范围",
+      "kind": "permission",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "B04",
+      "src": "R04.y",
+      "dst": "R05.i",
+      "payload": "干预选项",
+      "gate": "允许才选",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "B05",
+      "src": "R05.o",
+      "dst": "R06.i",
+      "payload": "方法组合",
+      "gate": "证据可得",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "B06",
+      "src": "R06.o",
+      "dst": "R07.i",
+      "payload": "方案",
+      "gate": "可免预试",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "B07",
+      "src": "R07.o",
+      "dst": "R08.i",
+      "payload": "取证记录",
+      "gate": "可追溯",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "B08",
+      "src": "R08.y",
+      "dst": "R09.i",
+      "payload": "判断依据",
+      "gate": "独立核实",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "B09",
+      "src": "R03.n",
+      "dst": "R10.i",
+      "payload": "限制",
+      "gate": "拒绝或撤回",
+      "kind": "permission",
+      "loop": null,
+      "wire": {
+        "side": [
+          "b",
+          "t"
+        ],
+        "bends": [],
+        "label": [
+          1094,
+          962,
+          "l"
+        ]
+      }
+    },
+    {
+      "id": "B10",
+      "src": "R04.n",
+      "dst": "R11.i",
+      "payload": "替代",
+      "gate": "不宜干预",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "b",
+          "t"
+        ],
+        "bends": [],
+        "label": [
+          1586,
+          962,
+          "l"
+        ]
+      }
+    },
+    {
+      "id": "B11",
+      "src": "R11.o",
+      "dst": "R05.n",
+      "payload": "观察等",
+      "gate": "核对假设",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "b"
+        ],
+        "bends": [
+          [
+            2160,
+            1080
+          ]
+        ],
+        "label": [
+          1978,
+          1080
+        ]
+      }
+    },
+    {
+      "id": "B12",
+      "src": "R07.c",
+      "dst": "R13.i",
+      "payload": "核查请求",
+      "gate": "有可检视记录",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "t72",
+          "l"
+        ],
+        "bends": [
+          [
+            3204,
+            413
+          ]
+        ],
+        "label": [
+          3346,
+          413
+        ]
+      }
+    },
+    {
+      "id": "B13",
+      "src": "R13.o",
+      "dst": "R08.c",
+      "payload": "复核结果",
+      "gate": "独立检视",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "b",
+          "t"
+        ],
+        "bends": [],
+        "label": [
+          3595,
+          566,
+          "l"
+        ]
+      }
+    },
+    {
+      "id": "B14",
+      "src": "R09.o",
+      "dst": "R14.i",
+      "payload": "结果包",
+      "gate": "核对完整性",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "b",
+          "t"
+        ],
+        "bends": [],
+        "label": [
+          4082,
+          1110,
+          "l"
+        ]
+      }
+    },
+    {
+      "id": "B15",
+      "src": "R08.n",
+      "dst": "R19.i",
+      "payload": "疑点",
+      "gate": "证据矛盾或不足",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "b",
+          "t70"
+        ],
+        "bends": [
+          [
+            3618,
+            1328
+          ],
+          [
+            286,
+            1328
+          ]
+        ],
+        "label": [
+          2862,
+          1383,
+          "c"
+        ]
+      }
+    },
+    {
+      "id": "B16",
+      "src": "R12.n",
+      "dst": "R14.f",
+      "payload": "归档单",
+      "gate": "已达目标、无可行方案或触发止损",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "B17",
+      "src": "R12.y",
+      "dst": "R02.n",
+      "payload": "保留原目标，按新证据修订下一轮",
+      "gate": "仅续获准步骤，重核方法、预算与权限",
+      "kind": "control",
+      "loop": "L8",
+      "wire": {
+        "side": [
+          "b",
+          "b"
+        ],
+        "bends": [
+          [
+            3132,
+            1818
+          ],
+          [
+            38,
+            1818
+          ],
+          [
+            38,
+            1095
+          ],
+          [
+            702,
+            1095
+          ]
+        ],
+        "label": [
+          866,
+          1818
+        ]
+      }
+    },
+    {
+      "id": "B18",
+      "src": "R03.s",
+      "dst": "R15.i",
+      "payload": "检索范围",
+      "gate": "来源可用",
+      "kind": "permission",
+      "loop": null,
+      "wire": {
+        "side": [
+          "t",
+          "b"
+        ],
+        "bends": [],
+        "label": [
+          1165,
+          584,
+          "l"
+        ]
+      }
+    },
+    {
+      "id": "B19",
+      "src": "R15.o",
+      "dst": "R16.i",
+      "payload": "证据卡",
+      "gate": "标明缺口",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "B20",
+      "src": "R16.o",
+      "dst": "R17.i",
+      "payload": "风险清单",
+      "gate": "可按需简写",
+      "kind": "control",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "B21",
+      "src": "R17.o",
+      "dst": "R05.s",
+      "payload": "可行依据",
+      "gate": "说明适用边界",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "b",
+          "t"
+        ],
+        "bends": [],
+        "label": [
+          2136,
+          580,
+          "l"
+        ]
+      }
+    },
+    {
+      "id": "B22",
+      "src": "R17.f",
+      "dst": "R15.b",
+      "payload": "补查单",
+      "gate": "有明确缺口且可补查",
+      "kind": "control",
+      "loop": "L9",
+      "wire": {
+        "side": [
+          "t",
+          "t"
+        ],
+        "bends": [
+          [
+            2160,
+            230
+          ],
+          [
+            1188,
+            230
+          ]
+        ],
+        "label": [
+          1674,
+          281,
+          "c"
+        ]
+      }
+    },
+    {
+      "id": "B23",
+      "src": "R06.c",
+      "dst": "R18.i",
+      "payload": "预试方案",
+      "gate": "适用时才做",
+      "kind": "control",
+      "loop": null,
+      "wire": {
+        "side": [
+          "t",
+          "b"
+        ],
+        "bends": [],
+        "label": [
+          2622,
+          585,
+          "l"
+        ]
+      }
+    },
+    {
+      "id": "B24",
+      "src": "R18.o",
+      "dst": "R07.p",
+      "payload": "预试记录",
+      "gate": "异常转诊断",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "t-72"
+        ],
+        "bends": [
+          [
+            3060,
+            413
+          ]
+        ],
+        "label": [
+          2916,
+          413
+        ]
+      }
+    },
+    {
+      "id": "B25",
+      "src": "R07.t",
+      "dst": "R19.m",
+      "payload": "监测信号",
+      "gate": "停滞、漂移或代价异常",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "b",
+          "t-70"
+        ],
+        "bends": [
+          [
+            3132,
+            1230
+          ],
+          [
+            146,
+            1230
+          ]
+        ],
+        "label": [
+          2450,
+          1176,
+          "c"
+        ]
+      }
+    },
+    {
+      "id": "B26",
+      "src": "R19.o",
+      "dst": "R20.i",
+      "payload": "问题单",
+      "gate": "保留现场",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "B27",
+      "src": "R20.o",
+      "dst": "R21.i",
+      "payload": "查证方向",
+      "gate": "分清疑点",
+      "kind": "control",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "B28",
+      "src": "R21.o",
+      "dst": "R22.i",
+      "payload": "备选解释",
+      "gate": "允许试验",
+      "kind": "control",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "B29",
+      "src": "R22.o",
+      "dst": "R23.i",
+      "payload": "判别证据",
+      "gate": "含反例",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "B30",
+      "src": "R23.o",
+      "dst": "R24.i",
+      "payload": "核验结论",
+      "gate": "口径一致",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "B31",
+      "src": "R24.o",
+      "dst": "R12.i",
+      "payload": "分支账",
+      "gate": "含失败项",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "r",
+          "l"
+        ],
+        "bends": [],
+        "label": null
+      }
+    },
+    {
+      "id": "B32",
+      "src": "R21.u",
+      "dst": "R24.u",
+      "payload": "无法判别时记为未知",
+      "gate": "无可靠资料和可行检验时，不宣称首创",
+      "kind": "data",
+      "loop": null,
+      "wire": {
+        "side": [
+          "b",
+          "b"
+        ],
+        "bends": [
+          [
+            1188,
+            1705
+          ],
+          [
+            2646,
+            1705
+          ]
+        ],
+        "label": [
+          1917,
+          1705
+        ]
+      }
+    },
+    {
+      "id": "B33",
+      "src": "R14.x",
+      "dst": "R12.f",
+      "payload": "漏项单",
+      "gate": "仅补缺失项",
+      "kind": "data",
+      "loop": "L10",
+      "wire": {
+        "side": [
+          "t-100",
+          "t80"
+        ],
+        "bends": [
+          [
+            4004,
+            1390
+          ],
+          [
+            3212,
+            1390
+          ]
+        ],
+        "label": [
+          3808,
+          1390
+        ]
+      }
+    }
+  ],
+  "interfaces": [
+    "X01",
+    "X02"
+  ],
+  "loops": [
+    {
+      "id": "L1",
+      "reason": "执行缺口归集",
+      "stop": "只问未覆盖且可申请的部分，拒绝或无答复不继续受限步"
+    },
+    {
+      "id": "L2",
+      "reason": "接口不匹配",
+      "stop": "按差异只退受影响支线，匹配或止损后结束"
+    },
+    {
+      "id": "L3",
+      "reason": "独审退修",
+      "stop": "原执行线修复后重核版本、范围与证据"
+    },
+    {
+      "id": "L4",
+      "reason": "补原证",
+      "stop": "成功只补记一次，重复或冲突不得再次写入"
+    },
+    {
+      "id": "L5",
+      "reason": "确认未执行",
+      "stop": "有未落地证据且权限仍有效才重核，否则停写"
+    },
+    {
+      "id": "L6",
+      "reason": "关键条件不明",
+      "stop": "已有依据或可逆细节不重复询问"
+    },
+    {
+      "id": "L7",
+      "reason": "发布许可不足",
+      "stop": "仅项目总控经常驻助手转达，已有许可覆盖不重问"
+    },
+    {
+      "id": "L8",
+      "reason": "运行中发现疑点后主动查证与换路",
+      "stop": "达标、止损或无可行判别时核账归档。未知不能当成首创"
+    },
+    {
+      "id": "L10",
+      "reason": "归档不全",
+      "stop": "补齐原记录再核，无法补证时保留未决，绝不填造结果"
+    },
+    {
+      "id": "L9",
+      "reason": "补查原始证据",
+      "stop": "在剩余预算内补查新线索，无新线索则注明限制与未决项"
+    }
+  ],
+  "roles": [
+    {
+      "id": "P0",
+      "name": "项目总控",
+      "draft": "梳理范围和问题",
+      "soft": [
+        "P1"
+      ],
+      "hard": {},
+      "gate": "机主目标和权限明确",
+      "permission": "协调",
+      "output": "范围工单",
+      "signoff": "目标与边界",
+      "escalate": "常驻助手",
+      "face": [
+        "梳理范围和问题",
+        "机主目标和权限明确",
+        "范围工单",
+        "常驻助手"
+      ]
+    },
+    {
+      "id": "P1",
+      "name": "架构与领域",
+      "draft": "列接口假设",
+      "soft": [
+        "P0",
+        "P2"
+      ],
+      "hard": {
+        "P0": "范围工单"
+      },
+      "gate": "范围工单确认",
+      "permission": "定义接口",
+      "output": "接口契约",
+      "signoff": "领域约束与接口",
+      "escalate": "P0",
+      "face": [
+        "列接口假设",
+        "范围工单确认",
+        "接口契约",
+        "P0"
+      ]
+    },
+    {
+      "id": "P2",
+      "name": "美术与交互",
+      "draft": "试画流程和状态",
+      "soft": [
+        "P1"
+      ],
+      "hard": {
+        "P1": "接口契约"
+      },
+      "gate": "已核对接口状态",
+      "permission": "设计交互",
+      "output": "交互原型",
+      "signoff": "流程与视觉状态",
+      "escalate": "P0",
+      "face": [
+        "试画流程和状态",
+        "已核对接口状态",
+        "交互原型",
+        "P0"
+      ]
+    },
+    {
+      "id": "P3",
+      "name": "前端",
+      "draft": "用假数据搭页面",
+      "soft": [
+        "P1",
+        "P2"
+      ],
+      "hard": {
+        "P1": "接口契约",
+        "P2": "交互原型"
+      },
+      "gate": "接口与原型一致",
+      "permission": "制作前端",
+      "output": "前端构件",
+      "signoff": "交互与接口适配",
+      "escalate": "P0",
+      "face": [
+        "用假数据搭页面",
+        "接口与原型一致",
+        "前端构件",
+        "P0"
+      ]
+    },
+    {
+      "id": "P4",
+      "name": "后端",
+      "draft": "写模拟服务",
+      "soft": [
+        "P1"
+      ],
+      "hard": {
+        "P1": "接口契约"
+      },
+      "gate": "符合接口与约束",
+      "permission": "制作后端",
+      "output": "后端构件",
+      "signoff": "数据与错误处理",
+      "escalate": "P0",
+      "face": [
+        "写模拟服务",
+        "符合接口与约束",
+        "后端构件",
+        "P0"
+      ]
+    },
+    {
+      "id": "P5",
+      "name": "集成",
+      "draft": "准备联调夹具",
+      "soft": [
+        "P3",
+        "P4"
+      ],
+      "hard": {
+        "P3": "前端构件",
+        "P4": "后端构件"
+      },
+      "gate": "前后端同版匹配",
+      "permission": "集成构件",
+      "output": "集成版本",
+      "signoff": "构件兼容性",
+      "escalate": "P0",
+      "face": [
+        "准备联调夹具",
+        "前后端同版匹配",
+        "集成版本",
+        "P0"
+      ]
+    },
+    {
+      "id": "P6",
+      "name": "测试",
+      "draft": "编写用例和反例",
+      "soft": [
+        "P1",
+        "P5"
+      ],
+      "hard": {
+        "P5": "集成版本"
+      },
+      "gate": "取得同版集成件",
+      "permission": "运行测试",
+      "output": "同版测试证据",
+      "signoff": "用例与复测结果",
+      "escalate": "P0",
+      "face": [
+        "编写用例和反例",
+        "取得同版集成件",
+        "同版测试证据",
+        "P0"
+      ]
+    },
+    {
+      "id": "P7",
+      "name": "独立审核",
+      "draft": "列独审检查项",
+      "soft": [
+        "P0",
+        "P6"
+      ],
+      "hard": {
+        "P6": "同版测试证据"
+      },
+      "gate": "未参与制作且同版可验",
+      "permission": "独立审查",
+      "output": "独审结论",
+      "signoff": "结论与退修依据",
+      "escalate": "P0",
+      "face": [
+        "列独审检查项",
+        "未参与制作且同版可验",
+        "独审结论",
+        "P0"
+      ]
+    },
+    {
+      "id": "P8",
+      "name": "授权决策",
+      "draft": "梳理现有许可",
+      "soft": [
+        "P0"
+      ],
+      "hard": {
+        "P0": "范围工单"
+      },
+      "gate": "机主许可适用",
+      "permission": "核对许可",
+      "output": "许可核对结果",
+      "signoff": "范围与明示限制",
+      "escalate": "P0",
+      "face": [
+        "梳理现有许可",
+        "机主许可适用",
+        "许可核对结果",
+        "P0"
+      ]
+    },
+    {
+      "id": "P9",
+      "name": "发布",
+      "draft": "准备交付清单",
+      "soft": [
+        "P5",
+        "P7",
+        "P8"
+      ],
+      "hard": {
+        "P7": "独审结论",
+        "P8": "许可核对结果"
+      },
+      "gate": "独审通过且许可适用",
+      "permission": "交付",
+      "output": "目标端回执",
+      "signoff": "同版目标端回执",
+      "escalate": "P0",
+      "face": [
+        "准备交付清单",
+        "独审通过且许可适用",
+        "目标端回执",
+        "P0"
+      ]
+    }
+  ],
+  "methods": [
+    {
+      "id": "M01",
+      "name": "探索与发现",
+      "face": [
+        "现象未知，先寻找线索",
+        "描述分布，比较模式与异常",
+        "选择偏差与偶然发现",
+        "保留搜索记录，另行确认"
+      ],
+      "questions": [
+        "explore"
+      ],
+      "sources": [
+        "observations",
+        "measurements",
+        "texts",
+        "simulation",
+        "studies"
+      ]
+    },
+    {
+      "id": "M02",
+      "name": "理论与证明",
+      "face": [
+        "命题在何种前提下成立",
+        "演绎推导，构造反例",
+        "隐含假设与证明缺口",
+        "列明前提，独立逐步核证"
+      ],
+      "questions": [
+        "prove"
+      ],
+      "sources": [
+        "axioms"
+      ]
+    },
+    {
+      "id": "M03",
+      "name": "观察与因果",
+      "face": [
+        "能观察，难以直接干预",
+        "比较可比组，核因果识别假设",
+        "混杂、选择偏差与反向因果",
+        "留因果图与敏感性分析"
+      ],
+      "questions": [
+        "associate",
+        "cause"
+      ],
+      "sources": [
+        "observations"
+      ]
+    },
+    {
+      "id": "M04",
+      "name": "设计实验",
+      "face": [
+        "可操纵单因素或多因素",
+        "随机化、区组、全因子或分数因子",
+        "交互混杂与样本不足",
+        "存分配表，重复或补组确认"
+      ],
+      "questions": [
+        "experiment",
+        "cause"
+      ],
+      "sources": [
+        "trial"
+      ]
+    },
+    {
+      "id": "M05",
+      "name": "序贯与自适应",
+      "face": [
+        "须分期判断或调整分配",
+        "预设中期分析与适应规则",
+        "反复查看会放大误判风险",
+        "留决策轨迹，复核误差控制"
+      ],
+      "questions": [
+        "adapt"
+      ],
+      "sources": [
+        "trial",
+        "observations",
+        "simulation",
+        "measurements"
+      ]
+    },
+    {
+      "id": "M06",
+      "name": "模拟与数值",
+      "face": [
+        "模型预测或数值求解",
+        "对照解析解或独立观测",
+        "模型偏差与离散误差",
+        "存参数与代码，核收敛性"
+      ],
+      "questions": [
+        "simulate"
+      ],
+      "sources": [
+        "simulation"
+      ]
+    },
+    {
+      "id": "M07",
+      "name": "测量与校准",
+      "face": [
+        "量值是否可信且可追溯",
+        "对照参考标准，重复测量",
+        "漂移、系统偏差与随机误差",
+        "留校准链与不确定度预算"
+      ],
+      "questions": [
+        "measure"
+      ],
+      "sources": [
+        "measurements"
+      ]
+    },
+    {
+      "id": "M08",
+      "name": "文献综合",
+      "face": [
+        "已有研究支持何种结论",
+        "系统综述，分层综合可比研究",
+        "发表偏差与研究异质性",
+        "存检索式与筛选理由，复核提取"
+      ],
+      "questions": [
+        "synthesize"
+      ],
+      "sources": [
+        "studies"
+      ]
+    },
+    {
+      "id": "M09",
+      "name": "定性与案例",
+      "face": [
+        "理解过程、意义与情境",
+        "多源互证，寻找相反案例",
+        "研究者立场与情境局限",
+        "留编码依据与反思记录"
+      ],
+      "questions": [
+        "interpret"
+      ],
+      "sources": [
+        "texts",
+        "observations"
+      ]
+    },
+    {
+      "id": "M10",
+      "name": "混合方法",
+      "face": [
+        "同时解释趋势与形成过程",
+        "整合定量和定性证据",
+        "样本错位与结论冲突",
+        "并列证据，追查不一致"
+      ],
+      "questions": [
+        "integrate"
+      ],
+      "sources": [
+        "texts",
+        "observations",
+        "measurements",
+        "trial",
+        "simulation",
+        "studies"
+      ]
+    },
+    {
+      "id": "M11",
+      "name": "复现与验证",
+      "face": [
+        "已有结果是否独立成立",
+        "同源复算或独立取证",
+        "共享偏差与适用范围变化",
+        "对齐版本，公开差异与边界"
+      ],
+      "questions": [
+        "verify"
+      ],
+      "sources": [
+        "prior_result"
+      ]
+    }
+  ],
+  "relations": {
+    "permission": "按原授权和真实限制逐步判断，适用且未撤回才允许",
+    "soft": "先做可撤回部分，标假设、版本、弃用成本与待核项；未验不计完成",
+    "data": "必需依赖只拦相应核验、合入或发布；按工单选择所需集合",
+    "control": "常驻助手按项目转派，项目总控在本项目内派工，子线只向直属上级报告",
+    "status": "只读证据投影，不控制执行或刷新进展时钟"
+  },
+  "routing": {
+    "inputs": [
+      "questions",
+      "sources",
+      "manipulable",
+      "constraints",
+      "budget",
+      "risks",
+      "checks",
+      "sequential_plan"
+    ],
+    "custom": "D-",
+    "combine": true,
+    "uniform_holdout": false,
+    "universal_score": false,
+    "require": [
+      "safety",
+      "ethics",
+      "authority"
+    ]
+  },
+  "gates": {
+    "E04": {
+      "all": [
+        "清楚的主题与工作边界",
+        "本步授权",
+        "单一写手",
+        "资源可用"
+      ],
+      "priority": [
+        "critical_path",
+        "unlocks",
+        "low_rework"
+      ],
+      "batches": true
+    },
+    "E06": {
+      "per_branch": true,
+      "provisional_is_verified": false,
+      "wait_only_for_relevant_interface": true,
+      "mismatch": "原支线重做差异项"
+    },
+    "E22": {
+      "join": "all_required_for_this_target",
+      "fresh_version": true,
+      "deduplicate": true
+    },
+    "E07": {
+      "non_author": true
+    },
+    "E15": {
+      "standing_grants": true,
+      "revoked": false,
+      "add_expiry": false,
+      "authority": "owner",
+      "actual_publish": false
+    },
+    "E02": {
+      "align_only": "wait_alignment",
+      "low_impact": "provisional",
+      "critical": "wait_input",
+      "current_overrides_history": true
+    },
+    "E27": {
+      "fresh_current_scope": true,
+      "restore_grants": false,
+      "in_flight": "reconcile",
+      "change_role": false
+    },
+    "R03": {
+      "requires": [
+        "safety",
+        "ethics",
+        "authority"
+      ]
+    },
+    "R05": {
+      "all": [
+        [
+          "B21"
+        ],
+        [
+          "B04",
+          "B11"
+        ]
+      ],
+      "multiple": true
+    },
+    "R07": {
+      "routes": [
+        "B06",
+        "B24"
+      ],
+      "failed_pilot": "B25",
+      "proceed_on_failed_pilot": false
+    },
+    "R08": {
+      "all": [
+        "B07",
+        "B13"
+      ],
+      "non_author": true
+    },
+    "R19": {
+      "any": [
+        "plateau",
+        "contradiction",
+        "unexpected_good",
+        "unexpected_bad",
+        "noise",
+        "insufficient_data",
+        "cost_imbalance",
+        "baseline_advanced"
+      ]
+    },
+    "R20": {
+      "classes": [
+        "measurement",
+        "implementation",
+        "assumption",
+        "method",
+        "goal_boundary"
+      ]
+    },
+    "R21": {
+      "records": [
+        "known",
+        "limits",
+        "unknown"
+      ],
+      "novelty_from_absence": false
+    },
+    "R22": {
+      "prerequisites": [
+        "authority",
+        "scope",
+        "resources",
+        "separate_writers",
+        "falsifiable_predictions"
+      ],
+      "parallel_when_independent": true
+    },
+    "R23": {
+      "same_baseline": true,
+      "same_metric": true,
+      "scope_change_new_version": true
+    },
+    "R24": {
+      "archive": [
+        "outcomes",
+        "deviations",
+        "evidence",
+        "pending"
+      ],
+      "retain_parent_goal": true
+    },
+    "R14": {
+      "require_complete_outcomes": true,
+      "include": [
+        "positive",
+        "negative",
+        "zero",
+        "failure",
+        "deviation",
+        "unknown"
+      ]
+    }
+  },
+  "branches": {
+    "notes": "E23",
+    "sketch": "E24",
+    "stub": "E25",
+    "fixture": "E26",
+    "contract": "E05"
+  },
+  "kit": "0.4.1",
+  "contract": {
+    "kit": "0.4.1",
+    "edition": "9.1",
+    "schema": "kit-flow/1",
+    "design": "logic-circuit-v8",
+    "binding": [
+      "project",
+      "target",
+      "task",
+      "round",
+      "version"
+    ],
+    "intent": [
+      "goal",
+      "deliverable",
+      "boundary",
+      "acceptance",
+      "assumptions"
+    ],
+    "checkpoint": [
+      "role",
+      "owner",
+      "in_flight",
+      "evidence",
+      "pending"
+    ],
+    "provisional": [
+      "assumptions",
+      "version",
+      "discard_cost",
+      "pending"
+    ],
+    "study": [
+      "sources",
+      "risks",
+      "alternatives",
+      "methods",
+      "plan",
+      "monitor",
+      "checks",
+      "outcomes",
+      "deviations"
+    ],
+    "explore": [
+      "signals",
+      "diagnosis",
+      "search",
+      "branches",
+      "baseline",
+      "metric",
+      "decision"
+    ],
+    "signals": [
+      "plateau",
+      "contradiction",
+      "unexpected_good",
+      "unexpected_bad",
+      "noise",
+      "insufficient_data",
+      "cost_imbalance",
+      "baseline_advanced"
+    ],
+    "classes": [
+      "measurement",
+      "implementation",
+      "assumption",
+      "method",
+      "goal_boundary"
+    ],
+    "roles": {
+      "coordinator": [
+        "P0"
+      ],
+      "planner": [
+        "P1"
+      ],
+      "executor": [
+        "P2",
+        "P3",
+        "P4",
+        "P5",
+        "P6"
+      ],
+      "reviewer": [
+        "P7"
+      ]
+    },
+    "host_only": [
+      "P8",
+      "P9"
+    ],
+    "platforms": {
+      "astra": [
+        "coordinator",
+        "planner",
+        "executor",
+        "reviewer"
+      ],
+      "deepseek": [
+        "executor"
+      ],
+      "agy": [
+        "executor"
+      ]
+    },
+    "states": {
+      "alignment": [
+        "aligned",
+        "wait_alignment",
+        "wait_input",
+        "ready",
+        "provisional",
+        "reconcile",
+        "blocked",
+        "stopped"
+      ],
+      "study": [
+        "planned",
+        "blocked",
+        "stopped",
+        "needs_evidence",
+        "archived",
+        "inconclusive"
+      ],
+      "handoff": [
+        "provisional",
+        "missing_scope",
+        "writer_conflict",
+        "not_authorized",
+        "wait_inputs",
+        "repair",
+        "review_conflict",
+        "wait_review",
+        "missing_permission",
+        "stop",
+        "ready_to_verify",
+        "verified"
+      ]
+    },
+    "artifacts": {
+      "source": "workflow.json",
+      "ports": "interfaces.md",
+      "coordination": "01-collaboration.png",
+      "research": "02-research.png",
+      "index": "README.md",
+      "guidance": "PROTOCOL.md",
+      "choices": "DECISIONS.md",
+      "references": "sources/README.md",
+      "topology": "03-conversation-topology.png",
+      "offline_view": "03-conversation-topology.html",
+      "conversations": "03-conversation-topology.json"
+    },
+    "anchors": {
+      "intake": [
+        "E02",
+        "E20",
+        "E27",
+        "E03"
+      ],
+      "concurrent": [
+        "E04",
+        "E05",
+        "E06",
+        "E22"
+      ],
+      "delivery": [
+        "E07",
+        "E08",
+        "E15",
+        "E16"
+      ],
+      "plan": [
+        "R15",
+        "R16",
+        "R17",
+        "R05",
+        "R06",
+        "R18"
+      ],
+      "runtime": [
+        "R07",
+        "R08",
+        "R19",
+        "R20",
+        "R21",
+        "R22",
+        "R23",
+        "R24",
+        "R12",
+        "R02"
+      ],
+      "account": [
+        "R13",
+        "R09",
+        "R14"
+      ]
+    },
+    "interfaces": {
+      "X01": "E04.r→R01.j",
+      "X02": "R14.r→E06.r"
+    },
+    "external_dispatch": false,
+    "auto_publish": false,
+    "hierarchy": {
+      "owner": "owner",
+      "entry": "always_on_agent",
+      "label": "Always On Agent",
+      "display_zh": "常驻助手",
+      "project_key": "project",
+      "project_lead": "P0",
+      "workers_report_to": "parent",
+      "grants_authority": false,
+      "requires_product": false,
+      "direct_worker_to_owner": false
+    }
+  }
+}

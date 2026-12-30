@@ -811,7 +811,16 @@ export class ToolRegistry {
       }
 
       Promise.resolve()
-        .then(() => def.handler(args ?? {}, execCtx))
+        .then(() => {
+          // An asynchronous policy check can outlive an evidence reference.
+          // Keep this local predicate out of plugin handler arguments.
+          const check = execCtx.isContextCurrent;
+          if (typeof check === 'function') {
+            delete execCtx.isContextCurrent;
+            if (!check()) return { ok: false, denied: true, errorCode: 'CONTEXT_CHANGED', error: 'context changed' };
+          }
+          return def.handler(args ?? {}, execCtx);
+        })
         .then(
           (value) => settleOnce({ kind: 'resolved', value }),
           (err) => settleOnce({ kind: 'rejected', err })

@@ -475,6 +475,90 @@ pub fn save_desktop_theme_pref(data_dir: &Path, theme: ThemeId) -> Result<(), St
 }
 
 /// Read the selected desktop shell from `desktop-prefs.json`. Older preference files default to Classic.
+/// One read for the layout, host and per-preset preferences. The old three
+/// root keys remain sufficient for clients that predate the profile map.
+#[derive(Default)]
+pub struct LayoutPrefs {
+    pub host: Option<DesktopShellMode>,
+    pub preset: Option<String>,
+    pub layout: Option<serde_json::Value>,
+    pub last_workspace: Option<crate::ui_preset::UiPreset>,
+}
+
+pub fn load_layout_prefs(dir: &Path) -> LayoutPrefs {
+    let Some(raw) = fs::read_to_string(dir.join(DESKTOP_PREFS_FILENAME)).ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else {
+        return LayoutPrefs::default();
+    };
+    LayoutPrefs {
+        host: raw.get("shellMode").and_then(|v| serde_json::from_value(v.clone()).ok()),
+        preset: raw.get("uiPreset").and_then(|v| v.as_str()).map(str::to_owned),
+        layout: raw.get("uiPresetLayout").cloned(),
+        last_workspace: raw.get("lastWorkspacePreset").and_then(|v| v.as_str())
+            .and_then(crate::ui_preset::UiPreset::parse),
+    }
+}
+
+pub(crate) fn load_wallpapers(dir: &Path) -> crate::app_background::Selections {
+    use crate::{app_background::Wallpaper,ui_preset::UiPreset};
+    let Some(raw)=fs::read_to_string(dir.join(DESKTOP_PREFS_FILENAME)).ok()
+        .and_then(|s|serde_json::from_str::<serde_json::Value>(&s).ok())
+        else {return Default::default();};
+    UiPreset::ALL.into_iter().filter_map(|preset|{
+        let id=preset.profile().id;
+        let choice:Wallpaper=serde_json::from_value(raw.get("uiWallpapers")?.get(id)?.clone()).ok()?;
+        choice.known().then(||(id.to_owned(),choice))
+    }).collect()
+}
+
+pub(crate) fn save_wallpaper(
+    dir:&Path, preset:crate::ui_preset::UiPreset, choice:&crate::app_background::Wallpaper
+)->Result<(),String>{
+    if !choice.known() {return Err("未知的背景资源".to_owned());}
+    let value=serde_json::to_value(choice).map_err(|e|e.to_string())?;
+    mutate_desktop_prefs(dir,|obj|{
+        let mut map=obj.get("uiWallpapers").and_then(|m|m.as_object()).cloned().unwrap_or_default();
+        map.insert(preset.profile().id.to_owned(),value);
+        obj.insert("uiWallpapers".to_owned(),serde_json::Value::Object(map));
+    })
+}
+
+pub fn saved_preset_layout(dir: &Path, preset: crate::ui_preset::UiPreset) -> Option<serde_json::Value> {
+    let raw = fs::read_to_string(dir.join(DESKTOP_PREFS_FILENAME)).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    value.get("uiPresetLayouts")?.get(preset.profile().id).filter(|x| x.is_object()).cloned()
+}
+
+pub fn save_layout_prefs(
+    dir: &Path,
+    preset: crate::ui_preset::UiPreset,
+    layout: &serde_json::Value,
+    previous: crate::ui_preset::UiPreset,
+) -> Result<(), String> {
+    use crate::ui_preset::UiPreset;
+    use serde_json::{Value, json};
+    let profile = preset.profile();
+    if !layout.is_object() { return Err("invalid layout".into()); }
+    let prior = if preset != UiPreset::Classic { preset } else { previous };
+    mutate_desktop_prefs(dir, |obj| {
+        let mut layouts = obj.get("uiPresetLayouts").and_then(Value::as_object)
+            .cloned().unwrap_or_default();
+        if let (Some(id), Some(saved)) = (
+            obj.get("uiPreset").and_then(Value::as_str).and_then(UiPreset::parse),
+            obj.get("uiPresetLayout").filter(|x| x.is_object()),
+        ) {
+            layouts.insert(id.profile().id.to_string(), saved.clone());
+        }
+        layouts.insert(profile.id.to_string(), layout.clone());
+        obj.insert("uiPresetLayouts".into(), Value::Object(layouts));
+        obj.insert("uiPreset".into(), json!(profile.id));
+        obj.insert("uiPresetLayout".into(), layout.clone());
+        obj.insert("shellMode".into(), json!(profile.host));
+        obj.insert("lastWorkspacePreset".into(), json!(prior.profile().id));
+    })
+}
+
+#[allow(dead_code)]
 pub fn load_desktop_shell_mode_pref(data_dir: &Path) -> DesktopShellMode {
     let path = data_dir.join(DESKTOP_PREFS_FILENAME);
     let Ok(raw) = fs::read_to_string(path) else {
@@ -493,12 +577,14 @@ pub fn load_desktop_shell_mode_pref(data_dir: &Path) -> DesktopShellMode {
         .unwrap_or_default()
 }
 
+#[allow(dead_code)]
 pub fn load_desktop_ui_preset_pref(data_dir: &Path) -> Option<String> {
     let raw = fs::read_to_string(data_dir.join(DESKTOP_PREFS_FILENAME)).ok()?;
     let value = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
     value.get("uiPreset")?.as_str().map(str::to_ascii_lowercase)
 }
 
+#[allow(dead_code)]
 pub fn load_desktop_ui_preset_layout_pref(data_dir: &Path) -> Option<serde_json::Value> {
     let raw = fs::read_to_string(data_dir.join(DESKTOP_PREFS_FILENAME)).ok()?;
     let value = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
@@ -506,6 +592,7 @@ pub fn load_desktop_ui_preset_layout_pref(data_dir: &Path) -> Option<serde_json:
 }
 
 /// Persist the shell selection while retaining unrelated desktop preferences.
+#[allow(dead_code)]
 pub fn save_desktop_shell_mode_pref(data_dir: &Path, mode: DesktopShellMode) -> Result<(), String> {
     mutate_desktop_prefs(data_dir, |obj| {
         obj.insert(
@@ -540,6 +627,7 @@ pub fn save_desktop_ion_window_mode_pref(
     })
 }
 
+#[allow(dead_code)]
 pub fn save_desktop_ui_preset_pref(data_dir: &Path, preset: &str) -> Result<(), String> {
     let normalized = preset.trim().to_ascii_lowercase();
     if normalized.is_empty()
@@ -558,12 +646,40 @@ pub fn save_desktop_ui_preset_pref(data_dir: &Path, preset: &str) -> Result<(), 
     })
 }
 
+#[allow(dead_code)]
 pub fn save_desktop_ui_preset_layout_pref(
     data_dir: &Path,
     layout: &serde_json::Value,
 ) -> Result<(), String> {
     mutate_desktop_prefs(data_dir, |obj| {
         obj.insert("uiPresetLayout".to_string(), layout.clone());
+    })
+}
+
+/// 读取 `desktop-prefs.json` 中的 ION 星潮物理光学协议参数（缺失或损坏时回退概念默认满血参数）。
+pub fn load_desktop_ion_optics_in_dir(data_dir: &Path) -> crate::ion::IonOpticsConfig {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return crate::ion::IonOpticsConfig::default();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return crate::ion::IonOpticsConfig::default();
+    };
+    val.get("ionOptics")
+        .and_then(|v| serde_json::from_value::<crate::ion::IonOpticsConfig>(v.clone()).ok())
+        .map(crate::ion::IonOpticsConfig::sanitized)
+        .unwrap_or_default()
+}
+
+/// 原子持久化 ION 星潮物理光学协议参数到 `desktop-prefs.json`。
+pub fn save_desktop_ion_optics_in_dir(
+    data_dir: &Path,
+    cfg: &crate::ion::IonOpticsConfig,
+) -> Result<(), String> {
+    let clean = cfg.sanitized();
+    let v = serde_json::to_value(clean).map_err(|e| format!("序列化 ION 光学参数失败: {e}"))?;
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert("ionOptics".to_string(), v);
     })
 }
 
@@ -3173,5 +3289,47 @@ mod tests {
         );
         assert!(!lock_path.exists());
         let _ = fs::remove_dir_all(&tmp_root);
+    }
+}
+
+#[cfg(test)]
+mod appearance_roundtrip {
+    use super::*;
+    use crate::ui_preset::UiPreset::*;
+    use serde_json::json;
+
+    #[test]
+    fn layout_switch_preserves_legacy_preferences_and_independent_profiles() {
+        let dir = std::env::temp_dir().join(format!("ags-layout-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let p = dir.join(DESKTOP_PREFS_FILENAME);
+        fs::write(&p, r#"{"customField":3,"uiPreset":"astral-island","shellMode":"tide-arc","uiPresetLayout":{"homeArc":true}}"#).unwrap();
+        save_layout_prefs(&dir, Classic, &json!({"homeArc":false}), IonStarTide).unwrap();
+        let prefs = load_layout_prefs(&dir);
+        assert_eq!(prefs.preset.as_deref(),Some("classic"));
+        assert_eq!(prefs.last_workspace,Some(IonStarTide));
+        assert_eq!(saved_preset_layout(&dir,IonStarTide).unwrap()["homeArc"], true);
+        save_layout_prefs(&dir, TideArc, &json!({"sidebarStyle":"coastal"}), IonStarTide).unwrap();
+        assert_eq!(load_layout_prefs(&dir).last_workspace,Some(TideArc));
+        assert_eq!(saved_preset_layout(&dir,Classic).unwrap()["homeArc"], false);
+        let content: serde_json::Value=serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(content["customField"],3);
+        use crate::app_background::Wallpaper;
+        save_wallpaper(&dir,Classic,&Wallpaper::Plain).unwrap();
+        save_wallpaper(&dir,TideArc,&Wallpaper::P3r("gpt_s2".into())).unwrap();
+        let walls=load_wallpapers(&dir);
+        assert_eq!(walls.len(),2);
+        assert_eq!(walls["classic"],Wallpaper::Plain);
+        assert_eq!(walls["tide-arc"],Wallpaper::P3r("gpt_s2".into()));
+        let mut after:serde_json::Value=serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        after.as_object_mut().unwrap().remove("uiWallpapers");
+        assert_eq!(content,after,"no other preference may change");
+        fs::write(&p, "{broken").unwrap();
+        assert!(save_wallpaper(&dir,Classic,&Wallpaper::Follow).is_err());
+        assert!(save_layout_prefs(&dir, IonStarTide, &json!({}), IonStarTide).is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(),"{broken");
+        fs::remove_file(p).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 }

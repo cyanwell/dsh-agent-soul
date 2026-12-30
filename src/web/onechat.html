@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="agentsoul-build" content="0.0.0">
+<meta name="referrer" content="no-referrer">
+<title>OneChat · AgentSoul</title>
+<link rel="stylesheet" href="/shared/tokens.css">
+<link rel="stylesheet" href="/shared/base.css">
+<link rel="stylesheet" href="/shared/components.css">
+<link rel="stylesheet" href="/shared/onechat.css">
+</head>
+<body>
+<main id="onechat" data-pane="chat">
+  <nav id="oc-tabs" aria-label="OneChat 分区">
+    <button type="button" data-pane="topics">话题</button>
+    <button type="button" data-pane="chat" aria-current="page">对话</button>
+    <button type="button" data-pane="context">上下文与任务</button>
+  </nav>
+  <aside class="oc-rail as-ui-panel" aria-label="话题列表">
+    <header class="oc-brand as-ui-section">
+      <div><h1>One<span>Chat</span></h1><p>同一工作区 · 独立上下文</p></div>
+      <button class="as-ui-icon" type="button" id="oc-new" disabled title="创建空话题" aria-label="创建空话题">＋</button>
+    </header>
+    <button id="oc-home" type="button"><i></i><span>主对话</span><small>自动分流</small></button>
+    <div id="oc-orbit" aria-label="最近活跃话题"></div>
+    <div id="oc-recent"><b>最近话题</b><span id="oc-count"></span></div>
+    <nav id="oc-topics" aria-label="已接入话题"></nav>
+    <div class="oc-foot">
+      <button type="button" class="as-ui-button" id="oc-link" hidden>接入刚才的常规会话</button>
+      <a href="/chat">返回常规对话</a>
+      <a href="/echo#delivery">ECHO 中枢 ↗</a>
+    </div>
+  </aside>
+  <section class="oc-room as-ui-panel" aria-labelledby="oc-title">
+    <header class="oc-bar as-ui-section">
+      <div class="oc-heading">
+        <span id="oc-route-tag" class="oc-caption">ONECHAT</span>
+        <h2 class="as-ui-title" id="oc-title">主对话</h2>
+        <p id="oc-subtitle"></p>
+      </div>
+      <div class="oc-actions">
+        <button class="as-ui-button" id="oc-context-toggle" type="button" data-pane="context">上下文</button>
+        <button id="oc-mode" class="as-ui-button" type="button" hidden>固定话题</button>
+        <button id="oc-archive" type="button" class="as-ui-icon" title="从 OneChat 移除，保留原会话" hidden>移除</button>
+      </div>
+    </header>
+    <div class="oc-reader" id="oc-reader" tabindex="0" aria-label="对话记录">
+      <div id="oc-log" role="log" aria-live="polite"></div>
+    </div>
+    <div class="oc-flow">
+      <p id="oc-notice" role="status" class="as-ui-notice" hidden></p>
+      <div id="oc-job" hidden></div>
+      <div id="oc-attachments" hidden></div>
+      <div id="oc-routing" hidden></div>
+      <div class="oc-editor">
+        <label for="oc-text" class="oc-sr">撰写消息</label>
+        <textarea id="oc-text" rows="2" maxlength="24000" placeholder="说说下一件事，或输入话题名接着聊…" spellcheck="false"></textarea>
+        <div class="oc-tools">
+          <button id="oc-advice" type="button" title="整理当前草稿。留空可根据当前话题建议下一句。仅本机计算。">万我智库</button>
+          <button id="oc-revert" type="button" hidden>还原</button>
+          <button id="oc-pick" type="button">＋ 引文</button>
+          <label class="oc-check" for="oc-persist"><input type="checkbox" id="oc-persist"><span>持续</span></label>
+          <button class="as-ui-button" id="oc-send" type="button" disabled>发送 <span aria-hidden="true">↗</span></button>
+        </div>
+      </div>
+      <div id="oc-bounds" hidden>
+        <label>最多 <input class="as-ui-field" type="number" id="oc-rounds" value="8" min="1" max="30"> 轮</label>
+        <label><input class="as-ui-field" type="number" id="oc-mins" value="30" min="1" max="240"> 分钟</label>
+        <small>后台继续调用当前模型，可能计费。需确认时暂停，重启后等你恢复。</small>
+      </div>
+      <div class="oc-baseline">
+        <span id="oc-destination"></span><span id="oc-send-hint">Enter 发送 · Shift + Enter 换行</span>
+      </div>
+    </div>
+  </section>
+  <aside class="oc-monitor as-ui-panel" aria-label="上下文与任务">
+    <header class="oc-sidehead as-ui-section">
+      <button type="button" class="as-ui-icon" id="oc-back" data-pane="chat">返回</button><h2>上下文与任务</h2><button type="button" id="oc-refresh" class="as-ui-icon">刷新</button>
+    </header>
+    <div class="oc-scroll">
+      <section>
+        <div class="oc-row"><h3>任务进度</h3><span class="as-ui-status" id="oc-load">—</span></div>
+        <div id="oc-jobs"></div>
+      </section>
+      <section>
+        <div class="oc-row"><h3>下次发送</h3><a href="/echo#delivery">ECHO ↗</a></div>
+        <div id="oc-sources"></div>
+        <button class="as-ui-button" id="oc-select" type="button">从其他话题选择原话</button>
+      </section>
+      <section>
+        <div class="oc-row"><h3>万我工作流</h3><span class="oc-caption">LOCAL</span></div>
+        <div id="oc-work"></div>
+      </section>
+      <section id="oc-preview" hidden><h3>建议依据</h3><div id="oc-guide"></div></section>
+    </div>
+  </aside>
+</main>
+<dialog id="oc-dialog" aria-labelledby="oc-dialog-title">
+  <header><h2 id="oc-dialog-title"></h2><button type="button" class="as-ui-icon" id="oc-close" aria-label="关闭">×</button></header>
+  <div id="oc-body"></div>
+  <p id="oc-issue" role="status" hidden></p>
+  <footer><button class="as-ui-button" type="button" id="oc-cancel">取消</button><button type="button" class="as-ui-button" id="oc-confirm">确认</button></footer>
+</dialog>
+<script type="module" src="/shared/onechat.js"></script>
+</body>
+</html>

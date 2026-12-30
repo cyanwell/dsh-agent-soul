@@ -1,0 +1,372 @@
+[
+  {
+    "id": "echo_preview2",
+    "name": "AgentSoul ECHO · preview.2",
+    "group": "main",
+    "mode": "混合检索、证据门、接续重排和单次原件补查",
+    "repo": "cyanwell/dsh-agent-soul",
+    "version": "4.6.5-preview.2",
+    "revision": "",
+    "vector": true
+  },
+  {
+    "id": "echo_preview1",
+    "name": "AgentSoul ECHO · preview.1",
+    "group": "previous",
+    "mode": "同题回归参照",
+    "repo": "cyanwell/dsh-agent-soul",
+    "version": "4.6.5-preview.1",
+    "revision": "716947b86a067b01c5394f7f8c0af479a9870239",
+    "vector": true
+  },
+  {
+    "id": "dsh_local_memory",
+    "name": "dsh-local-memory",
+    "group": "main",
+    "mode": "SQLite 原话与向量索引",
+    "repo": "jiunian920/dsh-local-memory",
+    "version": "2.0.0-preview",
+    "revision": "97ddaebff37263db817294cb2f13fd7a1e0a692d",
+    "vector": true
+  },
+  {
+    "id": "dsh_memory_lingshu",
+    "name": "灵枢 Lingshu",
+    "group": "main",
+    "mode": "上下文层原生检索",
+    "repo": "FuRongJun-1999/dsh-memory",
+    "version": "0.12.1",
+    "revision": "66044ba2e253117c27cbd7706f184d853d98c95d",
+    "vector": false
+  },
+  {
+    "id": "memory_eternal",
+    "name": "Memory Eternal 记忆核心",
+    "group": "main",
+    "mode": "SQLite Vault 混合检索",
+    "repo": "EternalNight996/memory-eternal",
+    "version": "0.61.25",
+    "revision": "744ca791183567a6f79be03d7ddd93693ccc5959",
+    "vector": true
+  },
+  {
+    "id": "dsh_mneme",
+    "name": "Mneme",
+    "group": "main",
+    "mode": "原生多路召回",
+    "repo": "slow-stack/mneme",
+    "version": "0.18.1",
+    "revision": "e0e4bc364761aa03d5236cab7c463c92ec5de93e",
+    "vector": true
+  },
+  {
+    "id": "dsh_meow_memory",
+    "name": "Meow Memory",
+    "group": "main",
+    "mode": "原生 BM25",
+    "repo": "Phant0Meow/dsh-meow-memory",
+    "version": "0.35.0",
+    "revision": "fafc0257baa09483eda6d217738168268e0feb8b",
+    "vector": false
+  },
+  {
+    "id": "stratagate",
+    "name": "StrataGate",
+    "group": "main",
+    "mode": "原生本地词法检索",
+    "repo": "diqierjia/StrataGate-AgentMemory",
+    "version": "0.4.19",
+    "revision": "a1699dc17f786de5bb789eacef5a95d5fa0bbd8e",
+    "vector": false
+  },
+  {
+    "id": "dsh_mnemon",
+    "name": "DSH Mnemon",
+    "group": "main",
+    "mode": "命令行召回",
+    "repo": "omdsh-dev/dsh-mnemon",
+    "version": "0.5.70 / CLI 0.2.9",
+    "revision": "afc14d363238c0c86f3dd5530531ba48af361b20",
+    "vector": false
+  },
+  {
+    "id": "memory_lancedb_pro",
+    "name": "Memory LanceDB Pro",
+    "group": "main",
+    "mode": "原生混合检索",
+    "repo": "CortexReach/memory-lancedb-pro",
+    "version": "1.1.0-beta.11",
+    "revision": "9463e5be4c82d41b540ce9cd699a559d8ee843f2",
+    "vector": true
+  },
+  {
+    "id": "reme",
+    "name": "ReMe",
+    "group": "main",
+    "mode": "项目 BM25 与向量相似度，经适配器 RRF 合并",
+    "repo": "agentscope-ai/ReMe",
+    "version": "0.4.3",
+    "revision": "0f2f673494a5f601462ae470d065e9597e56e9d8",
+    "vector": true
+  },
+  {
+    "id": "memsearch",
+    "name": "memsearch",
+    "group": "main",
+    "mode": "本地向量检索",
+    "repo": "zilliztech/memsearch",
+    "version": "0.4.30",
+    "revision": "e40301d10f668249a1a3c8b350d94c46a10348bd",
+    "vector": true
+  },
+  {
+    "id": "simplemem",
+    "name": "SimpleMem",
+    "group": "main",
+    "mode": "本地向量库，原文直写",
+    "repo": "aiming-lab/SimpleMem",
+    "version": "HEAD-2026-07",
+    "revision": "db80b6a7c591e0ea730a058e9f5fc4eb06572299",
+    "vector": true
+  },
+  {
+    "id": "mem0_local",
+    "name": "Mem0 Local",
+    "group": "main",
+    "mode": "不调用写入模型，Qdrant 本地索引",
+    "repo": "mem0ai/mem0",
+    "version": "2.2.1",
+    "revision": "",
+    "vector": true
+  },
+  {
+    "id": "whale_memory",
+    "name": "whale-memory",
+    "group": "main",
+    "mode": "词法 searchMemory",
+    "repo": "firefly1office/whale-memory",
+    "version": "0.44.1",
+    "revision": "df28aaedc8435649bc56e269ce7a1d50f8981881",
+    "vector": false
+  },
+  {
+    "id": "surfcore",
+    "name": "SurfCore",
+    "group": "main",
+    "mode": "VectorStore 加入时效与重要度",
+    "repo": "Mieksido/surfcore",
+    "version": "0.8.11-pre-release.1",
+    "revision": "c5a2db9f45c886a296effafc245b5fcb054ebaa7",
+    "vector": true
+  },
+  {
+    "id": "dsh_soul_hybrid",
+    "name": "dsh-soul",
+    "group": "main",
+    "mode": "图节点与向量融合",
+    "repo": "icyaaaww/dsh-soul",
+    "version": "3.0.0",
+    "revision": "822a93041340dbb0f22c80c10427ed78be6c3a79",
+    "vector": true
+  },
+  {
+    "id": "dsh_prime_memory_hybrid",
+    "name": "Prime Memory",
+    "group": "main",
+    "mode": "L1 混合检索",
+    "repo": "drscrewdriver/dsh-prime-memory",
+    "version": "0.36.6",
+    "revision": "6c48401c55ca546c801b69a596f28e787ee859e3",
+    "vector": true
+  },
+  {
+    "id": "scope_recall_hybrid",
+    "name": "Scope Recall",
+    "group": "main",
+    "mode": "原生召回与共享向量端口",
+    "repo": "scope-recall/scope-recall-hermes",
+    "version": "4.2.4",
+    "revision": "be44f732dc5f5e5edcfda5bb1f3039570bed0c5e",
+    "vector": true
+  },
+  {
+    "id": "memory_brain_auto",
+    "name": "Memory Brain",
+    "group": "main",
+    "mode": "自动检索门控模式",
+    "repo": "peterpoal134/memory-brain",
+    "version": "0.2.12",
+    "revision": "7453e89f94dbb9c273d22c60f73ccd14c2c0934d",
+    "vector": true
+  },
+  {
+    "id": "dsh_fish_memory",
+    "name": "dsh-fish-memory",
+    "group": "main",
+    "mode": "事件记忆原生召回",
+    "repo": "Yuuyuko-uu/dsh-fish-memory",
+    "version": "1.6.9",
+    "revision": "04e8389f11ec605d63752f7193ca92f8297a2a1e",
+    "vector": false
+  },
+  {
+    "id": "dsh_soul_memory_span",
+    "name": "dsh-soul-memory",
+    "group": "main",
+    "mode": "原文跨度索引",
+    "repo": "china-cdw/dsh-soul-memory",
+    "version": "0.4.36",
+    "revision": "f9e47d3c14670809744a0c03ebc1b7118af52562",
+    "vector": false
+  },
+  {
+    "id": "dsh_auto_memory_hybrid",
+    "name": "dsh-auto-memory",
+    "group": "main",
+    "mode": "原生词法与 RRF，适配器提供归一化向量点积",
+    "repo": "Aik358/dsh-auto-memory",
+    "version": "3.4.10",
+    "revision": "bd21eae2b7aed94a5d7c705eed7c79bf7dd5b11e",
+    "vector": true
+  },
+  {
+    "id": "dsh_memu_lexical",
+    "name": "dsh-memu-memory",
+    "group": "main",
+    "mode": "私有库词法路径",
+    "repo": "Tkingxiao/dsh-memu-memory",
+    "version": "1.6.4",
+    "revision": "57ba73c62b9fc567e736c7ac9198cb06e975152b",
+    "vector": false
+  },
+  {
+    "id": "synapsevault_tier1_bge",
+    "name": "SynapseVault",
+    "group": "main",
+    "mode": "Tier 1 向量与自适应召回",
+    "repo": "Krittof/SynapseVault",
+    "version": "2.5.1",
+    "revision": "fa9e2aa9a1693de71d313a85364e11e4593893f6",
+    "vector": true
+  },
+  {
+    "id": "then_later_search",
+    "name": "Then Later",
+    "group": "main",
+    "mode": "词法 searchMemory",
+    "repo": "firefly1office/then-later",
+    "version": "0.49.0",
+    "revision": "e3767110307f294ba48c724668575404df71657a",
+    "vector": false
+  },
+  {
+    "id": "bm25",
+    "name": "BM25Plus",
+    "group": "control",
+    "mode": "词法参考线",
+    "repo": "baseline/rank_bm25",
+    "version": "0.2.2",
+    "revision": "",
+    "vector": false
+  },
+  {
+    "id": "dense",
+    "name": "纯向量 Qdrant",
+    "group": "control",
+    "mode": "余弦相似度",
+    "repo": "baseline/qdrant_dense",
+    "version": "qdrant-1.20.1",
+    "revision": "",
+    "vector": true
+  },
+  {
+    "id": "hybrid_rrf",
+    "name": "混合检索 RRF",
+    "group": "control",
+    "mode": "BM25Plus 与 Qdrant",
+    "repo": "baseline/hybrid_rrf",
+    "version": "qdrant-1.20.1",
+    "revision": "",
+    "vector": true
+  },
+  {
+    "id": "sliding_window",
+    "name": "滑动窗口",
+    "group": "control",
+    "mode": "只看最后 6 条原话",
+    "repo": "baseline/sliding_window",
+    "version": "1.0.0",
+    "revision": "",
+    "vector": false
+  },
+  {
+    "id": "dsh_soul_span",
+    "name": "dsh-soul · 原文",
+    "group": "variant",
+    "mode": "span 全文检索",
+    "repo": "icyaaaww/dsh-soul",
+    "version": "3.0.0",
+    "revision": "822a93041340dbb0f22c80c10427ed78be6c3a79",
+    "vector": false
+  },
+  {
+    "id": "dsh_prime_memory_keyword",
+    "name": "Prime Memory · 词法",
+    "group": "variant",
+    "mode": "L1 全文索引",
+    "repo": "drscrewdriver/dsh-prime-memory",
+    "version": "0.36.6",
+    "revision": "6c48401c55ca546c801b69a596f28e787ee859e3",
+    "vector": false
+  },
+  {
+    "id": "scope_recall_lexical",
+    "name": "Scope Recall · 词法",
+    "group": "variant",
+    "mode": "原生召回，无向量端口",
+    "repo": "scope-recall/scope-recall-hermes",
+    "version": "4.2.4",
+    "revision": "be44f732dc5f5e5edcfda5bb1f3039570bed0c5e",
+    "vector": false
+  },
+  {
+    "id": "memory_brain_lexical",
+    "name": "Memory Brain · 词法",
+    "group": "variant",
+    "mode": "原始消息索引",
+    "repo": "peterpoal134/memory-brain",
+    "version": "0.2.12",
+    "revision": "7453e89f94dbb9c273d22c60f73ccd14c2c0934d",
+    "vector": false
+  },
+  {
+    "id": "memory_brain_hybrid",
+    "name": "Memory Brain · 混合",
+    "group": "variant",
+    "mode": "手动检索模式",
+    "repo": "peterpoal134/memory-brain",
+    "version": "0.2.12",
+    "revision": "7453e89f94dbb9c273d22c60f73ccd14c2c0934d",
+    "vector": true
+  },
+  {
+    "id": "dsh_auto_memory_bm25",
+    "name": "dsh-auto-memory · 词法",
+    "group": "variant",
+    "mode": "原生 lexicalSearch",
+    "repo": "Aik358/dsh-auto-memory",
+    "version": "3.4.10",
+    "revision": "bd21eae2b7aed94a5d7c705eed7c79bf7dd5b11e",
+    "vector": false
+  },
+  {
+    "id": "synapsevault_tier0",
+    "name": "SynapseVault · Tier 0",
+    "group": "variant",
+    "mode": "本地词法与自适应召回",
+    "repo": "Krittof/SynapseVault",
+    "version": "2.5.1",
+    "revision": "fa9e2aa9a1693de71d313a85364e11e4593893f6",
+    "vector": false
+  }
+]

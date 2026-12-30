@@ -23,7 +23,11 @@ pub(super) fn render_welcome_hero(
     elapsed: f32,
     has_wallpaper: bool,
 ) {
-    if active_desktop_shell_mode() == DesktopShellMode::TideArc {
+    let in_ion_oneshot = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(egui::Id::new("ion_oneshot_shell_active")))
+        .unwrap_or(false);
+    if !in_ion_oneshot && active_desktop_shell_mode() == DesktopShellMode::TideArc {
         render_tide_arc_welcome_hero(ui, api, state, health, max_w);
         return;
     }

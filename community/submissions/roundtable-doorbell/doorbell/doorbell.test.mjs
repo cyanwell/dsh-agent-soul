@@ -168,7 +168,21 @@ test('混合团队只叫选中原生成员，其他团队行为不变',async t=>
  await a.steer('all','/to A 4. 讨论 @B')
  assert.deepEqual(calls,['A']);assert.deepEqual(a.names(),['4'])
  await a.manager.createSwarm({id:'other'})
- assert.equal((await a.manager.steerControl('other',{text:'/to A.'})).mode,'broadcast')
+ // 4.2.7 treats /to as ordinary text outside this plugin. Since 4.5 the
+ // manager has its own parser. Compare the other team's result with the
+ // uncaptured prototype and require its version-specific dispatch behavior.
+ const command={text:'/to A.'}
+ const expected=await SwarmManager.prototype.steerControl.call(a.manager,'other',command)
+ const actual=await a.manager.steerControl('other',command)
+ assert.deepEqual([actual.ok,actual.mode,actual.code],[expected.ok,expected.mode,expected.code])
+ if(typeof SwarmManager.prototype.knockMembers==='function'){
+  assert.equal(actual.ok,false)
+  assert.equal(actual.code,'MEMBER_NOT_FOUND')
+  assert.deepEqual(actual.missing,['A'])
+ }else{
+  assert.equal(actual.mode,'broadcast')
+ }
+ assert.deepEqual(calls,['A']);assert.deepEqual(a.names(),['4'])
 })
 test('end 结语只入原 V4 会话，投递原文且不调用模型，不进入其他会话',async t=>{
  const a=await setup(t);await a.post('5',['2'])

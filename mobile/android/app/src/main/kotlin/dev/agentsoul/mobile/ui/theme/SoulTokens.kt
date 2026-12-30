@@ -219,12 +219,15 @@ fun motionPulse(speed: Float): State<Float> {
 val LocalSoulPalette = staticCompositionLocalOf { SoulPalettes.of(SoulThemeId.DEFAULT) }
 val LocalSoulType = staticCompositionLocalOf { SoulType.of(SoulPalettes.of(SoulThemeId.DEFAULT), 1f) }
 val LocalMotionMode = staticCompositionLocalOf { MotionMode.Full }
+val LocalUiPreset = staticCompositionLocalOf { UiPreset.IonStarTide }
 
 /** 简写：`Soul.palette`、`Soul.type`、`Soul.motion`。 */
 object Soul {
     val palette: SoulPalette @Composable get() = LocalSoulPalette.current
     val type: SoulType @Composable get() = LocalSoulType.current
     val motion: MotionMode @Composable get() = LocalMotionMode.current
+    val preset: UiPreset @Composable get() = LocalUiPreset.current
+    val components: ComponentStyle @Composable get() = preset.styleFor(palette.id.slug)
 }
 
 // —— 映射给 Material3（让系统控件不跑色）——

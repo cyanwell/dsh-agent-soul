@@ -1942,9 +1942,19 @@ export class LlmClient {
         else throw new Error('LLM 未配置：缺 baseUrl 或 apiKey（provider=' + prof.id + '）');
       }
       let r;
-      if (prof.protocol === 'anthropic') r = await this.#chatAnthropic(messages, tools, onDelta, prof, usageAcc);
-      else if (prof.protocol === 'gemini') r = await this.#chatGemini(messages, tools, onDelta, prof, usageAcc);
-      else r = await this.#chatOpenAI(messages, tools, onDelta, prof, usageAcc);
+      // Recheck immediately before each physical POST, including protocol
+      // fallbacks that do not go through chatRetry. Never put the local
+      // callback in a provider profile, tool definition or request body.
+      const check = callOpts?.isContextCurrent;
+      const sendRequest = typeof check !== 'function' ? fetch : (url, init) => {
+        if (check() !== true) {
+          throw Object.assign(new Error('context changed'), { name: 'AbortError', code: 'CONTEXT_CHANGED' });
+        }
+        return fetch(url, init);
+      };
+      if (prof.protocol === 'anthropic') r = await this.#chatAnthropic(messages, tools, onDelta, prof, usageAcc, sendRequest);
+      else if (prof.protocol === 'gemini') r = await this.#chatGemini(messages, tools, onDelta, prof, usageAcc, sendRequest);
+      else r = await this.#chatOpenAI(messages, tools, onDelta, prof, usageAcc, sendRequest);
       this.stat.lastLatencyMs = Date.now() - t0;
       this.stat.lastOkAt = new Date().toISOString();
       const u = usageAcc.usage;
@@ -2087,7 +2097,7 @@ export class LlmClient {
     return body;
   }
 
-  async #chatOpenAI(messages, tools, onDelta, prof, usageAcc = null) {
+  async #chatOpenAI(messages, tools, onDelta, prof, usageAcc, sendRequest) {
     let body = this.buildOpenAIBody(messages, tools, prof);
     if (usageAcc) usageAcc.requestBody = body;
     const url = this.endpoint(prof);
@@ -2099,7 +2109,7 @@ export class LlmClient {
       ...(prof.signal ? { signal: prof.signal } : {}),
     });
 
-    let resp = await fetch(url, fetchOpts(body));
+    let resp = await sendRequest(url, fetchOpts(body));
 
     // ★ 严格聊天模板兜底（包尾改造的配套）：包尾在工具结果之后单独成一条 user，少数本地模型的模板会拒收。
     //   只在服务商明确报「角色顺序 / 模板渲染」错时，把包尾并进最后一条工具结果重发一次；成功了按「地址 + 模型」记住，
@@ -2111,7 +2121,7 @@ export class LlmClient {
         if (STRICT_TEMPLATE_REJECT_RE.test(errText)) {
           body = merged;
           if (usageAcc) usageAcc.requestBody = body;
-          resp = await fetch(url, fetchOpts(body));
+          resp = await sendRequest(url, fetchOpts(body));
           if (resp.ok) {
             if (this.#strictTailTemplates.size >= 64) this.#strictTailTemplates.clear();
             this.#strictTailTemplates.add(strictTemplateKey(prof));
@@ -2217,7 +2227,7 @@ export class LlmClient {
       if (stripped) {
         body = retryBody;
         if (usageAcc) usageAcc.requestBody = body;
-        resp = await fetch(url, fetchOpts(body));
+        resp = await sendRequest(url, fetchOpts(body));
         if (resp.ok) {
           if (strippedInputReasoning) {
             if (this.#noInputReasoningContent.size >= 64) this.#noInputReasoningContent.clear();
@@ -2449,12 +2459,12 @@ export class LlmClient {
     return b;
   }
 
-  async #chatAnthropic(messages, tools, onDelta, prof, usageAcc = null) {
+  async #chatAnthropic(messages, tools, onDelta, prof, usageAcc, sendRequest) {
     let body = this.body(messages, tools, prof);
     if (usageAcc) usageAcc.requestBody = body;
     const url = this.endpoint(prof);
     const headers = this.headers(prof);
-    const send = (b) => fetch(url, {
+    const send = (b) => sendRequest(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(b),
@@ -2595,7 +2605,7 @@ export class LlmClient {
     };
   }
 
-  async #chatGemini(messages, tools, onDelta, prof, usageAcc = null) {
+  async #chatGemini(messages, tools, onDelta, prof, usageAcc, sendRequest) {
     const geminiKey = strictTemplateKey(prof);
     const eff = normalizeReasoningEffort(prof.reasoningEffort);
     const effectiveEffort = (eff === 'off' && this.#noGeminiThinkingOff.has(geminiKey)) ? '' : prof.reasoningEffort;
@@ -2606,7 +2616,7 @@ export class LlmClient {
       runtimeTail: prof.runtimeTail,
     });
     if (usageAcc) usageAcc.requestBody = body;
-    const sendGemini = (b) => fetch(this.endpoint(prof), {
+    const sendGemini = (b) => sendRequest(this.endpoint(prof), {
       method: 'POST',
       headers: this.headers(prof),
       body: JSON.stringify(b),

@@ -84,6 +84,10 @@ import { handleLedgerHttp } from './ledger-http.mjs';
 import { isEchoQueryPath, handleEchoQueryHttp } from './echo-query-http.mjs';
 import { isHuanqiRoutePath, handleHuanqiRoutes } from './routes/huanqi-routes.mjs';
 import { isSystemV3RoutePath, handleSystemV3Routes } from './routes/system-v3-routes.mjs';
+import { createEchoWorkspaceRoute } from './routes/echo-workspace.mjs';
+import { makeOneChatRoutes } from './routes/onechat-routes.mjs';
+import { localRecallRequest } from '../memory/echo-local-turn.mjs';
+import { OWNER_VIEWER } from '../security/audience-policy.mjs';
 import { isComposerAssistRoutePath, handleComposerAssistRoutes } from './routes/composer-assist-routes.mjs';
 import { handleRerankerHttp } from './reranker-http.mjs';
 import { isArtifactsPath, handleArtifactsHttp, redactArtifactText } from './artifacts-http.mjs';
@@ -1061,8 +1065,8 @@ const CFG_GROUPS = [
       { key: 'ledger.enabled', label: '启用 SQLite《墨》主动记忆', type: 'bool', restart: true,
         note: '开启后启用 SQLite mo_ledger 权威主动记忆账本（默认 true）。' },
       { key: 'ledger.backend', label: '账本后端', type: 'string', restart: true, wired: false,
-        pattern: /^(sqlite|jsonl)$/i, patternMessage: '只能是 sqlite 或 jsonl',
-        note: '已收敛至 SQLite（mo_ledger 唯一权威真源）；JSONL 仅作历史只读档案，此字段当前为只读兼容标记，不可切回 JSONL 写入。' },
+        fixedValue: 'sqlite',
+        note: '账本写入 SQLite 的 mo_ledger。旧档案仍可读取，不可切回 JSONL 写入。' },
     ],
   },
   {
@@ -1102,7 +1106,7 @@ const CFG_GROUPS = [
       { key: 'composer.intentPredict.idleDelayMs', label: '意图预测空闲延迟', type: 'int', min: 200, max: 5000, unit: 'ms', restart: false,
         note: '输入框为空且空闲多少毫秒后发起预测请求（默认 650ms，范围 200..5000）。' },
       { key: 'composer.promptEnhance.enabled', label: '启用输入框提示词增强 (Beta)', type: 'bool', restart: false,
-        note: '在发送按钮旁显示「增强」按钮并启用 Alt+Shift+E 快捷键，将草稿一键润色为可执行提示词。默认关闭。' },
+        note: '开启后可用模型增强草稿。关闭时仍可用本机万我智库整理草稿，Alt+Shift+E 跟随此开关。' },
       { key: 'composer.promptEnhance.provider', label: '提示词增强供应商', type: 'string', allowNull: true, restart: false,
         note: '留空 = 跟随当前生效供应商；可指定独立模型供应商。' },
       { key: 'composer.promptEnhance.model', label: '提示词增强模型', type: 'string', allowNull: true, restart: false,
@@ -1277,7 +1281,11 @@ function describeField(fd, fileData, eff) {
     return out;
   }
 
-  const value = eff ? getIn(eff, fd.key) : undefined;
+  const value = fd.fixedValue ?? (eff ? getIn(eff, fd.key) : undefined);
+  // On the legacy wire, restart means non-hot-reloadable. Read-only
+  // descriptions cannot be applied, regardless of a Core restart.
+  if(fd.wired===false)Object.assign(out,{readOnly:true,restart:true,hotReload:false,
+    restartWhy:'只读信息。重启也不会切换实际写入位置。'});
   const fileValue = fileData ? getIn(fileData, fd.key) : undefined;
   const def = getIn(DEFAULTS, fd.key);
   const envVar = CONFIG_ENV[fd.key];
@@ -1287,7 +1295,7 @@ function describeField(fd, fileData, eff) {
   out.fileValue = fileValue === undefined ? null : fileValue;
   out.hasFileValue = fileValue !== undefined;
   out.defaultValue = def === undefined ? null : def;
-  out.source = envSet ? 'env' : (fileValue !== undefined ? 'file' : 'default');
+  out.source = fd.wired===false ? 'fixed' : envSet ? 'env' : (fileValue !== undefined ? 'file' : 'default');
   out.changed = fileValue !== undefined && !sameValue(fileValue, def, fd.type);
   // ★ 1.0.4（F-1）：一律走 safeDisplayOf —— 这里虽然只剩 apiKeyRef 一种敏感字段
   //   （secret 在上面已经 return 了），但口径必须和 POST 回执、页面元信息是同一个。
@@ -1356,7 +1364,7 @@ function buildConfigView() {
       total: all.length,
       changed: all.filter((x) => x.changed).length,
       env: all.filter((x) => x.source === 'env').length,
-      restart: all.filter((x) => x.restart).length,
+      restart: all.filter((x) => x.restart && !x.readOnly && x.wired !== false).length,
       unwired: all.filter((x) => x.wired === false).length,
     },
   };
@@ -1622,7 +1630,12 @@ export function resolveRustAurabotProxyTimeoutMs(routePath) {
   return 8000;
 }
 
-export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, onAurabotDiskChanged = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null, updateChecker: updateCheckerIn = null, dualUpdateRouter: dualUpdateRouterIn = null, companionRouter: companionRouterIn = null, codingController = null, devAccountService = null, devAccountSecretStore: devAccountSecretStoreIn = null, devAccountEmailActivator = null, ghProbeDeps = null, pairingRegistry: pairingRegistryIn = null, coordinationEngine: coordinationEngineIn = null, verificationEngine: verificationEngineIn = null, verificationStore: verificationStoreIn = null, mcpEvidenceProvider = null, echoEvidenceProvider = null, wave7DraftRunner = null, wave7ExecutionRunner = null, wave7VerificationProbes = null, wave7VerificationRunner = null, resolveWave7HostContext = null, presenceLeaseManager = null, presenceBridge = null, presenceEventStore = null, presenceWebhookVerifier = null, coreOutbox = null, live2dPetController = null, mobileChat = null, getMobileChat = null, attachmentStore: attachmentStoreIn = null, delegationWorker: delegationWorkerIn = null, companionBus: companionBusIn = null, grantedReadPaths: grantedReadPathsIn = null }) {
+export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, onAurabotDiskChanged = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, echoKernel: echoKernelIn, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null, updateChecker: updateCheckerIn = null, dualUpdateRouter: dualUpdateRouterIn = null, companionRouter: companionRouterIn = null, codingController = null, devAccountService = null, devAccountSecretStore: devAccountSecretStoreIn = null, devAccountEmailActivator = null, ghProbeDeps = null, pairingRegistry: pairingRegistryIn = null, coordinationEngine: coordinationEngineIn = null, verificationEngine: verificationEngineIn = null, verificationStore: verificationStoreIn = null, mcpEvidenceProvider = null, echoEvidenceProvider = null, wave7DraftRunner = null, wave7ExecutionRunner = null, wave7VerificationProbes = null, wave7VerificationRunner = null, resolveWave7HostContext = null, presenceLeaseManager = null, presenceBridge = null, presenceEventStore = null, presenceWebhookVerifier = null, coreOutbox = null, live2dPetController = null, mobileChat = null, getMobileChat = null, attachmentStore: attachmentStoreIn = null, delegationWorker: delegationWorkerIn = null, companionBus: companionBusIn = null, grantedReadPaths: grantedReadPathsIn = null }) {
+  // Resolve once per server. An explicit binding (including null) wins over
+  // legacy globals. Production core-entry already passes these dependencies.
+  const memoryKernel=echoKernelIn===undefined?(loop?.__echoKernel??globalThis.__echoKernel??null):echoKernelIn;
+  const pulseDispatcher=hmmDispatcher??(echoKernelIn===undefined?globalThis.__hmmActiveDispatcher:null);
+  const localLedger=ledgerService??(echoKernelIn===undefined?globalThis.__ledgerService:null);
   const healthToolsSnapshot = [...(tools?.tools?.keys?.() || [])];
   const execSecretStore = typeof secretStoreRunner === 'function' ? secretStoreRunner : runSecretStore;
   const attachmentDataDir = (config && config.dataDir) || (store && store.dataDir) || '.';
@@ -2233,22 +2246,21 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
         prefixRatio = ratioCount > 0 ? Number((ratioSum / ratioCount).toFixed(4)) : null;
       }
     } catch {}
-    let echoAvailable = Boolean(echoStore || globalThis.__echoKernel);
+    let echoAvailable = Boolean(echoStore || memoryKernel);
     let echoQueryCount = null;
     let echoCandidates = null;
     let echoElapsedMs = null;
     try {
-      const ek = globalThis.__echoKernel || null;
+      const ek = memoryKernel;
       if (ek && typeof ek.getStatus === 'function') {
         const st = ek.getStatus() || {};
         echoAvailable = true;
-        echoQueryCount = Number.isFinite(Number(st.recentTracesCount))
-          ? Number(st.recentTracesCount)
-          : (Number.isFinite(Number(st.queryCount)) ? Number(st.queryCount) : 0);
+        echoQueryCount = Number.isFinite(st.queryCount) ? st.queryCount
+            : (Number.isFinite(st.recentTracesCount) ? st.recentTracesCount : null);
         const latest = st.latestTrace || null;
         if (latest) {
-          echoCandidates = Number.isFinite(Number(latest.candidateCount ?? latest.candidates ?? latest.hitCount))
-            ? Number(latest.candidateCount ?? latest.candidates ?? latest.hitCount)
+          echoCandidates = Number.isFinite(Number(latest.candidateCount ?? latest.candidates ?? latest.hitCount ?? latest.returnedCount ?? NaN))
+              ? Number(latest.candidateCount ?? latest.candidates ?? latest.hitCount ?? latest.returnedCount)
             : (Array.isArray(latest.hits) ? latest.hits.length : null);
           echoElapsedMs = Number.isFinite(Number(latest.elapsedMs ?? latest.ms))
             ? Number(latest.elapsedMs ?? latest.ms)
@@ -2428,6 +2440,17 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
   });
 
 
+  const oneChat = makeOneChatRoutes({
+    store, harnessRuntime, config, loop, auth, isLoopbackReq, json, readBody,
+    readonly: readonlyEnabled, invalidate: invalidateSessionListCache, kernel:()=>memoryKernel,
+    workspace: path.join(appRoot(), 'workspace'),
+  });
+  const echoWorkspace=createEchoWorkspaceRoute({
+    auth,isLoopbackReq,readBody,json,
+    workspace:oneChat.workspace,
+    ports:()=>({kernel:memoryKernel,hasSource:!!echoStore,ledger:localLedger,
+      hmm:hmmTracker,dispatcher:pulseDispatcher,context:oneChat.summary})
+  });
   const server = http.createServer(async (req, res) => {
     const isHead = req.method === 'HEAD';
     const isGetOrHead = req.method === 'GET' || isHead;
@@ -2790,6 +2813,17 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
         }
       }
 
+      // Native clients omit Origin. An explicit browser Origin must match
+      // the exact loopback host and port. URL tokens never qualify.
+      const verifiedEchoCaller = () => {
+        if (!isLoopbackReq(req) || !auth.okHeaderOnly(req) || readonlyEnabled() ||
+            !isStrictWave7Origin(req, actualPort, { requireOrigin: false }) ||
+            req.headers?.['x-host-instance-id'] || url.searchParams.has('requesterInstanceId')) return false;
+        try {
+          return typeof resolveWave7HostContext !== 'function' ||
+            !resolveWave7HostContext(req, url)?.authenticatedHostInstanceId;
+        } catch { return false; }
+      };
       const isWave7CoordRoute = isWave7HarnessPath(p) || isWave7FederationPath(p);
       if (isWave7CoordRoute || isFederationPath(p)) {
         // Wave 7 敏感读/写路由全量强制本机 loopback；传统联邦写路由同步强制 loopback
@@ -2998,6 +3032,16 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
         return sendBody(res, 200, { 'Content-Type': 'text/html; charset=utf-8',
           'Content-Length': Buffer.byteLength(html), 'Referrer-Policy': 'no-referrer',
           'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'" }, html, isHead);
+      }
+      if (p === '/api/echo/workspace') return await echoWorkspace(req,res,url);
+      if (p === '/api/onechat') return await oneChat.handle(req,res,url);
+      if (isGetOrHead && (p === '/onechat' || p === '/onechat/')) {
+        if (!isLoopbackReq(req)) return json(res,403,{ok:false,code:'LOOPBACK_ONLY'});
+        const page = await readStaticFileCached(path.join(HERE,'onechat.html'),{asUtf8:true});
+        if (!page) return json(res,404,{ok:false,code:'ONECHAT_PAGE_UNAVAILABLE'});
+        const html = injectPageForReq(page, req);
+        return sendBody(res,200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store',
+          'Content-Length':Buffer.byteLength(html)},html,isHead);
       }
       if (isGetOrHead && p === '/chat') {
         const rawShell = await readStaticFileCached(path.join(HERE, 'shell.html'), { asUtf8: true });
@@ -3677,11 +3721,12 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           }, { 'Cache-Control': 'no-store' });
         }
         const handled = await handleEchoQueryHttp(req, res, {
+          ...(p === '/api/echo/hybrid-search' && verifiedEchoCaller() ? { viewer: OWNER_VIEWER } : {}),
           config,
           hmmTracker,
-          hmmDispatcher: globalThis.__hmmActiveDispatcher || null,
-          echoKernel: globalThis.__echoKernel || null,
-          ledgerService: globalThis.__ledgerService || null,
+          hmmDispatcher: pulseDispatcher,
+          echoKernel: memoryKernel,
+          ledgerService: localLedger,
           auth,
           vaultTicketSecret,
           verifyVaultApproval: ({ req: vaultReq, ticket, digest }) => {
@@ -4624,6 +4669,10 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         for (const [key, raw] of Object.entries(patch)) {
           const fd = CFG_FIELD_INDEX.get(key);
           if (!fd) continue;
+          if (fd.wired===false) {
+            errors.push({field:key,message:'此项只读，'+fd.note});
+            continue;
+          }
 
           if (fd.type === 'secret') {
             // ★ 凭据单独一条路：null = 明确清除；空串/空白 = 拒。
@@ -5753,7 +5802,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const handled = await handleSystemV3Routes(req, res, url, {
           config,
           loop,
-          echoKernel: globalThis.__echoKernel || null,
+          echoKernel: memoryKernel,
           json,
         });
         if (handled) return;
@@ -6424,7 +6473,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const s = typeof store.readHeader === 'function' ? store.readHeader(sessionId) : store.load(sessionId);
         if (!s) return json(res, 404, { error: '会话不存在' });
 
-        if (harnessRuntime && harnessRuntime.activeTurns && harnessRuntime.activeTurns.has(sessionId)) {
+        if (oneChat.isRunning(sessionId) || (harnessRuntime && harnessRuntime.activeTurns && harnessRuntime.activeTurns.has(sessionId))) {
           return json(res, 409, {
             ok: false,
             busy: true,
@@ -6682,13 +6731,17 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           ? 1
           : undefined;
 
+        const directRecall = !isCompanionProfile && !continueTurn && verifiedEchoCaller()
+          ? localRecallRequest(sessionId, text) : {};
         const nestedTurnOpts = {
+          ...directRecall,
           ...(onDelegateToBackend ? { onDelegateToBackend } : {}),
           ...(turnImages.length ? { latestImages: turnImages } : {}),
         };
-        const hasNestedTurnOpts = Object.keys(nestedTurnOpts).length > 0;
+        const hasNestedTurnOpts = Reflect.ownKeys(nestedTurnOpts).length > 0;
 
         const sharedExtraTurnOpts = {
+          ...directRecall,
           ...(reqProfile ? { profile: reqProfile } : {}),
           ...(parsedMaxOutputTokens !== undefined ? { maxOutputTokens: parsedMaxOutputTokens } : {}),
           ...(reqToolPolicy ? { toolPolicy: reqToolPolicy } : {}),
@@ -6760,7 +6813,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
 
         // ★ v2.0.0：回合结束后自动做一次无阻塞 HMM 隐式采纳/降噪评估（只读模式跳过写图）
         try {
-          const disp = globalThis.__hmmActiveDispatcher;
+          const disp = pulseDispatcher;
           const finalText = turnOutcome && typeof turnOutcome.text === 'string' ? turnOutcome.text : '';
           if (disp && typeof disp.evaluateImplicitAdoption === 'function' && finalText) {
             const metaPath = extractMetaPath(resolveMetaDbPath(config));
@@ -6980,6 +7033,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
 
   let ownedCleanedUp = false;
   const cleanupOwnedResources = () => {
+    try { oneChat.close(); } catch (err) { console.warn('OneChat close:', err?.code || 'unconfirmed'); }
     if (ownedCleanedUp) return;
     ownedCleanedUp = true;
     serverClosedBeforeWatcherReady = true;

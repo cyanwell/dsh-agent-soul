@@ -1119,6 +1119,21 @@ pub fn defringe_rgba_in_place(rgba: &mut [u8], width: usize, height: usize, stre
     }
 }
 
+/// Use the active renderer's advertised limit, including software / low-end
+/// renderers. Do not change the original image or downsample capable hardware.
+pub(crate) fn texture_limit(ctx: &Context) -> u32 {
+    ctx.input(|i| i.max_texture_side.clamp(1, u32::MAX as usize) as u32)
+}
+
+pub(crate) fn fit_surface_image(img:image::DynamicImage, max_edge:u32)->image::RgbaImage {
+    let side=max_edge.max(1);
+    if img.width()>side || img.height()>side {
+        img.resize(side,side,image::imageops::FilterType::Triangle).into_rgba8()
+    }else{
+        img.into_rgba8()
+    }
+}
+
 fn decode_image_to_color_image(path: &Path, max_edge: u32) -> Option<ColorImage> {
     let bytes = fs::read(path).ok()?;
     let img = image::load_from_memory(&bytes).ok()?;
@@ -1482,6 +1497,12 @@ impl TextureLruCache {
             } else {
                 self.inflight_thumbs.remove(&key);
             }
+            // A monitor/renderer switch while decoding can lower the limit.
+            // Drop stale pixels so the next request decodes at the new size.
+            if color_image.size.into_iter().max().unwrap_or(0)>texture_limit(ctx) as usize {
+                crate::frame_scheduler::request_repaint_if_visible(ctx);
+                continue;
+            }
             let handle = ctx.load_texture(&key, color_image, options);
             self.insert(key.clone(), handle);
             if let Some(ec) = edge_bg_color {
@@ -1596,7 +1617,7 @@ impl TextureLruCache {
             self.record_failed_key(key.to_string());
             return None;
         };
-        let mut rgba = img.to_rgba8();
+        let mut rgba = fit_surface_image(img,texture_limit(ctx));
         let (w, h) = rgba.dimensions();
         if w == 0 || h == 0 {
             self.record_failed_key(key.to_string());
@@ -1669,8 +1690,14 @@ impl TextureLruCache {
         // The first frame of a clean offline installation cannot rely on
         // a running Core, an extracted community theme or an existing user profile.
         if theme == ThemeId::IonTide {
-            let source=include_bytes!("../assets/v22/themes/agentsoul-ion/backdrop-2k.webp");
-            let rgba=image::load_from_memory(source).ok()?.into_rgba8();
+            let source = include_bytes!("../assets/v22/themes/agentsoul-ion/backdrop-2k.webp");
+            let rgba = match image::load_from_memory(source) {
+                Ok(img) => fit_surface_image(img,texture_limit(ctx)),
+                Err(err) => {
+                    eprintln!("[ion-backdrop] embedded backdrop-2k.webp decode failed: {err}");
+                    return None;
+                }
+            };
             let dims=[rgba.width() as usize,rgba.height() as usize];
             let color=ColorImage::from_rgba_unmultiplied(dims,rgba.as_raw());
             let handle=ctx.load_texture(&key,color,TextureOptions::LINEAR);
@@ -1680,6 +1707,116 @@ impl TextureLruCache {
         }
         let path = locator.resolve_theme_backdrop(theme)?;
         self.load_or_get_file_with_size(ctx, &key, &path, TextureOptions::LINEAR)
+    }
+
+    /// Load an imported custom local wallpaper file (PNG/JPG/WebP) with LRU caching and safety checks.
+    pub fn load_custom_wallpaper_file(
+        &mut self,
+        ctx: &Context,
+        path: &Path,
+    ) -> Option<(TextureId, [usize; 2])> {
+        if crate::theme::is_low_power_lite_mode() || !path.is_file() {
+            return None;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+            return None;
+        }
+        let meta = std::fs::metadata(path).ok()?;
+        if meta.len() == 0 || meta.len() > 32 * 1024 * 1024 {
+            return None;
+        }
+        let key = format!("v62_ion_custom_{}", path.to_string_lossy());
+        if let Some(h) = self.inner.get(&key) {
+            return Some((h.id(), h.size()));
+        }
+        self.load_or_get_file_with_size(ctx, &key, path, TextureOptions::LINEAR)
+    }
+
+    /// Request small previews through the dedicated decoder. The full image
+    /// channel stays reserved for the visible background, including fast clicks.
+    fn request_gallery_thumb(
+        &mut self, ctx: &Context, key: String, source: impl FnOnce() -> Option<PathBuf>, edge: u32,
+    ) -> Option<(TextureId,[usize;2])> {
+        if crate::theme::is_low_power_lite_mode() {return None;}
+        if let Some(h)=self.inner.get(&key){return Some((h.id(),h.size()));}
+        if self.failed_keys.contains_key(&key)||self.inflight_thumbs.contains(&key)
+            || self.inflight_thumbs.len()>=24 {return None;}
+        let Some(path)=source() else {self.record_failed_key(key);return None;};
+        let job=AsyncImageJob {key:key.clone(),path,max_edge:edge.clamp(96,1024).min(texture_limit(ctx)),
+            options:TextureOptions::LINEAR,full_gen:0,feather_negative_space:false};
+        if self.ensure_async_decoder(ctx).thumb_tx.send(job).is_ok(){
+            self.inflight_thumbs.insert(key);
+        }
+        None
+    }
+
+    pub fn load_ion_thumbnail(&mut self,ctx:&Context,locator:&V22AssetLocator,index:usize)
+        ->Option<(TextureId,[usize;2])>{
+        let entry=crate::ion::ION_WALLPAPER_GALLERY.get(index)?;
+        let key=format!("ion_preview_{}",entry.slug);
+        self.request_gallery_thumb(ctx,key,||{
+            let rel=format!("themes/agentsoul-ion/gallery/{}.webp",entry.slug);
+            locator.resolve_v22(&rel).or_else(||locator.resolve_web(&rel))
+        },384)
+    }
+
+    pub fn load_local_thumbnail(&mut self,ctx:&Context,path:&Path)->Option<(TextureId,[usize;2])>{
+        let ext=path.extension().and_then(|s|s.to_str())?.to_ascii_lowercase();
+        if !matches!(ext.as_str(),"jpg"|"jpeg"|"png"|"webp"){return None;}
+        let key=format!("local_preview_{}",path.to_string_lossy());
+        self.request_gallery_thumb(ctx,key,||{
+            let meta=path.symlink_metadata().ok()?;
+            if meta.is_file() && (1..=32*1024*1024).contains(&meta.len()) {Some(path.to_owned())} else {None}
+        },384)
+    }
+
+    /// 按 ION 星潮连换画廊索引加载对应壁纸（索引 0 或文件缺失时优雅回退至经典原画）。
+    pub fn load_ion_gallery_backdrop(
+        &mut self,
+        ctx: &Context,
+        locator: &V22AssetLocator,
+        gallery_idx: usize,
+    ) -> Option<(TextureId, [usize; 2])> {
+        if crate::theme::is_low_power_lite_mode() {
+            return None;
+        }
+        let entry = crate::ion::ION_WALLPAPER_GALLERY
+            .get(gallery_idx)
+            .unwrap_or(&crate::ion::ION_WALLPAPER_GALLERY[0]);
+        if entry.slug == "gpt4k-cozy-knit" {
+            return self.load_theme_backdrop(ctx, locator, ThemeId::IonTide);
+        }
+        let key = format!("v23_ion_gallery_{}", entry.slug);
+        if let Some(h) = self.inner.get(&key) {
+            return Some((h.id(), h.size()));
+        }
+        let rel = format!("themes/agentsoul-ion/gallery/{}.webp", entry.slug);
+        match locator.resolve_v22(&rel).or_else(|| locator.resolve_web(&rel)) {
+            Some(path) => {
+                if let Some(loaded) =
+                    self.load_or_get_file_with_size(ctx, &key, &path, TextureOptions::LINEAR)
+                {
+                    return Some(loaded);
+                }
+                eprintln!(
+                    "[ion-gallery] failed to load '{}' ({}), falling back to default backdrop",
+                    entry.slug,
+                    path.display()
+                );
+            }
+            None => {
+                eprintln!(
+                    "[ion-gallery] asset missing for '{}' ({rel}), falling back to default backdrop",
+                    entry.slug
+                );
+            }
+        }
+        self.load_theme_backdrop(ctx, locator, ThemeId::IonTide)
     }
 
     /// 按主题加载舞台背景；P3R 会先查找当前角色的专属底图，再回退到 Reload 通用底图。
@@ -1904,7 +2041,7 @@ impl TextureLruCache {
                 let job = AsyncImageJob {
                     key: key.clone(),
                     path: entry.path.clone(),
-                    max_edge: P3R_FULL_WALLPAPER_MAX_EDGE_PX,
+                    max_edge: P3R_FULL_WALLPAPER_MAX_EDGE_PX.min(texture_limit(ctx)),
                     options: TextureOptions::LINEAR,
                     full_gen: gen,
                     feather_negative_space: entry.style == P3rWallpaperStyle::Portrait,
@@ -1956,25 +2093,7 @@ impl TextureLruCache {
         }
         let clamped_edge = max_edge_px.clamp(96, 1024);
         let key = format!("p3r_wp_thumb_{}_{}", entry.slug, clamped_edge);
-        if let Some(h) = self.inner.get(&key) {
-            return Some((h.id(), h.size()));
-        }
-        if self.failed_keys.contains_key(&key) || self.inflight_thumbs.contains(&key) {
-            return None;
-        }
-        let dec = self.ensure_async_decoder(ctx);
-        let job = AsyncImageJob {
-            key: key.clone(),
-            path: entry.path.clone(),
-            max_edge: clamped_edge,
-            options: TextureOptions::LINEAR,
-            full_gen: 0,
-            feather_negative_space: false,
-        };
-        if dec.thumb_tx.send(job).is_ok() {
-            self.inflight_thumbs.insert(key);
-        }
-        None
+        self.request_gallery_thumb(ctx,key,||Some(entry.path.clone()),clamped_edge)
     }
 }
 
@@ -3293,6 +3412,33 @@ mod tests {
     use egui::vec2;
 
     #[test]
+    fn texture_limit_preserves_ratio_and_small_images() {
+        for (w,h,edge,expected) in [(300,150,128,(128,64)),(120,240,128,(64,128)),(65,34,512,(65,34))] {
+            let raw=image::DynamicImage::new_rgba8(w,h);
+            let fitted=fit_surface_image(raw,edge);
+            assert_eq!(fitted.dimensions(),expected);
+        }
+    }
+
+    #[test]
+    fn real_ion_background_can_upload_on_a_2048_renderer() {
+        let _lock=crate::theme::TEST_GLOBAL_THEME_LOCK.lock().unwrap_or_else(|x|x.into_inner());
+        let old=crate::theme::is_low_power_lite_mode();
+        crate::theme::set_low_power_lite_mode(false);
+        let ctx=Context::default();
+        let mut cache=TextureLruCache::new();
+        let locator=V22AssetLocator::discover_with_options(None,None,None);
+        let mut output=None;
+        let _=ctx.run(egui::RawInput{max_texture_side:Some(2048),..Default::default()},|ctx|{
+            output=cache.load_theme_backdrop(ctx,&locator,ThemeId::IonTide);
+        });
+        crate::theme::set_low_power_lite_mode(old);
+        let (_,dims)=output.expect("embedded wallpaper");
+        assert!(dims[0]>0&&dims[1]>0&&dims[0]<=2048&&dims[1]<=2048);
+        assert_eq!(cache.total_bytes(),dims[0]*dims[1]*4);
+    }
+
+    #[test]
     fn p2_01_clears_only_p3r_full_wallpaper_cache_and_failures() {
         let ctx = Context::default();
         let mut cache = TextureLruCache::new();
@@ -4295,6 +4441,30 @@ mod tests {
         let orig = opaque.clone();
         defringe_rgba_in_place(&mut opaque, 2, 2, 0.75);
         assert_eq!(opaque, orig);
+    }
+
+    #[test]
+    fn wallpaper_preview_deduplicates_and_keeps_full_image_slot_available() {
+        let _guard=crate::theme::TEST_GLOBAL_THEME_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let lite=crate::theme::is_low_power_lite_mode();
+        crate::theme::set_low_power_lite_mode(false);
+        let mut pool=TextureLruCache::new();
+        let ctx=egui::Context::default();
+        let source=PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/v22/themes/agentsoul-ion/backdrop-2k.webp");
+        assert!(source.is_file());
+        for _ in 0..4{let _=pool.load_local_thumbnail(&ctx,&source);}
+        assert_eq!(pool.async_inflight_count(),1);
+        assert!(pool.inflight_full_gen.is_empty());
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(60);
+        while pool.async_inflight_count()>0&&std::time::Instant::now()<deadline{
+            let _=ctx.run(Default::default(),|ctx|{pool.poll_async_uploads(ctx);});
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (_,dims)=pool.load_local_thumbnail(&ctx,&source).expect("thumbnail upload");
+        assert!(dims[0].max(dims[1])<=384);
+        assert!(pool.total_bytes()<=384*384*4);
+        crate::theme::set_low_power_lite_mode(lite);
     }
 
     #[test]

@@ -580,7 +580,7 @@ pub fn render_left_rail(
         };
         let new_font = FontId::new(type_scale::CAPTION, crate::theme::font_family_bold());
         let new_fg = if crate::ion::active(&tp) && !create_busy {
-            crate::theme::contrast_on(tp.accent_primary)
+            crate::ion::ION_TACTICAL_INK
         } else if cur_theme == ThemeId::ObsidianPrism || is_editorial {
             tp.accent_primary
         } else {
@@ -597,18 +597,15 @@ pub fn render_left_rail(
         }
         if ui.is_rect_visible(btn_rect) {
             if crate::ion::active(&tp) && !create_busy {
-                let t = crate::ui_motion::animate_bool(
-                    ui.ctx(),
-                    btn_resp.id.with("ion_new"),
-                    btn_resp.hovered(),
-                    0.14,
-                );
-                crate::ion::key(
+                crate::ui_kit::paint_ion_liquid_pill(
                     ui.painter(),
                     btn_rect,
+                    &tp,
                     tp.accent_primary,
-                    t,
+                    true,
+                    btn_resp.hovered(),
                     btn_resp.is_pointer_button_down_on(),
+                    None,
                 );
             } else {
             paint_themed_control_surface(
@@ -713,6 +710,19 @@ pub fn render_left_rail(
         });
     });
     ui.add_space(6.0);
+
+    if !show_archived {
+        ui.horizontal(|ui| {
+            if interactive_chip(ui, &tp, "OneChat", false, tp.accent_primary)
+                .on_hover_text("打开独立话题与持续任务 (Ctrl+Shift+O)").clicked() {
+                actions.push(LeftRailAction::OpenHubTarget("onechat".to_owned()));
+            }
+            if ui.available_width() > 102.0 {
+                ui.label(egui::RichText::new("话题与持续任务").size(12.0).color(tp.text_secondary));
+            }
+        });
+        ui.add_space(4.0);
+    }
 
     // 2. 紧凑搜索条常驻 + 排序与工作区文件夹管理
     {

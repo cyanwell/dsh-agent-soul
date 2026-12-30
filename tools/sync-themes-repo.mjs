@@ -17,6 +17,7 @@ const PRIVACY_PATH_RE = /(?:[A-Za-z]:\\Users\\[^\\/\s]+|\/Users\/[^/\s]+|\/home\
 const DEC_001_THEME_ID = 'p3r-glm';
 const DEC_001_ACCENT_HEX = '#34E89E';
 const checkOnly = process.argv.includes('--check');
+// Existing packs own their files. Only fill missing legacy assets.
 
 function dirSizeBytes(dir) {
   let total = 0;
@@ -42,9 +43,8 @@ if (!checkOnly && fs.existsSync(LEGACY_DIR)) {
       // Do not copy generated CSS token sheets (e.g. ion.tokens.css) into themes/ pack dir
       if (f.name.endsWith('.css')) continue;
       const dstFile = path.join(dstDir, f.name);
-      // Never overwrite an existing top-level themes/<slug>/manifest.json (authoritative repo pack)
-      if (f.name === 'manifest.json' && fs.existsSync(dstFile)) continue;
-      fs.copyFileSync(path.join(srcDir, f.name), dstFile);
+      if (fs.existsSync(dstFile)) continue;
+      fs.copyFileSync(path.join(srcDir, f.name), dstFile, fs.constants.COPYFILE_EXCL);
     }
   }
 }

@@ -333,6 +333,31 @@ pub fn build_sdf_surface_cpu_shapes(
                 ));
             }
         }
+
+        // ION × 终末地四角精密光学微角标（CPU 回退路径保持一致视觉语言与降级守卫）
+        if style.ion_tactical_ticks > 0.05
+            && !crate::theme::is_low_power_lite_mode()
+            && !crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+            && crate::theme::active_motion_mode() != crate::theme::MotionMode::Off
+            && rect.width() > 48.0
+            && rect.height() > 28.0
+        {
+            let inset = 5.5_f32;
+            let arm = 5.2_f32;
+            let ta = (style.ion_tactical_ticks.clamp(0.0, 1.0) * if style.is_light { 110.0 } else { 190.0 }) as u8;
+            let y_col = Color32::from_rgba_unmultiplied(0xFF, 0xE1, 0x00, ta);
+            let c_col = Color32::from_rgba_unmultiplied(0x55, 0xF4, 0xF1, ta);
+            let corners = [
+                (pos2(rect.left() + inset, rect.top() + inset), 1.0_f32, 1.0_f32, y_col),
+                (pos2(rect.right() - inset, rect.top() + inset), -1.0_f32, 1.0_f32, c_col),
+                (pos2(rect.left() + inset, rect.bottom() - inset), 1.0_f32, -1.0_f32, c_col),
+                (pos2(rect.right() - inset, rect.bottom() - inset), -1.0_f32, -1.0_f32, y_col),
+            ];
+            for (pt, sx, sy, col) in corners {
+                out.push(Shape::line_segment([pt, pt + egui::vec2(arm * sx, 0.0)], Stroke::new(1.0_f32, col)));
+                out.push(Shape::line_segment([pt, pt + egui::vec2(0.0, arm * sy)], Stroke::new(1.0_f32, col)));
+            }
+        }
     }
 
     out

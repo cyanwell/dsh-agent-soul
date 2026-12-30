@@ -1,0 +1,99 @@
+{
+  "schema": "decathlon/relay-2.0",
+  "frozenBeforeRetrieval": true,
+  "hashes": {
+    "documents": "1d030a05a151084a1fdfb77f68543787e7b6940c4b4329e4ab8c663f87ddff0f",
+    "queries": "daa1e44126efbacabc9be6eca3592eb0df0275cf47fc794f7935e79c88e94a9c",
+    "judge": "8093f1b4329884bccb5c32a565268e42da04f16791b258a7e056d92b8677b5a4"
+  },
+  "roomCount": 100,
+  "perRoom": {
+    "sessions": 3,
+    "records": 150,
+    "probes": 100
+  },
+  "perDimension": 1000,
+  "material": "synthetic-templates",
+  "dimensions": 10,
+  "weights": [
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10
+  ],
+  "evidenceBudget": {
+    "topK": 6,
+    "perRecordChars": 160,
+    "ordered": "chronological",
+    "oneRoomOnly": true
+  },
+  "grades": {
+    "retrieval": "all members of at least one minimal proof in the six exposed originals",
+    "answer": "exact tuple, order preserved, normalized whitespace/case, no extra assertions, explicit unknown",
+    "main": "100 * mean(correct answer AND sufficient evidence) over 10000 probes",
+    "errors": "No imputation. Report incomplete systems outside the ranking. A valid empty result counts as insufficient evidence.",
+    "clusters": "100 independent history blocks, paired comparisons, percentiles over 2000 bootstrap draws",
+    "eligibility": "all questions and verified native adapter with no leaked or synthetic substitute evidence"
+  },
+  "conditions": [
+    "shared/bge-small-zh-512",
+    "local/qwen3-0.6b-int8-1024"
+  ],
+  "answerer": "deepseek-v4.1-flash",
+  "temperature": 0,
+  "thinking": "disabled",
+  "repeat": "Within one answering policy, one response is shared only for the same query ID and identical canonical visible text in the same order. Batches keep different histories separate. Report response reuse.",
+  "separateChecks": [
+    "150-turn first season frozen replay",
+    "whole paper source isolation",
+    "echo actual client configuration"
+  ],
+  "comparison": "preregistered single default per project, report variants separately. Do not mix first-season results.",
+  "activeArms": [
+    "echo_preview2",
+    "echo_preview1",
+    "dsh_local_memory",
+    "dsh_memory_lingshu",
+    "memory_eternal",
+    "dsh_mneme",
+    "dsh_meow_memory",
+    "stratagate",
+    "dsh_mnemon",
+    "memory_lancedb_pro",
+    "reme",
+    "memsearch",
+    "simplemem",
+    "mem0_local",
+    "whale_memory",
+    "surfcore",
+    "dsh_soul_hybrid",
+    "dsh_prime_memory_hybrid",
+    "scope_recall_hybrid",
+    "memory_brain_auto",
+    "dsh_fish_memory",
+    "dsh_soul_memory_span",
+    "dsh_auto_memory_hybrid",
+    "dsh_memu_lexical",
+    "synapsevault_tier1_bge",
+    "then_later_search",
+    "bm25",
+    "dense",
+    "hybrid_rrf",
+    "sliding_window"
+  ],
+  "additionalModes": [
+    "dsh_soul_span",
+    "dsh_prime_memory_keyword",
+    "scope_recall_lexical",
+    "memory_brain_lexical",
+    "memory_brain_hybrid",
+    "dsh_auto_memory_bm25",
+    "synapsevault_tier0"
+  ]
+}

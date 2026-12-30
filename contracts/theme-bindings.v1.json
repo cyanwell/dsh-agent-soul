@@ -1,0 +1,155 @@
+{
+  "schema": "agentsoul.theme-bindings/1",
+  "families": [
+    {
+      "family": "tactical",
+      "members": [
+        "obsidian-prism",
+        "endfield-industrial",
+        "p3r-reload",
+        "p3r-gemini",
+        "p3r-deepseek",
+        "p3r-gpt",
+        "p3r-claude",
+        "p3r-kimi",
+        "p3r-qwen",
+        "p3r-minimax",
+        "p3r-grok",
+        "p3r-glm"
+      ],
+      "variants": {
+        "classic": {
+          "gap": 8,
+          "radius": 4,
+          "motionMs": 105,
+          "readingWidth": 760
+        },
+        "tide-arc": {
+          "gap": 10,
+          "radius": 6,
+          "motionMs": 135,
+          "readingWidth": 800
+        },
+        "ion-star-tide": {
+          "gap": 10,
+          "radius": 8,
+          "motionMs": 115,
+          "readingWidth": 760
+        }
+      }
+    },
+    {
+      "family": "paper",
+      "members": [
+        "tide-letter-r2",
+        "sunlit-conservatory",
+        "neo-celadon-editorial",
+        "weave-indigo-night",
+        "weave-linen-day"
+      ],
+      "variants": {
+        "classic": {
+          "gap": 8,
+          "radius": 6,
+          "motionMs": 140,
+          "readingWidth": 712
+        },
+        "tide-arc": {
+          "gap": 12,
+          "radius": 10,
+          "motionMs": 185,
+          "readingWidth": 724
+        },
+        "ion-star-tide": {
+          "gap": 12,
+          "radius": 12,
+          "motionMs": 155,
+          "readingWidth": 744
+        }
+      }
+    },
+    {
+      "family": "prism",
+      "members": [
+        "agentsoul-ion",
+        "spatial-astral-study",
+        "horizon-porcelain",
+        "horizon-void"
+      ],
+      "variants": {
+        "classic": {
+          "gap": 8,
+          "radius": 8,
+          "motionMs": 130,
+          "readingWidth": 752
+        },
+        "tide-arc": {
+          "gap": 12,
+          "radius": 12,
+          "motionMs": 180,
+          "readingWidth": 784
+        },
+        "ion-star-tide": {
+          "gap": 12,
+          "radius": 16,
+          "motionMs": 175,
+          "readingWidth": 760
+        }
+      }
+    },
+    {
+      "family": "line",
+      "members": [
+        "astrolabe-lattice",
+        "gemini-starcat"
+      ],
+      "variants": {
+        "classic": {
+          "gap": 8,
+          "radius": 6,
+          "motionMs": 120,
+          "readingWidth": 744
+        },
+        "tide-arc": {
+          "gap": 10,
+          "radius": 8,
+          "motionMs": 145,
+          "readingWidth": 756
+        },
+        "ion-star-tide": {
+          "gap": 12,
+          "radius": 12,
+          "motionMs": 150,
+          "readingWidth": 776
+        }
+      }
+    },
+    {
+      "family": "ink",
+      "members": [
+        "golden-dusk-study",
+        "abyssal-biolume"
+      ],
+      "variants": {
+        "classic": {
+          "gap": 8,
+          "radius": 8,
+          "motionMs": 125,
+          "readingWidth": 736
+        },
+        "tide-arc": {
+          "gap": 12,
+          "radius": 12,
+          "motionMs": 175,
+          "readingWidth": 756
+        },
+        "ion-star-tide": {
+          "gap": 12,
+          "radius": 14,
+          "motionMs": 160,
+          "readingWidth": 752
+        }
+      }
+    }
+  ]
+}

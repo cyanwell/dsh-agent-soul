@@ -1086,6 +1086,7 @@ export function createReflexArcEngine(options = {}) {
       ...defaultSearchOptions,
       ...opts,
       limit: fetchLimit,
+      continuationLimit: limit,
       budgetMs,
       timeoutMs: budgetMs,
       signal: raceController.signal,
@@ -1224,6 +1225,16 @@ export function createReflexArcEngine(options = {}) {
       return String(a.ptr || '').localeCompare(String(b.ptr || ''));
     });
 
+    // An orphaned location cannot replace a parent removed by fitness.
+    if (hybrid.continuation?.linkedOriginals) {
+      for (let i = kept.length - 1; i >= 0; i--) {
+        const child = kept[i];
+        if (child.continuationAnchor && !kept.some(p => !p.superseded &&
+            p.ptr === child.continuationAnchor && p.echoSourceId === child.echoSourceId)) {
+          kept.splice(i, 1);
+        }
+      }
+    }
     // 若全部命中都是已沉降记忆 -> 过滤后彻底闭嘴（原话仍在全忆库供 L2 深潜！）
     if (kept.length === 0) {
       const latencyMs = roundMs(performance.now() - t0);
@@ -1294,7 +1305,24 @@ export function createReflexArcEngine(options = {}) {
       };
     }
 
-    const sliced = kept.slice(0, limit);
+    let sliced = kept.slice(0, limit);
+    // The retrieval pool is deliberately wider than the delivered list.
+    // A score sort would erase the cross-session order and bury every new
+    // original with a zero parent score. Respect the chosen list only when
+    // fitness has not displaced its leader, retired a parent, or favoured
+    // another source. The CRAG and delivery checks still govern every row.
+    if (hybrid.continuation?.changed) {
+      const keptByKey = new Map(kept.map(row => [row.key, row]));
+      const head = hybrid.results.slice(0, limit).map(row => keptByKey.get(row.key));
+      const unbiased = new Set([...sliced, ...head].map(row => row?.fitness?.multiplier)).size === 1;
+      const eligible = unbiased && head[0]?.key === sliced[0]?.key && head.every(row =>
+        row && !row.superseded && !row.suppressedBy && (!row.continuationAnchor ||
+          head.some(parent => parent && parent.ptr === row.continuationAnchor &&
+            parent.echoSourceId === row.echoSourceId && !parent.superseded)));
+      if (eligible) sliced = head;
+      else sliced = kept.filter(row => !row.continuationAnchor).slice(0, limit);
+      diagnostics.continuation = { ...hybrid.continuation, retained: Boolean(eligible) };
+    }
     if (opts.includeCragEvidence) diagnostics.cragEvidence = sliced.map(c => evidence.get(c.key) ?? c);
     const supInKept = sliced.filter((x) => x.superseded);
     const supersededWarning = liveWarning ?? (supInKept.length > 0
@@ -1432,6 +1460,7 @@ export function createReflexArcEngine(options = {}) {
       ...defaultSearchOptions,
       ...opts,
       limit: candidateLimit,
+      continuationLimit: limit,
       ftsCandidateLimit: Math.max(60, candidateLimit * 2),
       vectorCandidateLimit: Math.max(40, candidateLimit * 2),
       ledgerCandidateLimit: Math.max(40, candidateLimit * 2),

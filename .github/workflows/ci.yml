@@ -44,6 +44,17 @@ jobs:
           if ($LASTEXITCODE -or !$resolved) { throw "Cannot resolve fixture root" }
           "TEMP=$resolved" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           "TMP=$resolved" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Check preview contracts and distribution inputs
+        run: |
+          node tools/preview-workbench.mjs check --contracts
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node tools/preview-workbench.mjs payload
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -B tools/wanwo/kernel/test_kernel.py -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node tools/wanwo/kernel/file_refs.mjs --selftest
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node tools/wanwo/check-rsi.mjs
       - name: Verify and provision the released BGE encoder for integration tests
         run: |
           $encoder = Join-Path $env:RUNNER_TEMP "ags-encoder"

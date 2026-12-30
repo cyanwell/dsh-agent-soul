@@ -10,8 +10,17 @@ const V4_UTILS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const V4_REPO_ROOT = path.resolve(V4_UTILS_DIR, '..', '..');
 
 export const DEFAULT_SEED = 42;
-export const DEFAULT_CORPUS_ROOT = process.env.AGENTSOUL_BENCH_CORPUS_ROOT
-  || path.resolve(V4_REPO_ROOT, '..', 'bench', 'v43-corpus');
+// One frozen input for both the v4 runner and the decathlon compiler.
+// Keep the original names usable, but do not silently score two different sets.
+export function resolveCorpusRoot(env = process.env) {
+  const primary = env.AGENTSOUL_BENCH_CORPUS_ROOT;
+  const legacy = env.AGENTSOUL_V4_CORPUS_ROOT;
+  if (primary && legacy && path.relative(path.resolve(primary), path.resolve(legacy))) {
+    throw new Error('AGENTSOUL_BENCH_CORPUS_ROOT and AGENTSOUL_V4_CORPUS_ROOT must reference the same corpus');
+  }
+  return primary || legacy || path.resolve(V4_REPO_ROOT, '..', 'bench', 'v43-corpus');
+}
+export const DEFAULT_CORPUS_ROOT = resolveCorpusRoot();
 
 /**
  * Unicode-safe normalization for T3 Chinese/alphanumeric chain values.

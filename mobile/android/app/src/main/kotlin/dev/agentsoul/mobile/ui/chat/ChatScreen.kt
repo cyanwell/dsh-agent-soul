@@ -105,6 +105,8 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
     val turn by vm.turn.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
     var askedNotif by rememberSaveable { mutableStateOf(false) }
+    var onechat by rememberSaveable { mutableStateOf(false) }
+    var returnTo by rememberSaveable { mutableStateOf<String?>(null) }
     val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(6)) { uris -> if (uris.isNotEmpty()) vm.attach(uris) }
     val running = turn?.let { it.finished == null } == true
@@ -140,12 +142,19 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
 
     ModalNavigationDrawer(
         drawerState = drawer,
+        gesturesEnabled = !onechat,
         drawerContent = {
             ModalDrawerSheet(drawerContainerColor = p.surface1, modifier = Modifier.width(300.dp)) {
                 SessionDrawer(
                     sessions = ui.sessions,
                     archived = ui.archived,
                     current = ui.current,
+                    allowOneChat = !running && !onechat && !ui.compacting && ui.queue.isEmpty() && ui.images.isEmpty(),
+                    onOneChat = {
+                        returnTo = ui.current
+                        onechat = true
+                        scope.launch { drawer.close() }
+                    },
                     onNew = {
                         vm.newSession()
                         scope.launch { drawer.close() }
@@ -170,7 +179,19 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
             }
         },
     ) {
-        Column(modifier.fillMaxSize().imePadding()) {
+        if (onechat) {
+            Column(modifier.fillMaxSize().imePadding().testTag("onechat_local")) {
+                OneChatScreen(vm,ui,turn,
+                    onBack = {
+                        onechat=false
+                        returnTo?.takeIf { id-> ui.sessions.any { it.sessionId==id } && !running && id!=ui.current }?.let { vm.select(it) }
+                        returnTo=null
+                    },
+                    onImage={ f,i->lightbox=f to i },
+                    onFullText={ fullText=it },
+                    onOpenRecall={ptr,label->recallPtr=ptr;recallTitle=label})
+            }
+        } else Column(modifier.fillMaxSize().imePadding()) {
             val title = (ui.sessions + ui.archived).firstOrNull { it.sessionId == ui.current }?.let { sessionMeta.title(it) } ?: "新对话空间"
             val isArchived = ui.archived.any { it.sessionId == ui.current }
             ChatTopBar(
@@ -267,6 +288,10 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
             // 刚回溯过（U-24）：给「撤销」
             ui.rewound?.takeIf { it.sessionId == ui.current }?.let { d -> RewoundStrip(d, onUndo = { vm.undoRewind() }, onDismiss = { vm.dismissRewound() }) }
             ui.vitals?.let { v -> if (v.windowTokens > 0uL) dev.agentsoul.mobile.ui.harness.LungBar(v, compacting = ui.compacting, busy = running, onCompact = { vm.compact(it) }, stats = lungStats, onTimeline = { timeline = true }, onFocus = { focus = true }) }
+            if (!running) {
+                val prior = ui.frames.lastOrNull { it.kind == "user" && !it.steer && !it.transient }?.text
+                dev.agentsoul.mobile.ui.chat.LocalAdvisor(ui.current,input,prior) { input=it }
+            }
             Composer(
                 input = input,
                 onInput = { input = it },
@@ -486,7 +511,7 @@ private fun ChatTopBar(title: String, turn: TurnUiState?, onMenu: () -> Unit, on
 }
 
 @Composable
-private fun MessageList(
+internal fun MessageList(
     ui: ChatUi,
     turn: TurnUiState?,
     onImage: (FrameView, Int) -> Unit,
@@ -792,6 +817,8 @@ private fun SessionDrawer(
     sessions: List<SessionSummary>,
     archived: List<SessionSummary>,
     current: String?,
+    allowOneChat: Boolean,
+    onOneChat: () -> Unit,
     onNew: () -> Unit,
     onSelect: (String) -> Unit,
     onArchive: (String) -> Unit,
@@ -840,6 +867,8 @@ private fun SessionDrawer(
             Text("会话", style = Soul.type.title, modifier = Modifier.weight(1f))
             Button(onClick = onNew, modifier = Modifier.testTag("drawer_new_session")) { Text("+ 新会话") }
         }
+        OutlinedButton(enabled=allowOneChat,onClick=onOneChat,
+            modifier=Modifier.fillMaxWidth().testTag("open_onechat")) { Text("OneChat · 本机话题与持续任务") }
         // 配对了电脑才出现：电脑上的会话，和手机本地的会话分开、标清楚
         (desktop as? dev.agentsoul.mobile.ui.desktop.LinkStatus.Paired)?.let { d ->
             Row(
@@ -1065,7 +1094,7 @@ private fun Thumb(img: PendingImage, onRemove: () -> Unit) {
 /** 「待你拍板」：ask_user 的内联卡（电脑端 tool_group.rs:541-662）。选项、可选的自由回答、不回答。 */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-private fun AskCard(ask: dev.agentsoul.mobile.core.AskUserRequest, onAnswer: (AskAnswer) -> Unit) {
+internal fun AskCard(ask: dev.agentsoul.mobile.core.AskUserRequest, onAnswer: (AskAnswer) -> Unit) {
     val p = Soul.palette
     var free by remember(ask.askId) { mutableStateOf("") }
     NoticeCard("待你拍板 · ask_user", "", NoticeKind.Warn, Modifier.testTag("ask_card")) {

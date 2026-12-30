@@ -89,19 +89,19 @@ pub(super) fn render_jouska_round_recall_view(
                 &tp,
                 &[
                     (
-                        "01 检索命中",
+                        "检索命中",
                         search_val.as_str(),
                         if receipt.search_verified { "已取证" } else { "待回合" },
                         if receipt.search_verified { tp.semantic_ok } else { tp.text_muted },
                     ),
                     (
-                        "02 进入上下文",
+                        "进入上下文",
                         ctx_val.as_str(),
                         if receipt.context_verified { "随模送出" } else { "暂无预算" },
                         if receipt.context_verified { tp.accent_primary } else { tp.text_muted },
                     ),
                     (
-                        "03 回复引用",
+                        "回复引用",
                         cit_val.as_str(),
                         if receipt.citation_verified { "可回溯" } else { "待核验" },
                         if receipt.citation_verified { tp.accent_warm } else { tp.text_muted },

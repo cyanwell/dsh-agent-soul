@@ -1,0 +1,424 @@
+{
+  "schema": "agentsoul.preview-actions/1",
+  "scope": "Web 高影响操作的已知源码位置。只核对静态接线与复验要求，不能据此认定受权限保护的操作可用。",
+  "items": [
+    {
+      "id": "btnUseLastPtr",
+      "name": "引用最近打开的原文",
+      "page": "src/web/echo.html",
+      "effect": "本机草稿",
+      "action": "仅填入输入框",
+      "client": "$('composeRef').value = S.lastOpenedPtr;",
+      "receiver": null,
+      "check": "未查看过原话时有提示。只填原话编号，提交仍需另按保存。"
+    },
+    {
+      "id": "btnSubmitLedger",
+      "name": "新增账本记录",
+      "page": "src/web/echo.html",
+      "effect": "持久写入",
+      "action": "POST /api/ledger/append",
+      "client": "const raw = await apiPost('/api/ledger/append', payload, { timeoutMs: 9000 }).catch((e) => ({ ok: false, error: e.message }));",
+      "receiver": {
+        "file": "src/web/ledger-http.mjs",
+        "code": "const resAppend = await svc.append({"
+      },
+      "check": "核对来源、作者与只读拒绝。重试不能重复写，失败时保留草稿。"
+    },
+    {
+      "id": "btnHmmReset",
+      "name": "重置话题临时权重",
+      "page": "src/web/echo.html",
+      "effect": "会话状态",
+      "action": "POST /api/echo/hmm/reset",
+      "client": "const raw = await apiPost('/api/echo/hmm/reset', { sessionId: sid }, { timeoutMs: 8000 })",
+      "receiver": {
+        "file": "src/web/echo-query-http.mjs",
+        "code": "if (p === '/api/echo/hmm/reset') {"
+      },
+      "check": "只回收指定会话的临时权重。检查另一个会话与原始记录不受影响。"
+    },
+    {
+      "id": "btnTriggerSync",
+      "name": "触发索引同步",
+      "page": "src/web/echo.html",
+      "effect": "索引更新",
+      "action": "POST /api/index/sync",
+      "client": "const r = await apiPost('/api/index/sync', {});",
+      "receiver": {
+        "file": "src/organs/index-autosync.mjs",
+        "code": "if (p !== '/api/index/status' && p !== '/api/index/sync') return false;"
+      },
+      "check": "检查同步中、只读和离线分支。收到排队回执不能直接显示已完成。"
+    },
+    {
+      "id": "eh-inspect-trial",
+      "name": "万我实验核算",
+      "page": "src/web/echo.html",
+      "effect": "本机评估",
+      "action": "POST /api/echo/workspace · study",
+      "client": "const response=await apiPost(root,{action:'study',blocks:rows});",
+      "receiver": {
+        "file": "src/web/routes/echo-workspace.mjs",
+        "code": "if(data?.action==='study')return send(200,{ok:true,report:evaluateTrialBlocks(data)});"
+      },
+      "check": "验证重复编号、缺测、收益与退化。任何结果都不直接改变使用中的权重。"
+    },
+    {
+      "id": "btnRunDoctor",
+      "name": "重新体检",
+      "page": "src/web/echo.html",
+      "effect": "本机读取",
+      "action": "GET /api/echo",
+      "client": "apiGet('/api/echo' + (force ? '?force=1' : '')).catch((e) => ({ ok: false, error: e.message })),",
+      "receiver": {
+        "file": "src/adapters/echo-http.mjs",
+        "code": "if (p !== '/api/echo') return false"
+      },
+      "check": "同时刷新哨兵与存储健康。服务不可用时，确认界面能区分检查失败与健康。"
+    },
+    {
+      "id": "oc-send",
+      "name": "发送主对话",
+      "page": "src/web/onechat.html",
+      "effect": "可能调用模型",
+      "action": "POST /api/onechat · send",
+      "client": "const result=await action('send',{...data,requestId:S.request.id});",
+      "receiver": {
+        "file": "src/web/routes/onechat-routes.mjs",
+        "code": "const result=api.send(body);"
+      },
+      "check": "同名或否定去向应等选择。重试核对请求编号，不因断网重复执行。"
+    },
+    {
+      "id": "oc-link",
+      "name": "接入当前会话",
+      "page": "src/web/onechat.html",
+      "effect": "登记会话",
+      "action": "POST /api/onechat · topic",
+      "client": "const reply=await action('topic',{title:input.value.trim(),...(existing?{sessionId:linkId}:{})});",
+      "receiver": {
+        "file": "src/web/routes/onechat-routes.mjs",
+        "code": "case 'topic': return send(201,{ok:true,topic:api.enroll(body)});"
+      },
+      "check": "仅接入当前工作区可读会话。重复接入不得复制正文。"
+    },
+    {
+      "id": "oc-archive",
+      "name": "移出话题",
+      "page": "src/web/onechat.html",
+      "effect": "移出登记",
+      "action": "POST /api/onechat · archive",
+      "client": "const result=await action('archive',{topic:t.id});",
+      "receiver": {
+        "file": "src/web/routes/onechat-routes.mjs",
+        "code": "case 'archive': return send(200,{ok:true,...api.archive(body.topic)});"
+      },
+      "check": "确认对话保留。按原请求重试不能重复提交，草稿丢弃应明确。"
+    },
+    {
+      "id": "oc-advice",
+      "name": "本地万我建议",
+      "page": "src/web/onechat.html",
+      "effect": "本机草稿",
+      "action": "POST /api/composer/predict 或 /api/composer/enhance",
+      "client": "const result=await apiPost('/api/composer/'+(raw.trim()?'enhance':'predict'),{sessionId,text:raw,localOnly:true});",
+      "receiver": {
+        "file": "src/web/routes/composer-assist-routes.mjs",
+        "code": "if (body.localOnly===true) {"
+      },
+      "check": "空白预测，已有内容做增强。localOnly 为真，点选后才写入草稿。",
+      "alt": {
+        "file": "src/web/routes/composer-assist-routes.mjs",
+        "code": "if (body.localOnly===true||config?.composer?.promptEnhance?.enabled===false) {"
+      }
+    },
+    {
+      "id": "oc-confirm",
+      "name": "确认当前弹窗操作",
+      "page": "src/web/onechat.html",
+      "effect": "当前弹窗",
+      "action": "由当前弹窗传入",
+      "client": "try{if((await onConfirm())!==false)dlg.close();}",
+      "receiver": null,
+      "check": "多个流程共用同一个确定按钮。关闭弹窗时清空旧回调，失败不能误关。"
+    },
+    {
+      "id": "oc-pick",
+      "name": "将跨话题引文加入本轮",
+      "page": "src/web/onechat.html",
+      "effect": "本机预览",
+      "action": "POST /api/onechat · preview",
+      "client": "const preview=await action('preview',{topic:target()||S.route?.topic||null,refs:refs.map(({topic,seq,stamp})=>({topic,seq,stamp}))});",
+      "receiver": {
+        "file": "src/web/routes/onechat-routes.mjs",
+        "code": "case 'preview':return send(200,api.previewContext(body));"
+      },
+      "check": "打开来源选择器不发送原话。选中时按上游依赖和引用预算复核。"
+    },
+    {
+      "id": "btnDockApply",
+      "name": "应用主题",
+      "page": "src/web/themes.html",
+      "effect": "持久写入",
+      "action": "POST /api/themes/active",
+      "client": "const res = await themeEngine.applyTheme(id, overrides, { persist: true });",
+      "receiver": {
+        "file": "src/web/themes.mjs",
+        "code": "if (req.method === 'POST' && pathname === '/api/themes/active') {"
+      },
+      "check": "冲突时拉取最新修订。切主题不替换独立壁纸或框架。"
+    },
+    {
+      "id": "btnConfirmImport",
+      "name": "导入本地主题",
+      "page": "src/web/themes.html",
+      "effect": "安装资源",
+      "action": "POST /api/themes/import",
+      "client": "const res = await themeEngine.importBundle(UI.parsedImportBundle);",
+      "receiver": {
+        "file": "src/web/themes.mjs",
+        "code": "if (req.method === 'POST' && pathname === '/api/themes/import') {"
+      },
+      "check": "无效主题、冲突或磁盘不足不损坏旧主题。导入后再单独选择是否应用。"
+    },
+    {
+      "id": "btnPrSubmit",
+      "name": "向社区投稿",
+      "page": "src/web/themes.html",
+      "effect": "对外提交",
+      "action": "POST /api/github/theme-pr",
+      "client": "const res = await apiPost('/api/github/theme-pr', {",
+      "receiver": {
+        "file": "src/web/github-collab-http.mjs",
+        "code": "if (pathname === '/api/github/theme-pr') {"
+      },
+      "check": "预览与真实投稿分别核对。此轮未向 GitHub 发送投稿。"
+    },
+    {
+      "id": "btnMemsyncSave",
+      "name": "更改移动同步范围",
+      "page": "src/web/pairing.html",
+      "effect": "跨设备",
+      "action": "POST /api/chat/memsync",
+      "client": "const r = await apiPost('/api/chat/memsync', { accept });",
+      "receiver": {
+        "file": "src/chat/admin-http.mjs",
+        "code": "if (p === '/api/chat/memsync') {"
+      },
+      "check": "核对关闭、拉取、推送、双向各自的读写范围，回显真实状态。本轮未实际配对。"
+    },
+    {
+      "id": "btnRevokeAll",
+      "name": "撤销全部已配对设备",
+      "page": "src/web/pairing.html",
+      "effect": "跨设备",
+      "action": "POST /api/chat/revoke",
+      "client": "const r = await apiPost('/api/chat/revoke', {});",
+      "receiver": {
+        "file": "src/chat/admin-http.mjs",
+        "code": "const revoked = pairing.revokeAll();"
+      },
+      "check": "只在专用配对环境验证，区分单设备与全部撤销。本轮没有撤销用户设备。"
+    },
+    {
+      "id": "btnMcSave",
+      "name": "保存模型能力覆盖",
+      "page": "src/web/settings.html",
+      "effect": "配置写入",
+      "action": "POST /api/llm/provider-models",
+      "client": "modelOverrides: { [mid]: overrideObj },",
+      "receiver": {
+        "file": "src/web/server.mjs",
+        "code": "if (p === '/api/llm/provider-models' && req.method === 'POST') {"
+      },
+      "check": "只改变选定模型。上下文、最大输出、多模态等字段需做边界和回读检查。"
+    },
+    {
+      "id": "btnCaSave",
+      "name": "保存预测与增强设置",
+      "page": "src/web/settings.html",
+      "effect": "配置写入",
+      "action": "POST /api/config",
+      "client": "const r = await apiPost('/api/config', { patch });",
+      "receiver": {
+        "file": "src/web/server.mjs",
+        "code": "if (p === '/api/config' && req.method === 'POST') {"
+      },
+      "check": "逐项切换模型预测和提示增强。关闭远程功能后，本地建议仍应独立。"
+    },
+    {
+      "id": "btnSave",
+      "name": "保存常规设置",
+      "page": "src/web/settings.html",
+      "effect": "配置写入",
+      "action": "POST /api/config",
+      "client": "const r = await apiPost('/api/config', { patch: st.patch });",
+      "receiver": {
+        "file": "src/web/server.mjs",
+        "code": "if (p === '/api/config' && req.method === 'POST') {"
+      },
+      "check": "账本存储后端为只读。混入非法字段时不得部分保存其他字段。"
+    },
+    {
+      "id": "btn-harness-abort",
+      "name": "中止所选回合",
+      "page": "src/web/plugins.html",
+      "effect": "中止任务",
+      "action": "POST /api/harness/abort",
+      "client": "const r = await apiPost('/api/harness/abort', { sessionId, reason: 'ui-manual-abort' });",
+      "receiver": {
+        "file": "src/harness/http.mjs",
+        "code": "if (p === '/api/harness/abort') {"
+      },
+      "check": "核对会话编号。不可影响另一话题，重新进入时需核对已发生的动作。"
+    },
+    {
+      "id": "btn-wd-heal",
+      "name": "请求受控恢复",
+      "page": "src/web/plugins.html",
+      "effect": "本机服务",
+      "action": "POST /api/p/watchdog/heal",
+      "client": "const r = await apiPost('/api/p/watchdog/heal', { force: false });",
+      "receiver": {
+        "file": "src/plugins/peer-watchdog-plugin.mjs",
+        "code": "ctx.registerRoute('POST', '/api/p/watchdog/heal', async (req) => {"
+      },
+      "check": "这是可选插件路由。检查未加载、退避与恢复失败。未操作个人运行进程。"
+    },
+    {
+      "id": "btn-turbo-purge",
+      "name": "清空静态缓存",
+      "page": "src/web/plugins.html",
+      "effect": "缓存更新",
+      "action": "POST /api/dsh-turbo/purge",
+      "client": "const r = await apiPost('/api/dsh-turbo/purge', {});",
+      "receiver": {
+        "file": "src/native/dsh-turbo-http.mjs",
+        "code": "if (p === '/api/dsh-turbo/purge') {"
+      },
+      "check": "仅清缓存。确认关闭加速器时给出真实状态，不影响用户资料。"
+    },
+    {
+      "id": "priceSaveBtn",
+      "name": "保存用量价格表",
+      "page": "src/web/powertools.html",
+      "effect": "配置写入",
+      "action": "POST /api/powertools/pricing",
+      "client": "const r = await apiPost('/api/powertools/pricing', { models, mode: price.viewMode });",
+      "receiver": {
+        "file": "src/powertools/http.mjs",
+        "code": "const r = pt.pricing.update(body);"
+      },
+      "check": "核对单价、单位、计价模式和无效值。价格表用于估算，不会对外付款。"
+    },
+    {
+      "id": "btnSend",
+      "name": "发送常规对话",
+      "page": "src/web/shell.html",
+      "effect": "可能调用模型",
+      "action": "POST /api/turn",
+      "client": "const resp = await fetch('/api/turn', {",
+      "receiver": {
+        "file": "src/web/server.mjs",
+        "code": "if (p === '/api/turn' && req.method === 'POST') {"
+      },
+      "check": "普通发送、忙时插话和切回其他活跃会话分支不同。本行追踪普通发送。"
+    },
+    {
+      "id": "btnAbort",
+      "name": "停止当前回合",
+      "page": "src/web/shell.html",
+      "effect": "中止任务",
+      "action": "POST /api/harness/abort",
+      "client": "apiPost('/api/harness/abort', { sessionId: S.turnSid, reason: 'user_clicked_stop' }).catch(() => null);",
+      "receiver": {
+        "file": "src/harness/http.mjs",
+        "code": "if (p === '/api/harness/abort') {"
+      },
+      "check": "核对停止目标是运行中的会话。断开事件流不等于后台已停止。"
+    },
+    {
+      "id": "btnHuanqi",
+      "name": "手动换气",
+      "page": "src/web/shell.html",
+      "effect": "上下文写入",
+      "action": "POST /api/context/huanqi",
+      "client": "const r = await apiPost('/api/context/huanqi', {",
+      "receiver": {
+        "file": "src/web/routes/huanqi-routes.mjs",
+        "code": "if (p === '/api/context/huanqi' && req.method === 'POST') {"
+      },
+      "check": "区分保真拦截、节省为负、实际写入。动作之后要核对下一轮正文。"
+    },
+    {
+      "id": "btnWanwo",
+      "name": "本地提示词建议",
+      "page": "src/web/shell.html",
+      "effect": "本机草稿",
+      "action": "POST /api/composer/predict 或 /api/composer/enhance",
+      "client": "const resp = await fetch(predicting?'/api/composer/predict':'/api/composer/enhance', {",
+      "receiver": {
+        "file": "src/web/routes/composer-assist-routes.mjs",
+        "code": "if (body.localOnly===true||config?.composer?.promptEnhance?.enabled===false) {"
+      },
+      "check": "显式请求 localOnly。不能直接发送草稿，撤销能恢复原文。",
+      "alt": {
+        "file": "src/web/routes/composer-assist-routes.mjs",
+        "code": "if (body.localOnly===true) {"
+      }
+    },
+    {
+      "id": "btnEnhance",
+      "name": "模型增强",
+      "page": "src/web/shell.html",
+      "effect": "可能调用模型",
+      "action": "POST /api/composer/enhance",
+      "client": "const resp = await fetch(predicting?'/api/composer/predict':'/api/composer/enhance', {",
+      "receiver": {
+        "file": "src/web/routes/composer-assist-routes.mjs",
+        "code": "if (pathname === ENHANCE_PATH) {"
+      },
+      "check": "停用时不调用。晚到建议不得覆盖新草稿，使用虚构材料验证费用与保真。"
+    },
+    {
+      "id": "btnTriggerIndexSync",
+      "name": "初始化索引",
+      "page": "src/web/setup.html",
+      "effect": "索引更新",
+      "action": "POST /api/index/sync",
+      "client": "const r = await apiPost('/api/index/sync', {}, { timeoutMs: 12000 });",
+      "receiver": {
+        "file": "src/organs/index-autosync.mjs",
+        "code": "if (p !== '/api/index/status' && p !== '/api/index/sync') return false;"
+      },
+      "check": "与记忆中枢共用入口。超时后先读状态，避免重复启动。"
+    },
+    {
+      "id": "btnInstallReranker",
+      "name": "按需安装重排器",
+      "page": "src/web/setup.html",
+      "effect": "下载资源",
+      "action": "POST /api/echo/reranker/install",
+      "client": "const r = await apiPost('/api/echo/reranker/install', { tier, useMirror }, { timeoutMs: 12000 });",
+      "receiver": {
+        "file": "src/web/reranker-http.mjs",
+        "code": "const started = manager.startInstall({ tier, useMirror });"
+      },
+      "check": "检查磁盘、下载中断、重试、卸载。未通过此入口下载实际模型。"
+    },
+    {
+      "id": "btnQqConnect",
+      "name": "连接 QQ 服务",
+      "page": "src/web/events.html",
+      "effect": "外部服务",
+      "action": "POST /api/aurabot/qq-connect",
+      "client": "const res = await apiPost('/api/aurabot/qq-connect', payload, { timeoutMs: 25000 });",
+      "receiver": {
+        "file": "src/aurabot/qq-connect.mjs",
+        "code": "if (method !== 'POST') {"
+      },
+      "check": "核对只读、缺少配置、握手失败与成功回执。本轮未操作真实账号。"
+    }
+  ]
+}

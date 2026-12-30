@@ -1,0 +1,77 @@
+#echo-hub {
+  margin:14px 0 12px;padding:9px 12px 8px;
+  background:var(--bg-surface-strong);border:1px solid var(--as-ui-line);
+}
+#echo-flow {display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:var(--as-ui-gap)}
+#echo-flow button {
+  display:flex;align-items:center;justify-content:flex-start;gap:14px;min-height:48px;
+  color:var(--text-primary);background:transparent;border:1px solid transparent;
+  border-radius:calc(var(--as-ui-radius)*.7);padding:10px 14px;text-align:left;font:inherit;cursor:pointer;
+  transition:background var(--as-ui-motion),border-color var(--as-ui-motion);
+}
+#echo-flow span{font:12px/1.6 var(--font-mono);color:var(--text-secondary)}
+#echo-flow [aria-pressed=true],#echo-flow button:hover{
+  background:var(--as-ui-active);border-color:var(--as-ui-action)
+}
+#echo-flow [aria-pressed=true] span{color:var(--text-primary)}
+.eh-about,.eh-title,.eh-buttons,.eh-ports{display:flex;gap:10px;align-items:center;justify-content:space-between}
+.eh-about{margin-top:6px;padding:2px 4px;color:var(--text-secondary);font-size:13px;line-height:1.65}
+#echo-hub .as-ui-button{font-size:12px;min-height:30px;flex:none}
+#echoTabs button[hidden]{display:none!important}
+.tab-panel.eh-panel {
+  padding:clamp(16px,2vw,30px);background:var(--bg-surface-strong);border:1px solid var(--as-ui-line);
+  border-radius:var(--as-ui-radius);color:var(--text-primary);font-size:14px;
+}
+.eh-panel :is(h2,h3){margin:0;line-height:1.5}
+.eh-panel h2{font-size:20px}
+.eh-panel h3{font-size:16px;margin-top:18px}
+.eh-panel :is(p,small){font-size:13px;line-height:1.8;overflow-wrap:anywhere;color:var(--text-secondary)}
+.eh-panel a.as-ui-button{display:inline-flex;align-items:center;text-decoration:none;flex:none}
+.eh-panel a.as-ui-button:hover{background:var(--as-ui-active)}
+.eh-buttons,.eh-ports{flex-wrap:wrap;justify-content:flex-start;margin-block:12px}
+.eh-ports span{border:1px solid var(--as-ui-line);font-size:12px;padding:5px 9px;border-radius:8px;color:var(--text-secondary)}
+.eh-ports span[data-ok=true]{background:var(--as-ui-active);color:var(--text-primary)}
+.eh-inputs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--as-ui-gap)}
+.eh-panel label{display:grid;gap:7px;min-width:0}
+.eh-panel textarea{font:inherit;line-height:1.65;resize:vertical;min-height:86px;width:100%;box-sizing:border-box;
+  background:var(--bg-input);color:var(--text-primary);border:1px solid var(--as-ui-line);
+  padding:12px 14px;border-radius:calc(var(--as-ui-radius) * .65)}
+.eh-panel textarea:focus-visible{outline:2px solid var(--as-ui-action);outline-offset:2px}
+.eh-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--as-ui-gap);margin-block:14px}
+.eh-grid>div{display:grid;gap:8px;padding:14px;background:var(--as-ui-active);border-radius:calc(var(--as-ui-radius)*.66)}
+.eh-grid span{font-size:12px;color:var(--text-secondary)}
+.eh-grid b{font:650 20px/1.4 var(--font-mono);overflow-wrap:anywhere}
+#eh-trial-result small{display:block;font-family:var(--font-mono);overflow-wrap:anywhere;line-height:1.8}
+.eh-panel details summary{cursor:pointer;margin-top:12px;color:var(--text-primary)}
+@media(max-width:720px){
+  #echo-hub{padding:8px}
+  #echo-flow{gap:4px}
+  #echo-flow button{flex-direction:column;padding:7px 0;gap:3px;font-size:13px}
+  .eh-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .eh-title,.eh-about{flex-wrap:wrap;gap:5px}
+  .eh-inputs{grid-template-columns:1fr}
+  .eh-panel h2{font-size:18px}
+  .eh-buttons>*{flex:1 0 auto}
+}
+/* Keep the full search form only on its own layer. */
+body[data-echo-stage]:not([data-echo-stage=recall]) .echo-hero :is(.scope-switch,.search-bar-row,.search-bar-foot){display:none}
+body[data-echo-stage]:not([data-echo-stage=recall]) .echo-hero{padding-block:14px;margin-bottom:12px}
+body[data-echo-stage]:not([data-echo-stage=recall]) .echo-hero-top{margin-bottom:0}
+#echo-flow button,.eh-grid>div,.eh-title>*,.eh-buttons>*,.eh-ports>*{min-width:0;max-width:100%}
+@media(max-width:720px){
+  .echo-hero{padding:14px}
+  body[data-echo-stage]:not([data-echo-stage=recall]) .echo-hero-sub{display:none}
+  .echo-hero-top{gap:8px}
+  .echo-hero .scope-switch{display:grid;width:100%;grid-template-columns:repeat(2,minmax(0,1fr));border-radius:12px}
+  .echo-hero .scope-btn{font-size:12px;white-space:normal;justify-content:center;min-width:0}
+  .echo-hero .scope-tag{display:none}
+  .echo-hero .search-bar-foot{display:flex;flex-wrap:wrap;gap:6px}
+  .echo-hero .search-bar-foot #searchStatus{font-size:12px}
+  .eh-ports span{white-space:normal}
+  .eh-grid{gap:8px}
+  .eh-grid>div{padding:12px}
+  .eh-grid b{font-size:18px}
+  .eh-buttons button.as-ui-button{white-space:normal;overflow-wrap:anywhere}
+  .echo-tabs-wrap{gap:6px}
+  .echo-tabs-wrap .echo-dejavu-path{display:none}
+}

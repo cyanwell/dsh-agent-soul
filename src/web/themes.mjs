@@ -52,6 +52,7 @@ import {
   hasHostAbsolutePath,
   validateExternalAsset,
   buildThemeAssetGraph,
+  normalizeWallpaperGallery,
   auditThemeManifest,
   auditSoulthemePackage,
 } from './theme-audit.mjs';
@@ -1031,6 +1032,9 @@ export function validateThemeManifest(rawInput) {
   const normalizedTypography = normalizeTypography(raw.typography, errors);
   const normalizedIconOverrides = normalizeIconOverrides(raw.iconOverrides, errors);
   const normalizedSceneSlots = normalizeSceneSlots(raw.sceneSlots, raw.stageIllustrations, errors);
+  const galleryIssues = [];
+  const wallpaperGallery = normalizeWallpaperGallery(raw.wallpaperGallery, galleryIssues);
+  for (const issue of galleryIssues) errors.push(issue.path + ' ' + issue.message);
 
   if (raw.surface != null) {
     if (!isPlainObject(raw.surface)) {
@@ -1261,6 +1265,7 @@ export function validateThemeManifest(rawInput) {
     ...(normalizedTypography ? { typography: normalizedTypography } : {}),
     ...(normalizedIconOverrides ? { iconOverrides: normalizedIconOverrides } : {}),
     ...(normalizedSceneSlots ? { sceneSlots: normalizedSceneSlots } : {}),
+    ...(wallpaperGallery ? { wallpaperGallery } : {}),
     ...(typeof raw.createdAt === 'string' ? { createdAt: raw.createdAt } : {}),
   };
 

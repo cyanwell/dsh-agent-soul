@@ -1,5 +1,9 @@
 # AgentSoul
 
+**预览开发 · `v4main`**　[工程检查与交付流程](docs/preview-development.md) · [界面预设、主题与壁纸](docs/appearance-system.md) · [OneChat、持续任务与 ECHO](docs/onechat-echo.md)
+
+源码中的预览功能由 `v4main` 集成，稳定下载来自 `ASstable`。首次开发可执行 `npm run preview:check`。以下 4.6.4 说明描述已发布版本，预览功能以实际预览制品和对应验收记录为准。
+
 **v4.6.4 · 长任务与记忆校验**　[本版说明](docs/releases/release-notes-4.6.4.md) · [验收标准](docs/v4/4.6.4-stability.md) · [记忆十项全能](benchmarks/decathlon/README.md) · [已发布的版本](https://github.com/cyanwell/dsh-agent-soul/releases/latest) · [官网](https://agentsoul.ink/)
 
 本版聚焦长任务、记忆证据复核、输入框智能辅助（Composer Beta）与 ION 界面。**输入框意图预测默认开启**（按 `Tab` 采纳、`Esc` 取消），**提示词增强默认关闭**（按需在设置页热开启）。进入「ECHO 记忆中枢」可查阅记忆十项全能报告（冻结 S1「回声湾」单一配置原生轨 + 3,000 道冻结 v4.0 题库分类扩充轨，合计 3,090 道结构化题 + 论文端到端题；LoCoMo Cat-5 446 题严格与 Core 分列，禁止跨赛道算术平均，独立论文题不与旧六赛道相加）。下文历史测量保留各自版本、语料与分母。

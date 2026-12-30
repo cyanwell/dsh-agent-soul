@@ -16,6 +16,7 @@ pub mod project_index;
 pub mod right_inspector;
 pub mod tool_group;
 mod chat_header;
+mod onechat;
 mod huanqi_feedback;
 mod modals;
 mod render_message;
@@ -1242,6 +1243,7 @@ pub struct ChatPanelState {
     pub tool_group_ui: ToolGroupUiState,
     pub focus_capsule: FocusCapsuleState,
     pub composer_ui: ComposerUiState,
+    onechat: onechat::OneChatState,
     pub inspector: RightInspectorState,
 
     // 项目/轮次/三稿评选持久化索引与响应式视图状态
@@ -1439,6 +1441,7 @@ impl Default for ChatPanelState {
             tool_group_ui: ToolGroupUiState::default(),
             focus_capsule: FocusCapsuleState::default(),
             composer_ui: ComposerUiState::default(),
+            onechat: onechat::OneChatState::default(),
             inspector: RightInspectorState::default(),
             project_index: WorkspaceProjectIndex::default(),
             active_project_id: None,
@@ -3550,7 +3553,12 @@ impl ChatPanelState {
                 None
             }
 
-            ApiExtEvent::ComposerEnhanced { req_id, result } => match result {
+            ApiExtEvent::ComposerEnhanced { req_id, session_id, result } => match result {
+                _ if self.selected_session_id.as_deref().unwrap_or("") != session_id.as_str() || self.streaming
+                    || self.viewing_archived_session.is_some() => {
+                    if *req_id == self.composer_ui.enhance_req_id {self.composer_ui.invalidate_enhancement();}
+                    None
+                }
                 Ok(r) if r.ok => {
                     if self.composer_ui.apply_enhance_response(
                         *req_id,
@@ -5049,8 +5057,14 @@ impl ChatPanelState {
         }
     }
 
+    pub(crate) fn open_onechat(&mut self) {
+        self.composer_ui.on_session_or_stream_change();
+        self.onechat.open();
+    }
+
     pub fn execute_slash_command(&mut self, api: &ApiHub, cmd: &str) {
         match cmd.trim().to_ascii_lowercase().as_str() {
+            "/onechat" => self.open_onechat(),
             "/plan" => {
                 self.send_user_message(
                     api,
@@ -5225,7 +5239,7 @@ impl ChatPanelState {
         }
     }
 
-    fn send_user_message(&mut self, api: &ApiHub, text: String) {
+    pub(crate) fn send_user_message(&mut self, api: &ApiHub, text: String) {
         self.submit_turn(api, text, false);
     }
 
@@ -5448,6 +5462,18 @@ pub fn render_chat_panel_with_companion(
         state.persist_project_index();
     }
     state.drain_async_image_workers(ui.ctx());
+    if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::O)) {
+        state.open_onechat();
+    }
+    if state.onechat.visible() {
+        state.onechat.render(ui, api, state.selected_session_id.as_deref(), state.selected_session_title.as_deref());
+        if !state.onechat.visible() {
+            state.pending_frames_refresh = true;
+            api.fetch_sessions();
+            ui.ctx().request_repaint();
+        }
+        return;
+    }
     state.focus_capsule.tick(ui.ctx(), dt);
 
     // Auto-send only a turn bound to this exact, active, writable session.
@@ -5589,9 +5615,13 @@ pub fn render_chat_panel_with_companion(
     let mut left_actions = Vec::new();
     let mut speak_text_req: Option<String> = None;
 
-    // < 960px 窄窗单页栈式切换栏（列表 / 对话 / 成果）
+    // < 960px 窄窗单页栈式切换栏（列表 / 对话 / 成果；ION One-Shot 紧凑舱自带顶栏切换，不叠重复灰条）
+    let in_ion_oneshot = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(egui::Id::new("ion_oneshot_shell_active")))
+        .unwrap_or(false);
     let mut page_h = total_h;
-    if is_narrow_band {
+    if is_narrow_band && !in_ion_oneshot {
         Frame::NONE
             .fill(palette::with_alpha(tp.surface_1, 224))
             .inner_margin(Margin::symmetric(8, 4))
@@ -5616,19 +5646,25 @@ pub fn render_chat_panel_with_companion(
         page_h = (ui.available_height()).max(260.0);
     }
 
-    let show_left = if is_narrow_band {
+    let show_left = if in_ion_oneshot && is_narrow_band {
+        false
+    } else if is_narrow_band {
         state.narrow_page == NarrowWorkspacePage::List
     } else if state.fullpage_review_active {
         false
     } else {
         left_w > 18.0
     };
-    let show_center = if is_narrow_band {
+    let show_center = if in_ion_oneshot && is_narrow_band {
+        true
+    } else if is_narrow_band {
         state.narrow_page == NarrowWorkspacePage::Chat
     } else {
         !state.fullpage_review_active
     };
-    let show_right = if is_narrow_band {
+    let show_right = if in_ion_oneshot && is_narrow_band {
+        false
+    } else if is_narrow_band {
         state.narrow_page == NarrowWorkspacePage::Artifacts
     } else if state.fullpage_review_active {
         true
@@ -6361,6 +6397,7 @@ pub fn render_chat_panel_with_companion(
             LeftRailAction::CollapseRail => {
                 state.toggle_left_rail();
             }
+            LeftRailAction::OpenHubTarget(key) if key == "onechat" => state.open_onechat(),
             LeftRailAction::OpenHubTarget(key) => {
                 state.pending_cross_nav = Some(WorkspaceCrossNav::OpenTabKey(key));
             }
@@ -7414,8 +7451,15 @@ fn render_center_column(
             ComposerAction::ShowNotice { text, ok } => {
                 state.pending_companion_toast = Some((text, ok));
             }
-            ComposerAction::TriggerPromptEnhance => {
-                if let Some(req_id) = state.composer_ui.begin_prompt_enhance(&state.input_text) {
+            ComposerAction::TriggerPromptEnhance | ComposerAction::TriggerLocalAdvice => {
+                let local_only = matches!(ca, ComposerAction::TriggerLocalAdvice)
+                    || !state.composer_ui.prompt_enhance_enabled;
+                let request = if local_only {
+                    state.composer_ui.begin_local_advice(&state.input_text)
+                } else {
+                    state.composer_ui.begin_prompt_enhance(&state.input_text)
+                };
+                if let Some(req_id) = request {
                     let sid = state.selected_session_id.clone().unwrap_or_default();
                     let ws_hint = current_workspace
                         .as_ref()
@@ -7430,6 +7474,7 @@ fn render_center_column(
                         .unwrap_or_default();
                     api.enhance_composer_prompt(
                         req_id,
+                        local_only,
                         state.input_text.clone(),
                         sid,
                         ws_hint,

@@ -5,9 +5,9 @@
   "name": "ION · 月蝶星潮",
   "shortLabel": "星潮",
   "subtitle": "深蓝礼裙上，六颗星随 ION 回响。",
-  "description": "月光下的深蓝海面，柔和的玻璃卡片，冰青与长春花蓝相间的六音星轨。灵境单独绘制互动人物，阅读时降低背景亮度。",
+  "description": "月光下的深蓝星潮海面，物理光学折射液璃卡片与焦散色散棱镜缘光，冰青、月蓝与精密工业黄光学微标交织。灵境单独绘制互动人物与活体水珠，阅读与专注态自动压柔护字。",
   "author": "AgentSoul",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "colorScheme": "dark",
   "aliases": [
     "ion-star-tide"
@@ -158,6 +158,48 @@
     "stageMode": null
   },
   "preview": "ion-tide.jpg",
+  "wallpaperGallery": [
+    {
+      "id": "gpt4k-cozy-knit",
+      "label": "深夜星海 · 软萌针织",
+      "asset": "gallery/gpt4k-cozy-knit.webp"
+    },
+    {
+      "id": "gpt4k-techwear",
+      "label": "机能光学 · 双侧高马尾",
+      "asset": "gallery/gpt4k-techwear.webp"
+    },
+    {
+      "id": "endfield-observatory",
+      "label": "终末观测站 · 星潮领航",
+      "asset": "gallery/endfield-observatory.webp"
+    },
+    {
+      "id": "aurora-droplet",
+      "label": "极光水珠 · 灵动特写",
+      "asset": "gallery/aurora-droplet.webp"
+    },
+    {
+      "id": "gpt4k-oriental-moon",
+      "label": "月华星潮 · 轻纱新中式",
+      "asset": "gallery/gpt4k-oriental-moon.webp"
+    },
+    {
+      "id": "gpt4k-street-pop",
+      "label": "星潮霓虹 · 活力街头",
+      "asset": "gallery/gpt4k-street-pop.webp"
+    },
+    {
+      "id": "gpt4k-celestial-gown",
+      "label": "星穹华尔兹 · 幻想礼裙",
+      "asset": "gallery/gpt4k-celestial-gown.webp"
+    },
+    {
+      "id": "classic-tide",
+      "label": "月蝶星潮 · 经典原画",
+      "asset": "gallery/classic-tide.webp"
+    }
+  ],
   "typography": {
     "displayFont": "Microsoft YaHei UI, PingFang SC, sans-serif",
     "bodyFont": "Microsoft YaHei UI, PingFang SC, sans-serif",

@@ -25,6 +25,10 @@ mod galaxy;
 mod github_feedback_ui;
 mod hardware_profile;
 mod ion;
+mod ion_oneshot;
+mod ui_preset;
+mod ui_preset_data;
+use ui_preset::UiPreset;
 #[allow(dead_code)]
 mod ion_tokens;
 mod lifecycle;
@@ -53,6 +57,7 @@ mod update_ui;
 mod updater_ui;
 mod vm_panel;
 mod wallpaper;
+mod app_background;
 mod workspace;
 // Powertools 设计稿融合：Onyx Token + 嵌入遥测 + 仪表盘浮窗
 mod onyx;
@@ -86,15 +91,12 @@ pub(crate) use lifecycle::{
     has_saved_desktop_prefs, load_close_window_behavior, load_desktop_custom_theme_snapshot,
     load_core_theme_revision, load_pending_core_theme_intent,
     load_desktop_explicit_theme_overrides_in_dir, load_desktop_role_quick_prefs,
-    load_desktop_shell_mode_pref, load_desktop_ui_preset_pref,
-    load_desktop_ui_preset_layout_pref,
     load_desktop_theme_key_pref, load_desktop_theme_overrides_in_dir, load_desktop_theme_pref,
     load_low_power_lite_prefs, load_setup_wizard_completed, load_skipped_update_version,
     load_spotlight_tour_completed, load_theater_centered_pref, load_tide_arc_restore_pref,
     load_workspace_layout_pref, resolve_desktop_prefs_dir, save_close_window_behavior,
     save_desktop_explicit_theme_overrides_in_dir, save_desktop_ion_window_mode_pref,
-    save_desktop_role_quick_prefs, save_desktop_shell_mode_pref,
-    save_desktop_ui_preset_pref, save_desktop_ui_preset_layout_pref,
+    save_desktop_role_quick_prefs,
     save_desktop_theme_key_pref, save_desktop_theme_overrides_in_dir, save_desktop_theme_pref,
     save_core_theme_revision, save_pending_core_theme_intent,
     save_low_power_lite_prefs, save_setup_wizard_completed, save_skipped_update_version,
@@ -140,7 +142,7 @@ pub(crate) use std::time::{Duration, Instant};
 pub(crate) use theme::install_cjk_fonts;
 pub(crate) use theme::{
     active_palette, active_theme, active_theme_overrides, apply_theme_for,
-    apply_theme_with_overrides, palette, set_active_desktop_shell_mode, BackdropMode,
+    apply_theme_with_overrides, palette, BackdropMode,
     DesktopShellMode, FontLoadReport, ThemeId, ThemeOverrides,
 };
 pub(crate) use theme_center::{ThemeCenterAction, ThemeCenterAssets, ThemeCenterState, ThemeCenterTab};
@@ -163,13 +165,6 @@ fn toggle_f8_shell(shell_mode: DesktopShellMode) -> DesktopShellMode {
     match shell_mode {
         DesktopShellMode::Classic => DesktopShellMode::TideArc,
         DesktopShellMode::TideArc => DesktopShellMode::Classic,
-    }
-}
-
-fn ui_preset_shell_mode(preset: &str) -> DesktopShellMode {
-    match preset.trim().to_ascii_lowercase().as_str() {
-        "classic" => DesktopShellMode::Classic,
-        _ => DesktopShellMode::TideArc,
     }
 }
 
@@ -1203,6 +1198,496 @@ impl HeroStageMorphState {
 }
 
 /// 主题切换 240ms 平滑色板插值状态（节流刷新 `set_visuals` + 收敛后触发一次 L1 Blur）。
+#[derive(Debug, Clone, Copy)]
+struct IonFluidDroplet {
+    #[allow(dead_code)]
+    anchor: [f32; 2],
+    pos: [f32; 2],
+    vel: [f32; 2],
+    radius: f32,
+    phase: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IonOrbPhys {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    r: f32,
+    base_r: f32,
+    orbit: f32,
+    angle: f32,
+    spd: f32,
+    tint: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IonRipplePhys {
+    x: f32,
+    y: f32,
+    age: f32,
+    strength: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IonFluidTracker {
+    mouse_uv: Option<[f32; 2]>,
+    mouse_vel: [f32; 2],
+    pointer_aspect: [f32; 2],
+    click_uv: Option<[f32; 2]>,
+    click_time: Option<f32>,
+    last_ripple_t: f32,
+    ripple_idx: usize,
+    holding: bool,
+    surge: f32,
+    transition_t: f32,
+    transition_origin: [f32; 2],
+    orbs: [IonOrbPhys; soul_gfx::ION_MAX_ORBS],
+    ripples: [IonRipplePhys; soul_gfx::ION_MAX_RIPPLES],
+    droplets: [IonFluidDroplet; 6],
+}
+
+impl Default for IonFluidTracker {
+    fn default() -> Self {
+        let mut orbs = [IonOrbPhys {
+            x: 0.0,
+            y: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            r: 0.04,
+            base_r: 0.04,
+            orbit: 0.2,
+            angle: 0.0,
+            spd: 0.3,
+            tint: 0.0,
+        }; soul_gfx::ION_MAX_ORBS];
+        // Seed orbs[0..16] directly on the sculpted Crystal Butterfly so frame 1 opens cleanly!
+        const INIT_BFLY: [[f32; 4]; 16] = [
+            [-0.38, 0.08, 0.022, 1.0],
+            [-0.38, 0.01, 0.026, 1.0],
+            [-0.38, -0.06, 0.020, 1.0],
+            [-0.45, 0.09, 0.048, 0.0],
+            [-0.53, 0.15, 0.052, 0.0],
+            [-0.58, 0.22, 0.036, 0.0],
+            [-0.31, 0.09, 0.048, 0.0],
+            [-0.23, 0.15, 0.052, 0.0],
+            [-0.18, 0.22, 0.036, 0.0],
+            [-0.44, -0.05, 0.042, 0.0],
+            [-0.49, -0.14, 0.030, 1.0],
+            [-0.32, -0.05, 0.042, 0.0],
+            [-0.27, -0.14, 0.030, 1.0],
+            [-0.42, 0.19, 0.012, 1.0],
+            [-0.34, 0.19, 0.012, 1.0],
+            [-0.65, 0.02, 0.017, 0.0],
+        ];
+        for i in 0..soul_gfx::ION_MAX_ORBS {
+            let a = (i as f32 / (soul_gfx::ION_MAX_ORBS - 1) as f32) * std::f32::consts::TAU;
+            let is_hero = i < 3;
+            let rad = if is_hero {
+                0.072 + (i % 2) as f32 * 0.020
+            } else if i == soul_gfx::ION_MAX_ORBS - 1 {
+                0.072
+            } else {
+                0.028 + (i % 4) as f32 * 0.011
+            };
+            let orbit = if is_hero {
+                0.13 + i as f32 * 0.075
+            } else {
+                0.25 + (i % 4) as f32 * 0.095
+            };
+            let (ix, iy, ir, itint) = if i < 16 {
+                let b = INIT_BFLY[i];
+                (b[0], b[1], b[2], b[3])
+            } else {
+                (-0.38, 0.0, 0.0, 1.0)
+            };
+            orbs[i] = IonOrbPhys {
+                x: ix,
+                y: iy,
+                vx: 0.0,
+                vy: 0.0,
+                r: ir,
+                base_r: rad,
+                orbit,
+                angle: a,
+                spd: if i % 2 == 0 { 1.0 } else { -1.0 } * (0.34 + (i % 5) as f32 * 0.10),
+                tint: itint,
+            };
+        }
+        let mut ripples = [IonRipplePhys {
+            x: 0.0,
+            y: 0.0,
+            age: 99.0,
+            strength: 0.0,
+        }; soul_gfx::ION_MAX_RIPPLES];
+        ripples[0] = IonRipplePhys { x: -0.18, y: 0.14, age: 0.28, strength: 0.75 };
+        ripples[1] = IonRipplePhys { x: 0.12, y: -0.08, age: 0.44, strength: 0.65 };
+
+        let specs: [([f32; 2], f32, f32); 6] = [
+            ([0.92, 0.16], 0.056, 0.0),
+            ([0.90, 0.50], 0.042, 1.1),
+            ([0.93, 0.84], 0.050, 2.4),
+            ([0.48, 0.22], 0.044, 0.7),
+            ([0.08, 0.84], 0.043, 3.2),
+            ([0.55, 0.88], 0.036, 4.0),
+        ];
+        let droplets = specs.map(|(a, r, ph)| IonFluidDroplet {
+            anchor: a,
+            pos: a,
+            vel: [0.0, 0.0],
+            radius: r,
+            phase: ph,
+        });
+        Self {
+            mouse_uv: None,
+            mouse_vel: [0.0, 0.0],
+            pointer_aspect: [-0.08, 0.04],
+            click_uv: None,
+            click_time: None,
+            last_ripple_t: 0.0,
+            ripple_idx: 2,
+            holding: false,
+            surge: 0.30,
+            transition_t: 1.0,
+            transition_origin: [0.5, 0.5],
+            orbs,
+            ripples,
+            droplets,
+        }
+    }
+}
+
+impl IonFluidTracker {
+    fn spawn_ripple(&mut self, x: f32, y: f32, strength: f32) {
+        let idx = self.ripple_idx % soul_gfx::ION_MAX_RIPPLES;
+        self.ripples[idx] = IonRipplePhys {
+            x,
+            y,
+            age: 0.0,
+            strength: strength.clamp(0.1, 2.0),
+        };
+        self.ripple_idx = (idx + 1) % soul_gfx::ION_MAX_RIPPLES;
+    }
+
+    fn trigger_burst(&mut self, cx: f32, cy: f32, str_amp: f32) {
+        let s = str_amp.clamp(0.25, 2.2);
+        self.surge = (self.surge + s * 0.75).min(2.2);
+        self.spawn_ripple(cx, cy, s.min(1.8));
+        for i in 0..(soul_gfx::ION_MAX_ORBS - 1) {
+            let o = &mut self.orbs[i];
+            let dx = o.x - cx;
+            let dy = o.y - cy;
+            let len = dx.hypot(dy).max(0.08);
+            let jitter = 0.92 + ((i as f32 * 1.618).fract()) * 0.42;
+            o.vx += (dx / len) * jitter * s;
+            o.vy += (dy / len) * jitter * s;
+        }
+    }
+
+    fn update(&mut self, ctx: &egui::Context, elapsed: f32, dt: f32) {
+        let screen = ctx.screen_rect();
+        let w = if screen.width().is_finite() {
+            screen.width().max(1.0)
+        } else {
+            1280.0
+        };
+        let h = if screen.height().is_finite() {
+            screen.height().max(1.0)
+        } else {
+            720.0
+        };
+        let aspect = w / h;
+        let step = dt.clamp(0.004, 0.045);
+        let mut optics = ion::active_ion_optics_config();
+
+        let wants_ptr = ctx.is_pointer_over_area() || ctx.wants_pointer_input();
+        let (hover_pos, clicked_pos, dbl_clicked, down_now) = ctx.input(|i| {
+            let click = if i.pointer.primary_clicked() {
+                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
+            } else {
+                None
+            };
+            (
+                i.pointer.hover_pos(),
+                click,
+                i.pointer.button_double_clicked(egui::PointerButton::Primary),
+                i.pointer.primary_down(),
+            )
+        });
+        let inv_dt = (1.0 / step).min(120.0);
+        if let Some(pos) = hover_pos {
+            let target = [
+                ((pos.x - screen.left()) / w).clamp(0.0, 1.0),
+                ((pos.y - screen.top()) / h).clamp(0.0, 1.0),
+            ];
+            let ap = [(target[0] - 0.5) * aspect, 0.5 - target[1]];
+            self.pointer_aspect = ap;
+            if let Some(prev) = self.mouse_uv {
+                let raw_vx = (target[0] - prev[0]) * inv_dt;
+                let raw_vy = (target[1] - prev[1]) * inv_dt;
+                let k = (step * 14.0).clamp(0.10, 0.48);
+                self.mouse_uv = Some([
+                    prev[0] + (target[0] - prev[0]) * k,
+                    prev[1] + (target[1] - prev[1]) * k,
+                ]);
+                self.mouse_vel = [
+                    self.mouse_vel[0] * 0.78 + raw_vx * 0.22,
+                    self.mouse_vel[1] * 0.78 + raw_vy * 0.22,
+                ];
+                if raw_vx.hypot(raw_vy) > 0.08 && (elapsed - self.last_ripple_t) > 0.095 {
+                    self.spawn_ripple(ap[0], ap[1], if self.holding { 1.15 } else { 0.62 });
+                    self.last_ripple_t = elapsed;
+                }
+            } else {
+                self.mouse_uv = Some(target);
+            }
+        } else {
+            self.mouse_vel[0] *= 0.85;
+            self.mouse_vel[1] *= 0.85;
+            if self.mouse_vel[0].abs() < 0.0005 && self.mouse_vel[1].abs() < 0.0005 {
+                self.mouse_vel = [0.0, 0.0];
+            }
+        }
+
+        // 长按空白舞台聚核成巨型凸透镜，松手裂变飞溅爆发
+        let was_holding = self.holding;
+        self.holding = down_now && !wants_ptr;
+        if self.holding && !was_holding {
+            self.spawn_ripple(self.pointer_aspect[0], self.pointer_aspect[1], 1.25);
+        } else if !self.holding && was_holding {
+            self.trigger_burst(self.pointer_aspect[0], self.pointer_aspect[1], 1.35);
+        }
+
+        if let Some(pos) = clicked_pos {
+            let cuv = [
+                ((pos.x - screen.left()) / w).clamp(0.0, 1.0),
+                ((pos.y - screen.top()) / h).clamp(0.0, 1.0),
+            ];
+            self.click_uv = Some(cuv);
+            self.click_time = Some(elapsed);
+            let ap = [(cuv[0] - 0.5) * aspect, 0.5 - cuv[1]];
+            self.spawn_ripple(ap[0], ap[1], 0.95);
+        }
+        if dbl_clicked && !wants_ptr {
+            self.trigger_burst(self.pointer_aspect[0], self.pointer_aspect[1], 1.55);
+        }
+        if ion::take_ion_singularity_burst_requests() > 0 {
+            self.trigger_burst(-0.06, 0.02, 1.48);
+        }
+        if let Some((uv, str_amp)) = ion::drain_ion_ui_fission_burst() {
+            let ap = [(uv[0] - 0.5) * aspect, 0.5 - uv[1]];
+            self.click_uv = Some(uv);
+            self.click_time = Some(elapsed);
+            self.trigger_burst(ap[0], ap[1], str_amp * 0.72);
+        }
+        if let Some(origin_uv) = ion::drain_ion_tab_transition() {
+            self.transition_t = 0.0;
+            self.transition_origin = origin_uv;
+            let ap = [(origin_uv[0] - 0.5) * aspect, 0.5 - origin_uv[1]];
+            self.spawn_ripple(ap[0], ap[1], 1.35);
+            self.surge = (self.surge + 0.85).min(2.2);
+        }
+
+        // 界面切换融核→裂变阶段推进（380ms：0..0.40 向心融合，0.40..1.00 径向裂变爆散）
+        let prev_trans = self.transition_t;
+        if self.transition_t < 1.0 {
+            self.transition_t = (self.transition_t + step * 2.63).min(1.0);
+            if prev_trans < 0.40 && self.transition_t >= 0.40 {
+                let ap = [(self.transition_origin[0] - 0.5) * aspect, 0.5 - self.transition_origin[1]];
+                self.trigger_burst(ap[0], ap[1], 1.25);
+            }
+        }
+        let coalescing = self.transition_t < 0.40;
+        if coalescing {
+            optics.viscosity = (optics.viscosity + 0.038).min(0.18);
+        }
+
+        self.surge = (self.surge - step * 0.72).max(0.0);
+
+        let (mode_pull, mode_rad, mode_spd, mode_x_mul) = match optics.mode {
+            ion::IonOpticsMode::Orbit => (0.070, 1.08, 1.0, 1.05),
+            ion::IonOpticsMode::Singularity => (0.140, 0.48, 1.0, 1.05),
+            ion::IonOpticsMode::Fission => (0.025, 1.38, 1.0, 1.05),
+            ion::IonOpticsMode::Overdrive => (0.070, 1.02, 1.18, 1.25),
+            ion::IonOpticsMode::Butterfly => (0.110, 1.0, 1.0, 1.0),
+        };
+        let pull_factor = if self.holding {
+            0.22
+        } else if coalescing {
+            0.19
+        } else {
+            mode_pull
+        };
+        let rad_scale = if self.holding {
+            0.36
+        } else if coalescing {
+            0.40
+        } else {
+            mode_rad
+        };
+        let anchor_x = if self.holding {
+            self.pointer_aspect[0]
+        } else if coalescing {
+            (self.transition_origin[0] - 0.5) * aspect
+        } else {
+            -0.36
+        };
+        let anchor_y = if self.holding {
+            self.pointer_aspect[1]
+        } else if coalescing {
+            0.5 - self.transition_origin[1]
+        } else {
+            0.03
+        };
+        // Sculpted 16-orb Crystal Butterfly strictly inside left-center safe zone (x <= -0.06)
+        const BFLY: [[f32; 4]; 16] = [
+            [-0.38, 0.08, 0.022, 1.0],
+            [-0.38, 0.01, 0.026, 1.0],
+            [-0.38, -0.06, 0.020, 1.0],
+            [-0.45, 0.09, 0.048, 0.0],
+            [-0.53, 0.15, 0.052, 0.0],
+            [-0.58, 0.22, 0.036, 0.0],
+            [-0.31, 0.09, 0.048, 0.0],
+            [-0.23, 0.15, 0.052, 0.0],
+            [-0.18, 0.22, 0.036, 0.0],
+            [-0.44, -0.05, 0.042, 0.0],
+            [-0.49, -0.14, 0.030, 1.0],
+            [-0.32, -0.05, 0.042, 0.0],
+            [-0.27, -0.14, 0.030, 1.0],
+            [-0.42, 0.19, 0.012, 1.0],
+            [-0.34, 0.19, 0.012, 1.0],
+            [-0.65, 0.02, 0.017, 0.0],
+        ];
+        let damp = 0.14_f32.powf(step);
+        let bound_x = aspect * 0.48;
+        for i in 0..(soul_gfx::ION_MAX_ORBS - 1) {
+            let o = &mut self.orbs[i];
+            let (tx, ty, tr) = if optics.mode == ion::IonOpticsMode::Butterfly && !self.holding && !coalescing {
+                let b = BFLY[i];
+                let flap = 0.88 + 0.13 * (elapsed * 2.1).sin();
+                o.tint = b[3];
+                (-0.38 + (b[0] + 0.38) * flap, b[1] + (elapsed * 1.3).sin() * 0.015, b[2])
+            } else {
+                let ang = o.angle + elapsed * o.spd * mode_spd;
+                let breath = (elapsed * 1.45 + i as f32 * 0.92).sin() * 0.075;
+                let rr = (o.orbit + breath).max(0.05) * rad_scale;
+                let x = (anchor_x + ang.cos() * rr * mode_x_mul).min(-0.06);
+                let y = anchor_y + (ang * 1.15).sin() * rr * 0.82;
+                let r = o.base_r * (1.0 + (elapsed * 2.1 + i as f32).sin() * 0.08 + if optics.mode == ion::IonOpticsMode::Overdrive { 0.06 } else { 0.0 });
+                (x, y, r)
+            };
+            o.vx = (o.vx + (tx - o.x) * pull_factor * 22.0 * step) * damp;
+            o.vy = (o.vy + (ty - o.y) * pull_factor * 22.0 * step) * damp;
+            o.x += o.vx * step;
+            o.y += o.vy * step;
+            if o.x > bound_x { o.x = bound_x; o.vx *= -0.7; }
+            if o.x < -bound_x { o.x = -bound_x; o.vx *= -0.7; }
+            if o.y > 0.46 { o.y = 0.46; o.vy *= -0.7; }
+            if o.y < -0.46 { o.y = -0.46; o.vy *= -0.7; }
+            o.r = tr;
+        }
+        // Index 16 = 光标引力磁吸水珠
+        let p_k = (step * 10.0).min(1.0);
+        let last = &mut self.orbs[soul_gfx::ION_MAX_ORBS - 1];
+        last.x += (self.pointer_aspect[0] - last.x) * p_k;
+        last.y += (self.pointer_aspect[1] - last.y) * p_k;
+        last.r = if self.holding { 0.125 } else { 0.072 };
+
+        let rip_damp = 0.28_f32.powf(step);
+        for rp in &mut self.ripples {
+            rp.age += step;
+            rp.strength *= rip_damp;
+            if rp.strength < 0.002 {
+                rp.strength = 0.0;
+            }
+        }
+
+        // 同步前 6 颗兼容快照供 CPU fallback 使用
+        for i in 0..6 {
+            let o = self.orbs[i];
+            self.droplets[i].pos = [
+                (o.x / aspect.max(0.2) + 0.5).clamp(0.02, 0.98),
+                (0.5 - o.y).clamp(0.04, 0.96),
+            ];
+            self.droplets[i].vel = [o.vx, o.vy];
+            self.droplets[i].radius = o.r;
+        }
+
+        let age = self.click_age(elapsed);
+        let active_click = (0.0..1.65).contains(&age);
+        soul_gfx::update_ion_fluid_frame(soul_gfx::IonFluidFrameState {
+            elapsed,
+            mouse_uv: self.mouse_uv.unwrap_or([0.5, 0.5]),
+            mouse_vel: self.mouse_vel,
+            has_mouse: self.mouse_uv.is_some(),
+            click_uv: self.click_uv.unwrap_or([0.5, 0.5]),
+            click_age: if active_click { age } else { -1.0 },
+            droplets: self.droplets.map(|d| [d.pos[0], d.pos[1], d.radius, d.phase]),
+            orbs: self.orbs.map(|o| [o.x, o.y, o.r, o.tint]),
+            ripples: self.ripples.map(|r| [r.x, r.y, r.age, r.strength]),
+            surge: self.surge,
+            transition_t: self.transition_t,
+            transition_origin: self.transition_origin,
+            oneshot_active: false,
+            depth_z: 0.0,
+            dim_bg: 0.14,
+            drop_gain: 1.0,
+            dive_rings: [[0.0; 4]; soul_gfx::ION_MAX_DIVE_RINGS],
+            morph_orbs: [[0.0; 4]; soul_gfx::ION_MAX_MORPH_ORBS],
+            morph_alpha: 0.0,
+            bridge_seg: [0.0; 4],
+            bridge_meta: [0.0, 0.016],
+            flight_orb: [0.0; 4],
+            wp_wave: [0.0; 4],
+            cur_wp_tex: None,
+            cur_wp_cover_uv: [0.0, 0.0, 1.0, 1.0],
+            prev_wp_tex: None,
+            prev_wp_cover_uv: [0.0, 0.0, 1.0, 1.0],
+            optics,
+        });
+    }
+
+    fn click_age(&self, elapsed: f32) -> f32 {
+        self.click_time
+            .map(|t0| (elapsed - t0).max(0.0))
+            .unwrap_or(-1.0)
+    }
+
+    fn is_ripple_active(&self, elapsed: f32) -> bool {
+        let click_live = self.click_uv.is_some() && {
+            let age = self.click_age(elapsed);
+            (0.0..1.65).contains(&age)
+        };
+        let vel_mag = self.mouse_vel[0].hypot(self.mouse_vel[1]);
+        let drops_moving = self
+            .orbs
+            .iter()
+            .take(6)
+            .any(|d| d.vx.hypot(d.vy) > 0.025);
+        click_live || vel_mag > 0.020 || drops_moving || self.surge > 0.02 || self.transition_t < 1.0 || self.holding
+    }
+
+    fn to_input(&self, elapsed: f32, intensity: f32, reading_mask: f32, motion_mode: theme::MotionMode) -> soul_gfx::IonStarTideInput {
+        let age = self.click_age(elapsed);
+        let active_click = if (0.0..1.65).contains(&age) {
+            self.click_uv
+        } else {
+            None
+        };
+        soul_gfx::IonStarTideInput {
+            elapsed,
+            intensity,
+            reading_mask,
+            mouse_uv: self.mouse_uv,
+            mouse_vel: self.mouse_vel,
+            click_uv: active_click,
+            click_age: if active_click.is_some() { age } else { -1.0 },
+            motion_mode,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ThemeCrossfadeState {
     active: bool,
@@ -1347,6 +1832,7 @@ struct AgentSoulApp {
     recovery: CoreRecoveryTracker,
     pre_tide_restore: Option<(ThemeId, DesktopShellMode)>,
     shell_mode: DesktopShellMode,
+    last_workspace_preset: UiPreset,
     last_latency_ms: Option<u64>,
     latency_history: Vec<f32>,
     health: Option<HealthResponse>,
@@ -1379,6 +1865,11 @@ struct AgentSoulApp {
     p3r_wipe_to_color: Color32,
     /// v4.3.1 第 13 旗舰主题（终末纪元 × P3R）多阶段电影级战术光幕切屏状态机（420ms Full / 180ms Reduced / 0ms Off，收敛即 0Hz）
     endfield_transition: soul_gfx::EndfieldTransitionState,
+    /// v4.6.4 ION 星潮 × 终末地物理光学交互流体轨迹（零堆分配）
+    ion_fluid: IonFluidTracker,
+    /// v6.2 ION 深海一镜到底 4 层可打断物理 OS 状态
+    ion_oneshot: ion_oneshot::IonOneShotState,
+    ion_optics_saved_epoch: u64,
     /// v3.2.0 JOUSKA ✦ 一键纯赏壁纸模式（Esc 或点击右下角胶囊立即恢复）
     pure_wallpaper_mode: bool,
     /// v3.2.0 全站对称悬空液璃剧场（「居中平衡」= true ↔ 「铺满全宽」= false，持久化至 desktop-prefs.json）
@@ -1438,9 +1929,11 @@ impl AgentSoulApp {
         theme::set_low_power_lite_mode(low_power_lite_mode);
 
         let mut saved_theme = load_desktop_theme_pref(&prefs_dir);
-        let mut saved_shell_mode = load_desktop_shell_mode_pref(&prefs_dir);
-        let mut saved_ui_preset = load_desktop_ui_preset_pref(&prefs_dir);
-        let saved_ui_preset_layout = load_desktop_ui_preset_layout_pref(&prefs_dir);
+        let layout_prefs = lifecycle::load_layout_prefs(&prefs_dir);
+        let mut saved_shell_mode = layout_prefs.host.unwrap_or_default();
+        let saved_ion_optics = lifecycle::load_desktop_ion_optics_in_dir(&prefs_dir);
+        ion::set_active_ion_optics_config(saved_ion_optics);
+        let ion_optics_saved_epoch = ion::ion_optics_dirty_epoch();
         let pre_tide_restore = load_tide_arc_restore_pref(&prefs_dir);
         let saved_theme_key = load_desktop_theme_key_pref(&prefs_dir);
         let saved_custom_snapshot = load_desktop_custom_theme_snapshot(&prefs_dir);
@@ -1593,30 +2086,19 @@ impl AgentSoulApp {
             apply_theme_with_overrides(&cc.egui_ctx, saved_theme, &saved_overrides);
         }
         let active_runtime_theme = theme_runtime_v11.active();
-        if let Some(preset) = saved_ui_preset.as_deref() {
-            saved_shell_mode = ui_preset_shell_mode(preset);
+        let hint = active_runtime_theme.ui_preset.as_ref().map(|p| p.id.as_str())
+            .or(active_runtime_theme.shell_profile.as_deref());
+        let saved_preset = UiPreset::resolve(
+            layout_prefs.preset.as_deref(), layout_prefs.host, hint, saved_theme,
+        );
+        saved_shell_mode = saved_preset.profile().host;
+        let last_workspace_preset = if saved_preset == UiPreset::Classic {
+            layout_prefs.last_workspace.unwrap_or(UiPreset::TideArc)
         } else {
-            if theme_runtime_v11::theme_has_refactored_ui(
-                saved_theme_key.as_str(),
-                active_runtime_theme.shell_profile.as_deref(),
-            ) {
-                saved_shell_mode = DesktopShellMode::TideArc;
-                saved_ui_preset = active_runtime_theme
-                    .ui_preset
-                    .as_ref()
-                    .map(|preset| preset.id.clone())
-                    .or_else(|| Some("tide-arc".to_string()));
-            } else {
-                saved_shell_mode = DesktopShellMode::Classic;
-            }
-        }
-        if saved_ui_preset.is_none() {
-            saved_ui_preset = Some(match saved_shell_mode {
-                DesktopShellMode::Classic => "classic".to_string(),
-                DesktopShellMode::TideArc => "tide-arc".to_string(),
-            });
-        }
-        set_active_desktop_shell_mode(saved_shell_mode);
+            saved_preset
+        };
+        theme::set_active_ui_preset(saved_preset);
+        theme::sync_component_metrics(&cc.egui_ctx);
         // 第一时间绑定 egui::Context，确保真 SSE Token、全局热键与托盘激活即时重绘
         api.attach_egui_ctx(cc.egui_ctx.clone());
         hotkey_service.attach_egui_ctx(cc.egui_ctx.clone());
@@ -1706,19 +2188,15 @@ impl AgentSoulApp {
         }
 
         let mut theme_center = ThemeCenterState::new(saved_theme, saved_overrides.clone());
-        theme_center.persisted_shell_mode = saved_shell_mode;
-        theme_center.draft_shell_mode = saved_shell_mode;
-        theme_center.persisted_ui_preset = saved_ui_preset.clone().unwrap_or_else(|| "classic".to_string());
-        theme_center.draft_ui_preset = theme_center.persisted_ui_preset.clone();
-        if let Some(layout) = saved_ui_preset_layout.or_else(|| {
-            theme_runtime_v11.active().ui_preset.as_ref().map(|preset| preset.layout.clone())
-        }) {
-            theme_center.commit_ui_preset_with_layout(
-                &theme_center.persisted_ui_preset.clone(),
-                saved_shell_mode,
-                layout,
-            );
-        }
+        theme_center.wallpapers = lifecycle::load_wallpapers(&prefs_dir);
+        let saved_layout = layout_prefs.layout.or_else(|| {
+            active_runtime_theme.ui_preset.as_ref()
+                .filter(|p| UiPreset::parse(&p.id) == Some(saved_preset))
+                .map(|p| p.layout.clone())
+        });
+        theme_center.commit_ui_preset_with_layout(
+            saved_preset.profile().id, saved_shell_mode, saved_layout.unwrap_or(serde_json::Value::Null),
+        );
         theme_center.low_power_lite_mode = low_power_lite_mode;
         if let Some(custom_key) = restored_custom_key {
             theme_center.sync_external_committed_key(
@@ -1871,6 +2349,7 @@ impl AgentSoulApp {
             recovery: CoreRecoveryTracker::new(initial_online),
             pre_tide_restore,
             shell_mode: saved_shell_mode,
+            last_workspace_preset,
             last_latency_ms: None,
             latency_history: Vec::with_capacity(24),
             health: None,
@@ -1911,6 +2390,9 @@ impl AgentSoulApp {
             p3r_wipe_from_color: active_palette().accent_primary,
             p3r_wipe_to_color: active_palette().accent_primary,
             endfield_transition: soul_gfx::EndfieldTransitionState::default(),
+            ion_fluid: IonFluidTracker::default(),
+            ion_oneshot: ion_oneshot::IonOneShotState::default(),
+            ion_optics_saved_epoch,
             pure_wallpaper_mode: false,
             theater_centered,
             last_p3r_slug: saved_overrides.p3r_wallpaper_slug.clone(),
@@ -2236,11 +2718,7 @@ impl AgentSoulApp {
             self.setup_wizard.low_power_lite_mode = false;
             self.setup_wizard.selected_theme = target_theme;
             self.apply_theme_live(ctx, target_theme, &clean_ov);
-            if target_theme == ThemeId::TideLetterR2 {
-                self.prepare_shell_for_theme(target_theme);
-            } else {
-                self.restore_low_power_shell_preset(restore_shell_mode);
-            }
+            self.restore_low_power_shell_preset(restore_shell_mode);
             let _ = save_low_power_lite_prefs(&self.prefs_dir, &self.low_power_prefs);
             let _ = save_desktop_theme_key_pref(
                 &self.prefs_dir,
@@ -3272,6 +3750,9 @@ impl AgentSoulApp {
             let mode = theme::active_motion_mode();
             let ion_focus = ion::is_focus_solid_canvas(self.effective_ion_window_mode());
             if !ion_focus && !self.low_power_lite_mode && mode != theme::MotionMode::Off {
+                if ion::active(&active_palette()) && mode == theme::MotionMode::Full {
+                    ion::emit_ion_tab_transition([0.5, 0.5]);
+                }
                 self.spring_pool.restart_channel(
                     "tab_enter_t",
                     0.0,
@@ -3302,6 +3783,132 @@ impl AgentSoulApp {
             }
         }
         "灵伴".to_string()
+    }
+
+    /// Plugin actions and slash commands use one route, including ION.
+    /// switch_to_tab also requests the data required by the destination.
+    fn open_workspace_key(&mut self, target: &str) {
+        match target.trim().to_ascii_lowercase().as_str() {
+            "dejavu" => {
+                self.memory_view_tab = MemoryViewTab::DejaVu;
+                self.switch_to_tab(WorkspaceTab::Echo);
+            }
+            "cognitive" => {
+                self.memory_view_tab = MemoryViewTab::Cognitive;
+                self.panels.cognitive_sub_tab = CognitiveSubTab::Sentinel;
+                self.switch_to_tab(WorkspaceTab::Echo);
+            }
+            "always-on-intent" | "always_on_intent" => {
+                self.memory_view_tab = MemoryViewTab::Cognitive;
+                self.panels.cognitive_sub_tab = CognitiveSubTab::AlwaysOnIntent;
+                self.switch_to_tab(WorkspaceTab::Echo);
+            }
+            "committee" => {
+                self.team_view_tab = TeamViewTab::Committee;
+                self.switch_to_tab(WorkspaceTab::Team);
+            }
+            "team" | "codex" | "codex_deck" | "codex-deck" => {
+                self.team_view_tab = TeamViewTab::Unified;
+                self.switch_to_tab(WorkspaceTab::Team);
+            }
+            "aurabot" | "events" => {
+                self.events.sub_tab = EventsSubTab::AurabotPanel;
+                self.switch_to_tab(WorkspaceTab::Events);
+            }
+            "dualcore" => {
+                self.plugins_hub_tab = PluginsHubSubTab::DualCore;
+                self.switch_to_tab(WorkspaceTab::PluginsHub);
+            }
+            "federation" => {
+                self.plugins_hub_tab = PluginsHubSubTab::Federation;
+                self.switch_to_tab(WorkspaceTab::PluginsHub);
+            }
+            "echo" | "memory" => {
+                self.memory_view_tab = MemoryViewTab::Echo;
+                self.switch_to_tab(WorkspaceTab::Echo);
+            }
+            "vital" => {
+                self.stage_sub_tab = StageSubTab::Vital;
+                self.switch_to_tab(WorkspaceTab::Stage);
+            }
+            "onechat" => {
+                self.switch_to_tab(WorkspaceTab::Chat);
+                self.chat.open_onechat();
+            }
+            "themes" | "theme-center" => self.open_theme_center(),
+            "chat" => self.switch_to_tab(WorkspaceTab::Chat),
+            "stage" => self.switch_to_tab(WorkspaceTab::Stage),
+            "settings" => self.switch_to_tab(WorkspaceTab::Settings),
+            "plugins" => {
+                self.plugins_hub_tab = PluginsHubSubTab::Plugins;
+                self.switch_to_tab(WorkspaceTab::PluginsHub);
+            }
+            _ => self.show_toast("未识别的工作区入口", false),
+        }
+    }
+
+    fn consume_workspace_actions(&mut self) {
+        // 每帧消费 Live2D 原生形象切换器选中的待切换角色 ID
+        if let Some(avatar_id) = self.live2d_state.take_pending_avatar_select() {
+            self.api.select_avatar(avatar_id, None);
+        }
+
+        // 每帧消费插件工作台卡片触发的「打开面板 / Web 面板」跳转请求（全量原生映射 + 本机同源面板）
+        if let Some(target) = self.panels.pending_open_tab.take() {
+            self.open_workspace_key(&target);
+        }
+        if let Some(rel_url) = self.panels.pending_open_url.take() {
+            let trimmed = rel_url.trim();
+            let full = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                trimmed.to_string()
+            } else {
+                let rel = if trimmed.starts_with('/') {
+                    trimmed.to_string()
+                } else {
+                    format!("/{trimmed}")
+                };
+                format!("http://127.0.0.1:{}{rel}", self.cfg.port)
+            };
+            self.open_trusted_external_url(&full);
+        }
+
+        // 消费 Slash 跨页跳转、Powertools 设置跳转与未配置模型设置直达
+        if let Some(nav) = self.chat.take_pending_cross_nav() {
+            match nav {
+                WorkspaceCrossNav::OpenTabKey(key) => self.open_workspace_key(&key),
+                WorkspaceCrossNav::OpenSettings(provider_opt, msg) => {
+                    self.show_toast(msg, false);
+                    self.settings.sub_tab = SettingsSubTab::ModelAndCore;
+                    self.switch_to_tab(WorkspaceTab::Settings);
+                    if let Some(pid) = provider_opt {
+                        self.settings.preselect_provider_by_id(&pid, &self.api);
+                    }
+                }
+                WorkspaceCrossNav::OpenEchoObservatory => {
+                    self.memory_view_tab = MemoryViewTab::Echo;
+                    self.tide_memory_hub_overview = false;
+                    self.panels.echo_sub_tab = EchoSubTab::Observatory;
+                    self.switch_to_tab(WorkspaceTab::Echo);
+                }
+                WorkspaceCrossNav::OpenKernelDiagnostics => self.open_kernel_diagnostics(),
+                WorkspaceCrossNav::OpenTeamDualSpawn => {
+                    self.team_view_tab = TeamViewTab::Unified;
+                    self.panels.codex_deck.open_dual_spawn_workshop(None);
+                    self.switch_to_tab(WorkspaceTab::Team);
+                }
+            }
+        }
+        if let Some(powertools::PowertoolsNav::Settings) = self.chat.take_pending_powertools_nav() {
+            self.switch_to_tab(WorkspaceTab::Settings);
+        }
+        if let Some((provider_opt, msg)) = self.chat.take_pending_open_settings() {
+            self.show_toast(msg, false);
+            self.settings.sub_tab = SettingsSubTab::ModelAndCore;
+            self.switch_to_tab(WorkspaceTab::Settings);
+            if let Some(pid) = provider_opt {
+                self.settings.preselect_provider_by_id(&pid, &self.api);
+            }
+        }
     }
 
     fn switch_to_tab(&mut self, raw_tab: WorkspaceTab) {
@@ -3419,6 +4026,8 @@ impl AgentSoulApp {
                     self.p3r_wipe_progress = 0.0;
                     self.p3r_wipe_from_color = cur_pal.surface_layer_stroke(0);
                     self.p3r_wipe_to_color = cur_pal.accent_primary;
+                } else if ion::active(&cur_pal) && mode == theme::MotionMode::Full {
+                    ion::emit_ion_tab_transition([0.5, 0.48]);
                 }
             } else {
                 self.spring_pool.snap("tab_enter_t", 1.0);
@@ -3437,6 +4046,9 @@ impl AgentSoulApp {
             self.spring_pool.snap("endfield_grid_wipe", 1.0);
         }
         self.tab = tab;
+        if self.is_ion_oneshot_active() {
+            self.sync_ion_oneshot_from_tab(tab);
+        }
         match tab {
             WorkspaceTab::Stage => {
                 self.fetch_stage_subtab(self.stage_sub_tab);
@@ -4253,29 +4865,15 @@ impl eframe::App for AgentSoulApp {
             if self.low_power_lite_mode {
                 self.show_toast("请先退出低功耗模式，再按 F8 切换界面", false);
             } else {
-                let mode = toggle_f8_shell(self.shell_mode);
-                // P1-9 闭环：试穿期间按 F8 仅更新草稿壳快照，非试穿期同步提交主题中心草稿与持久化壳态
-                if self.theme_center.is_previewing() {
-                    self.theme_center.preview_shell_mode(mode);
-                    self.set_desktop_shell_mode_preview(mode);
-                } else {
-                    self.set_desktop_shell_mode(mode);
+                let next = theme::active_ui_preset().alternative(self.last_workspace_preset);
+                debug_assert_eq!(next.profile().host, toggle_f8_shell(self.shell_mode));
+                if self.set_desktop_ui_preset(next.profile().id) {
+                    self.tide_r2.set_view(tide_r2::TideR2View::Workspace);
+                    self.show_toast(format!("已切换到{}，配色保持不变", next.profile().name), true);
                 }
-                self.tide_r2.set_view(if mode == DesktopShellMode::TideArc {
-                    tide_r2::TideR2View::Home
-                } else {
-                    tide_r2::TideR2View::Workspace
-                });
-                self.show_toast(
-                    if mode == DesktopShellMode::TideArc {
-                        "已切换到 Tide Arc 重构界面，当前主题配色保持不变"
-                    } else {
-                        "已切换到经典工作台，当前主题配色保持不变"
-                    },
-                    true,
-                );
             }
         }
+        theme::sync_component_metrics(ctx);
         if let Some((msg, ok)) = self.soulrig.poll(&mut self.live2d_state) {
             self.show_toast(msg, ok);
         }
@@ -4710,13 +5308,34 @@ impl eframe::App for AgentSoulApp {
             self.send_pending_core_theme_sync();
         }
         let pointer_drag = ctx.input(|input| input.pointer.any_down());
-        let star_map_active = self.tab == WorkspaceTab::Echo
-            && self.panels.echo_sub_tab == panels::EchoSubTab::StarMap
+        let graph_visible = if self.is_ion_oneshot_active() {
+            self.ion_oneshot.depth == ion::IonDepth::MemoryAbyss &&
+                (self.ion_oneshot.memory_view == ion_oneshot::IonMemoryView::Constellation ||
+                    (self.ion_oneshot.memory_view == ion_oneshot::IonMemoryView::EchoHub &&
+                     self.panels.echo_sub_tab == panels::EchoSubTab::StarMap))
+        } else {
+            self.tab == WorkspaceTab::Echo && self.panels.echo_sub_tab == panels::EchoSubTab::StarMap
+        };
+        let star_map_active = graph_visible
             && motion_mode == theme::MotionMode::Full
             && !self.low_power_lite_mode
             && (self.panels.star_map.auto_rotate
                 || self.panels.star_map.vel_yaw.abs() > 0.002
                 || self.panels.star_map.vel_pitch.abs() > 0.002);
+        // Preference IO stays outside the frame scheduler lock.
+        if let Some(index)=ion::take_gallery_selection(){
+            if let Some(item)=ion::ION_WALLPAPER_GALLERY.get(index){
+                self.commit_wallpaper(app_background::Wallpaper::Ion(item.slug.into()));
+            }
+        }
+        let dirty_ep = ion::ion_optics_dirty_epoch();
+        if dirty_ep != self.ion_optics_saved_epoch {
+            self.ion_optics_saved_epoch = dirty_ep;
+            let cfg_now = ion::active_ion_optics_config();
+            if let Err(err) = lifecycle::save_desktop_ion_optics_in_dir(&self.prefs_dir, &cfg_now) {
+                eprintln!("[ion-optics] save failed: {err}");
+            }
+        }
         let mut scheduler = self.frame_scheduler.lock().unwrap_or_else(|error| {
             eprintln!("帧调度器锁已损坏，继续使用内部状态: {error}");
             error.into_inner()
@@ -4751,10 +5370,42 @@ impl eframe::App for AgentSoulApp {
             frame_scheduler::ActivityReason::AutoRotate,
             star_map_active && self.panels.star_map.auto_rotate,
         );
+        let ion_mode_now = self.effective_ion_window_mode();
+        let ion_focus_now = ion::is_focus_solid_canvas(ion_mode_now);
+        let cur_pal_ion = active_palette();
+        let ion_active_any = ion::active(&cur_pal_ion);
+        let ion_tide_live = ion_active_any
+            && !ion_focus_now
+            && !self.low_power_lite_mode
+            && motion_mode == theme::MotionMode::Full;
+        if ion_tide_live {
+            let ion_dt = if ion::active_ion_optics_config().slow_mo {
+                dt * 0.35
+            } else {
+                dt
+            };
+            self.ion_fluid.update(ctx, self.elapsed, ion_dt);
+        } else {
+            // Drain queued burst/transition events while degraded so they never replay stale motion on resume.
+            let _ = ion::take_ion_singularity_burst_requests();
+            let _ = ion::drain_ion_ui_fission_burst();
+            let _ = ion::drain_ion_tab_transition();
+            self.ion_fluid.transition_t = 1.0;
+            self.ion_fluid.surge = 0.0;
+            let mut ff = soul_gfx::current_ion_fluid_frame();
+            if ff.oneshot_active {
+                ff.oneshot_active = false;
+                soul_gfx::update_ion_fluid_frame(ff);
+            }
+        }
+        let ion_ripple_60hz = ion_tide_live && self.ion_fluid.is_ripple_active(self.elapsed);
+        let ion_ambient_30hz = ion_tide_live && !self.is_ion_oneshot_active()
+            && (self.tab == WorkspaceTab::Stage || self.wallpaper_mount.is_some());
+
         scheduler.set_active(
             frame_scheduler::MAIN_VIEWPORT_KEY,
             frame_scheduler::ActivityReason::ThemeTransition,
-            self.theme_xfade.active,
+            self.theme_xfade.active || ion_ripple_60hz,
         );
         scheduler.set_active(
             frame_scheduler::MAIN_VIEWPORT_KEY,
@@ -4764,7 +5415,8 @@ impl eframe::App for AgentSoulApp {
         scheduler.set_active(
             frame_scheduler::MAIN_VIEWPORT_KEY,
             frame_scheduler::ActivityReason::Wallpaper,
-            self.wallpaper_mount.is_some() && motion_mode != theme::MotionMode::Off,
+            (self.wallpaper_mount.is_some() && motion_mode != theme::MotionMode::Off)
+                || ion_ambient_30hz,
         );
 
         let mut deadline = self.toast.as_ref().map(|toast| toast.until);
@@ -4818,6 +5470,51 @@ impl eframe::App for AgentSoulApp {
             return;
         }
 
+        // ── ION v6.3 深海一镜到底全屏接管（零顶栏零侧栏 · 零压暗 · 全站 5 层 UI 完整重排）──
+        if self.is_ion_oneshot_active() {
+            self.render_ion_oneshot_shell(ctx, dt);
+            self.render_kernel_diagnostics_modal(ctx);
+            self.render_role_quick_popover(ctx);
+            let upd_acts = render_update_modal(ctx, &mut self.update_ui, self.elapsed);
+            if !upd_acts.is_empty() {
+                self.apply_update_ui_actions(ctx, upd_acts);
+            }
+            let dual_acts =
+                render_dual_channel_update_popup(ctx, &mut self.dual_updater, self.elapsed);
+            if !dual_acts.is_empty() {
+                self.apply_dual_updater_actions(dual_acts);
+            }
+            if let Some(fb_act) =
+                render_github_feedback_modal(ctx, &mut self.github_feedback, self.elapsed)
+            {
+                self.handle_github_feedback_action(fb_act);
+            }
+            self.show_close_prompt(ctx);
+            self.powertools.show_dashboard(ctx);
+            if self.palette_state.open {
+                self.render_lingxi_launcher_overlay(ctx);
+            }
+            self.render_floating_companion_viewport(ctx, dt, true);
+            notify::panel::render_notify_toasts(ctx);
+            if let Some(toast) = &self.toast {
+                tide_r2::render_overlay_toast_pill(ctx, &toast.text, toast.ok);
+            }
+            if !self.companion_mode && self.wallpaper_mount.is_none() {
+                render_frameless_resize_handles(ctx);
+            }
+            self.sync_desktop_ui_prefs_if_changed();
+            self.tick_automated_visual_verify(ctx);
+            self.frame_profiler.end_frame(profile_start, static_frame);
+            return;
+        }
+        let was_oneshot = ctx
+            .data(|d| d.get_temp::<bool>(Id::new("ion_oneshot_shell_active")))
+            .unwrap_or(false);
+        ctx.data_mut(|d| d.insert_temp(Id::new("ion_oneshot_shell_active"), false));
+        if was_oneshot {
+            self.ion_oneshot.last_visuals = None;
+            ctx.set_visuals(theme::build_visuals_for_palette(active_palette()));
+        }
         // ── 顶部琉璃导航栏（方案 B 3 域灵动岛 · 专注态保留顶栏供随时切回；Zen / 纯壁纸模式下隐去）& 底部极简状态栏 ──
         let wallpaper_zen = self.wallpaper_mount.is_some() || self.pure_wallpaper_mode;
         let zen_active = self.tab == WorkspaceTab::Chat && self.chat.zen_mode && !ion_focus_solid;
@@ -4855,7 +5552,12 @@ impl eframe::App for AgentSoulApp {
         };
         let tide_arc_home = self.shell_mode == DesktopShellMode::TideArc
             && self.tide_r2.view == tide_r2::TideR2View::Home;
-        let arc_home_backdrop = if tide_arc_home
+        let pinned_home = if tide_arc_home && !self.low_power_lite_mode {
+            self.pinned_background(ctx, false)
+        } else { None };
+        let arc_home_backdrop = if let Some(pinned) = pinned_home {
+            pinned
+        } else if tide_arc_home
             && !self.low_power_lite_mode
             && !matches!(
                 active_theme(),
@@ -4891,6 +5593,12 @@ impl eframe::App for AgentSoulApp {
                             cast_opt.as_deref(),
                         )
                     })
+            } else if cur_theme == ThemeId::IonTide {
+                self.v22_tex_cache.load_ion_gallery_backdrop(
+                    ctx,
+                    &self.v22_assets,
+                    if self.theme_center.wallpapers.is_empty(){ion::active_ion_optics_config().wallpaper_index}else{0},
+                )
             } else {
                 self.v22_tex_cache
                     .load_theme_backdrop(ctx, &self.v22_assets, cur_theme)
@@ -5067,7 +5775,15 @@ impl eframe::App for AgentSoulApp {
                         ov.reading_dim_backdrop,
                     )
                 });
-                let (theme_bg_src, p3r_bg_visual) = if self.low_power_lite_mode || ion_focus_solid {
+                let actor_visible = self.tab==WorkspaceTab::Stage || self.companion_mode
+                    || self.hero_morph.active || self.floating_companion_open
+                    || (self.tab==WorkspaceTab::Chat && self.chat.inspector_is_visible()
+                        && self.chat.inspector.active_tab==workspace::right_inspector::InspectorTab::SoulRig);
+                let override_bg=if self.low_power_lite_mode||ion_focus_solid {None}
+                    else {self.pinned_background(ctx,actor_visible)};
+                let (theme_bg_src, p3r_bg_visual) = if let Some(image)=override_bg {
+                    (image,None)
+                } else if self.low_power_lite_mode || ion_focus_solid {
                     // 纯白极简低功耗模式 / ION Focus 纯色实底态：物理隐藏一切壁纸与环境动效
                     (None, None)
                 } else if let Some((_, ref custom_tex, custom_sz)) = self.custom_scene_home_tex {
@@ -5116,14 +5832,14 @@ impl eframe::App for AgentSoulApp {
                 } else if cur_theme == ThemeId::IonTide {
                     // Never draw the cover portrait on a surface that already
                     // owns an actor, including the temporary camera transition.
-                    let actor_visible = self.tab==WorkspaceTab::Stage || self.companion_mode
-                        || self.hero_morph.active || self.floating_companion_open
-                        || (self.tab==WorkspaceTab::Chat && self.chat.inspector_is_visible()
-                            && self.chat.inspector.active_tab==workspace::right_inspector::InspectorTab::SoulRig);
                     let src=if actor_visible {
                         self.live2d_bank.ion_scenery(ctx,true).map(|h|(h.id(),h.size()))
                     } else {
-                        self.v22_tex_cache.load_theme_backdrop(ctx, &self.v22_assets, cur_theme)
+                        self.v22_tex_cache.load_ion_gallery_backdrop(
+                            ctx,
+                            &self.v22_assets,
+                            if self.theme_center.wallpapers.is_empty(){ion::active_ion_optics_config().wallpaper_index}else{0},
+                        )
                     };
                     (src,None)
                 } else if cur_theme == ThemeId::EndfieldIndustrial {
@@ -5150,7 +5866,7 @@ impl eframe::App for AgentSoulApp {
                     (src, None)
                 };
                 let p3r_bg_is_portrait = p3r_bg_visual.is_some_and(|v| v.is_portrait);
-                let xfade_prev_bg_src = if self.theme_xfade.active
+                let xfade_prev_bg_src = if override_bg.is_none() && self.theme_xfade.active
                     && self.theme_xfade.from_theme != cur_theme
                 {
                     let pt = self.theme_xfade.from_theme;
@@ -5188,10 +5904,10 @@ impl eframe::App for AgentSoulApp {
                         | WorkspaceTab::PluginsHub
                 ) || self.tools_governance_active;
                 // 单源透明度：禁止与 `effective_backdrop_opacity(true)` 二次相乘导致过暗！
-                let bg_opacity = (backdrop_opacity_raw * ion_backdrop_scale)
+                let bg_opacity = (if override_bg.is_some() {backdrop_opacity_raw.max(0.28)}else{backdrop_opacity_raw} * ion_backdrop_scale)
                     .clamp(0.0, 1.0);
                 let use_bg_image =
-                    !ion_focus_solid && backdrop_mode == BackdropMode::Image && bg_opacity > 0.01;
+                    !ion_focus_solid && (override_bg.is_some() || backdrop_mode == BackdropMode::Image) && bg_opacity > 0.01;
                 // Only the right-hand live stage owns the moonlit photograph.
                 // Quiet reflected light keeps the conversation and its orbit legible.
                 let ion_reading = cur_theme == ThemeId::IonTide && self.tab == WorkspaceTab::Chat
@@ -5350,6 +6066,18 @@ impl eframe::App for AgentSoulApp {
                                     panel_full_rect,
                                     tp.accent_primary,
                                     self.elapsed,
+                                );
+                            }
+                            if ion::is_ion_preset_active()
+                                && !self.low_power_lite_mode
+                                && !ion_focus_solid
+                                && motion_mode != theme::MotionMode::Off
+                            {
+                                soul_gfx::paint_ion_star_tide_backdrop(
+                                    &wp_painter,
+                                    panel_full_rect,
+                                    &tp,
+                                    self.ion_fluid.to_input(self.elapsed, 1.0, 0.0, motion_mode),
                                 );
                             }
                         }
@@ -5556,7 +6284,35 @@ impl eframe::App for AgentSoulApp {
                                         );
                                     }
                                 }
-                                if cur_theme == ThemeId::IonTide {
+                                if ion::is_ion_preset_active() {
+                                    if !self.low_power_lite_mode
+                                        && !ion_focus_solid
+                                        && motion_mode != theme::MotionMode::Off
+                                    {
+                                        let is_home_calm = effective_ion_mode == ion::IonWindowMode::Home
+                                            && !is_dense_ledger_or_form;
+                                        let tide_intensity = if is_home_calm {
+                                            0.92 * ion_backdrop_scale.max(0.45)
+                                        } else {
+                                            0.52 * ion_backdrop_scale.max(0.42)
+                                        };
+                                        let read_mask = if is_home_calm {
+                                            if is_ion_reading_ctx { 0.55 } else { 0.25 }
+                                        } else {
+                                            0.80
+                                        };
+                                        soul_gfx::paint_ion_star_tide_backdrop(
+                                            &bg_painter,
+                                            panel_full_rect,
+                                            &tp,
+                                            self.ion_fluid.to_input(
+                                                self.elapsed,
+                                                tide_intensity,
+                                                read_mask,
+                                                motion_mode,
+                                            ),
+                                        );
+                                    }
                                     if !ion_reading {
                                         ion::paint_three_state_vignette(
                                             &bg_painter,
@@ -6598,150 +7354,7 @@ impl eframe::App for AgentSoulApp {
             self.handle_theme_center_action(ctx, tc_action);
         }
 
-        // 每帧消费 Live2D 原生形象切换器选中的待切换角色 ID
-        if let Some(avatar_id) = self.live2d_state.take_pending_avatar_select() {
-            self.api.select_avatar(avatar_id, None);
-        }
-
-        // 每帧消费插件工作台卡片触发的「打开面板 / Web 面板」跳转请求（全量原生映射 + 本机同源面板）
-        if let Some(target) = self.panels.pending_open_tab.take() {
-            match target.trim().to_ascii_lowercase().as_str() {
-                "dejavu" => {
-                    self.memory_view_tab = MemoryViewTab::DejaVu;
-                    self.switch_to_tab(WorkspaceTab::Echo);
-                }
-                "cognitive" => {
-                    self.memory_view_tab = MemoryViewTab::Cognitive;
-                    self.panels.cognitive_sub_tab = CognitiveSubTab::Sentinel;
-                    self.switch_to_tab(WorkspaceTab::Echo);
-                }
-                "always-on-intent" | "always_on_intent" => {
-                    self.memory_view_tab = MemoryViewTab::Cognitive;
-                    self.panels.cognitive_sub_tab = CognitiveSubTab::AlwaysOnIntent;
-                    self.switch_to_tab(WorkspaceTab::Echo);
-                }
-                "committee" => {
-                    self.team_view_tab = TeamViewTab::Committee;
-                    self.switch_to_tab(WorkspaceTab::Team);
-                }
-                "team" | "codex" | "codex_deck" | "codex-deck" => {
-                    self.team_view_tab = TeamViewTab::Unified;
-                    self.switch_to_tab(WorkspaceTab::Team);
-                }
-                "aurabot" | "events" => {
-                    self.events.sub_tab = EventsSubTab::AurabotPanel;
-                    self.switch_to_tab(WorkspaceTab::Events);
-                }
-                "dualcore" => {
-                    self.plugins_hub_tab = PluginsHubSubTab::DualCore;
-                    self.switch_to_tab(WorkspaceTab::PluginsHub);
-                }
-                "federation" => {
-                    self.plugins_hub_tab = PluginsHubSubTab::Federation;
-                    self.switch_to_tab(WorkspaceTab::PluginsHub);
-                }
-                "echo" => {
-                    self.memory_view_tab = MemoryViewTab::Echo;
-                    self.switch_to_tab(WorkspaceTab::Echo);
-                }
-                "vital" => {
-                    self.stage_sub_tab = StageSubTab::Vital;
-                    self.switch_to_tab(WorkspaceTab::Stage);
-                }
-                _ => {}
-            }
-        }
-        if let Some(rel_url) = self.panels.pending_open_url.take() {
-            let trimmed = rel_url.trim();
-            let full = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-                trimmed.to_string()
-            } else {
-                let rel = if trimmed.starts_with('/') {
-                    trimmed.to_string()
-                } else {
-                    format!("/{trimmed}")
-                };
-                format!("http://127.0.0.1:{}{rel}", self.cfg.port)
-            };
-            self.open_trusted_external_url(&full);
-        }
-
-        // 消费 Slash 跨页跳转、Powertools 设置跳转与未配置模型设置直达
-        if let Some(nav) = self.chat.take_pending_cross_nav() {
-            match nav {
-                WorkspaceCrossNav::OpenTabKey(key) => match key.as_str() {
-                    "themes" => self.open_theme_center(),
-                    "team" | "codex" | "codex_deck" | "codex-deck" => {
-                        self.team_view_tab = TeamViewTab::Unified;
-                        self.switch_to_tab(WorkspaceTab::Team);
-                    }
-                    "committee" => {
-                        self.team_view_tab = TeamViewTab::Committee;
-                        self.switch_to_tab(WorkspaceTab::Team);
-                    }
-                    "cognitive" => {
-                        self.memory_view_tab = MemoryViewTab::Cognitive;
-                        self.switch_to_tab(WorkspaceTab::Echo);
-                    }
-                    "dejavu" => {
-                        self.memory_view_tab = MemoryViewTab::DejaVu;
-                        self.switch_to_tab(WorkspaceTab::Echo);
-                    }
-                    "vital" => {
-                        self.stage_sub_tab = StageSubTab::Vital;
-                        self.switch_to_tab(WorkspaceTab::Stage);
-                    }
-                    "events" | "aurabot" => {
-                        self.events.sub_tab = EventsSubTab::AurabotPanel;
-                        self.switch_to_tab(WorkspaceTab::Events);
-                    }
-                    "plugins" => {
-                        self.plugins_hub_tab = PluginsHubSubTab::Plugins;
-                        self.switch_to_tab(WorkspaceTab::PluginsHub);
-                    }
-                    "dualcore" => {
-                        self.plugins_hub_tab = PluginsHubSubTab::DualCore;
-                        self.switch_to_tab(WorkspaceTab::PluginsHub);
-                    }
-                    "federation" => {
-                        self.plugins_hub_tab = PluginsHubSubTab::Federation;
-                        self.switch_to_tab(WorkspaceTab::PluginsHub);
-                    }
-                    _ => {}
-                },
-                WorkspaceCrossNav::OpenSettings(provider_opt, msg) => {
-                    self.show_toast(msg, false);
-                    self.settings.sub_tab = SettingsSubTab::ModelAndCore;
-                    self.switch_to_tab(WorkspaceTab::Settings);
-                    if let Some(pid) = provider_opt {
-                        self.settings.preselect_provider_by_id(&pid, &self.api);
-                    }
-                }
-                WorkspaceCrossNav::OpenEchoObservatory => {
-                    self.memory_view_tab = MemoryViewTab::Echo;
-                    self.tide_memory_hub_overview = false;
-                    self.panels.echo_sub_tab = EchoSubTab::Observatory;
-                    self.switch_to_tab(WorkspaceTab::Echo);
-                }
-                WorkspaceCrossNav::OpenKernelDiagnostics => self.open_kernel_diagnostics(),
-                WorkspaceCrossNav::OpenTeamDualSpawn => {
-                    self.team_view_tab = TeamViewTab::Unified;
-                    self.panels.codex_deck.open_dual_spawn_workshop(None);
-                    self.switch_to_tab(WorkspaceTab::Team);
-                }
-            }
-        }
-        if let Some(powertools::PowertoolsNav::Settings) = self.chat.take_pending_powertools_nav() {
-            self.switch_to_tab(WorkspaceTab::Settings);
-        }
-        if let Some((provider_opt, msg)) = self.chat.take_pending_open_settings() {
-            self.show_toast(msg, false);
-            self.settings.sub_tab = SettingsSubTab::ModelAndCore;
-            self.switch_to_tab(WorkspaceTab::Settings);
-            if let Some(pid) = provider_opt {
-                self.settings.preselect_provider_by_id(&pid, &self.api);
-            }
-        }
+        self.consume_workspace_actions();
 
         // 消费灵境左侧十六旗舰甲板点击动作（点击 CORE PRISM 开双光轨内核诊断窗 / 跳转工作台 / 试声）
         if let Some(deck_act) = pending_stage_deck_action {
@@ -6818,6 +7431,7 @@ impl eframe::App for AgentSoulApp {
         // ── v3.2.0 JOUSKA 左侧 01-09 换魂色环 + 攻/立双画风速切 + ✦ 一键纯赏壁纸 ──
         if !zen_active && !wallpaper_zen {
             self.render_p3r_soul_dock(ctx);
+            self.render_ion_gallery_dock(ctx);
         } else if self.pure_wallpaper_mode {
             self.render_pure_wallpaper_exit_pill(ctx);
         }
@@ -6884,6 +7498,25 @@ impl eframe::App for AgentSoulApp {
                     );
                     ctx.request_repaint();
                 }
+            }
+            if self.ion_fluid.transition_t < 1.0
+                && ion::active(&tp)
+                && motion_mode == theme::MotionMode::Full
+                && !self.low_power_lite_mode
+                && !ion::is_focus_solid_canvas(self.effective_ion_window_mode())
+            {
+                let ion_tr_painter = ctx.layer_painter(egui::LayerId::new(
+                    Order::Foreground,
+                    Id::new("ion_droplet_transition_layer"),
+                ));
+                soul_gfx::aesthetics::paint_ion_droplet_transition_overlay(
+                    &ion_tr_painter,
+                    ctx.screen_rect(),
+                    &tp,
+                    self.ion_fluid.transition_t,
+                    self.ion_fluid.transition_origin,
+                );
+                ctx.request_repaint();
             }
             if cur_theme_fg != ThemeId::EndfieldIndustrial {
                 if self.endfield_transition.is_active() {

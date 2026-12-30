@@ -826,3 +826,51 @@ test('6. P1-3 回归：fileOwnership 前缀/后缀/多层 glob 通配符精确�
   );
   assert.ok(Date.now() - t0 < 500, 'glob 匹配与交集判定应线性/多项式级完成，无 ReDoS 风险');
 });
+async function directedFixture(t){
+  const dir=makeTempDir('as-directed-wake-');
+  const {adapters,calls}=createMockSoulAdapters();
+  const mgr=new SwarmManager({dataDir:dir,adapters,monitorIntervalMs:0});
+  t.after(async()=>{await mgr.dispose();fs.rmSync(dir,{recursive:true,force:true,maxRetries:3});});
+  await mgr.init();
+  await mgr.createSwarm({id:'direct',owner:'lead',channels:['review']});
+  for(const name of ['alice','bob','carol']){
+    await mgr.addMember('direct',{name,host:'soul',channel:'review',
+      role:name==='carol'?'verifier':'author',mentionsOnly:name!=='bob'});
+    await mgr.markMemberWaiting('direct',name);
+  }
+  return {mgr,calls};
+}
+
+test('Directed wake keeps quoted names, tags and channel text from starting other seats',async t=>{
+  const {mgr,calls}=await directedFixture(t);
+  const body='核对原文 @bob @all @#review [done]。';
+  const r=await mgr.steerControl('direct',{channel:'review',text:'/to alice. '+body});
+  assert.equal(r.ok,true);assert.deepEqual(r.targets,['alice']);
+  assert.deepEqual(r.woke.map(w=>w.name),['alice']);
+  assert.deepEqual(r.entry.mentions,['alice']);assert.ok(!r.entry.channelMentions?.length);
+  assert.ok(r.entry.text.includes(body));
+  assert.equal(calls.followup.length,1);
+  assert.equal(mgr.getSwarm('direct').roster.get('bob').status,'waiting');
+  await mgr.markMemberWaiting('direct','alice');
+  const watched=await mgr.knockMembers('direct',{channel:'review',targets:['alice'],text:'请单独核对'});
+  assert.deepEqual(watched.woke.map(w=>w.name),['alice']);
+});
+
+test('Directed wake rejects incomplete /to and missing targets before falling back to a broadcast',async t=>{
+  const {mgr,calls}=await directedFixture(t);
+  for(const text of ['/to','/to alice','/to alice all. 核对','/to unknown. 讨论']){
+    const r=await mgr.steerControl('direct',{text});
+    assert.equal(r.ok,false);assert.notEqual(r.mode,'broadcast');
+  }
+  assert.equal(calls.followup.length+calls.steer.length,0);
+  const broadcast=await mgr.steerControl('direct',{text:'/to all. 逐人确认'});
+  assert.equal(broadcast.mode,'broadcast');assert.equal(broadcast.targets.length,3);
+});
+
+test('Directed wake honors a rejected board write before touching adapters',async t=>{
+  const {mgr,calls}=await directedFixture(t);
+  assert.equal((await mgr.archiveChannel('direct','review',{archived:true})).ok,true);
+  const r=await mgr.steerControl('direct',{target:'alice',channel:'review',text:'先看这份记录'});
+  assert.equal(r.ok,false);assert.equal(r.code,'CHANNEL_ARCHIVED');
+  assert.equal(calls.followup.length+calls.steer.length,0);
+});

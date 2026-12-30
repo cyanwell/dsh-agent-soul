@@ -7,6 +7,8 @@
 
 ---
 
+外观分层以[三级外观与组件规范](appearance-system.md)为准。预设决定全局导航、空间与动效框架，主题负责框架内的组件表达，壁纸只负责背景。视觉家族用于生成主题适配数据，不能用于推断预设。
+
 ## 十条可机检铁律（Enforceable Rules）
 
 ### Rule 1 · Tokens First · OKLCH 三变量 + APCA ($Lc$) 双重校验
@@ -74,7 +76,7 @@
 - **单调时钟铁律（`G-049 / G-051`）**：动效进度必须用 `std::time::Instant` 单调时钟按 `(now - start) / duration` 计算，**严禁 `dt.min(25ms)`** 钳制帧步长导致卡顿变慢动作；错过帧直接跳进度。
 - **静息 `0Hz`**：无进行中动画或流式输出时严格停止重绘（`0Hz`），禁止常驻空转帧循环；`reduced` 模式降为 `90ms` 淡变，`off` / 低功耗极简模式为 `0ms` 瞬收。
 - **五枚静默事件音**：`echo_hit` / `memory_write` / `soft_reminder` / `stage_complete` / `task_delivered` 默认静默，启用时单通道互斥冷却（参考实测规格：`44.1kHz / 16-bit / Stereo`，短提示 `~490–840ms`，长落位 `~1560ms`）。
-- **双壳架构策略**：同一套 `agentsoul-ui` 组件与令牌可同时支撑情感叙事壳（`Tide Arc`）与高密度工程壳（经典工作台壳）。
+- 经典工作台、潮汐来信与 ION 共享组件语义。旧的双壳字段只作迁移兼容，预设 ID 决定实际导航。
 
 ### Rule 9 · Async 6-State Honesty & Typographic Hygiene（异步六态诚实与排版零穿帮）
 - **异步六态**：所有数据视图与状态卡必须显式区分并诚实渲染：
@@ -101,7 +103,7 @@
 
 | 家族 | 定位 | 典型代表 | 几何与光学特征 |
 | :--- | :--- | :--- | :--- |
-| **`IonFrameless`** | 无框开放构图、右留露画、极简玻璃舱 | ION / 潮汐来信 / Horizon Porcelain / Horizon Void | `use_chamfer = true`（仅输入舱/关键主钮），单层真模糊，`Home 0.95 / Together 0.31 / Focus 0.0` |
+| **`IonFrameless`** | 无框开放构图、右留露画、极简玻璃舱 | ION（见 [`ion-star-tide-design-constitution.md`](ion-star-tide-design-constitution.md)）/ 潮汐来信 / Horizon Porcelain / Horizon Void | `use_chamfer = true`（仅输入舱/关键主钮；`IonTide` 圆角液璃 + 物理光学折射色散与 1px 微角标），单层真模糊，`Home 0.95 / Together 0.31 / Focus 0.0` |
 | **`CharacterTactical`** | 高对比遥测信息密度、战术斜切 | P3R Reload / Endfield / Obsidian Prism | `use_chamfer = true`，硬边发丝线 + 等宽编号 + 强状态色轨 |
 | **`AtmosphericGlass`** | 深海/星盘氛围沉浸玻璃 | Abyssal Biolume / Spatial Astral / Astrolabe Lattice / Golden Dusk | `use_chamfer = false`，克制圆角 + 轻光泽 + 低频环境纹理 |
 | **`EditorialPaper`** | 纸面阅读与专栏编辑美学 | Neo Celadon Editorial / Sunlit Conservatory / DesktopCanvas 纸系 | `use_chamfer = false`，零模糊暖纸面、墨线分隔、高行高专栏 |

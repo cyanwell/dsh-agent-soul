@@ -12,7 +12,7 @@
 //   2. Decathlon 3,000 classification conservation (0 dropped, 0 duplicated, Cat-5 segregated)
 //   3. S1 "回声湾" frozen seal & score check (76.53, 66/90, paper 98.0638/100)
 //   4. T3 CN-CausalChain (208Q mechanical zero-LLM: BM25 vs ECHO)
-//   5. T4 Local Governance (Golden 80Q deterministic: legacy BM25 vs ECHO hybrid)
+//   5. T4 Local Governance (Golden 80Q deterministic: legacy dense vectors vs ECHO hybrid)
 //   6. T6 Paper-Reconstruct (54Q structured zero-LLM: BM25 vs ECHO)
 //   7. T6 Whole-Paper Zero-File-Read + 4 stress permutations (8 permission-isolated runs)
 //   8. Verified catalog/reference distributions for T1 (500), T2 (1,540+446), T3 Novel (92), T5 (80)
@@ -98,6 +98,7 @@ function createEvalTempRoot() {
 export async function runDecathlon3000Eval({
   corpusRoot = DEFAULT_CORPUS_ROOT,
   withReplay = false,
+  requireReal = false,
   withStress = true,
   verbose = false,
 } = {}) {
@@ -151,6 +152,7 @@ export async function runDecathlon3000Eval({
     };
     const t4Raw = await runGolden80Benchmark({
       mode: 'compare',
+      embedderMode: requireReal ? 'real' : 'auto',
       fixture: frozenT4Fixture,
       fixtureSourceLabel: 'frozen:tracks/t4_local_governance.jsonl',
     });
@@ -203,7 +205,7 @@ export async function runDecathlon3000Eval({
     }
 
     const result = {
-      schemaVersion: 'agentsoul-decathlon-3000-eval/1.0',
+      schemaVersion: 'agentsoul-decathlon-3000-eval/1.1',
       corpusRootPlaceholder: CORPUS_PLACEHOLDER,
       manifestSha256: compiled.manifestSha256,
       forbidCrossTrackArithmeticMean: true,
@@ -246,7 +248,14 @@ export async function runDecathlon3000Eval({
           status: 'measured_zero_llm_live',
           denominator: 80,
           protocol: '5_categories_x_16_deterministic_compare',
-          legacyBm25: {
+          // Historical reports used the wrong label. Do not rewrite frozen files.
+          embedding: {
+            model: t4Raw.embedder,
+            type: t4Raw.embedderModel.kind,
+            dimension: t4Raw.embedderModel.dimension,
+            modelSha256: t4Raw.embedderModel.sha256,
+          },
+          legacyDense: {
             RecallAt5: t4Raw.legacy.metrics.RecallAt5,
             MRRAt10: t4Raw.legacy.metrics.MRRAt10,
             StaleFactSuppressionRate: t4Raw.legacy.metrics.StaleFactSuppressionRate,
@@ -316,6 +325,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--corpus' && argv[i + 1]) opts.corpusRoot = argv[++i];
     else if (argv[i] === '--out' && argv[i + 1]) opts.outPath = path.resolve(argv[++i]);
+    else if (argv[i] === '--require-real') opts.requireReal = true;
     else if (argv[i] === '--replay') opts.withReplay = true;
     else if (argv[i] === '--no-stress') opts.withStress = false;
     else if (argv[i] === '--embed-summary') opts.embedIntoSummary = true;
@@ -328,6 +338,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const result = await runDecathlon3000Eval({
     corpusRoot: opts.corpusRoot,
     withReplay: opts.withReplay,
+    requireReal: Boolean(opts.requireReal || opts.embedIntoSummary),
     withStress: opts.withStress,
     verbose: true,
   });

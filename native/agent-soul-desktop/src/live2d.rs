@@ -2222,7 +2222,8 @@ impl Live2DTextureBank {
                 } else {
                     include_bytes!("../assets/v22/themes/agentsoul-ion/stage-sea-portrait.webp")
                 };
-                let rgba = image::load_from_memory(source).ok()?.into_rgba8();
+                let rgba = crate::ui_assets::fit_surface_image(
+                    image::load_from_memory(source).ok()?,crate::ui_assets::texture_limit(ctx));
                 let dims = [rgba.width() as usize, rgba.height() as usize];
                 let color = egui::ColorImage::from_rgba_unmultiplied(dims, rgba.as_raw());
                 Some(ctx.load_texture(
@@ -2429,6 +2430,7 @@ fn load_texture_from_bytes(
     max_dim: u32,
 ) -> Option<TextureHandle> {
     let mut img = image::load_from_memory(bytes).ok()?;
+    let max_dim = max_dim.min(crate::ui_assets::texture_limit(ctx));
     if img.width() > max_dim || img.height() > max_dim {
         img = img.thumbnail(max_dim, max_dim);
     }
@@ -2650,6 +2652,34 @@ pub fn render_live2d_stage_v24(
                 );
             } else {
                 crate::ui_kit::paint_ion_sky(&painter, rect, wide);
+            }
+            if !crate::theme::is_low_power_lite_mode()
+                && !crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+                && motion_mode != crate::theme::MotionMode::Off
+            {
+                let mouse_uv = ui.ctx().input(|i| {
+                    i.pointer.hover_pos().map(|pos| {
+                        [
+                            ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0),
+                            ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0),
+                        ]
+                    })
+                });
+                crate::soul_gfx::paint_ion_star_tide_backdrop(
+                    &painter,
+                    rect,
+                    &tp,
+                    crate::soul_gfx::IonStarTideInput {
+                        elapsed: raw_anim_t,
+                        intensity: 0.95 * theme_ease,
+                        reading_mask: 0.12,
+                        mouse_uv,
+                        mouse_vel: [0.0, 0.0],
+                        click_uv: None,
+                        click_age: -1.0,
+                        motion_mode,
+                    },
+                );
             }
         } else if let Some(bg) = bank.backdrop_for_theme(cur_theme) {
             let uv = cover_uv(rect, bg.size_vec2());

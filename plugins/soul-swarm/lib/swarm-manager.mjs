@@ -35,6 +35,8 @@ import {
   createExternalAdapter,
 } from './adapters.mjs';
 
+// This routing flag is local to the manager. Public JSON cannot toggle it.
+const EXPLICIT_AUDIENCE = Symbol('explicit-audience');
 const HARD_MAX_CONCURRENT = 12;
 const DEFAULT_MAX_CONCURRENT = 6;
 const DEFAULT_MAX_DEPTH = 3;
@@ -1194,6 +1196,7 @@ export class SwarmManager {
     kind = 'post',
     meta = null,
     autoWake = true,
+    [EXPLICIT_AUDIENCE]: explicitAudience = false,
     allowArchived = false,
     turnId = null,
     generation = 1,
@@ -1208,7 +1211,7 @@ export class SwarmManager {
     if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
 
     if (sw.meta.mode === 'chat_room') {
-      const parsedMentions = [...new Set([...(Array.isArray(mentions) ? mentions : []), ...extractMentions(text)])];
+      const parsedMentions = extractMentions(explicitAudience ? '' : text, mentions);
       const settled = this.chatRoomScheduler.settleReply(
         sw.id,
         {
@@ -1262,6 +1265,7 @@ export class SwarmManager {
     const entry = await sw.board.post({
       agent,
       text,
+      explicitAudience,
       channel: normCh,
       mentions,
       channelMentions,
@@ -1341,7 +1345,7 @@ export class SwarmManager {
       }
 
       // 3. mentionsOnly=false 的空闲成员监听自己订阅的频道（非 system 帖）
-      if (entry.kind !== 'system') {
+      if (!explicitAudience && entry.kind !== 'system') {
         const chSubs = new Set(sw.channels ? sw.channels.getSubscribers(entry.channel) : []);
         for (const m of activeRoster) {
           if (m.name === entry.agent || m.status !== 'waiting' || m.mentionsOnly !== false) continue;
@@ -1740,6 +1744,7 @@ export class SwarmManager {
     const postRes = await this.post(sw.id, {
       agent: String(sender || 'coordinator').trim() || 'coordinator',
       channel: channel || 'general',
+      [EXPLICIT_AUDIENCE]: true,
       mentions: all ? ['all'] : chosen,
       kind: 'directive',
       text: `${prefix} ${body}`,
@@ -1955,6 +1960,7 @@ export class SwarmManager {
       const postRes = await this.post(sw.id, {
         agent: m.parent || 'coordinator',
         channel: 'general',
+        [EXPLICIT_AUDIENCE]: true,
         mentions: [m.name],
         kind: 'directive',
         text: `[steer @${m.name}] ${String(text || '').slice(0, 600)}`,
@@ -1995,9 +2001,15 @@ export class SwarmManager {
 
     // 无缝兼容 PR #69（roundtable-doorbell）原生指令：/to alice bob. 正文 与 /wake
     const toCmd = /^\/to\s+([^.]+)\.([\s\S]*)$/i.exec(body);
+    if (!toCmd && /^\/to(?:$|[^a-z])/i.test(body)) {
+      return {ok:false,code:'INVALID_TARGETS',message:'请用英文句点结束点名，例如 /to alice. 正文'};
+    }
     if (toCmd) {
-      const names = [...new Set(toCmd[1].trim().split(/\s+/).filter(Boolean))];
+      const names = [...new Set(toCmd[1].trim().split(/\s+/).map(name=>name.replace(/^@+/, '')).filter(Boolean))];
       const allFlag = names.length === 1 && names[0].toLowerCase() === 'all';
+      if (!names.length || (!allFlag && names.some(name=>name.toLowerCase()==='all'||name==='*'))) {
+        return {ok:false,code:'INVALID_TARGETS',message:'请指定成员，或单独使用 all'};
+      }
       return this.knockMembers(sw.id, {
         targets: allFlag ? [] : names,
         all: allFlag,
@@ -2033,6 +2045,7 @@ export class SwarmManager {
     const postRes = await this.post(sw.id, {
       agent: author,
       channel: ch,
+      [EXPLICIT_AUDIENCE]: true,
       mentions: targetNames,
       kind: 'directive',
       text: `${prefix} ${body}`,
@@ -2042,7 +2055,8 @@ export class SwarmManager {
       },
       autoWake: false,
     });
-    const entry = postRes && postRes.entry ? postRes.entry : null;
+    if (!postRes?.ok) return postRes || {ok:false,code:'BOARD_WRITE_FAILED'};
+    const entry = postRes.entry || null;
 
     const results = [];
     for (const m of targetMembers) {
