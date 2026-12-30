@@ -778,6 +778,491 @@ unsafe fn emit_gl_event_horizon_draw(
     eng.quad.draw(gl);
 }
 
+/// ION 星潮 × 终末地物理光学全屏叠加层输入参数。
+#[derive(Debug, Clone, Copy)]
+pub struct IonStarTideInput {
+    pub elapsed: f32,
+    pub intensity: f32,
+    /// `0.0` = 舞台全张力；`1.0` = 阅读/对话区柔和压暗护字
+    pub reading_mask: f32,
+    pub mouse_uv: Option<[f32; 2]>,
+    pub mouse_vel: [f32; 2],
+    pub click_uv: Option<[f32; 2]>,
+    /// `< 0.0` 表示当前无活跃冲击波
+    pub click_age: f32,
+    pub motion_mode: MotionMode,
+}
+
+impl Default for IonStarTideInput {
+    fn default() -> Self {
+        Self {
+            elapsed: 0.0,
+            intensity: 1.0,
+            reading_mask: 0.0,
+            mouse_uv: None,
+            mouse_vel: [0.0, 0.0],
+            click_uv: None,
+            click_age: -1.0,
+            motion_mode: MotionMode::Full,
+        }
+    }
+}
+
+/// 绘制 ION 星潮 × 终末地物理光学叠加层（Snell 折射 / 3 通道 Cauchy RGB 色散 / Smooth-Min 活体水珠 /
+/// 焦散 / 星河点点 / 极细工业标尺）。
+/// - OpenGL 3.3 就绪时走 `FRAG_ION_STAR_TIDE` 硬件着色器；
+/// - 无头测试 / 非 GL 环境自动无缝回退到 `paint_ion_star_tide_cpu_core`。
+pub fn paint_ion_star_tide_backdrop(
+    painter: &Painter,
+    rect: Rect,
+    tp: &ThemePalette,
+    input: IonStarTideInput,
+) {
+    if rect.width() < 24.0
+        || rect.height() < 24.0
+        || input.intensity <= 0.01
+        || input.motion_mode == MotionMode::Off
+        || crate::theme::is_low_power_lite_mode()
+        || crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+    {
+        return;
+    }
+    let eff_t = match input.motion_mode {
+        MotionMode::Full => {
+            if input.elapsed.is_finite() {
+                input.elapsed.rem_euclid(6283.185)
+            } else {
+                0.0
+            }
+        }
+        MotionMode::Reduced => {
+            if input.elapsed.is_finite() {
+                (input.elapsed * 0.22).rem_euclid(6283.185)
+            } else {
+                0.0
+            }
+        }
+        MotionMode::Off => 0.0,
+    };
+    let safe_intensity = if input.intensity.is_finite() {
+        input.intensity.clamp(0.0, 1.25)
+    } else {
+        1.0
+    };
+    let safe_reading = if input.reading_mask.is_finite() {
+        input.reading_mask.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let clipped = painter.with_clip_rect(rect);
+    if is_gl_ready() {
+        let pal_copy = *tp;
+        let in_copy = IonStarTideInput {
+            elapsed: eff_t,
+            intensity: safe_intensity,
+            reading_mask: safe_reading,
+            ..input
+        };
+        let cb = egui::PaintCallback {
+            rect,
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+                move |info, gl_painter| {
+                    let gl = gl_painter.gl();
+                    let restore_fbo = gl_painter.intermediate_fbo();
+                    let vp = info.viewport_in_pixels();
+                    let clip = info.clip_rect_in_pixels();
+                    if vp.width_px <= 0
+                        || vp.height_px <= 0
+                        || clip.width_px <= 0
+                        || clip.height_px <= 0
+                    {
+                        return;
+                    }
+                    unsafe {
+                        let _guard = FastCallbackGuard::new(gl, restore_fbo);
+                        with_global_gl_engine(gl, |eng| {
+                            emit_gl_ion_star_tide_draw(gl, eng, gl_painter, &info, &pal_copy, &in_copy);
+                        });
+                    }
+                },
+            )),
+        };
+        clipped.add(Shape::Callback(cb));
+    } else {
+        paint_ion_star_tide_cpu_core(&clipped, rect, tp, eff_t, safe_intensity, safe_reading);
+    }
+}
+
+fn paint_ion_star_tide_cpu_core(
+    painter: &Painter,
+    rect: Rect,
+    tp: &ThemePalette,
+    eff_t: f32,
+    intensity: f32,
+    reading_mask: f32,
+) {
+    let calm = (1.0 - reading_mask * 0.55).clamp(0.32, 1.0) * intensity;
+    let tactical = Color32::from_rgb(0xFF, 0xE1, 0x00);
+    // 6 颗环绕外围与空海区域的实时物理仿真晶莹露珠晕环（与 GLSL 着色器严格同步）
+    let fluid = crate::soul_gfx::current_ion_fluid_frame();
+    let min_dim = rect.width().min(rect.height()).max(64.0);
+    for d in &fluid.droplets {
+        let ph = eff_t * 0.32 + d[3];
+        let cx = rect.left() + rect.width() * d[0] + ph.sin() * 4.0;
+        let cy = rect.top() + rect.height() * d[1] + ph.cos() * 3.0;
+        let r = min_dim * d[2];
+        let c_fill = palette::with_alpha(tp.accent_secondary, (26.0 * calm).clamp(0.0, 48.0) as u8);
+        let c_rim = palette::with_alpha(tp.accent_primary, (76.0 * calm).clamp(0.0, 128.0) as u8);
+        let c_spec = palette::with_alpha(Color32::WHITE, (92.0 * calm).clamp(0.0, 160.0) as u8);
+        painter.circle_filled(pos2(cx, cy), r, c_fill);
+        painter.circle_stroke(pos2(cx, cy), r, Stroke::new(1.1_f32, c_rim));
+        painter.circle_filled(pos2(cx - r * 0.34, cy - r * 0.34), (r * 0.16).max(1.5), c_spec);
+    }
+    // 终末地极细光学参考十字标尺
+    let tick_col = palette::with_alpha(tactical, (46.0 * calm).clamp(0.0, 72.0) as u8);
+    let inset = 22.0;
+    for (px, py) in [
+        (rect.left() + inset, rect.top() + inset),
+        (rect.right() - inset, rect.top() + inset),
+        (rect.left() + inset, rect.bottom() - inset),
+        (rect.right() - inset, rect.bottom() - inset),
+    ] {
+        painter.line_segment([pos2(px - 5.0, py), pos2(px + 5.0, py)], Stroke::new(0.8_f32, tick_col));
+        painter.line_segment([pos2(px, py - 5.0), pos2(px, py + 5.0)], Stroke::new(0.8_f32, tick_col));
+    }
+}
+
+unsafe fn emit_gl_ion_star_tide_draw(
+    gl: &glow::Context,
+    eng: &SoulGfxGlEngine,
+    gl_painter: &eframe::egui_glow::Painter,
+    info: &PaintCallbackInfo,
+    tp: &ThemePalette,
+    input: &IonStarTideInput,
+) {
+    let vp = info.viewport_in_pixels();
+    if vp.width_px <= 0 || vp.height_px <= 0 {
+        return;
+    }
+    let clip = info.clip_rect_in_pixels();
+    if clip.width_px <= 0 || clip.height_px <= 0 {
+        return;
+    }
+
+    gl.enable(glow::SCISSOR_TEST);
+    gl.scissor(
+        clip.left_px,
+        clip.from_bottom_px,
+        clip.width_px,
+        clip.height_px,
+    );
+    gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
+    gl.disable(glow::DEPTH_TEST);
+    gl.disable(glow::CULL_FACE);
+    gl.enable(glow::BLEND);
+    gl.blend_equation_separate(glow::FUNC_ADD, glow::FUNC_ADD);
+    gl.blend_func_separate(
+        glow::ONE,
+        glow::ONE_MINUS_SRC_ALPHA,
+        glow::ONE_MINUS_DST_ALPHA,
+        glow::ONE,
+    );
+
+    let u = &eng.programs.ion_tide_u;
+    gl.use_program(Some(eng.programs.ion_tide_prog));
+
+    if let Some(loc) = &u.size_px {
+        gl.uniform_2_f32(Some(loc), vp.width_px as f32, vp.height_px as f32);
+    }
+    if let Some(loc) = &u.time {
+        gl.uniform_1_f32(Some(loc), input.elapsed);
+    }
+    if let Some(loc) = &u.is_light {
+        gl.uniform_1_f32(Some(loc), if tp.is_light { 1.0 } else { 0.0 });
+    }
+    if let Some(loc) = &u.intensity {
+        gl.uniform_1_f32(Some(loc), input.intensity);
+    }
+    if let Some(loc) = &u.reading_mask {
+        gl.uniform_1_f32(Some(loc), input.reading_mask);
+    }
+    if let Some(m) = input.mouse_uv {
+        if let Some(loc) = &u.mouse_uv {
+            gl.uniform_2_f32(Some(loc), m[0].clamp(0.0, 1.0), 1.0 - m[1].clamp(0.0, 1.0));
+        }
+        if let Some(loc) = &u.has_mouse {
+            gl.uniform_1_f32(Some(loc), 1.0);
+        }
+    } else if let Some(loc) = &u.has_mouse {
+        gl.uniform_1_f32(Some(loc), 0.0);
+    }
+    if let Some(loc) = &u.mouse_vel {
+        gl.uniform_2_f32(
+            Some(loc),
+            input.mouse_vel[0].clamp(-1.0, 1.0),
+            -input.mouse_vel[1].clamp(-1.0, 1.0),
+        );
+    }
+    if let Some(c) = input.click_uv {
+        if let Some(loc) = &u.click_uv {
+            gl.uniform_2_f32(Some(loc), c[0].clamp(0.0, 1.0), 1.0 - c[1].clamp(0.0, 1.0));
+        }
+    }
+    if let Some(loc) = &u.click_age {
+        gl.uniform_1_f32(
+            Some(loc),
+            if input.click_uv.is_some() && input.click_age >= 0.0 {
+                input.click_age
+            } else {
+                -1.0
+            },
+        );
+    }
+
+    let set_rgb = |loc: Option<&glow::UniformLocation>, c: Color32| {
+        if let Some(l) = loc {
+            let [r, g, b, _] = c.to_srgba_unmultiplied();
+            unsafe {
+                gl.uniform_3_f32(
+                    Some(l),
+                    r as f32 / 255.0,
+                    g as f32 / 255.0,
+                    b as f32 / 255.0,
+                );
+            }
+        }
+    };
+    set_rgb(u.accent_primary.as_ref(), tp.accent_primary);
+    set_rgb(u.accent_secondary.as_ref(), tp.accent_secondary);
+    set_rgb(u.accent_tactical.as_ref(), Color32::from_rgb(0xFF, 0xE1, 0x00));
+    set_rgb(u.bg_void.as_ref(), tp.bg_void);
+
+    // 上传 17 颗实时 Smooth-Min 物理融珠、8 组涟漪与全部光学协议参数
+    let fluid = crate::soul_gfx::current_ion_fluid_frame();
+    if let Some(loc) = &u.orbs {
+        let mut flat = [0.0_f32; 68];
+        for (i, o) in fluid.orbs.iter().enumerate() {
+            flat[i * 4] = o[0];
+            flat[i * 4 + 1] = o[1];
+            flat[i * 4 + 2] = o[2].clamp(0.0, 0.24);
+            flat[i * 4 + 3] = o[3].clamp(0.0, 1.0);
+        }
+        gl.uniform_4_f32_slice(Some(loc), &flat);
+    }
+    if let Some(loc) = &u.ripples {
+        let mut flat = [0.0_f32; 32];
+        for (i, r) in fluid.ripples.iter().enumerate() {
+            flat[i * 4] = r[0];
+            flat[i * 4 + 1] = r[1];
+            flat[i * 4 + 2] = r[2].clamp(0.0, 100.0);
+            flat[i * 4 + 3] = r[3].clamp(0.0, 2.5);
+        }
+        gl.uniform_4_f32_slice(Some(loc), &flat);
+    }
+    if let Some(loc) = &u.ior {
+        gl.uniform_1_f32(Some(loc), fluid.optics.ior);
+    }
+    if let Some(loc) = &u.disp {
+        gl.uniform_1_f32(Some(loc), fluid.optics.dispersion);
+    }
+    if let Some(loc) = &u.caustic {
+        gl.uniform_1_f32(Some(loc), fluid.optics.caustic);
+    }
+    if let Some(loc) = &u.visc {
+        gl.uniform_1_f32(Some(loc), fluid.optics.viscosity);
+    }
+    if let Some(loc) = &u.star_gain {
+        gl.uniform_1_f32(Some(loc), fluid.optics.star_flow_gain);
+    }
+    if let Some(loc) = &u.warp_gain {
+        gl.uniform_1_f32(Some(loc), (fluid.optics.panel_warp_px / 34.0).clamp(0.0, 2.0));
+    }
+    if let Some(loc) = &u.surge {
+        gl.uniform_1_f32(Some(loc), fluid.surge.clamp(0.0, 2.2));
+    }
+    if let Some(loc) = &u.oneshot_active {
+        gl.uniform_1_f32(Some(loc), if fluid.oneshot_active { 1.0 } else { 0.0 });
+    }
+    if let Some(loc) = &u.depth_z {
+        gl.uniform_1_f32(Some(loc), fluid.depth_z.clamp(0.0, 3.0));
+    }
+    if let Some(loc) = &u.dim_bg {
+        gl.uniform_1_f32(Some(loc), fluid.dim_bg.clamp(0.0, 1.0));
+    }
+    if let Some(loc) = &u.drop_gain {
+        gl.uniform_1_f32(Some(loc), fluid.drop_gain.clamp(0.0, 1.0));
+    }
+    if let Some(loc) = &u.morph_alpha {
+        gl.uniform_1_f32(Some(loc), fluid.morph_alpha.clamp(0.0, 1.0));
+    }
+    if let Some(loc) = &u.wp_cover_uv {
+        let c = fluid.cur_wp_cover_uv;
+        gl.uniform_4_f32(Some(loc), c[0], c[1], c[2], c[3]);
+    }
+    if let Some(loc) = &u.prev_wp_cover_uv {
+        let c = fluid.prev_wp_cover_uv;
+        gl.uniform_4_f32(Some(loc), c[0], c[1], c[2], c[3]);
+    }
+    if let Some(loc) = &u.wp_wave {
+        let w = fluid.wp_wave;
+        gl.uniform_4_f32(Some(loc), w[0], w[1], w[2], w[3]);
+    }
+    if let Some(loc) = &u.dive_rings {
+        let mut flat = [0.0_f32; 12];
+        for (i, r) in fluid.dive_rings.iter().enumerate() {
+            flat[i * 4] = r[0];
+            flat[i * 4 + 1] = r[1];
+            flat[i * 4 + 2] = r[2];
+            flat[i * 4 + 3] = r[3];
+        }
+        gl.uniform_4_f32_slice(Some(loc), &flat);
+    }
+    if let Some(loc) = &u.morph_orbs {
+        let mut flat = [0.0_f32; 48];
+        for (i, m) in fluid.morph_orbs.iter().enumerate() {
+            flat[i * 4] = m[0];
+            flat[i * 4 + 1] = m[1];
+            flat[i * 4 + 2] = m[2];
+            flat[i * 4 + 3] = m[3];
+        }
+        gl.uniform_4_f32_slice(Some(loc), &flat);
+    }
+    if let Some(loc) = &u.bridge_seg {
+        let b = fluid.bridge_seg;
+        gl.uniform_4_f32(Some(loc), b[0], b[1], b[2], b[3]);
+    }
+    if let Some(loc) = &u.bridge_meta {
+        let m = fluid.bridge_meta;
+        gl.uniform_2_f32(Some(loc), m[0], m[1]);
+    }
+    if let Some(loc) = &u.flight_orb {
+        let f = fluid.flight_orb;
+        gl.uniform_4_f32(Some(loc), f[0], f[1], f[2], f[3]);
+    }
+
+    // 绑定当前壁纸纹理（One-Shot 模式直绑全清壁纸 TextureId；无纹理时不混用 raw cover UV，置 has_backdrop=0 走干净渐变兜底）
+    let cur_native = if fluid.oneshot_active {
+        fluid.cur_wp_tex.and_then(|id| gl_painter.texture(id))
+    } else {
+        eng.l1_pyramid.output_texture()
+    };
+    if let Some(tex) = cur_native {
+        gl.active_texture(glow::TEXTURE2);
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        if let Some(loc) = &u.backdrop_tex {
+            gl.uniform_1_i32(Some(loc), 2);
+        }
+        if let Some(loc) = &u.has_backdrop {
+            gl.uniform_1_f32(Some(loc), 1.0);
+        }
+    } else if let Some(loc) = &u.has_backdrop {
+        gl.uniform_1_f32(Some(loc), 0.0);
+    }
+
+    // 绑定上一张壁纸纹理供双纹理球面棱镜水波切图
+    let prev_native = if fluid.oneshot_active {
+        fluid.prev_wp_tex.and_then(|id| gl_painter.texture(id))
+    } else {
+        None
+    };
+    if let Some(ptex) = prev_native {
+        gl.active_texture(glow::TEXTURE3);
+        gl.bind_texture(glow::TEXTURE_2D, Some(ptex));
+        if let Some(loc) = &u.prev_backdrop_tex {
+            gl.uniform_1_i32(Some(loc), 3);
+        }
+        if let Some(loc) = &u.has_prev_backdrop {
+            gl.uniform_1_f32(Some(loc), 1.0);
+        }
+    } else if let Some(loc) = &u.has_prev_backdrop {
+        gl.uniform_1_f32(Some(loc), 0.0);
+    }
+
+    eng.quad.draw(gl);
+    gl.active_texture(glow::TEXTURE3);
+    gl.bind_texture(glow::TEXTURE_2D, None);
+    gl.active_texture(glow::TEXTURE2);
+    gl.bind_texture(glow::TEXTURE_2D, None);
+    gl.active_texture(glow::TEXTURE0);
+}
+
+/// ION v3.0 界面切换「水珠融合聚核 → 裂变飞溅」实时转场覆盖层。
+/// - `progress` in `0.0..0.40`：双侧液态棱镜向 `origin_uv` 拉丝聚核形成折射主珠；
+/// - `progress` in `0.40..1.00`：奇点爆裂，8 颗色散微珠与 `#FFE100`/冰青冲击波环高速飞溅消散；
+/// - `progress >= 1.0` 或降级态立即零绘制返回。
+pub fn paint_ion_droplet_transition_overlay(
+    painter: &Painter,
+    rect: Rect,
+    tp: &ThemePalette,
+    progress: f32,
+    origin_uv: [f32; 2],
+) {
+    if progress <= 0.001 || progress >= 0.999 || rect.width() < 24.0 || rect.height() < 24.0 {
+        return;
+    }
+    let ylw = crate::ion::ION_TACTICAL_YELLOW;
+    let cx = rect.left() + rect.width() * origin_uv[0].clamp(0.08, 0.92);
+    let cy = rect.top() + rect.height() * origin_uv[1].clamp(0.08, 0.92);
+    let center = pos2(cx, cy);
+    let diag = rect.width().hypot(rect.height());
+
+    if progress < 0.40 {
+        // 聚核融合段：3 颗液滴从边缘沿 Smooth-Min 粘连桥汇向切页锚点
+        let u = (progress / 0.40).clamp(0.0, 1.0);
+        let ease = u * u * (3.0 - 2.0 * u);
+        let alpha_k = (ease * 0.95).clamp(0.0, 1.0);
+        let pull = 1.0 - ease;
+        let offsets = [vec2(-180.0, -70.0), vec2(190.0, 55.0), vec2(20.0, -140.0)];
+        for (i, off) in offsets.iter().enumerate() {
+            let p_orb = center + *off * pull;
+            let r = 14.0 + ease * 20.0 - i as f32 * 2.5;
+            // 粘连拉丝颈桥
+            let neck_w = (4.0 + ease * 14.0) * (1.0 - pull * 0.4);
+            painter.line_segment(
+                [p_orb, center],
+                Stroke::new(neck_w, palette::with_alpha(tp.accent_primary, (74.0 * alpha_k) as u8)),
+            );
+            painter.circle_filled(p_orb, r, palette::with_alpha(tp.accent_primary, (52.0 * alpha_k) as u8));
+            painter.circle_stroke(
+                p_orb,
+                r,
+                Stroke::new(1.4_f32, palette::with_alpha(if i == 0 { ylw } else { Color32::WHITE }, (165.0 * alpha_k) as u8)),
+            );
+        }
+        // 中央汇聚主珠
+        let core_r = 12.0 + ease * 32.0;
+        painter.circle_filled(center, core_r, palette::with_alpha(tp.accent_secondary, (46.0 * alpha_k) as u8));
+        painter.circle_stroke(center, core_r, Stroke::new(1.6_f32, palette::with_alpha(tp.accent_primary, (195.0 * alpha_k) as u8)));
+    } else {
+        // 裂变飞溅段：冲击波扩散 + 8 颗色散水滴沿 360° 弹射消融
+        let u = ((progress - 0.40) / 0.60).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - u) * (1.0 - u);
+        let fade = (1.0 - u).clamp(0.0, 1.0);
+        let ring_r = 26.0 + ease * diag * 0.46;
+        painter.circle_stroke(
+            center,
+            ring_r,
+            Stroke::new(2.2 * fade + 0.6, palette::with_alpha(tp.accent_primary, (150.0 * fade) as u8)),
+        );
+        painter.circle_stroke(
+            center,
+            ring_r * 0.94,
+            Stroke::new(1.1_f32, palette::with_alpha(ylw, (118.0 * fade) as u8)),
+        );
+        for i in 0..8 {
+            let ang = (i as f32 / 8.0) * TAU + 0.32;
+            let dist = 28.0 + ease * (185.0 + (i % 3) as f32 * 52.0);
+            let pos = pos2(cx + ang.cos() * dist, cy + ang.sin() * dist * 0.72);
+            let r = (18.0 - (i % 3) as f32 * 3.5) * (0.35 + 0.65 * fade);
+            let rim = if i % 3 == 0 { ylw } else if i % 2 == 0 { tp.accent_primary } else { tp.accent_secondary };
+            painter.circle_filled(pos, r, palette::with_alpha(rim, (42.0 * fade) as u8));
+            painter.circle_stroke(pos, r, Stroke::new(1.25_f32, palette::with_alpha(Color32::WHITE, (150.0 * fade) as u8)));
+            painter.circle_filled(pos2(pos.x - r * 0.32, pos.y - r * 0.32), (r * 0.22).max(1.2), palette::with_alpha(Color32::WHITE, (190.0 * fade) as u8));
+        }
+    }
+}
+
 /// 3. P3R Reload 招牌「对角线锐利斜切扫屏转场」（280ms 弹簧驱动电青+绯红战术光刃）。
 ///
 /// 当 `progress_0_to_1 <= 0.001` 或 `>= 0.999` 时立即返回、零绘制休眠。
@@ -2529,5 +3014,45 @@ mod tests {
         assert!(st.is_active());
         assert!(!st.advance(0.016, MotionMode::Off, false));
         assert!(!st.is_active());
+    }
+
+    #[test]
+    fn ion_star_tide_cpu_fallback_emits_shapes_and_preserves_0hz_idle() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 600.0));
+        let raw = RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.42),
+            ..Default::default()
+        };
+        let tp = ThemeId::IonTide.palette();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(raw.clone(), |_| {});
+        let _ = ctx.run(raw.clone(), |_| {});
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint_ion_star_tide_backdrop(
+                    ui.painter(),
+                    screen,
+                    &tp,
+                    IonStarTideInput {
+                        elapsed: 1.25,
+                        intensity: 0.9,
+                        reading_mask: 0.35,
+                        mouse_uv: Some([0.6, 0.4]),
+                        mouse_vel: [0.02, -0.01],
+                        click_uv: Some([0.5, 0.5]),
+                        click_age: 0.25,
+                        motion_mode: MotionMode::Full,
+                    },
+                );
+            });
+        });
+        assert!(!out.shapes.is_empty(), "CPU fallback must emit star-tide shapes");
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(std::time::Duration::MAX);
+        assert_eq!(delay, std::time::Duration::MAX, "backdrop painter itself must stay 0Hz");
     }
 }

@@ -637,6 +637,10 @@ impl TideR2Assets {
                 continue;
             }
             if let Some(image) = msg.image {
+                if image.size.iter().any(|v| *v>crate::ui_assets::texture_limit(ctx) as usize) {
+                    crate::frame_scheduler::request_repaint_if_visible(ctx);
+                    continue;
+                }
                 let handle = ctx.load_texture(msg.slot.key(), image, TextureOptions::LINEAR);
                 *self.slot_mut(msg.slot) = Some(handle);
                 self.uploaded_at.insert(msg.slot, now);
@@ -660,11 +664,12 @@ impl TideR2Assets {
         };
         let wake_ctx = ctx.clone();
         let bytes = slot.bytes();
+        let max_edge = crate::ui_assets::texture_limit(ctx);
         std::thread::Builder::new()
             .name(format!("tide-decode-{}", slot.key()))
             .spawn(move || {
                 let image = image::load_from_memory(bytes).ok().map(|decoded| {
-                    let rgba = decoded.to_rgba8();
+                    let rgba = crate::ui_assets::fit_surface_image(decoded, max_edge);
                     let size = [rgba.width() as usize, rgba.height() as usize];
                     egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
                 });
@@ -1488,12 +1493,41 @@ pub fn render_overlay_toast_pill(ctx: &egui::Context, message: &str, ok: bool) {
             let height = 30.0;
             let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
             let p = ui.painter();
-            let poly = chamfer_both_diagonal(rect, 7.0);
-            p.add(Shape::convex_polygon(
-                poly,
-                tokens.badge_dark_bg,
-                Stroke::new(1.0_f32, palette::with_alpha(tokens.steel_decor, 110)),
-            ));
+            let tp_now = active_palette();
+            let ion_live = crate::ion::active(&tp_now);
+            if ion_live {
+                let mut st = crate::soul_gfx::SdfSurfaceStyle::from_theme(
+                    &tp_now,
+                    Some(15.0),
+                    Some(palette::with_alpha(tp_now.bg_elevated, 212)),
+                    Some(slash_col),
+                    None,
+                    true,
+                    None,
+                );
+                st = st.with_outer_l1_glass(&tp_now);
+                let live_optics = st.blur_layer != crate::soul_gfx::BlurSourceLayer::None
+                    && !crate::theme::is_low_power_lite_mode()
+                    && !crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+                    && active_motion_mode() != MotionMode::Off;
+                if live_optics {
+                    st.caustic_gain = 0.85;
+                    st.ion_tactical_ticks = 0.65;
+                    st.dual_rail_glow = 0.24;
+                } else {
+                    st.caustic_gain = 0.0;
+                    st.ion_tactical_ticks = 0.0;
+                    st.dual_rail_glow = 0.0;
+                }
+                crate::soul_gfx::paint_sdf_surface(p, rect, &st);
+            } else {
+                let poly = chamfer_both_diagonal(rect, 7.0);
+                p.add(Shape::convex_polygon(
+                    poly,
+                    tokens.badge_dark_bg,
+                    Stroke::new(1.0_f32, palette::with_alpha(tokens.steel_decor, 110)),
+                ));
+            }
             // Leading slash glyph `/` matching JOUSKA frame_025
             p.line_segment(
                 [
@@ -1578,54 +1612,139 @@ pub fn render_arc_home(
     let contrast = tokens.ink_primary;
     let soft_contrast = tokens.ink_secondary;
     let accent = tokens.accent;
+    let tp_now = active_palette();
+    let ion_live = crate::ion::active(&tp_now);
+    if ion_live {
+        let motion_mode = crate::theme::active_motion_mode();
+        let mouse_uv = ui.ctx().input(|i| {
+            i.pointer.hover_pos().map(|pos| {
+                [
+                    ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0),
+                    ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0),
+                ]
+            })
+        });
+        let fluid = crate::soul_gfx::current_ion_fluid_frame();
+        crate::soul_gfx::paint_ion_star_tide_backdrop(
+            &painter,
+            rect,
+            &tp_now,
+            crate::soul_gfx::IonStarTideInput {
+                elapsed: ui.input(|i| i.time as f32),
+                intensity: 1.0,
+                reading_mask: 0.14,
+                mouse_uv,
+                mouse_vel: fluid.mouse_vel,
+                click_uv: if fluid.click_age >= 0.0 && fluid.click_age < 1.65 {
+                    Some(fluid.click_uv)
+                } else {
+                    None
+                },
+                click_age: fluid.click_age,
+                motion_mode,
+            },
+        );
+    }
     let card_fill = palette::with_alpha(
         tokens.surface_clean,
         if tokens.is_light { 236 } else { 226 },
     );
     let card_stroke = Stroke::new(1.0_f32, palette::with_alpha(tokens.hairline_muted, 185));
 
-    // Top-left brand + status capsule (JOUSKA frame_001 crisp flat seal)
+    // Top-left brand + status capsule (JOUSKA flat seal OR next-gen ION liquid glass capsule)
     let brand = Rect::from_min_size(
         pos2(rect.left() + 34.0, rect.top() + 26.0),
         vec2(132.0, 38.0),
     );
-    painter.rect_filled(brand, CornerRadius::ZERO, accent);
-    painter.text(
-        brand.center(),
-        Align2::CENTER_CENTER,
-        "AGENT SOUL",
-        FontId::new(14.0, bold_family_for(ui.ctx())),
-        tokens.on_accent,
-    );
     let status_w = (core.label.chars().count() as f32 * 8.0 + 30.0).clamp(104.0, 196.0);
-    let status = Rect::from_min_size(pos2(brand.right(), brand.top()), vec2(status_w, 38.0));
-    painter.rect_filled(status, CornerRadius::ZERO, card_fill);
-    painter.rect_stroke(status, CornerRadius::ZERO, card_stroke, StrokeKind::Inside);
-    painter.text(
-        status.center(),
-        Align2::CENTER_CENTER,
-        &core.label,
-        FontId::proportional(13.0),
-        contrast,
+    let status = Rect::from_min_size(
+        pos2(brand.right() + if ion_live { 8.0 } else { 0.0 }, brand.top()),
+        vec2(status_w, 38.0),
     );
+    if ion_live {
+        let b_fg = crate::ui_kit::paint_ion_liquid_pill(
+            &painter,
+            brand,
+            &tp_now,
+            tp_now.accent_primary,
+            true,
+            false,
+            false,
+            Some(16.0),
+        );
+        painter.text(
+            brand.center(),
+            Align2::CENTER_CENTER,
+            "AGENT SOUL",
+            FontId::new(14.0, bold_family_for(ui.ctx())),
+            b_fg,
+        );
+        let s_fg = crate::ui_kit::paint_ion_liquid_pill(
+            &painter,
+            status,
+            &tp_now,
+            core.color,
+            false,
+            false,
+            false,
+            Some(16.0),
+        );
+        painter.text(
+            status.center(),
+            Align2::CENTER_CENTER,
+            &core.label,
+            FontId::proportional(13.0),
+            s_fg,
+        );
+    } else {
+        painter.rect_filled(brand, CornerRadius::ZERO, accent);
+        painter.text(
+            brand.center(),
+            Align2::CENTER_CENTER,
+            "AGENT SOUL",
+            FontId::new(14.0, bold_family_for(ui.ctx())),
+            tokens.on_accent,
+        );
+        painter.rect_filled(status, CornerRadius::ZERO, card_fill);
+        painter.rect_stroke(status, CornerRadius::ZERO, card_stroke, StrokeKind::Inside);
+        painter.text(
+            status.center(),
+            Align2::CENTER_CENTER,
+            &core.label,
+            FontId::proportional(13.0),
+            contrast,
+        );
+    }
 
     // Top-right subtle frameless window controls (`- □ ×`, G-056) with translucent backing pill
-    // so controls stay crisp over dark photography wallpapers (e.g. GoldenDuskStudy / Astrolabe).
     let win_ctrl_rect = Rect::from_min_size(
         pos2(rect.right() - 106.0, rect.top() + 4.0),
         vec2(100.0, 26.0),
     );
-    painter.rect_filled(
-        win_ctrl_rect,
-        CornerRadius::same(2),
-        palette::with_alpha(tokens.surface_clean, if tokens.is_light { 196 } else { 176 }),
-    );
-    painter.rect_stroke(
-        win_ctrl_rect,
-        CornerRadius::same(2),
-        Stroke::new(1.0_f32, palette::with_alpha(tokens.hairline_muted, 165)),
-        StrokeKind::Inside,
-    );
+    if ion_live {
+        crate::ui_kit::paint_ion_liquid_pill(
+            &painter,
+            win_ctrl_rect,
+            &tp_now,
+            tp_now.accent_secondary,
+            false,
+            false,
+            false,
+            Some(12.0),
+        );
+    } else {
+        painter.rect_filled(
+            win_ctrl_rect,
+            CornerRadius::same(2),
+            palette::with_alpha(tokens.surface_clean, if tokens.is_light { 196 } else { 176 }),
+        );
+        painter.rect_stroke(
+            win_ctrl_rect,
+            CornerRadius::same(2),
+            Stroke::new(1.0_f32, palette::with_alpha(tokens.hairline_muted, 165)),
+            StrokeKind::Inside,
+        );
+    }
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(win_ctrl_rect.shrink2(vec2(2.0, 0.0)))
@@ -1635,8 +1754,6 @@ pub fn render_arc_home(
         },
     );
 
-    // Subtle classic shell switcher below window controls (G-053: no heavy solid blue block;
-    // preserves exact click hitbox around (right - 76, top + 43) for headless test compatibility).
     let shell_button = Rect::from_min_size(
         pos2(rect.right() - 124.0, rect.top() + 32.0),
         vec2(96.0, 28.0),
@@ -1646,25 +1763,38 @@ pub fn render_arc_home(
         ui.id().with("tide_arc_shell_switch"),
         Sense::click(),
     );
-    let shell_bg = if shell_response.hovered() {
-        tokens.hover_tint
+    if ion_live {
+        crate::ui_kit::paint_ion_liquid_pill(
+            &painter,
+            shell_button,
+            &tp_now,
+            tp_now.accent_secondary,
+            false,
+            shell_response.hovered(),
+            shell_response.is_pointer_button_down_on(),
+            Some(12.0),
+        );
     } else {
-        palette::with_alpha(tokens.surface_clean, if tokens.is_light { 196 } else { 172 })
-    };
-    painter.rect_filled(shell_button, CornerRadius::same(2), shell_bg);
-    painter.rect_stroke(
-        shell_button,
-        CornerRadius::same(2),
-        Stroke::new(
-            1.0_f32,
-            if shell_response.hovered() {
-                accent
-            } else {
-                palette::with_alpha(tokens.hairline_muted, 175)
-            },
-        ),
-        StrokeKind::Inside,
-    );
+        let shell_bg = if shell_response.hovered() {
+            tokens.hover_tint
+        } else {
+            palette::with_alpha(tokens.surface_clean, if tokens.is_light { 196 } else { 172 })
+        };
+        painter.rect_filled(shell_button, CornerRadius::same(2), shell_bg);
+        painter.rect_stroke(
+            shell_button,
+            CornerRadius::same(2),
+            Stroke::new(
+                1.0_f32,
+                if shell_response.hovered() {
+                    accent
+                } else {
+                    palette::with_alpha(tokens.hairline_muted, 175)
+                },
+            ),
+            StrokeKind::Inside,
+        );
+    }
     painter.text(
         shell_button.center(),
         Align2::CENTER_CENTER,
@@ -1790,29 +1920,54 @@ pub fn render_arc_home(
     );
     let chat_selected = *selected_route == 0;
     let chat_active = chat_selected || chat_response.hovered();
-    let wing = chamfer_both_diagonal(chat_rect.shrink2(vec2(4.0, 6.0)), 14.0);
-    painter.add(Shape::convex_polygon(
-        wing,
-        card_fill,
-        Stroke::new(
-            if chat_active { 1.4_f32 } else { 1.0_f32 },
-            if chat_active {
-                accent
-            } else {
-                palette::with_alpha(tokens.steel_decor, 180)
-            },
-        ),
-    ));
-    // Left dark/accent oblique stripe matching frame_001
-    let stripe_rect = Rect::from_min_max(
-        pos2(chat_rect.left() + 6.0, chat_rect.top() + 6.0),
-        pos2(chat_rect.left() + 24.0, chat_rect.bottom() - 6.0),
-    );
-    painter.add(Shape::convex_polygon(
-        chamfer_both_diagonal(stripe_rect, 12.0),
-        if chat_active { accent } else { tokens.badge_dark_bg },
-        Stroke::NONE,
-    ));
+    let (chat_fg, chat_code_fg) = if ion_live {
+        let fg = crate::ui_kit::paint_ion_liquid_pill(
+            &painter,
+            chat_rect.shrink2(vec2(4.0, 6.0)),
+            &tp_now,
+            tp_now.accent_primary,
+            chat_active,
+            chat_response.hovered(),
+            chat_response.is_pointer_button_down_on(),
+            Some(22.0),
+        );
+        paint_diamond(
+            &painter,
+            pos2(chat_rect.left() + 26.0, chat_rect.center().y),
+            4.2,
+            Color32::from_rgb(0xFF, 0xE1, 0x00),
+        );
+        let code_fg = if chat_active {
+            palette::with_alpha(fg, 210)
+        } else {
+            tp_now.accent_primary
+        };
+        (fg, code_fg)
+    } else {
+        let wing = chamfer_both_diagonal(chat_rect.shrink2(vec2(4.0, 6.0)), 14.0);
+        painter.add(Shape::convex_polygon(
+            wing,
+            card_fill,
+            Stroke::new(
+                if chat_active { 1.4_f32 } else { 1.0_f32 },
+                if chat_active {
+                    accent
+                } else {
+                    palette::with_alpha(tokens.steel_decor, 180)
+                },
+            ),
+        ));
+        let stripe_rect = Rect::from_min_max(
+            pos2(chat_rect.left() + 6.0, chat_rect.top() + 6.0),
+            pos2(chat_rect.left() + 24.0, chat_rect.bottom() - 6.0),
+        );
+        painter.add(Shape::convex_polygon(
+            chamfer_both_diagonal(stripe_rect, 12.0),
+            if chat_active { accent } else { tokens.badge_dark_bg },
+            Stroke::NONE,
+        ));
+        (contrast, if chat_active { accent } else { soft_contrast })
+    };
     // Hairline extensions on both wings
     painter.line_segment(
         [
@@ -1833,14 +1988,14 @@ pub fn render_arc_home(
         Align2::LEFT_CENTER,
         "对话",
         FontId::new(22.0, serif_family_for(ui.ctx())),
-        contrast,
+        chat_fg,
     );
     painter.text(
         pos2(chat_rect.right() - 56.0, chat_rect.center().y),
         Align2::CENTER_CENTER,
         "01 CHAT",
         FontId::monospace(12.0),
-        if chat_active { accent } else { soft_contrast },
+        chat_code_fg,
     );
     if chat_response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -2148,17 +2303,59 @@ pub fn render_arc_workspace_chrome(
             let bar_w = (screen.width() - 24.0).max(500.0);
             let (bar_rect, _) = ui.allocate_exact_size(vec2(bar_w, bar_h), Sense::hover());
 
-            // Subtle translucent paper strip (no heavy double-box border)
+            // Subtle translucent paper strip (no heavy double-box border) OR next-gen ION liquid glass island
             let p = ui.painter();
-            p.rect_filled(
-                bar_rect,
-                CornerRadius::ZERO,
-                palette::with_alpha(tokens.canvas_bg, if tokens.is_light { 226 } else { 216 }),
-            );
-            p.line_segment(
-                [bar_rect.left_bottom(), bar_rect.right_bottom()],
-                Stroke::new(0.8_f32, palette::with_alpha(tokens.hairline_muted, 115)),
-            );
+            let tp_now = active_palette();
+            let ion_live = crate::ion::active(&tp_now);
+            if ion_live {
+                let hover_pos = ctx.input(|i| i.pointer.hover_pos());
+                let mut bar_st = crate::soul_gfx::SdfSurfaceStyle::from_theme(
+                    &tp_now,
+                    None,
+                    Some(Color32::from_rgba_unmultiplied(7, 20, 38, 214)),
+                    Some(tp_now.accent_primary),
+                    None,
+                    true,
+                    hover_pos,
+                );
+                bar_st.shape = crate::soul_gfx::ClipShape::Chamfer45 {
+                    corners: [10.0, 2.5, 10.0, 2.5],
+                };
+                bar_st = bar_st.with_outer_l1_glass(&tp_now);
+                let live_optics = bar_st.blur_layer != crate::soul_gfx::BlurSourceLayer::None
+                    && !crate::theme::is_low_power_lite_mode()
+                    && !crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+                    && active_motion_mode() != MotionMode::Off;
+                if live_optics {
+                    bar_st.refraction_strength = tp_now.glass_refraction.clamp(0.0, 0.06);
+                    bar_st.blur_mix = bar_st.blur_mix.max(0.42);
+                    bar_st.caustic_gain = 0.92;
+                    bar_st.ion_tactical_ticks = 0.92;
+                    bar_st.dual_rail_glow = 0.24;
+                } else {
+                    bar_st.refraction_strength = 0.0;
+                    bar_st.blur_mix = 0.0;
+                    bar_st.caustic_gain = 0.0;
+                    bar_st.ion_tactical_ticks = 0.0;
+                    bar_st.dual_rail_glow = 0.0;
+                }
+                crate::soul_gfx::paint_sdf_surface(p, bar_rect, &bar_st);
+                // 顶部 #FFE100 精密光学基准标尺细线
+                p.line_segment(
+                    [pos2(bar_rect.left() + 12.0, bar_rect.top() + 1.0), pos2(bar_rect.left() + 124.0, bar_rect.top() + 1.0)],
+                    Stroke::new(2.0_f32, crate::ion::ION_TACTICAL_YELLOW),
+                );
+            } else {
+                p.rect_filled(
+                    bar_rect,
+                    CornerRadius::ZERO,
+                    palette::with_alpha(tokens.canvas_bg, if tokens.is_light { 226 } else { 216 }),
+                );
+                p.line_segment(
+                    [bar_rect.left_bottom(), bar_rect.right_bottom()],
+                    Stroke::new(0.8_f32, palette::with_alpha(tokens.hairline_muted, 115)),
+                );
+            }
 
             let mut row = ui.new_child(
                 egui::UiBuilder::new()
@@ -2174,22 +2371,36 @@ pub fn render_arc_workspace_chrome(
             if home_resp.hovered() {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
             }
-            let home_bg = if home_resp.hovered() {
-                palette::mix_color(tokens.accent, tokens.on_accent, 0.12, 255)
+            let home_fg = if ion_live {
+                crate::ui_kit::paint_ion_liquid_pill(
+                    row.painter(),
+                    home_rect,
+                    &tp_now,
+                    tp_now.accent_primary,
+                    true,
+                    home_resp.hovered(),
+                    home_resp.is_pointer_button_down_on(),
+                    Some(12.0),
+                )
             } else {
-                tokens.accent
+                let home_bg = if home_resp.hovered() {
+                    palette::mix_color(tokens.accent, tokens.on_accent, 0.12, 255)
+                } else {
+                    tokens.accent
+                };
+                row.painter().add(Shape::convex_polygon(
+                    chamfer_right_polygon(home_rect, 6.0),
+                    home_bg,
+                    Stroke::NONE,
+                ));
+                tokens.on_accent
             };
-            row.painter().add(Shape::convex_polygon(
-                chamfer_right_polygon(home_rect, 6.0),
-                home_bg,
-                Stroke::NONE,
-            ));
             row.painter().text(
                 home_rect.center(),
                 Align2::CENTER_CENTER,
                 "‹  首页",
                 FontId::new(13.0, bold_family_for(ctx)),
-                tokens.on_accent,
+                home_fg,
             );
             if home_resp.clicked() {
                 action = Some(ArcChromeAction::Home);
@@ -2209,33 +2420,47 @@ pub fn render_arc_workspace_chrome(
             if page_resp.hovered() {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
             }
-            let page_bg = if page_open {
-                tokens.active_tint
-            } else if page_resp.hovered() {
-                tokens.hover_tint
+            let page_fg = if ion_live {
+                crate::ui_kit::paint_ion_liquid_pill(
+                    row.painter(),
+                    page_rect,
+                    &tp_now,
+                    tp_now.accent_secondary,
+                    page_open,
+                    page_resp.hovered(),
+                    page_resp.is_pointer_button_down_on(),
+                    Some(12.0),
+                )
             } else {
-                tokens.surface_clean
+                let page_bg = if page_open {
+                    tokens.active_tint
+                } else if page_resp.hovered() {
+                    tokens.hover_tint
+                } else {
+                    tokens.surface_clean
+                };
+                row.painter().rect_filled(page_rect, CornerRadius::same(1), page_bg);
+                row.painter().rect_stroke(
+                    page_rect,
+                    CornerRadius::same(1),
+                    Stroke::new(
+                        1.0_f32,
+                        if page_open {
+                            tokens.accent
+                        } else {
+                            palette::with_alpha(tokens.hairline_muted, 165)
+                        },
+                    ),
+                    StrokeKind::Inside,
+                );
+                if page_open { tokens.accent } else { tokens.ink_primary }
             };
-            row.painter().rect_filled(page_rect, CornerRadius::same(1), page_bg);
-            row.painter().rect_stroke(
-                page_rect,
-                CornerRadius::same(1),
-                Stroke::new(
-                    1.0_f32,
-                    if page_open {
-                        tokens.accent
-                    } else {
-                        palette::with_alpha(tokens.hairline_muted, 165)
-                    },
-                ),
-                StrokeKind::Inside,
-            );
             row.painter().text(
                 pos2(page_rect.left() + 14.0, page_rect.center().y),
                 Align2::LEFT_CENTER,
                 active_name,
                 FontId::new(13.5, bold_family_for(ctx)),
-                if page_open { tokens.accent } else { tokens.ink_primary },
+                page_fg,
             );
             // Crisp vector chevron `∨` / `∧`
             let ch_c = pos2(page_rect.right() - 15.0, page_rect.center().y);
@@ -2284,22 +2509,134 @@ pub fn render_arc_workspace_chrome(
                 if more_resp.hovered() {
                     ctx.set_cursor_icon(CursorIcon::PointingHand);
                 }
-                let more_bg = if more_open || more_resp.hovered() {
-                    palette::mix_color(tokens.accent, tokens.on_accent, 0.10, 255)
+                let more_fg = if ion_live {
+                    crate::ui_kit::paint_ion_liquid_pill(
+                        rui.painter(),
+                        more_rect,
+                        &tp_now,
+                        tp_now.accent_primary,
+                        true,
+                        more_open || more_resp.hovered(),
+                        more_resp.is_pointer_button_down_on(),
+                        Some(12.0),
+                    )
                 } else {
-                    tokens.accent
+                    let more_bg = if more_open || more_resp.hovered() {
+                        palette::mix_color(tokens.accent, tokens.on_accent, 0.10, 255)
+                    } else {
+                        tokens.accent
+                    };
+                    rui.painter().rect_filled(more_rect, CornerRadius::same(1), more_bg);
+                    tokens.on_accent
                 };
-                rui.painter().rect_filled(more_rect, CornerRadius::same(1), more_bg);
                 rui.painter().text(
                     more_rect.center(),
                     Align2::CENTER_CENTER,
                     "更多",
                     FontId::new(13.0, bold_family_for(ctx)),
-                    tokens.on_accent,
+                    more_fg,
                 );
                 if more_resp.clicked() {
                     more_open = !more_open;
                     page_open = false;
+                    if ion_live {
+                        let screen = ctx.screen_rect();
+                        crate::ion::emit_ion_ui_fission_burst([
+                            ((more_rect.center().x - screen.left()) / screen.width().max(1.0)).clamp(0.0, 1.0),
+                            ((more_rect.center().y - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0),
+                        ], 0.9);
+                    }
+                }
+
+                // ION v3.0 顶栏实时「ION 光学」控制台弹层开关 + 实时光学参数徽章
+                if ion_live {
+                    let opt_id = egui::Id::new("ion_v3_topbar_optics_open");
+                    let mut opt_open = ctx.data(|d| d.get_temp::<bool>(opt_id).unwrap_or(false));
+                    let (opt_rect, opt_resp) =
+                        rui.allocate_exact_size(vec2(84.0, 30.0), Sense::click());
+                    if opt_resp.hovered() {
+                        ctx.set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let opt_fg = crate::ui_kit::paint_ion_liquid_pill(
+                        rui.painter(),
+                        opt_rect,
+                        &tp_now,
+                        tp_now.accent_primary,
+                        opt_open,
+                        opt_resp.hovered(),
+                        opt_resp.is_pointer_button_down_on(),
+                        None,
+                    );
+                    rui.painter().text(
+                        opt_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "ION 光学",
+                        FontId::new(12.2, bold_family_for(ctx)),
+                        opt_fg,
+                    );
+                    if opt_resp.clicked() {
+                        opt_open = !opt_open;
+                        page_open = false;
+                        more_open = false;
+                        ctx.data_mut(|d| d.insert_temp(opt_id, opt_open));
+                        let screen = ctx.screen_rect();
+                        crate::ion::emit_ion_ui_fission_burst([
+                            ((opt_rect.center().x - screen.left()) / screen.width().max(1.0)).clamp(0.0, 1.0),
+                            ((opt_rect.center().y - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0),
+                        ], 1.05);
+                    }
+                    if rui.available_width() > 210.0 {
+                        let icfg = crate::ion::active_ion_optics_config();
+                        let chip_txt = format!("+ IOR {:.2} · 17 ORBS", icfg.ior);
+                        let (chip_rect, _) = rui.allocate_exact_size(vec2(138.0, 26.0), Sense::hover());
+                        let cpts = crate::soul_gfx::fallback_cpu::build_shape_perimeter_points(
+                            chip_rect,
+                            crate::soul_gfx::ClipShape::Chamfer45 { corners: [5.0, 0.0, 5.0, 0.0] },
+                        );
+                        rui.painter().add(Shape::convex_polygon(
+                            cpts,
+                            Color32::from_rgba_unmultiplied(6, 18, 34, 186),
+                            Stroke::new(0.8_f32, palette::with_alpha(tp_now.accent_primary, 108)),
+                        ));
+                        rui.painter().text(
+                            chip_rect.center(),
+                            Align2::CENTER_CENTER,
+                            chip_txt,
+                            FontId::monospace(11.0),
+                            tp_now.accent_primary,
+                        );
+                    }
+                    if opt_open
+                        && crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+                    {
+                        opt_open = false;
+                        ctx.data_mut(|d| d.insert_temp(opt_id, false));
+                    }
+                    if opt_open {
+                        let pop_pos = pos2((opt_rect.right() - 320.0).max(12.0), opt_rect.bottom() + 8.0);
+                        let area_resp = egui::Area::new(egui::Id::new("ion_v3_topbar_optics_area"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(pop_pos)
+                            .show(ctx, |pui| {
+                                pui.set_width(320.0);
+                                let _ = crate::ion::render_ion_optics_control_panel(pui, &tp_now, true);
+                            });
+                        let pop_rect = area_resp.response.rect;
+                        let (esc_pressed, click_pos) = ctx.input(|i| {
+                            let click = if i.pointer.primary_clicked() {
+                                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
+                            } else {
+                                None
+                            };
+                            (i.key_pressed(egui::Key::Escape), click)
+                        });
+                        if esc_pressed
+                            || click_pos
+                                .is_some_and(|p| !pop_rect.contains(p) && !opt_rect.contains(p))
+                        {
+                            ctx.data_mut(|d| d.insert_temp(opt_id, false));
+                        }
+                    }
                 }
 
                 // Optional `会话记录` clean paper button on Dialogue page (JOUSKA frame_010)
@@ -2311,38 +2648,52 @@ pub fn render_arc_workspace_chrome(
                     if hist_resp.hovered() {
                         ctx.set_cursor_icon(CursorIcon::PointingHand);
                     }
-                    rui.painter().rect_filled(
-                        hist_rect,
-                        CornerRadius::same(1),
-                        if hist_resp.hovered() {
-                            tokens.hover_tint
-                        } else {
-                            tokens.surface_clean
-                        },
-                    );
-                    rui.painter().rect_stroke(
-                        hist_rect,
-                        CornerRadius::same(1),
-                        Stroke::new(
-                            1.0_f32,
+                    let hist_fg = if ion_live {
+                        crate::ui_kit::paint_ion_liquid_pill(
+                            rui.painter(),
+                            hist_rect,
+                            &tp_now,
+                            tp_now.accent_secondary,
+                            false,
+                            hist_resp.hovered(),
+                            hist_resp.is_pointer_button_down_on(),
+                            Some(12.0),
+                        )
+                    } else {
+                        rui.painter().rect_filled(
+                            hist_rect,
+                            CornerRadius::same(1),
                             if hist_resp.hovered() {
-                                tokens.accent
+                                tokens.hover_tint
                             } else {
-                                palette::with_alpha(tokens.hairline_muted, 165)
+                                tokens.surface_clean
                             },
-                        ),
-                        StrokeKind::Inside,
-                    );
+                        );
+                        rui.painter().rect_stroke(
+                            hist_rect,
+                            CornerRadius::same(1),
+                            Stroke::new(
+                                1.0_f32,
+                                if hist_resp.hovered() {
+                                    tokens.accent
+                                } else {
+                                    palette::with_alpha(tokens.hairline_muted, 165)
+                                },
+                            ),
+                            StrokeKind::Inside,
+                        );
+                        if hist_resp.hovered() {
+                            tokens.accent
+                        } else {
+                            tokens.ink_primary
+                        }
+                    };
                     rui.painter().text(
                         hist_rect.center(),
                         Align2::CENTER_CENTER,
                         "会话记录",
                         FontId::proportional(12.5),
-                        if hist_resp.hovered() {
-                            tokens.accent
-                        } else {
-                            tokens.ink_primary
-                        },
+                        hist_fg,
                     );
                     if hist_resp.clicked() {
                         action = Some(ArcChromeAction::ToggleSessionHistory);
@@ -2595,12 +2946,20 @@ pub fn render_arc_sidebar(
         vec2(sidebar_w, total_rect.height().max(260.0)),
         Sense::hover(),
     );
+    let tp_now = active_palette();
+    let ion_live = crate::ion::active(&tp_now);
     let p = ui.painter().with_clip_rect(panel_rect);
-    p.rect_filled(panel_rect, CornerRadius::ZERO, bg_fill);
-    p.line_segment(
-        [panel_rect.right_top(), panel_rect.right_bottom()],
-        Stroke::new(1.0_f32, palette::with_alpha(tokens.hairline_muted, 145)),
-    );
+    if ion_live {
+        let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+        let rail_st = crate::ui_kit::l1_glass_rail_style(&tp_now, hover_pos);
+        crate::soul_gfx::paint_sdf_surface(&p, panel_rect.shrink2(vec2(3.0, 4.0)), &rail_st);
+    } else {
+        p.rect_filled(panel_rect, CornerRadius::ZERO, bg_fill);
+        p.line_segment(
+            [panel_rect.right_top(), panel_rect.right_bottom()],
+            Stroke::new(1.0_f32, palette::with_alpha(tokens.hairline_muted, 145)),
+        );
+    }
 
     // Header area: top-right engraved domain crest + graduated arc, left eyebrow + serif heading
     let header_rect = Rect::from_min_size(
@@ -2693,43 +3052,82 @@ pub fn render_arc_sidebar(
 
                         let sp = sui.painter();
                         if is_selected {
-                            // Full-width right-chamfered solid accent banner (JOUSKA frame_013/025/030)
                             let flag_rect = Rect::from_min_max(
                                 pos2(row_rect.left() + 10.0, row_rect.top() + 2.0),
                                 pos2(row_rect.right() - 8.0, row_rect.bottom() - 2.0),
                             );
-                            sp.add(Shape::convex_polygon(
-                                chamfer_right_polygon(flag_rect, 10.0),
-                                tokens.accent,
-                                Stroke::NONE,
-                            ));
-                            // Crisp white diamond node inside selected banner
-                            paint_diamond(sp, pos2(timeline_x, cy), 4.6, tokens.on_accent);
-                            sp.text(
-                                pos2(timeline_x + 15.0, cy),
-                                Align2::LEFT_CENTER,
-                                format!("{:02}", index + 1),
-                                FontId::monospace(11.0),
-                                palette::with_alpha(tokens.on_accent, 220),
-                            );
-                            sp.text(
-                                pos2(timeline_x + 38.0, cy),
-                                Align2::LEFT_CENTER,
-                                *label,
-                                FontId::new(14.0, bold_family_for(sui.ctx())),
-                                tokens.on_accent,
-                            );
+                            if ion_live {
+                                let sel_fg = crate::ui_kit::paint_ion_liquid_pill(
+                                    sp,
+                                    flag_rect,
+                                    &tp_now,
+                                    tp_now.accent_primary,
+                                    true,
+                                    resp.hovered(),
+                                    resp.is_pointer_button_down_on(),
+                                    Some(13.0),
+                                );
+                                paint_diamond(sp, pos2(timeline_x, cy), 4.6, Color32::from_rgb(0xFF, 0xE1, 0x00));
+                                sp.text(
+                                    pos2(timeline_x + 15.0, cy),
+                                    Align2::LEFT_CENTER,
+                                    format!("{:02}", index + 1),
+                                    FontId::monospace(11.0),
+                                    palette::with_alpha(sel_fg, 220),
+                                );
+                                sp.text(
+                                    pos2(timeline_x + 38.0, cy),
+                                    Align2::LEFT_CENTER,
+                                    *label,
+                                    FontId::new(14.0, bold_family_for(sui.ctx())),
+                                    sel_fg,
+                                );
+                            } else {
+                                sp.add(Shape::convex_polygon(
+                                    chamfer_right_polygon(flag_rect, 10.0),
+                                    tokens.accent,
+                                    Stroke::NONE,
+                                ));
+                                paint_diamond(sp, pos2(timeline_x, cy), 4.6, tokens.on_accent);
+                                sp.text(
+                                    pos2(timeline_x + 15.0, cy),
+                                    Align2::LEFT_CENTER,
+                                    format!("{:02}", index + 1),
+                                    FontId::monospace(11.0),
+                                    palette::with_alpha(tokens.on_accent, 220),
+                                );
+                                sp.text(
+                                    pos2(timeline_x + 38.0, cy),
+                                    Align2::LEFT_CENTER,
+                                    *label,
+                                    FontId::new(14.0, bold_family_for(sui.ctx())),
+                                    tokens.on_accent,
+                                );
+                            }
                         } else {
                             if resp.hovered() {
                                 let hov_rect = Rect::from_min_max(
                                     pos2(row_rect.left() + 10.0, row_rect.top() + 2.0),
                                     pos2(row_rect.right() - 8.0, row_rect.bottom() - 2.0),
                                 );
-                                sp.add(Shape::convex_polygon(
-                                    chamfer_right_polygon(hov_rect, 8.0),
-                                    tokens.hover_tint,
-                                    Stroke::NONE,
-                                ));
+                                if ion_live {
+                                    crate::ui_kit::paint_ion_liquid_pill(
+                                        sp,
+                                        hov_rect,
+                                        &tp_now,
+                                        tp_now.accent_secondary,
+                                        false,
+                                        true,
+                                        resp.is_pointer_button_down_on(),
+                                        Some(12.0),
+                                    );
+                                } else {
+                                    sp.add(Shape::convex_polygon(
+                                        chamfer_right_polygon(hov_rect, 8.0),
+                                        tokens.hover_tint,
+                                        Stroke::NONE,
+                                    ));
+                                }
                             }
                             paint_diamond(
                                 sp,
@@ -2767,6 +3165,13 @@ pub fn render_arc_sidebar(
 
                         if resp.clicked() {
                             chosen = Some(index);
+                            if ion_live {
+                                let screen = sui.ctx().screen_rect();
+                                crate::ion::emit_ion_tab_transition([
+                                    ((row_rect.center().x - screen.left()) / screen.width().max(1.0)).clamp(0.0, 1.0),
+                                    ((row_rect.center().y - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0),
+                                ]);
+                            }
                         }
                     }
 
@@ -2796,7 +3201,7 @@ pub fn render_arc_sidebar(
         },
     );
 
-    // Fixed bottom 25° diagonal accent corner ornament + concentric arcs + ◆—◆—◆ ruler
+    // Fixed bottom corner ornament: translucent star-tide concentric ripples for ION, solid 25° accent corner for TideArc
     let footer_rect = Rect::from_min_max(
         pos2(panel_rect.left(), panel_rect.bottom() - footer_h),
         panel_rect.right_bottom(),
@@ -2806,58 +3211,98 @@ pub fn render_arc_sidebar(
     let slope_left_y = footer_rect.bottom() - (footer_h - rise).max(16.0);
     let slope_right_y = (slope_left_y - rise).max(footer_rect.top() + 2.0);
 
-    // Soft translucent shadow stripe above diagonal edge
-    fp.add(Shape::convex_polygon(
-        vec![
-            pos2(footer_rect.left(), slope_left_y - 9.0),
-            pos2(footer_rect.right(), slope_right_y - 9.0),
-            pos2(footer_rect.right(), slope_right_y),
-            pos2(footer_rect.left(), slope_left_y),
-        ],
-        palette::with_alpha(tokens.accent, 34),
-        Stroke::NONE,
-    ));
-    // Solid 25° diagonal theme accent corner
-    fp.add(Shape::convex_polygon(
-        vec![
-            pos2(footer_rect.left(), slope_left_y),
-            pos2(footer_rect.right(), slope_right_y),
-            footer_rect.right_bottom(),
-            footer_rect.left_bottom(),
-        ],
-        tokens.accent,
-        Stroke::NONE,
-    ));
-    // 4 delicate concentric white/light arcs sweeping across the accent corner (pooled 65-pt buffer)
-    let arc_origin = pos2(footer_rect.right() - 12.0, footer_rect.bottom() + 28.0);
-    let concentric_stroke = Stroke::new(0.85_f32, palette::with_alpha(tokens.on_accent, 52));
-    with_pooled_arc_buffers(|pool| {
-        for ring in 0..4 {
-            let r = 64.0 + ring as f32 * 18.0;
-            pool.arc_pts.clear();
-            for s in 0..=20 {
-                let a = (180.0 + s as f32 * 4.5).to_radians();
-                pool.arc_pts
-                    .push(pos2(arc_origin.x + r * a.cos(), arc_origin.y + r * a.sin()));
-            }
-            for w in pool.arc_pts.windows(2) {
-                fp.line_segment([w[0], w[1]], concentric_stroke);
-            }
+    let ion_ornament_live = ion_live
+        && !crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+        && !crate::theme::is_low_power_lite_mode()
+        && crate::theme::active_motion_mode() != crate::theme::MotionMode::Off;
+    if ion_live {
+        if ion_ornament_live {
+            // 通透星潮液态波纹底角饰（告别生硬实心大青三角）
+            fp.add(Shape::convex_polygon(
+                vec![
+                    pos2(footer_rect.left(), slope_left_y),
+                    pos2(footer_rect.right(), slope_right_y),
+                    footer_rect.right_bottom(),
+                    footer_rect.left_bottom(),
+                ],
+                palette::with_alpha(tp_now.accent_primary, 36),
+                Stroke::NONE,
+            ));
+            fp.line_segment(
+                [pos2(footer_rect.left(), slope_left_y), pos2(footer_rect.right(), slope_right_y)],
+                Stroke::new(1.1_f32, palette::with_alpha(tp_now.accent_primary, 132)),
+            );
         }
-    });
-    // Horizontal ◆—◆—◆ blueprint ruler at bottom
-    let ruler_y = footer_rect.bottom() - 22.0;
-    let r_left = footer_rect.left() + 16.0;
-    let r_right = footer_rect.right() - 16.0;
-    fp.line_segment(
-        [pos2(r_left, ruler_y), pos2(r_right, ruler_y)],
-        Stroke::new(0.9_f32, palette::with_alpha(tokens.on_accent, 175)),
-    );
-    let diamond_xs = [0.14_f32, 0.36, 0.56, 0.78];
-    for (i, frac) in diamond_xs.iter().enumerate() {
-        let dx = r_left + (r_right - r_left) * frac;
-        let sz = if i == 0 || i == 3 { 4.8 } else { 2.8 };
-        paint_diamond(&fp, pos2(dx, ruler_y), sz, tokens.on_accent);
+    } else {
+        fp.add(Shape::convex_polygon(
+            vec![
+                pos2(footer_rect.left(), slope_left_y - 9.0),
+                pos2(footer_rect.right(), slope_right_y - 9.0),
+                pos2(footer_rect.right(), slope_right_y),
+                pos2(footer_rect.left(), slope_left_y),
+            ],
+            palette::with_alpha(tokens.accent, 34),
+            Stroke::NONE,
+        ));
+        fp.add(Shape::convex_polygon(
+            vec![
+                pos2(footer_rect.left(), slope_left_y),
+                pos2(footer_rect.right(), slope_right_y),
+                footer_rect.right_bottom(),
+                footer_rect.left_bottom(),
+            ],
+            tokens.accent,
+            Stroke::NONE,
+        ));
+    }
+    if !ion_live || ion_ornament_live {
+        let ornament_ink = if ion_live {
+            tp_now.accent_primary
+        } else {
+            tokens.on_accent
+        };
+        // 4 delicate concentric arcs sweeping across the accent corner (pooled 65-pt buffer)
+        let arc_origin = pos2(footer_rect.right() - 12.0, footer_rect.bottom() + 28.0);
+        let concentric_stroke = Stroke::new(
+            0.85_f32,
+            palette::with_alpha(ornament_ink, if ion_live { 64 } else { 52 }),
+        );
+        with_pooled_arc_buffers(|pool| {
+            for ring in 0..4 {
+                let r = 64.0 + ring as f32 * 18.0;
+                pool.arc_pts.clear();
+                for s in 0..=20 {
+                    let a = (180.0 + s as f32 * 4.5).to_radians();
+                    pool.arc_pts
+                        .push(pos2(arc_origin.x + r * a.cos(), arc_origin.y + r * a.sin()));
+                }
+                for w in pool.arc_pts.windows(2) {
+                    fp.line_segment([w[0], w[1]], concentric_stroke);
+                }
+            }
+        });
+        // Horizontal ◆—◆—◆ blueprint ruler at bottom
+        let ruler_y = footer_rect.bottom() - 22.0;
+        let r_left = footer_rect.left() + 16.0;
+        let r_right = footer_rect.right() - 16.0;
+        fp.line_segment(
+            [pos2(r_left, ruler_y), pos2(r_right, ruler_y)],
+            Stroke::new(
+                0.9_f32,
+                palette::with_alpha(ornament_ink, if ion_live { 128 } else { 175 }),
+            ),
+        );
+        let diamond_xs = [0.14_f32, 0.36, 0.56, 0.78];
+        for (i, frac) in diamond_xs.iter().enumerate() {
+            let dx = r_left + (r_right - r_left) * frac;
+            let sz = if i == 0 || i == 3 { 4.8 } else { 2.8 };
+            let diamond_col = if ion_live && (i == 0 || i == 3) {
+                Color32::from_rgb(0xFF, 0xE1, 0x00)
+            } else {
+                ornament_ink
+            };
+            paint_diamond(&fp, pos2(dx, ruler_y), sz, diamond_col);
+        }
     }
 
     chosen
@@ -4626,90 +5071,78 @@ pub fn render_ui_preset_showcase_cards(
                     );
                 }
                 _ => {
-                    // 03 / ASTRAL / ISLAND 悬浮液璃灵动岛 + 全景角色舞台精致建筑示意图
-                    let island_w = (preview_rect.width() * 0.56).clamp(72.0, 148.0);
+                    // 03 / ION // STAR-TIDE 终末地微切角顶栏 + #FFE100 徽章 + 双融珠星轨弧线示意图
+                    let ylw = crate::ion::ION_TACTICAL_YELLOW;
+                    let island_w = (preview_rect.width() * 0.88).clamp(96.0, 260.0);
                     let island_h = 11.5_f32;
                     let island_r = Rect::from_center_size(
-                        pos2(preview_rect.center().x, preview_rect.top() + 11.0),
+                        pos2(preview_rect.center().x, preview_rect.top() + 10.5),
                         vec2(island_w, island_h),
                     );
+                    let i_pts = crate::soul_gfx::fallback_cpu::build_shape_perimeter_points(
+                        island_r,
+                        crate::soul_gfx::ClipShape::Chamfer45 { corners: [5.0, 1.5, 5.0, 1.5] },
+                    );
+                    p.add(Shape::convex_polygon(
+                        i_pts,
+                        Color32::from_rgba_unmultiplied(10, 26, 46, 232),
+                        Stroke::new(0.95_f32, palette::with_alpha(tokens.accent, 215)),
+                    ));
+                    // 左侧 #FFE100 战术协议徽章
                     p.rect_filled(
-                        island_r,
-                        CornerRadius::same(6),
-                        palette::with_alpha(tokens.surface_clean, if tokens.is_light { 228 } else { 210 }),
+                        Rect::from_min_size(pos2(island_r.left() + 5.0, island_r.center().y - 3.0), vec2(14.0, 6.0)),
+                        CornerRadius::same(1),
+                        ylw,
                     );
-                    p.rect_stroke(
-                        island_r,
-                        CornerRadius::same(6),
-                        Stroke::new(0.95_f32, palette::with_alpha(tokens.accent, 210)),
-                        StrokeKind::Inside,
-                    );
-                    // 灵动岛内部导航胶囊微点 + 在线状态指示点
                     let pill_w = 10.0_f32;
-                    let start_x = island_r.left() + 10.0;
+                    let start_x = island_r.left() + 24.0;
                     for i in 0..3 {
                         let px = start_x + (i as f32) * (pill_w + 5.0);
                         if px + pill_w > island_r.right() - 18.0 {
                             break;
                         }
-                        let is_sel = i == 0;
                         p.rect_filled(
                             Rect::from_min_size(
                                 pos2(px, island_r.center().y - 1.5),
                                 vec2(pill_w, 3.0),
                             ),
                             CornerRadius::same(1),
-                            if is_sel {
+                            if i == 0 {
                                 tokens.accent
                             } else {
-                                palette::with_alpha(tokens.steel_decor, 175)
+                                palette::with_alpha(tokens.steel_decor, 185)
                             },
                         );
                     }
-                    p.circle_filled(
-                        pos2(island_r.right() - 9.0, island_r.center().y),
-                        2.3,
-                        tp.semantic_ok,
-                    );
+                    p.circle_filled(pos2(island_r.right() - 8.0, island_r.center().y), 2.3, ylw);
 
-                    // 右侧全景角色舞台：双层星轨弧线 + 抽象人物剪影与四角星芒
+                    // 背景微弱光学十字标尺
+                    let gx = preview_rect.left() + preview_rect.width() * 0.34;
+                    let gy = preview_rect.top() + preview_rect.height() * 0.48;
+                    p.line_segment([pos2(gx - 3.0, gy), pos2(gx + 3.0, gy)], Stroke::new(0.8_f32, palette::with_alpha(ylw, 160)));
+                    p.line_segment([pos2(gx, gy - 3.0), pos2(gx, gy + 3.0)], Stroke::new(0.8_f32, palette::with_alpha(ylw, 160)));
+
+                    // 右侧：星轨弧线 + 双颗 Smooth-Min 融合折射水珠示意图
                     let stage_cx = preview_rect.left() + preview_rect.width() * 0.72;
                     let stage_cy = preview_rect.top() + preview_rect.height() * 0.62;
                     paint_blueprint_dial_arc(
                         &p,
-                        pos2(stage_cx, stage_cy + 14.0),
+                        pos2(stage_cx, stage_cy + 12.0),
                         34.0,
                         180.0,
-                        335.0,
-                        palette::with_alpha(tokens.accent, 130),
+                        338.0,
+                        palette::with_alpha(tokens.accent, 145),
                         10,
                     );
-                    p.circle_stroke(
-                        pos2(stage_cx, stage_cy - 10.0),
-                        5.2,
-                        Stroke::new(0.95_f32, palette::with_alpha(tokens.ink_secondary, 190)),
-                    );
-                    let shoulder = vec![
-                        pos2(stage_cx - 12.0, preview_rect.bottom() - 8.0),
-                        pos2(stage_cx - 7.5, stage_cy - 2.0),
-                        pos2(stage_cx + 7.5, stage_cy - 2.0),
-                        pos2(stage_cx + 12.0, preview_rect.bottom() - 8.0),
-                    ];
-                    p.add(Shape::convex_polygon(
-                        shoulder,
-                        palette::with_alpha(tokens.accent, 42),
-                        Stroke::new(0.85_f32, palette::with_alpha(tokens.accent, 165)),
-                    ));
-                    let star_c = pos2(stage_cx + 16.0, stage_cy - 14.0);
-                    let sr = 3.5_f32;
-                    p.line_segment(
-                        [pos2(star_c.x - sr, star_c.y), pos2(star_c.x + sr, star_c.y)],
-                        Stroke::new(1.0_f32, tokens.accent),
-                    );
-                    p.line_segment(
-                        [pos2(star_c.x, star_c.y - sr), pos2(star_c.x, star_c.y + sr)],
-                        Stroke::new(1.0_f32, tokens.accent),
-                    );
+                    let orb_a = pos2(stage_cx - 7.5, stage_cy - 3.0);
+                    let orb_b = pos2(stage_cx + 8.5, stage_cy + 4.0);
+                    p.circle_filled(orb_a, 10.5, palette::with_alpha(tokens.accent, 52));
+                    p.circle_filled(orb_b, 8.2, palette::with_alpha(tp.accent_secondary, 58));
+                    p.line_segment([orb_a, orb_b], Stroke::new(7.5_f32, palette::with_alpha(tokens.accent, 42)));
+                    p.circle_stroke(orb_a, 10.5, Stroke::new(1.1_f32, palette::with_alpha(Color32::WHITE, 210)));
+                    p.circle_stroke(orb_b, 8.2, Stroke::new(1.0_f32, palette::with_alpha(ylw, 200)));
+                    p.circle_filled(pos2(orb_a.x - 3.8, orb_a.y - 3.8), 2.2, palette::with_alpha(Color32::WHITE, 235));
+                    p.circle_filled(pos2(orb_b.x - 2.6, orb_b.y - 2.8), 1.6, palette::with_alpha(ylw, 235));
 
                     // 左下悬浮对话输入舱轮廓（圆角 + 斜角强调线 + 简笔占位文字）
                     let dock_w = (preview_rect.width() * 0.48).max(52.0);

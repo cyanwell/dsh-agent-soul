@@ -4,13 +4,16 @@
 
 ---
 
-## 一、双分支协作模型与写入边界
+## 一、预览开发与稳定晋级
+
+功能开发、问题修复与实验均以 `v4main` 为最终集成目标。协作分支的约定继续生效。工程检查、界面规范与验收记录见[预览开发手册](docs/preview-development.md)。
 
 ```mermaid
 flowchart LR
     DEV["dev 分支（核心协作者自治共创区）"]
     FEAT["独立功能 / 修复 PR（基于最新 v4main）"]
-    V4["v4main 受保护主线（维护总装守门）"]
+    V4["v4main 受保护预览主线"]
+    STABLE["ASstable 稳定发行线"]
     CS["dsh-creative-studio main（镜像同步 studio-rig）"]
     EXT["非 Git 协作通道（设计稿 / 原型 / 外部适配包）"]
 
@@ -19,12 +22,14 @@ flowchart LR
     FEAT -->|"提 PR 通过 6 项硬闸门"| V4
     EXT -->|"维护者转译接入 + Co-authored-by 署名"| V4
     V4 -->|"studio-rig 单一真相源同步"| CS
-    V4 -->|"小版本发布后回同步基线"| DEV
+    V4 -->|"预览验收、独立审阅、制品校验"| STABLE
+    V4 -->|"合流后同步基线"| DEV
 ```
 
 | 仓库 / 分支 | 定位与写入权限 | 合流与发版机制 |
 |---|---|---|
-| **`dsh-agent-soul` · `v4main`** | **受保护稳定发行主线**，由项目维护总装组（`@cyanwell` 及核心维护者）守门 | 所有外部变更均通过 **PR** 合入；也承接 `dev` 分支验收成熟的模块合流。始终保持可构建、门禁全绿、实测口径。 |
+| **`dsh-agent-soul` · `v4main`** | 受保护预览主线，维护总装组负责集成 | 外部变更通过 PR 合入，`dev` 按批合流。预览标签使用 `vX.Y.Z-preview.N`，GitHub 标记 Pre-release。 |
+| **`dsh-agent-soul` · `ASstable`** | 经过验收的稳定发行线 | 记录通过审阅的源提交、验收证据和制品摘要，再用 `vX.Y.Z` 发布正式包。 |
 | **`dsh-agent-soul` · `dev`** | **协作者自治共创区**，已授权的核心协作者拥有直接 push 权限 | 允许独立探索、模块化重构与并行联调；**每次 push 前必须完成 5 步自审并声明板块与落盘目录**，严禁强推与污染公共目录。 |
 | **`dsh-creative-studio` · `main`** | 创作工坊与 Rig Studio 主线 | `crates/studio-rig` 与 AgentSoul `native/studio-rig` 保持**单一真相源**镜像同步，禁止双仓各自漂移。 |
 

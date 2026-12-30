@@ -221,7 +221,8 @@ class UiFlowTest {
             rule.onNodeWithTag("onboarding_ledger").performTextReplacement("测试账本")
             rule.onNodeWithTag("onboarding_next").performClick()
             waitTag("onboarding_next_model")
-            rule.onNodeWithTag("onboarding_next_model").performClick()
+            rule.waitForIdle()
+            rule.onNodeWithTag("onboarding_next_model").assertIsDisplayed().assertIsEnabled().performClick()
             waitTag("onboarding_done")
             rule.waitUntil(15_000) { textOf("onboarding_llm")?.contains("可以对话") == true }
             rule.onNodeWithTag("onboarding_done").performClick()
@@ -429,6 +430,7 @@ class UiFlowTest {
     fun i_appearanceThemePreviewApplyAndMotion() {
         ensureOnboarded()
         val prefs = dev.agentsoul.mobile.ui.theme.ThemePrefs.get(app)
+        val initial = prefs.state.value
         try {
             rule.onNodeWithTag("tab_settings").performClick()
             waitTag("open_appearance")
@@ -436,7 +438,7 @@ class UiFlowTest {
             waitTag("appearance_page")
             rule.onNodeWithTag("appearance_theme_gemini-starcat").performScrollTo().performClick()
             // 只是预览：还没保存
-            assertTrue("预览不应直接保存", prefs.state.value.themeId == null)
+            assertEquals("预览不应直接保存", initial.themeId, prefs.state.value.themeId)
             rule.onNodeWithTag("appearance_apply").performScrollTo().performClick()
             rule.waitUntil(5_000) { prefs.state.value.themeId == dev.agentsoul.mobile.ui.theme.SoulThemeId.Starcat }
             // 统一的短提示（Snackbar）
@@ -452,10 +454,11 @@ class UiFlowTest {
             // 设置首页的外观摘要条跟着变
             waitText("Gemini 星语猫娘")
         } finally {
-            prefs.setTheme(null)
-            prefs.setMotion(null)
-            prefs.setFontScale(1f)
-            prefs.setBackdrop(true)
+            prefs.setTheme(initial.themeId)
+            prefs.setCommunity(initial.communityId)
+            prefs.setMotion(initial.motion)
+            prefs.setFontScale(initial.fontScale)
+            prefs.setBackdrop(initial.backdrop)
         }
     }
 
@@ -1406,6 +1409,82 @@ class UiFlowTest {
             (n.config.getOrNull(SemanticsProperties.Text)?.joinToString { it.text } ?: "") +
                 n.children.joinToString(" ") { c -> c.config.getOrNull(SemanticsProperties.Text)?.joinToString { it.text } ?: "" }
         }
+
+    /** Uses the local ScriptedSse fixture. No paired desktop or project data. */
+    @Test
+    fun previewAppearanceLayersRemainIndependent() {
+        ensureOnboarded()
+        val store = dev.agentsoul.mobile.ui.theme.ThemePrefs.get(app)
+        val initial = store.state.value
+        fun pick(tag: String) {
+            waitTag(tag)
+            rule.onNodeWithTag(tag).performScrollTo().performClick()
+            rule.waitForIdle()
+        }
+        try {
+            rule.onNodeWithTag("tab_settings").performClick()
+            pick("open_appearance")
+            waitTag("appearance_page")
+            pick("preset_classic")
+            rule.waitUntil(10_000) { store.state.value.uiPreset.id == "classic" }
+            assertEquals(initial.themeId,store.state.value.themeId)
+            // The top-level bar is deliberately absent on secondary screens.
+            rule.onNodeWithTag("sub_back").performClick()
+            waitTag("tab_settings")
+            rule.onNodeWithTag("tab_settings").assertIsDisplayed()
+            pick("open_appearance")
+            waitTag("appearance_page")
+            pick("wallpaper_abyssal-biolume")
+            rule.waitUntil(10_000) { store.state.value.wallpaper?.slug=="abyssal-biolume" }
+            assertEquals(initial.themeId,store.state.value.themeId)
+            assertEquals(initial.motion,store.state.value.motion)
+            pick("preset_tide-arc")
+            rule.waitUntil(10_000) { store.state.value.uiPreset.id == "tide-arc" }
+            assertEquals(initial.wallpapers[store.state.value.uiPreset],store.state.value.wallpaper)
+            pick("preset_classic")
+            rule.waitUntil(10_000) { store.state.value.wallpaper?.slug=="abyssal-biolume" }
+            pick("wallpaper_auto")
+            rule.waitUntil(10_000) { store.state.value.wallpaper == null }
+            pick("preset_ion-star-tide")
+            rule.waitUntil(10_000) { store.state.value.uiPreset.id == "ion-star-tide" }
+            rule.onNodeWithTag("appearance_page").assertIsDisplayed()
+        } finally {
+            store.setPreset(dev.agentsoul.mobile.ui.theme.UiPreset.Classic)
+            store.setWallpaper(initial.wallpapers[dev.agentsoul.mobile.ui.theme.UiPreset.Classic])
+            store.setPreset(initial.uiPreset)
+        }
+    }
+
+    @Test
+    fun previewOneChatLocalWorkflow() {
+        ensureOnboarded()
+        rule.onNodeWithTag("tab_chat").performClick()
+        waitTag("chat_drawer")
+        rule.onNodeWithTag("chat_drawer").performClick()
+        waitTag("open_onechat")
+        rule.onNodeWithTag("open_onechat").performClick()
+        waitTag("onechat_local")
+        rule.onNodeWithText("新话题").performClick()
+        waitTag("onechat_topic")
+        rule.onNodeWithTag("onechat_topic").performTextReplacement("云海行程")
+        rule.onNodeWithTag("onechat_draft").performTextReplacement("云海行程第三天住大理。")
+        rule.onNodeWithTag("onechat_persistent").performClick()
+        waitText("步数到顶")
+        llm.text("行程已单独记下")
+        rule.onNodeWithTag("onechat_send").assertIsEnabled().performClick()
+        waitText("行程已单独记下", 35_000)
+        rule.waitUntil(15_000) { exists("onechat_persistent") && exists("onechat_send") }
+        assertEquals(1,llm.bodies.count{it.contains("云海行程第三天住大理")})
+        rule.onNodeWithTag("onechat_draft").performTextReplacement("先别聊云海行程")
+        waitText("请在上方明确选择")
+        rule.onNodeWithTag("onechat_send").assertIsNotEnabled()
+        rule.onNodeWithTag("onechat_draft").performTextReplacement("云海行程，住宿不要超过 200 元")
+        waitText("发送到 · 云海行程")
+        rule.onNodeWithTag("onechat_send").assertIsEnabled()
+        assertTrue(llm.bodies.none{it.contains("先别聊")||it.contains("住宿不要超过")})
+        rule.onNodeWithTag("onechat_back").performClick()
+        waitTag("chat_input")
+    }
 
     private fun textOf(tag: String): String? =
         rule.onAllNodes(hasTestTag(tag)).fetchSemanticsNodes().firstOrNull()?.config?.getOrNull(SemanticsProperties.Text)?.joinToString { it.text }

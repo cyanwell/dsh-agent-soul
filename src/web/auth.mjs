@@ -140,7 +140,7 @@ export function createAuth({ dataDir, log = () => {} } = {}) {
 }
 
 /** 严禁通过 URL query `?token=` 鉴权的路径前缀（防止暂存截图/附件及只读授权凭据经 URL、日志或 Referer 泄露）。 */
-export const HEADER_ONLY_AUTH_PATHS = ['/api/attachments', '/api/companion/grant-read-paths'];
+export const HEADER_ONLY_AUTH_PATHS = ['/api/attachments', '/api/companion/grant-read-paths', '/api/onechat', '/api/echo/workspace'];
 
 const VM_SCREEN_CAPTURE_RE = /^\/api\/vms\/[^/]+\/screen\.png$/;
 

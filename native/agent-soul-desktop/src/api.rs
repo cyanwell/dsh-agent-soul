@@ -10,6 +10,7 @@ use crate::models::{
     CognitiveOverviewResponse,
     CognitiveQueryResponse, CognitiveTimelineResponse, CommitteeGraphResponse,
     CommitteeOverviewResponse, ComposerEnhanceResponse, ComposerPredictResponse,
+    EchoWorkspaceResponse,
     ConfigSaveResponse, ConfigViewResponse, ContextHuanqiResponse,
     ContextVitalsResponse, CoreRestartResponse, DejaVuActionResponse, DejaVuCardsResponse,
     DejaVuContinuityPreviewResponse, DejaVuContinuityStatusResponse, DejaVuEventsResponse,
@@ -559,6 +560,7 @@ pub enum ApiExtEvent {
     },
     ComposerEnhanced {
         req_id: u64,
+        session_id: String,
         result: Result<ComposerEnhanceResponse, String>,
     },
 
@@ -1991,11 +1993,9 @@ impl ApiHub {
             .await
             {
                 Ok(v) => {
-                    let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
-                    let id = v
-                        .pointer("/snapshot/id")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("ok");
+                    let id = confirmed_snapshot_id(&v);
+                    let ok = id.is_some();
+                    let id = id.unwrap_or_default();
                     let _ = tx.send(ApiEvent::PluginAction {
                         ok,
                         message: if ok {
@@ -2003,7 +2003,7 @@ impl ApiHub {
                         } else {
                             v.get("error")
                                 .and_then(|x| x.as_str())
-                                .unwrap_or("拍摄快照失败")
+                                .unwrap_or("没有可核实的快照编号，请刷新列表确认")
                                 .to_string()
                         },
                     });
@@ -2176,11 +2176,12 @@ impl ApiHub {
                 match http_request(&cfg, Method::GET, path, None, Duration::from_secs(4)).await {
                     Ok((st, body)) if st.is_success() => {
                         match serde_json::from_slice::<DualCoreStatusResponse>(&body) {
-                            Ok(v) => {
+                            Ok(v) if v.ok && (v.peers.is_array() || v.peers.is_object()) => {
                                 parsed = Some(v);
                                 break;
                             }
-                            Err(e) => last_err = format!("解析双核状态失败: {e}"),
+                            Ok(_) => {last_err = "双核看护没有返回有效状态".to_owned();break;}
+                            Err(e) => {last_err=format!("解析双核状态失败: {e}");break;}
                         }
                     }
                     Ok((st, _)) if st == StatusCode::NOT_FOUND => continue,
@@ -2217,7 +2218,12 @@ impl ApiHub {
                 {
                     Ok((st, body)) if st.is_success() => {
                         let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                        let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
+                        if !confirmed_probe(&v) {
+                            last_err=v["error"].as_str().unwrap_or("探测结果不完整，请刷新状态").to_owned();
+                            break;
+                        }
+                        let ok = v["results"].as_object().is_some_and(|results|results.values().all(|item|
+                            item["ok"].as_bool()==Some(true) && item["skipped"].as_bool()!=Some(true)));
                         let summary = if let Some(dsh) = v.pointer("/results/dsh") {
                             let state = dsh
                                 .get("state")
@@ -2235,7 +2241,7 @@ impl ApiHub {
                                 .unwrap_or_default();
                             format!("双核探测完成: DSH={state} (延迟 {ms}{err})")
                         } else {
-                            format!("双核探测完成 ({path})")
+                            if ok {format!("双核探测完成 ({path})")} else {"有对端未通过本轮探测，请核对状态".to_owned()}
                         };
                         outcome = Some((ok, summary));
                         break;
@@ -7136,6 +7142,7 @@ impl ApiHub {
     pub fn enhance_composer_prompt(
         &self,
         req_id: u64,
+        local_only: bool,
         text: String,
         session_id: String,
         workspace_hint: String,
@@ -7148,6 +7155,7 @@ impl ApiHub {
         self.rt.spawn(async move {
             let body = serde_json::to_vec(&json!({
                 "text": text,
+                "localOnly": local_only,
                 "sessionId": session_id,
                 "workspaceHint": workspace_hint,
                 "provider": provider,
@@ -7165,9 +7173,51 @@ impl ApiHub {
             send_ext(
                 &tx_ext,
                 &repaint,
-                ApiExtEvent::ComposerEnhanced { req_id, result: res },
+                ApiExtEvent::ComposerEnhanced { req_id, session_id, result: res },
             );
         });
+    }
+
+    pub(crate) fn echo_workspace_summary(&self) -> Receiver<Result<EchoWorkspaceResponse, String>> {
+        let (tx,rx)=mpsc::channel();
+        let cfg=Arc::clone(&self.cfg);
+        let repaint=Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move{
+            let reply=request_json_lenient::<EchoWorkspaceResponse>(&cfg,Method::GET,"/api/echo/workspace",
+                None,Duration::from_secs(6)).await;
+            let _=tx.send(reply);
+            notify_repaint(&repaint);
+        });
+        rx
+    }
+
+    /// Fixed local endpoints, no caller-supplied URL. One response belongs
+    /// to a single pending panel operation rather than the global event queue.
+    pub(crate) fn onechat_request(
+        &self, topic: Option<&str>, payload: Option<Value>, local_advice: bool,
+    ) -> Receiver<Result<Value, String>> {
+        let (tx, rx) = mpsc::channel();
+        let cfg = Arc::clone(&self.cfg);
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let route = match (&payload, topic) {
+            (Some(body), _) if local_advice && body["text"].as_str().is_some_and(|s| s.trim().is_empty()) =>
+                "/api/composer/predict".to_owned(),
+            (Some(_), _) if local_advice => "/api/composer/enhance".to_owned(),
+            (Some(_), _) => "/api/onechat".to_owned(),
+            (None, Some(id)) => format!("/api/onechat?topic={}",encode_segment(id)),
+            (None, None) => "/api/onechat?timeline=1".to_owned(),
+        };
+        self.rt.spawn(async move {
+            let body = payload.map(|mut value| {
+                if local_advice { value["localOnly"] = Value::Bool(true); }
+                value.to_string().into_bytes()
+            });
+            let method=if body.is_some(){Method::POST}else{Method::GET};
+            let reply=request_json_lenient::<Value>(&cfg, method, &route, body, Duration::from_secs(16)).await;
+            let _ = tx.send(reply);
+            notify_repaint(&repaint);
+        });
+        rx
     }
 
     // ── 14. Wave 4 · 主题工坊打包 / 导入 / 社区 PR 投稿 / 活体 MicroRig 校验 ──
@@ -9540,6 +9590,19 @@ fn extract_error_text(status: StatusCode, body: &[u8]) -> String {
     format!("HTTP {}", status.as_u16())
 }
 
+fn confirmed_snapshot_id(v:&Value) -> Option<&str> {
+    if !v.get("ok")?.as_bool()? {return None;}
+    v.pointer("/snapshot/id").or_else(||v.pointer("/snapshot/snapshotId"))
+        .and_then(Value::as_str).map(str::trim).filter(|id|!id.is_empty())
+}
+
+fn confirmed_probe(v:&Value)->bool {
+    v.get("ok").and_then(Value::as_bool)==Some(true) &&
+        v.get("results").and_then(Value::as_object).is_some_and(|rows| !rows.is_empty() &&
+            rows.values().all(|r|r.is_object()&&(r.get("ok").and_then(Value::as_bool).is_some()
+                ||r.get("state").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()))))
+}
+
 /// Only local, idempotent catalogue reads use this recovery path. Do not
 /// replay a turn, a model switch, or a tool action after a transport failure.
 fn catalogue_transport_error(error: &str) -> bool {
@@ -9716,7 +9779,8 @@ async fn http_request_once(
                 .map_err(|e| format!("构造请求失败: {e}"))
         };
 
-        // 优先尝试复用空闲 Keep-Alive 连接；若复用连接恰好被服务端关闭，透明新建连接重试 1 次。
+        // An idle connection may close before dispatch. Once sent, a write
+        // with no response must be reconciled rather than replayed.
         let mut sender = match take_pooled_conn(&connect_addr) {
             Some(mut pooled) => {
                 if pooled.ready().await.is_ok() {
@@ -9743,7 +9807,9 @@ async fn http_request_once(
                                 collected.to_bytes().to_vec(),
                             ));
                         }
-                        Err(_) => dial_loopback_http1(&connect_addr, connect_timeout).await?,
+                        Err(_) if method_ref==Method::GET || method_ref==Method::HEAD =>
+                            dial_loopback_http1(&connect_addr, connect_timeout).await?,
+                        Err(_) => return Err("写入结果未确认，未自动重发。请先刷新状态核对结果。".into()),
                     }
                 } else {
                     dial_loopback_http1(&connect_addr, connect_timeout).await?
@@ -9780,7 +9846,7 @@ async fn http_request_once(
         .map_err(|_| format!("请求超时 ({}ms): {path_for_err}", timeout.as_millis()))?
 }
 
-/// 纯本机 HTTP/1.1 Keep-Alive 请求执行器（TCP_NODELAY + 回环连接复用 + 断连/401 自动热刷新 token 重试 1 次，零 OpenSSL 依赖）。
+/// 本机 HTTP。读取断线可以重试，写请求只在明确返回 401 且令牌已变化后重试。
 pub async fn http_request(
     cfg: &ApiClientConfig,
     method: Method,
@@ -10068,6 +10134,43 @@ mod v160_api_tests {
             events[6],
             TurnStreamEvent::End { steps: Some(1), .. }
         ));
+    }
+
+    #[test]
+    fn missing_receipts_never_report_success(){
+        for v in [Value::Null,json!({}),json!({"ok":true}),json!({"ok":false,"snapshot":{"id":"S"}})] {
+            assert!(confirmed_snapshot_id(&v).is_none());
+            assert!(!confirmed_probe(&v));
+        }
+        assert_eq!(confirmed_snapshot_id(&json!({"ok":true,"snapshot":{"id":"S"}})),Some("S"));
+        assert!(confirmed_probe(&json!({"ok":true,"results":{"peer":{"state":"online"}}})));
+        assert!(!confirmed_probe(&json!({"ok":true,"results":{}})));
+    }
+
+    #[test]
+    fn lost_post_response_is_never_sent_again_on_a_fresh_connection(){
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let addr=listener.local_addr().unwrap();
+        let server=std::thread::spawn(move||{
+            let (mut socket,_)=listener.accept().unwrap();
+            assert!(read_http_request_blocking(&mut socket).starts_with("GET /warm "));
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}").unwrap();
+            assert!(read_http_request_blocking(&mut socket).starts_with("POST /once "));
+            drop(socket);
+            listener.set_nonblocking(true).unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+            assert!(listener.accept().is_err(),"a second connection would replay the mutation");
+        });
+        let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async{
+            let addr=addr.to_string();
+            let request=|method,path:&str|http_request_once(addr.clone(),addr.clone(),method,
+                path.to_owned(),Bytes::new(),None,Duration::from_secs(4));
+            assert!(request(Method::GET,"/warm").await.is_ok());
+            let err=request(Method::POST,"/once").await.unwrap_err();
+            assert!(err.contains("未自动重发"));
+        });
+        server.join().unwrap();
     }
 
     #[test]

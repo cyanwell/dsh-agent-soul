@@ -28,6 +28,13 @@ pub fn bold_text(s: impl Into<String>, size: f32, color: Color32) -> RichText {
         .color(color)
 }
 
+/// Safe while a new renderer is still registering the application's fonts.
+pub fn scoped_bold(ui: &Ui, text:impl Into<String>, size:f32, color:Color32)->RichText {
+    RichText::new(text.into()).font(FontId::new(
+        scaled_px(size.max(type_scale::MICRO)),bold_family_for(ui.ctx()),
+    )).color(color)
+}
+
 /// 展示衬线标题富文本（自动使用 `FontFamily::Name("Serif")`，自动响应 `font_scale`）。
 #[allow(dead_code)]
 #[inline]
@@ -241,6 +248,120 @@ pub fn paint_themed_control_surface(
     }
 }
 
+/// 次世代 ION 星潮全站通用液态光学胶囊（带 L1 背景模糊折射、3 通道 Cauchy 色散缘、弯月高光与点击冲击波）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_ion_liquid_pill(
+    painter: &Painter,
+    rect: Rect,
+    tp: &ThemePalette,
+    accent: Color32,
+    active: bool,
+    hovered: bool,
+    pressed: bool,
+    radius_override: Option<f32>,
+) -> Color32 {
+    let inset = if pressed && active_motion_mode() == MotionMode::Full {
+        0.9
+    } else {
+        0.0
+    };
+    let draw_r = rect.shrink(inset);
+    if draw_r.width() < 2.0 || draw_r.height() < 2.0 {
+        return tp.text_primary;
+    }
+    let radius = radius_override.unwrap_or_else(|| (draw_r.height() * 0.42).min(12.0));
+    let focus_solid = crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode());
+    let off_or_lite = crate::theme::is_low_power_lite_mode()
+        || active_motion_mode() == MotionMode::Off
+        || focus_solid;
+    let hov_k = if hovered { 1.0_f32 } else { 0.0 };
+    let ylw = crate::ion::ION_TACTICAL_YELLOW;
+    let ylw_ink = crate::ion::ION_TACTICAL_INK;
+    let chamfer_sz = (draw_r.height() * 0.28).clamp(5.0, 9.5);
+    let corner_micro = (chamfer_sz * 0.26).clamp(1.2, 2.5);
+    let fill_base = if active {
+        if hovered { Color32::from_rgb(0xFF, 0xEC, 0x4A) } else { ylw }
+    } else if hovered {
+        palette::mix_color(tp.bg_elevated, accent, 0.24, if focus_solid { 255 } else { 222 })
+    } else {
+        palette::mix_color(Color32::from_rgb(0x07, 0x15, 0x29), accent, 0.07, if focus_solid { 255 } else { 206 })
+    };
+    let hover_pos = painter.ctx().input(|i| i.pointer.hover_pos());
+    let mut style = SdfSurfaceStyle::from_theme(
+        tp,
+        Some(radius),
+        Some(fill_base),
+        Some(if active { ylw } else { accent }),
+        None,
+        true,
+        hover_pos,
+    );
+    style.shape = soul_gfx::ClipShape::Chamfer45 {
+        corners: [chamfer_sz, corner_micro, chamfer_sz, corner_micro],
+    };
+    style.border_width = if active { 1.15 } else if hovered { 1.25 } else { 0.95 };
+    style.border_color = if active {
+        ylw
+    } else {
+        palette::with_alpha(accent, if hovered { 228 } else { 132 })
+    };
+    style.border_color_alt = if active {
+        palette::with_alpha(Color32::WHITE, 210)
+    } else {
+        palette::with_alpha(tp.accent_secondary, if hovered { 224 } else { 122 })
+    };
+    style.dual_rail_glow = if off_or_lite {
+        0.0
+    } else if active {
+        0.30
+    } else {
+        0.16 + 0.28 * hov_k
+    };
+    style.shadow_blur = if off_or_lite {
+        0.0
+    } else if active {
+        10.0
+    } else {
+        6.0 + 4.0 * hov_k
+    };
+    style.shadow_offset = vec2(0.0, if active { 2.5 } else { 2.0 });
+    style.shadow_color = palette::with_alpha(
+        if active { ylw } else { tp.bg_deep },
+        if active { 46 } else { 98 },
+    );
+    if !off_or_lite {
+        style = style.with_inner_l1_glass(tp, if active { 0.42 } else { 0.92 });
+        style.caustic_gain = if active { 0.55 } else { 0.78 + 0.22 * hov_k };
+        style.ion_tactical_ticks = if !active && (hovered || (draw_r.width() >= 96.0 && draw_r.height() >= 28.0)) {
+            0.84
+        } else {
+            0.0
+        };
+        style.glass_gloss = 0.88;
+        style.top_border_boost = 1.0;
+    }
+    soul_gfx::paint_sdf_surface(painter, draw_r, &style);
+    if !off_or_lite && draw_r.width() > 22.0 {
+        let pad_l = chamfer_sz + 2.0;
+        let pad_r = corner_micro + 2.0;
+        painter.line_segment(
+            [
+                pos2(draw_r.left() + pad_l, draw_r.top() + 1.0),
+                pos2(draw_r.right() - pad_r, draw_r.top() + 1.0),
+            ],
+            Stroke::new(
+                1.0_f32,
+                palette::with_alpha(Color32::WHITE, if active || hovered { 196 } else { 116 }),
+            ),
+        );
+    }
+    if active {
+        ylw_ink
+    } else {
+        tp.text_primary
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_themed_control_surface_shapes(
     rect: Rect,
@@ -264,59 +385,62 @@ fn build_themed_control_surface_shapes(
     let is_cta = matches!(role, ControlRole::PrimaryCta | ControlRole::DangerCta);
 
     if crate::ion::active(tp) {
+        let focus_solid = crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode());
+        let off_or_lite = crate::theme::is_low_power_lite_mode()
+            || active_motion_mode() == MotionMode::Off
+            || focus_solid;
         if !active && !hovered && is_nav {
-            // 静息导航不再完全短路：保留一条极淡底轨微光，维持 ION 的方位连续感。
             let y = rect.bottom() - 1.0;
             shapes.push(Shape::line_segment(
                 [
-                    pos2(rect.left() + rect.width() * 0.32, y),
-                    pos2(rect.right() - rect.width() * 0.32, y),
+                    pos2(rect.left() + rect.width() * 0.28, y),
+                    pos2(rect.right() - rect.width() * 0.28, y),
                 ],
-                Stroke::new(1.0_f32, palette::with_alpha(tp.specular_rim, 26)),
+                Stroke::new(1.0_f32, palette::with_alpha(tp.specular_rim, 44)),
             ));
             return shapes;
         }
-        let rounded = CornerRadius::same((rect.height() * 0.46).min(16.).round() as u8);
+        let rad = radius_override.unwrap_or_else(|| (rect.height() * 0.46).min(16.0));
         let alpha = if active {
-            230
+            228
         } else if hovered {
-            205
+            204
         } else {
-            143
+            168
         };
         let tint = if active {
-            0.19
+            0.24
         } else if hovered {
-            0.115
+            0.14
         } else {
-            0.036
+            0.06
         };
         let base = palette::mix_color(tp.bg_elevated, cta_col, tint, alpha);
-        shapes.push(Shape::rect_filled(rect, rounded, base));
-        let ink = if active || hovered {
-            cta_col
-        } else {
-            tp.specular_rim
-        };
-        let a = if active {
-            116
-        } else if hovered {
-            82
-        } else {
-            42
-        };
-        if !is_nav {
-            shapes.push(Shape::rect_stroke(
-                rect,
-                rounded,
-                Stroke::new(0.85_f32, palette::with_alpha(ink, a)),
-                StrokeKind::Inside,
-            ));
+        let mut st = SdfSurfaceStyle::from_theme(
+            tp,
+            Some(rad),
+            Some(base),
+            Some(cta_col),
+            None,
+            true,
+            None,
+        );
+        st.shape = soul_gfx::ClipShape::RoundedRect { radius: rad };
+        st.border_width = if active || hovered { 1.15 } else { 0.88 };
+        st.border_color = palette::with_alpha(cta_col, if active { 220 } else if hovered { 180 } else { 88 });
+        st.border_color_alt = palette::with_alpha(tp.accent_secondary, if active || hovered { 186 } else { 84 });
+        st.dual_rail_glow = if off_or_lite { 0.0 } else if active { 0.28 } else if hovered { 0.18 } else { 0.08 };
+        if !off_or_lite {
+            st = st.with_inner_l1_glass(tp, 0.82);
+            st.caustic_gain = if active { 0.86 } else { 0.64 };
+            st.ion_tactical_ticks = if rect.width() >= 96.0 && rect.height() >= 28.0 { 0.56 } else { 0.0 };
         }
+        shapes.extend(soul_gfx::build_sdf_surface_shapes(rect, &st));
         if is_nav && active {
-            let size = vec2((rect.width() * 0.32).clamp(12., 34.), 2.);
+            let size = vec2((rect.width() * 0.36).clamp(14., 42.), 2.2);
             let b = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 1.5), size);
             shapes.push(Shape::rect_filled(b, CornerRadius::same(2), cta_col));
+            shapes.push(Shape::circle_filled(pos2(rect.center().x, rect.bottom() - 1.5), 2.8, Color32::WHITE));
         }
         return shapes;
     }
@@ -723,7 +847,10 @@ pub fn block_card(
 ) {
     // TideArc 蓝图纸面扁平模式（仅在未显式指定七大表面材质工艺时启用；
     // 一旦用户在五维深度工坊选定具体材质工艺，立即穿透走完整 SDF + 工艺微饰管线）。
-    if crate::theme::is_tide_arc_shell() && crate::theme::active_surface_style_override().is_none() {
+    if crate::theme::is_tide_arc_shell()
+        && crate::theme::active_surface_style_override().is_none()
+        && !crate::ion::active(tp)
+    {
         let tokens = crate::tide_r2::ArcBlueprintTokens::from_palette(
             tp,
             tp.id == ThemeId::TideLetterR2,
@@ -778,20 +905,45 @@ pub fn block_card(
         )
     });
     if crate::ion::active(tp) {
-        // ION 克制保留一条细左强调轨（而非全透明短路），让激活卡片仍有方位锚点。
+        // ION 星潮次世代液态光学卡片：受控 L1 折射模糊 + 焦散色散棱镜缘 + 边缘微露珠 + 四角光学微角标
         style.left_bar_color = left_bar.unwrap_or_else(|| {
-            palette::with_alpha(tp.accent_primary, if tp.is_light { 96 } else { 128 })
+            palette::with_alpha(tp.accent_primary, if tp.is_light { 112 } else { 156 })
         });
-        style.left_bar_width = 2.0;
+        style.left_bar_width = 2.2;
         style.shape = soul_gfx::ClipShape::RoundedRect { radius: 18. };
-    }
-    // 暗色主题去线框牢笼：非悬停容器级描边收敛为低透明 hairline，把高对比留给左强调条与聚焦态
-    if !tp.is_light && !tp.use_chamfer && hover_pos.is_none_or(|m| !rect.contains(m)) {
+        let hov_card = hover_pos.is_some_and(|m| rect.contains(m));
+        style.border_color = palette::with_alpha(
+            tp.accent_primary,
+            if hov_card { 218 } else { 142 },
+        );
+        style.border_color_alt = palette::with_alpha(
+            tp.accent_secondary,
+            if hov_card { 202 } else { 126 },
+        );
+        style.border_width = if hov_card { 1.15 } else { 0.95 };
+        if !crate::theme::is_low_power_lite_mode()
+            && !crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+            && active_motion_mode() != MotionMode::Off
+        {
+            style = style.with_inner_l1_glass(tp, 0.92);
+            style.caustic_gain = if hov_card { 0.94 } else { 0.78 };
+            style.ion_tactical_ticks = 0.78;
+            style.dual_rail_glow = if hov_card { 0.34 } else { 0.14 };
+            style.glass_gloss = 0.88;
+            style.top_border_boost = 0.95;
+            style.shadow_blur = if hov_card { 16.0 } else { 10.0 };
+        } else {
+            style = apply_embedded_relief(style, tp);
+            style.border_color = palette::with_alpha(tp.hairline, 110);
+            style.dual_rail_glow = 0.0;
+        }
+    } else if !tp.is_light && !tp.use_chamfer && hover_pos.is_none_or(|m| !rect.contains(m)) {
         style.border_color = palette::with_alpha(tp.hairline, 70);
         style.border_width = style.border_width.min(0.85);
     }
-    // LG-002 光学纠偏：嵌套业务卡关闭二次 L1 模糊与大投影，改用高对比磨砂浮雕面（对比度保底 >= 10:1）
-    style = apply_embedded_relief(style, tp);
+    if !crate::ion::active(tp) {
+        style = apply_embedded_relief(style, tp);
+    }
     let mut reticle_expand = 0.0_f32;
     if eff_surface == crate::theme::SurfaceStyleOverride::TacticalHud
         && !crate::theme::is_low_power_lite_mode()
@@ -1024,6 +1176,7 @@ pub(crate) fn apply_l1_glass_if_enabled(
 ) -> SdfSurfaceStyle {
     if crate::theme::is_low_power_lite_mode()
         || crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+        || active_motion_mode() == MotionMode::Off
     {
         style.surface_role = SurfaceRole::Solid;
         style.blur_layer = BlurSourceLayer::None;
@@ -1044,6 +1197,9 @@ pub(crate) fn apply_l1_glass_if_enabled(
         return style;
     }
     style = style.with_outer_l1_glass(tp);
+    if style.blur_layer == BlurSourceLayer::None {
+        return style;
+    }
     style.surface_role = SurfaceRole::FloatingChrome;
     style.blur_layer = BlurSourceLayer::L1StageBackdrop;
     style.blur_mix = style.blur_mix.max(min_blur_mix.clamp(0.0, 0.56));
@@ -1270,7 +1426,16 @@ pub(crate) fn paint_fresnel_top_edge(painter: &Painter, rect: Rect, radius: f32,
 
 /// 左侧目录/记忆轨真 L1 玻璃底板样式（玻璃主题走 L1 奶油模糊+菲涅耳边；Focus/低功耗/纸面自动回退净底）。
 pub(crate) fn l1_glass_rail_style(tp: &ThemePalette, hover_pos: Option<Pos2>) -> SdfSurfaceStyle {
-    let fill = palette::with_alpha(tp.surface_0, if tp.is_light { 224 } else { 196 });
+    let fill = palette::with_alpha(
+        tp.surface_0,
+        if tp.is_light {
+            224
+        } else if crate::ion::active(tp) {
+            158
+        } else {
+            196
+        },
+    );
     let mut style = crate::theme::with_active_theme_overrides(|ov| {
         SdfSurfaceStyle::from_theme_with_overrides(
             tp,
@@ -1286,6 +1451,22 @@ pub(crate) fn l1_glass_rail_style(tp: &ThemePalette, hover_pos: Option<Pos2>) ->
     style.border_color = palette::with_alpha(tp.hairline, if tp.is_light { 105 } else { 72 });
     style.border_width = 0.8;
     let mut s = apply_l1_glass_if_enabled(style, tp, 0.36);
+    if crate::ion::active(tp)
+        && s.blur_layer != soul_gfx::BlurSourceLayer::None
+        && !crate::theme::is_low_power_lite_mode()
+        && !crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+        && active_motion_mode() != MotionMode::Off
+    {
+        s.shape = soul_gfx::ClipShape::Chamfer45 { corners: [12.0, 2.5, 12.0, 2.5] };
+        s.border_color = palette::with_alpha(tp.accent_primary, 152);
+        s.border_color_alt = palette::with_alpha(tp.accent_secondary, 134);
+        s.border_width = 1.05;
+        s.dual_rail_glow = 0.20;
+        s.caustic_gain = 0.88;
+        s.ion_tactical_ticks = 0.88;
+        s.refraction_strength = tp.glass_refraction.clamp(0.0, 0.06);
+        s.blur_mix = s.blur_mix.max(0.42);
+    }
     if s.surface_role == SurfaceRole::FloatingChrome {
         s.surface_role = SurfaceRole::OuterShell;
         s.shadow_blur = 0.0;
@@ -1324,6 +1505,53 @@ pub(crate) fn build_sliding_vertical_blade_shapes(
         pos2(target_rect.left(), y_val),
         vec2(target_rect.width(), draw_h),
     );
+    let tp_now = active_palette();
+    if crate::ion::active(&tp_now) && eff_mode != MotionMode::Off {
+        let ylw = crate::ion::ION_TACTICAL_YELLOW;
+        let lag_dy = (target_rect.top() - y_val).abs();
+        let neck_stretch = (lag_dy * 0.65).clamp(0.0, 56.0);
+        let pts = soul_gfx::fallback_cpu::build_shape_perimeter_points(
+            mist_rect,
+            soul_gfx::ClipShape::Chamfer45 { corners: [7.0, 1.5, 7.0, 1.5] },
+        );
+        let mut shapes = vec![
+            Shape::convex_polygon(
+                pts,
+                palette::with_alpha(accent, 34),
+                Stroke::new(0.85_f32, palette::with_alpha(accent, 128)),
+            ),
+            Shape::rect_filled(
+                Rect::from_min_size(
+                    pos2(mist_rect.left(), mist_rect.top() + 3.0),
+                    vec2(3.2, (draw_h - 6.0).max(8.0)),
+                ),
+                CornerRadius::same(1),
+                ylw,
+            ),
+        ];
+        // Smooth-Min 粘连拉伸水珠颈 + 分裂微珠（切换 Tab 瞬间拉伸，落地融回 0Hz）
+        if neck_stretch > 2.0 {
+            let dir = (target_rect.top() - y_val).signum();
+            let mid_x = mist_rect.left() + 1.6;
+            let anchor_y = y_val + draw_h * 0.5;
+            let trail_y = anchor_y + dir * neck_stretch;
+            shapes.push(Shape::line_segment(
+                [pos2(mid_x, anchor_y), pos2(mid_x, trail_y)],
+                Stroke::new(4.2_f32, palette::with_alpha(accent, 118)),
+            ));
+            shapes.push(Shape::circle_filled(
+                pos2(mid_x, trail_y),
+                (3.8 - (neck_stretch / 56.0) * 1.6).max(1.8),
+                palette::with_alpha(ylw, 210),
+            ));
+            shapes.push(Shape::circle_filled(
+                pos2(mid_x + 4.5, anchor_y + dir * neck_stretch * 0.55),
+                2.0,
+                palette::with_alpha(Color32::WHITE, 195),
+            ));
+        }
+        return shapes;
+    }
     vec![
         Shape::rect_filled(mist_rect, CornerRadius::same(4), palette::with_alpha(accent, 22)),
         Shape::rect_filled(
@@ -1382,6 +1610,45 @@ pub fn primary_button(
     let ring_t = ui_motion::oneshot_ring_progress(ui.ctx(), ring_id, ring_seq);
     let draw_rect = visual_press_rect(ui.ctx(), resp.id, rect, resp.is_pointer_button_down_on());
     if ui.is_rect_visible(rect) {
+        if crate::ion::active(_tp) {
+            let p = ui.painter();
+            let fg_ion = paint_ion_liquid_pill(
+                p,
+                draw_rect,
+                _tp,
+                accent,
+                true,
+                resp.hovered(),
+                resp.is_pointer_button_down_on(),
+                None,
+            );
+            let total_content_w = diamond_slot + galley.size().x;
+            let start_x = draw_rect.center().x - total_content_w * 0.5 - 1.5;
+            let dc = pos2(start_x + 4.0, draw_rect.center().y);
+            let dr = 3.6;
+            p.add(Shape::convex_polygon(
+                vec![
+                    pos2(dc.x, dc.y - dr),
+                    pos2(dc.x + dr, dc.y),
+                    pos2(dc.x, dc.y + dr),
+                    pos2(dc.x - dr, dc.y),
+                ],
+                Color32::from_rgb(0xFF, 0xE1, 0x00),
+                Stroke::NONE,
+            ));
+            p.galley(
+                pos2(start_x + diamond_slot, draw_rect.center().y - galley.size().y * 0.5),
+                galley,
+                fg_ion,
+            );
+            if ring_t > 0.001 && ring_t < 0.999 {
+                paint_star_gold_ripple(p, draw_rect.center(), (draw_rect.height() * 0.52).max(9.0), ring_t);
+            }
+            if resp.has_focus() {
+                paint_focus_ring(p, rect, (rect.height() * 0.46).min(16.0), _tp);
+            }
+            return resp;
+        }
         let cut = (draw_rect.height() * 0.24).clamp(4.0, 7.0);
         let poly = vec![
             draw_rect.left_top(),
@@ -1621,12 +1888,37 @@ pub fn interactive_chip(
         resp.hovered(),
         ui_motion::ION_FEEDBACK_SEC,
     );
-    let act = ui_motion::animate_bool(ui.ctx(), resp.id.with("ichip_act"), active, 0.16);
+    let component = crate::theme::active_ui_preset().style_for(tp.id.as_str());
+    let act = ui_motion::animate_bool(ui.ctx(), resp.id.with("ichip_act"), active, f32::from(component.motion_ms) / 1000.0);
     let draw_rect = visual_press_rect(ui.ctx(), resp.id, rect, resp.is_pointer_button_down_on());
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let cr = CornerRadius::same(tp.chip_radius());
+        if crate::ion::active(tp) {
+            let text_col = paint_ion_liquid_pill(
+                p,
+                draw_rect,
+                tp,
+                accent,
+                active,
+                resp.hovered(),
+                resp.is_pointer_button_down_on(),
+                Some((draw_rect.height() * 0.48).min(14.0)),
+            );
+            p.galley(
+                pos2(
+                    draw_rect.center().x - galley.size().x * 0.5,
+                    draw_rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                text_col,
+            );
+            if resp.has_focus() {
+                paint_focus_ring(p, rect, (draw_rect.height() * 0.48).min(14.0), tp);
+            }
+            return resp;
+        }
+        let cr = CornerRadius::same(tp.chip_radius().min(component.radius as u8));
         let mix_t = (0.16 * act + 0.08 * hov).clamp(0.0, 0.28);
         let fill = palette::mix_color(
             tp.surface_2,
@@ -3591,18 +3883,36 @@ pub fn paint_glass_panel(
         .input(|i| i.pointer.hover_pos())
         .filter(|&m| rect.expand(56.0).contains(m));
     let acc = if top_shimmer { Some(accent) } else { None };
-    let style = apply_embedded_relief(
-        SdfSurfaceStyle::from_theme(
-            &tp,
-            radius_override,
-            Some(eff_fill),
-            acc,
-            None,
-            top_shimmer,
-            hover_pos,
-        ),
+    let mut style = SdfSurfaceStyle::from_theme(
         &tp,
+        radius_override,
+        Some(eff_fill),
+        acc,
+        None,
+        top_shimmer,
+        hover_pos,
     );
+    if crate::ion::active(&tp)
+        && !crate::theme::is_low_power_lite_mode()
+        && !crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+        && active_motion_mode() != MotionMode::Off
+    {
+        style = style.with_inner_l1_glass(&tp, 0.88);
+        style.shape = soul_gfx::ClipShape::Chamfer45 {
+            corners: [9.0, 2.0, 9.0, 2.0],
+        };
+        if !tp.is_light {
+            let [tr, tg, tb, ta] = style.fill_top.to_srgba_unmultiplied();
+            let [br, bg, bb, ba] = style.fill_bottom.to_srgba_unmultiplied();
+            style.fill_top = Color32::from_rgba_unmultiplied(tr, tg, tb, ta.min(182));
+            style.fill_bottom = Color32::from_rgba_unmultiplied(br, bg, bb, ba.min(182));
+        }
+        style.caustic_gain = 0.82;
+        style.ion_tactical_ticks = 0.85;
+        style.dual_rail_glow = 0.22;
+    } else {
+        style = apply_embedded_relief(style, &tp);
+    }
     soul_gfx::paint_sdf_surface(painter, rect, &style);
 }
 
@@ -4434,18 +4744,36 @@ fn build_glass_panel_shapes(
         Some(radius)
     };
     let acc = if top_shimmer { Some(accent) } else { None };
-    let style = apply_embedded_relief(
-        SdfSurfaceStyle::from_theme(
-            &tp,
-            radius_override,
-            Some(eff_fill),
-            acc,
-            None,
-            top_shimmer,
-            None,
-        ),
+    let mut style = SdfSurfaceStyle::from_theme(
         &tp,
+        radius_override,
+        Some(eff_fill),
+        acc,
+        None,
+        top_shimmer,
+        None,
     );
+    if crate::ion::active(&tp)
+        && !crate::theme::is_low_power_lite_mode()
+        && !crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+        && active_motion_mode() != MotionMode::Off
+    {
+        style = style.with_inner_l1_glass(&tp, 0.88);
+        style.shape = soul_gfx::ClipShape::Chamfer45 {
+            corners: [9.0, 2.0, 9.0, 2.0],
+        };
+        if !tp.is_light {
+            let [tr, tg, tb, ta] = style.fill_top.to_srgba_unmultiplied();
+            let [br, bg, bb, ba] = style.fill_bottom.to_srgba_unmultiplied();
+            style.fill_top = Color32::from_rgba_unmultiplied(tr, tg, tb, ta.min(182));
+            style.fill_bottom = Color32::from_rgba_unmultiplied(br, bg, bb, ba.min(182));
+        }
+        style.caustic_gain = 0.82;
+        style.ion_tactical_ticks = 0.85;
+        style.dual_rail_glow = 0.22;
+    } else {
+        style = apply_embedded_relief(style, &tp);
+    }
     soul_gfx::build_sdf_surface_shapes(rect, &style)
 }
 
@@ -4832,7 +5160,7 @@ pub fn action_pill_button_enabled(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
-        if crate::theme::is_tide_arc_shell() {
+        if crate::theme::is_tide_arc_shell() && !crate::ion::active(&tp) {
             if primary && enabled && icon.is_none() {
                 return primary_button(ui, &tp, label, accent);
             }
@@ -4910,6 +5238,41 @@ pub fn action_pill_button_enabled(
                         fg,
                     );
                 }
+            }
+            return response;
+        }
+        if crate::ion::active(&tp) && enabled {
+            let fg = paint_ion_liquid_pill(
+                p,
+                draw_rect,
+                &tp,
+                accent,
+                primary,
+                response.hovered(),
+                response.is_pointer_button_down_on(),
+                None,
+            );
+            let mut x = draw_rect.left() + pad_x;
+            if let Some(kind) = icon {
+                paint_icon(
+                    p,
+                    pos2(x + icon_sz * 0.5, draw_rect.center().y),
+                    icon_sz,
+                    kind,
+                    fg,
+                    elapsed,
+                );
+                x += icon_sz + gap;
+            }
+            if !label.is_empty() {
+                p.galley(
+                    pos2(x, draw_rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    fg,
+                );
+            }
+            if response.has_focus() {
+                paint_focus_ring(p, rect, (rect.height() * 0.46).min(16.0), &tp);
             }
             return response;
         }
@@ -5557,7 +5920,8 @@ pub fn micro_pill_button(ui: &mut Ui, label: &str, accent: Color32, primary: boo
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let hov = ui_motion::animate_bool(ui.ctx(), resp.id.with("mpill_hov"), resp.hovered(), 0.12);
+    let component = crate::theme::active_ui_preset().style_for(tp.id.as_str());
+    let hov = ui_motion::animate_bool(ui.ctx(), resp.id.with("mpill_hov"), resp.hovered(), f32::from(component.motion_ms)*0.00075);
     if ui.is_rect_visible(rect) {
         let rect = if crate::ion::active(&tp) {
             visual_press_rect(
@@ -5960,19 +6324,32 @@ pub fn styled_dropdown(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let cr = CornerRadius::same(tp.chip_radius());
-        let fill = palette::mix_color(
-            tp.bg_input,
-            accent,
-            (0.06 * hov + 0.08 * open_t).clamp(0.0, 0.18),
-            if tp.is_light { 244 } else { 232 },
-        );
-        let bd = if is_open || resp.hovered() {
-            palette::with_alpha(accent, 195)
+        if crate::ion::active(&tp) {
+            let _ = paint_ion_liquid_pill(
+                p,
+                rect,
+                &tp,
+                accent,
+                is_open,
+                resp.hovered(),
+                resp.is_pointer_button_down_on(),
+                Some((rect.height() * 0.46).min(14.0)),
+            );
         } else {
-            tp.hairline
-        };
-        p.rect_filled(rect, cr, fill);
-        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, bd), StrokeKind::Inside);
+            let fill = palette::mix_color(
+                tp.bg_input,
+                accent,
+                (0.06 * hov + 0.08 * open_t).clamp(0.0, 0.18),
+                if tp.is_light { 244 } else { 232 },
+            );
+            let bd = if is_open || resp.hovered() {
+                palette::with_alpha(accent, 195)
+            } else {
+                tp.hairline
+            };
+            p.rect_filled(rect, cr, fill);
+            p.rect_stroke(rect, cr, Stroke::new(1.0_f32, bd), StrokeKind::Inside);
+        }
 
         let text_clip = Rect::from_min_max(
             pos2(rect.left() + 10.0, rect.top() + 2.0),

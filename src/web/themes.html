@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="agentsoul-build" content="0.0.0">
-<title>AgentSoul · 4-Tab 主题中心与五维视觉工坊</title>
+<title>AgentSoul · 外观与主题中心</title>
 <link rel="stylesheet" href="/shared/tokens.css">
 <link rel="stylesheet" href="/shared/base.css">
 <link rel="stylesheet" href="/shared/components.css">
@@ -367,7 +367,7 @@
     gap: 16px;
   }
 
-  /* ── 3.5 P3R 九角色 18×4K 黄金双栏速切舞台（28% 列表 + 72% LIVE STAGE PREVIEW） ── */
+  /* ── 3.5 P3R 主题与独立背景（28% 列表 + 72% LIVE STAGE PREVIEW） ── */
   .p3r-showcase {
     position: relative;
     margin-bottom: 20px;
@@ -1349,16 +1349,33 @@
 </style>
 </head>
 <body>
-<div class="as-page tc-page">
-  <!-- 顶部当前主题 Hero 与灵境舞台联动 -->
+<div class="as-page tc-page" data-appearance-center data-appearance-layer="theme">
+  <nav class="as-appearance-levels" aria-label="外观设置层级">
+    <button type="button" data-as-layer="preset" aria-controls="as-presets"><b>01　界面预设</b><span data-as-summary="preset">导航与动效框架</span></button>
+    <button type="button" data-as-layer="theme" aria-controls="as-themes"><b>02　主题</b><span data-as-summary="theme">组件与局部布局</span></button>
+    <button type="button" data-as-layer="wallpaper" aria-controls="as-wallpapers"><b>03　壁纸</b><span data-as-summary="wallpaper">只换背景</span></button>
+  </nav>
+  <section data-as-layer-body="preset" id="as-presets" hidden>
+    <div data-as-layout-panel></div>
+    <aside class="as-appearance-note as-ui-panel">
+      <h2 class="as-ui-title">保持同一主题，切换工作方式</h2>
+      <p>经典工作台以紧凑标签组织各项工具。潮汐来信用侧栏与阅读留白分配空间。ION 用分层导航和光学面板聚焦当前任务。</p>
+      <p>当前预设与壁纸按浏览器保存。已应用的主题通过本机内核同步，切换预设不会改写主题。</p>
+      <button type="button" class="as-ui-button" data-as-layer="theme">查看主题</button>
+    </aside>
+    <section data-component-gallery class="as-ui-panel as-component-gallery" aria-label="组件预览"></section>
+  </section>
+  <section data-as-layer-body="wallpaper" class="as-wp-panel as-ui-panel" data-wallpaper-panel id="as-wallpapers" hidden></section>
+  <div data-as-layer-body="theme" id="as-themes">
+  <p class="as-layer-explain">主题调整组件配色、形状、动效与布局细节。保留当前预设，只想更换背景时请选择「壁纸」。</p>
   <section class="tc-hero" id="tcHero">
     <div class="tc-hero-main">
       <div>
         <div class="tc-hero-kicker">
           <span id="heroKickerCode">ARCHIVE № 17</span>
           <span class="as-pill ok" id="heroStatePill">● 当前生效</span>
-          <span class="as-pill info" id="heroWcagPill">WCAG AAA</span>
-          <span class="as-pill" id="heroCountPill">21 套主题</span>
+          <span class="as-pill info" id="heroWcagPill">正在检查对比度</span>
+          <span class="as-pill" id="heroCountPill">读取主题…</span>
         </div>
         <div class="tc-hero-title-row">
           <h1 class="tc-hero-title" id="heroName">ION · 月蝶星潮</h1>
@@ -1442,8 +1459,8 @@
       </div>
     </div>
 
-    <!-- P3R 九角色 18×4K 黄金双栏速切舞台（消除重复铺排） -->
-    <section class="p3r-showcase" id="p3rDualShowcase" tabindex="0" aria-label="P3R 九角色 18×4K 双画风黄金双栏速切"></section>
+    <!-- P3R 主题与壁纸舞台 -->
+    <section class="p3r-showcase" id="p3rDualShowcase" tabindex="0" aria-label="P3R 主题与背景适配"></section>
 
     <div class="tc-section-label" id="tcGridSectionLabel" style="display:none"></div>
 
@@ -1672,6 +1689,7 @@
       </div>
     </div>
   </section>
+  </div>
 </div>
 
 <!-- 底部实时试穿浮条 (Live Preview Dock) -->
@@ -1692,16 +1710,18 @@
 
 <script type="module">
 import { initShell, toast, themeEngine } from '/shared/shell.js';
+import {mountComponentGallery} from '/shared/ui-components.js';
 import { classifyThemeGroup, P3R_NEGATIVE_SPACE_BG_MAP, isNegativeSpacePortraitBackdrop } from '/shared/theme-engine.js';
 import { apiGet, apiPost, escapeHtml, copyText, formatBytes } from '/shared/api.js';
 import { mountThemeStudio, parseJsonRejectDuplicateKeys } from '/shared/theme-studio.js';
 
-initShell({
+const appearance=initShell({
   active: 'themes',
-  title: 'AgentSoul · 4-Tab 主题中心',
+  title: 'AgentSoul · 外观与主题中心',
   subtitle: '主题画廊 · 社区商店 · 五维调色工坊 · 导入导出与 PR 投稿',
 });
 
+mountComponentGallery(document.querySelector('[data-component-gallery]'));
 const $ = (id) => document.getElementById(id);
 
 const SURFACE_META = {
@@ -2191,14 +2211,14 @@ function renderP3rDualShowcase() {
   host.innerHTML = `
     <div class="p3r-showcase-head">
       <div class="p3r-showcase-title-group">
-        <h2 class="p3r-showcase-title">✦ P3R 九角色 · 18×4K 黄金双栏速切</h2>
-        <span class="as-pill violet">9 位 AI 娘 × 2 画风</span>
-        <span class="p3r-kbd-hint">↑↓ 切角色 · Tab 切画风 · Enter 试穿</span>
+        <h2 class="p3r-showcase-title">P3R 角色主题</h2>
+        <span class="as-pill violet">${roster.length} 个主题 · ${rawPortraitUrl ? "独立竖图可用" : "同图适配"}</span>
+        <span class="p3r-kbd-hint">↑↓ 切角色 · ←→ 切构图 · Tab 移动焦点</span>
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
         <div class="p3r-style-switch" role="tablist" aria-label="P3R 双画风切换">
           <button type="button" class="p3r-style-btn${!isPortrait ? ' active' : ''}" data-p3r-style="allout" role="tab" aria-selected="${!isPortrait}">16:9 总攻击风</button>
-          <button type="button" class="p3r-style-btn${isPortrait ? ' active' : ''}" data-p3r-style="portrait" role="tab" aria-selected="${isPortrait}">2:3 负空间立绘</button>
+          <button type="button" class="p3r-style-btn${isPortrait ? ' active' : ''}" data-p3r-style="portrait" role="tab" aria-selected="${isPortrait}">${rawPortraitUrl ? "竖版立绘" : "留白适配"}</button>
         </div>
         ${collapseBtn}
       </div>
@@ -2212,7 +2232,7 @@ function renderP3rDualShowcase() {
             <div class="p3r-live-kicker">
               <span class="as-dot ok pulse"></span>
               <span>LIVE STAGE PREVIEW</span>
-              <span class="as-pill info" style="font-size:11.5px">${isPortrait ? '2:3 负空间纯色铺底 · CONTAIN' : '16:9 ALL-OUT ATTACK'}</span>
+              <span class="as-pill info" style="font-size:11.5px">${isPortrait ? rawPortraitUrl ? '竖版立绘 · CONTAIN' : '原图留白 · CONTAIN' : '16:9 ALL-OUT ATTACK'}</span>
             </div>
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
               ${statusPill}
@@ -2232,7 +2252,7 @@ function renderP3rDualShowcase() {
               <span class="p3r-live-chip">№ ${escapeHtml(spec.num)} · ${escapeHtml(spec.en)} · ${spec.scheme === 'light' ? '☀ 高调浅色' : '☾ 暗夜战术'}</span>
               ${isPortrait
                 ? `<button type="button" class="p3r-live-chip" data-p3r-copy="${escapeHtml(negBg)}" title="点击复制原生负空间纯色 ${escapeHtml(negBg)}" style="cursor:pointer"><span style="width:10px;height:10px;border-radius:50%;background:${escapeHtml(negBg)};border:1px solid rgba(255,255,255,0.45)"></span>原生纯色 ${escapeHtml(negBg)}</button>`
-                : `<span class="p3r-live-chip">3840×2160 · 16:9</span>`}
+                : `<span class="p3r-live-chip">横向构图</span>`}
             </div>
             <div class="p3r-live-overlay-bot">
               <div>
@@ -2252,7 +2272,8 @@ function renderP3rDualShowcase() {
             </div>
             <div class="p3r-live-actions">
               <button type="button" class="as-btn as-btn-sm ${isPreviewingThis ? 'as-btn-ghost' : ''}" data-p3r-action="preview" data-id="${escapeHtml(theme.id)}">${isPreviewingThis ? '退出试穿' : '实时试穿'}</button>
-              <button type="button" class="as-btn as-btn-sm as-btn-primary" data-p3r-action="apply" data-id="${escapeHtml(theme.id)}">立即应用并同步</button>
+              <button type="button" class="as-btn as-btn-sm as-btn-primary" data-p3r-action="apply" data-id="${escapeHtml(theme.id)}">应用主题并同步</button>
+              <button type="button" class="as-btn as-btn-sm" data-p3r-action="wallpaper" data-id="${escapeHtml(theme.id)}">只换背景</button>
               <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-p3r-action="remix" data-id="${escapeHtml(theme.id)}">五维调色</button>
             </div>
           </div>
@@ -2861,6 +2882,11 @@ $('p3rDualShowcase').addEventListener('click', async (e) => {
   const spec = P3R_ROSTER_SPECS.find((s) => s.id === id) || P3R_ROSTER_SPECS[0];
   const target = themeEngine.findTheme(id);
   const ov = buildP3rOverrides(spec, UI.p3rStyle);
+  if (action === 'wallpaper') {
+    if(themeEngine.getActive().previewing)themeEngine.cancelPreview();
+    if(!await appearance.setWallpaper(id+'/@default'))toast('当前主题没有可独立应用的本地背景','warn',2200);
+    return;
+  }
   if (action === 'preview') {
     const cur = themeEngine.getActive();
     if (cur.previewing && cur.activeThemeId === id) {
@@ -2868,7 +2894,7 @@ $('p3rDualShowcase').addEventListener('click', async (e) => {
       toast('已还原为生效主题', 'info', 1800);
     } else {
       themeEngine.previewTheme(id, ov);
-      toast(`正在试穿「${(target.meta && target.meta.name) || id}」(${UI.p3rStyle === 'portrait' ? '2:3 负空间立绘' : '16:9 总攻击风'})，按 Esc 还原`, 'info', 2400);
+      toast(`正在试穿「${(target.meta && target.meta.name) || id}」(${UI.p3rStyle === 'portrait' ? '留白适配' : '横向构图'})，按 Esc 还原`, 'info', 2400);
     }
   } else if (action === 'apply') {
     await applyThemeWithFeedback(id, ov, `「${(target.meta && target.meta.name) || id}」(${ov.p3rWallpaperSlug})`);
@@ -2901,7 +2927,7 @@ window.addEventListener('keydown', (ev) => {
     return;
   }
   const host = $('p3rDualShowcase');
-  if (!host || host.style.display === 'none' || UI.p3rCollapsed) return;
+  if (!host || !host.contains(ev.target) || host.closest('[hidden]') || host.style.display === 'none' || UI.p3rCollapsed) return;
   const roster = getVisibleP3rRoster();
   if (!roster.length) return;
 
@@ -2913,17 +2939,15 @@ window.addEventListener('keydown', (ev) => {
     UI.p3rSelectedId = roster[nextIdx].spec.id;
     renderP3rDualShowcase();
     const nextBtn = host.querySelector(`button[data-p3r-select="${CSS.escape(UI.p3rSelectedId)}"]`);
-    if (nextBtn) nextBtn.scrollIntoView({ block: 'nearest' });
+    if (nextBtn) {nextBtn.focus({preventScroll:true});nextBtn.scrollIntoView({block:'nearest'});}
     return;
   }
 
-  if (ev.key === 'Tab') {
-    const inShowcase = host.contains(document.activeElement) || UI.category === 'p3r-character';
-    if (!inShowcase) return;
+  if (ev.key === 'ArrowLeft'||ev.key === 'ArrowRight') {
     ev.preventDefault();
-    UI.p3rStyle = UI.p3rStyle === 'allout' ? 'portrait' : 'allout';
+    UI.p3rStyle = ev.key==='ArrowLeft'?'allout':'portrait';
     renderP3rDualShowcase();
-    toast(UI.p3rStyle === 'portrait' ? '已切至 2:3 负空间立绘画风' : '已切至 16:9 总攻击画风', 'info', 1400);
+    host.querySelector('[data-p3r-style="'+UI.p3rStyle+'"]')?.focus();
     return;
   }
 

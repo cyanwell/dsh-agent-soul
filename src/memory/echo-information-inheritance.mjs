@@ -600,8 +600,8 @@ export function extractInformationUnits(input, opts = {}) {
   return extractUnits(input, opts, null);
 }
 
-// Exact-clause reuse is scoped to one directed comparison. Never cache
-// evidence, user text or scores across requests, viewers or revisions.
+// Exact-clause reuse is scoped to one directed comparison or one shortlist.
+// Never cache evidence, user text or scores across requests or viewers.
 function extractUnits(input, opts, sharedClauses) {
   const options = { ...DEFAULT_OPTIONS, ...opts };
   const tokenFn = typeof options.estimateTokens === 'function' ? options.estimateTokens : estimateTokensLite;
@@ -1842,7 +1842,7 @@ function evaluateUnitAgainstTarget(unitA, targetIdx, options) {
   return { status: UNIT_STATUS.MISSING, support: 0.0, matchedUnitId: null, conflict: null };
 }
 
-function evaluateOneWay(extractedA, extractedB, options) {
+function evaluateOneWay(extractedA, extractedB, options, targetIndexes = null) {
   const unitsA = extractedA.units;
   const totalWeightA = extractedA.totalWeight;
   const criticalWeightThreshold = boundedOption(options, 'criticalWeightThreshold', DEFAULT_OPTIONS.criticalWeightThreshold, 0, MAX_UNIT_WEIGHT);
@@ -1871,13 +1871,14 @@ function evaluateOneWay(extractedA, extractedB, options) {
   // Exact matches (including negated ones) need only the key and original
   // clause. Defer the other five indexes until the first miss. External
   // resolvers always receive the same complete index as before.
-  let targetIdx;
+  let targetIdx = targetIndexes?.get(extractedB);
   if (customResolver) {
     targetIdx = buildTargetIndex(extractedB);
-  } else {
+  } else if (!targetIdx) {
     const byKey = new Map();
     for (const u of extractedB.units) byKey.set(u.key, u);
     targetIdx = { byKey, clauses: extractedB.clauses };
+    targetIndexes?.set(extractedB, targetIdx);
   }
 
   let weightedSupport = 0;
@@ -1901,6 +1902,7 @@ function evaluateOneWay(extractedA, extractedB, options) {
   for (const unitA of unitsA) {
     if (!customResolver && !targetIdx.byType && !targetIdx.byKey.has(unitA.key)) {
       targetIdx = buildTargetIndex(extractedB, targetIdx.byKey);
+      targetIndexes?.set(extractedB, targetIdx);
     }
     const rawEvalRes = customResolver
       ? customResolver(unitA, extractedB, targetIdx)
@@ -2097,6 +2099,45 @@ export function compileQueryCoverage(query, opts = {}) {
   const options = { ...DEFAULT_OPTIONS, ...opts };
   const source = extractInformationUnits(query, options);
   return target => coverageFromInheritance(scorePreparedInheritance(source, target, options), options);
+}
+
+/**
+ * One retrieval, one immutable shortlist. Keep the full directed comparison's
+ * normalization and rounding, including the handling of clause positions.
+ * Pairwise revision checks consume only forward support and the conflict vector.
+ * No caller-provided resolver or weight table is shared across candidates.
+ */
+export function compileShortlistScorers(query, neutralQueryPropositions = false) {
+  const clauses = new Map();
+  const revisionUnits = new WeakMap();
+  const targetIndexes = new WeakMap();
+  const revisionOptions = { ...DEFAULT_OPTIONS, skipReverse: true, maxTextChars: 1200 };
+  const coverageOptions = { ...DEFAULT_OPTIONS, skipReverse: true, maxTextChars: 12_000, neutralQueryPropositions };
+  const source = extractInformationUnits(query, coverageOptions);
+  const normalize = (record) => {
+    const previous = revisionUnits.get(record);
+    const text = String(record.text ?? '');
+    if (previous?.text === text) return previous.units;
+    const extracted = extractUnits(text, revisionOptions, clauses);
+    // Mirrors computeDirectedInheritance(extractedOlder, extractedNewer).
+    const units = extractInformationUnits(extracted, revisionOptions);
+    revisionUnits.set(record, { text, units });
+    return units;
+  };
+  return {
+    coverage(text) {
+      const result = scorePreparedInheritance(source, text, coverageOptions, clauses);
+      return coverageFromInheritance(result, coverageOptions);
+    },
+    revision(older, newer) {
+      const first = normalize(older);
+      const forward = evaluateOneWay(first, normalize(newer), revisionOptions, targetIndexes);
+      return {
+        inheritance: forward.inheritance,
+        C: summarizeConflictMeasure(forward.unitBreakdown, first.totalWeight),
+      };
+    },
+  };
 }
 
 function coverageFromInheritance(result, options) {

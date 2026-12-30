@@ -23,8 +23,9 @@ pub mod stencil;
 pub use aesthetics::{
     paint_endfield_industrial_backdrop, paint_endfield_tactical_curtain_transition,
     paint_endfield_tactical_grid_wipe, paint_endfield_wallpaper_tactical_frame,
-    paint_horizon_event_horizon_backdrop, paint_mood_border_beam, paint_p3r_diagonal_wipe,
-    paint_rack_focus_scrim, EndfieldTransitionState, MoodBeamState,
+    paint_horizon_event_horizon_backdrop, paint_ion_star_tide_backdrop, paint_mood_border_beam,
+    paint_p3r_diagonal_wipe, paint_rack_focus_scrim, EndfieldTransitionState, IonStarTideInput,
+    MoodBeamState,
 };
 #[allow(unused_imports)]
 pub use blur_cache::{
@@ -135,6 +136,12 @@ pub struct SdfSurfaceStyle {
     pub accent_color: Color32,
     pub shimmer_strength: f32,
     pub ion_frost: f32,
+    /// ION 星潮动态焦散/色散时间秒数（默认 `0.0`）
+    pub anim_time: f32,
+    /// ION 星潮焦散棱镜缘光强度（`0.0..=1.0`，仅 `IonTide` 非实底态开启）
+    pub caustic_gain: f32,
+    /// ION × 终末地四角精密光学微角标强度（`0.0..=1.0`，仅 `IonTide` 外舱/主卡开启）
+    pub ion_tactical_ticks: f32,
     pub mouse_pos: Option<Pos2>,
     /// 外缘几何透镜折射强度（严格锁死 `<= 0.06` ST-LG-1，绝不畸变正文或人脸）
     pub refraction_strength: f32,
@@ -348,18 +355,18 @@ impl SdfSurfaceStyle {
                 fill_top =
                     palette::mix_color(raw_fill, tint, if top_shimmer { 0.07 } else { 0.038 }, fa);
                 fill_bottom = palette::mix_color(raw_fill, tp.bg_void, 0.16, fa.saturating_add(10));
-                border_width = if near_mouse { 1.0 } else { 0.86 };
+                border_width = if near_mouse { 1.05 } else { 0.88 };
                 border_color =
-                    palette::with_alpha(tp.accent_secondary, if near_mouse { 75 } else { 44 });
+                    palette::with_alpha(tp.accent_secondary, if near_mouse { 132 } else { 62 });
                 border_color_alt =
-                    palette::with_alpha(tp.specular_rim, if near_mouse { 114 } else { 79 });
-                dual_rail_glow = if near_mouse { 0.07 } else { 0.0 };
+                    palette::with_alpha(tp.accent_primary, if near_mouse { 176 } else { 98 });
+                dual_rail_glow = if near_mouse { 0.18 } else { 0.04 };
                 double_border_inset = 0.0;
                 double_border_color = Color32::TRANSPARENT;
-                shadow_color = palette::with_alpha(tp.bg_void, if tp.is_light { 22 } else { 105 });
+                shadow_color = palette::with_alpha(tp.bg_void, if tp.is_light { 22 } else { 112 });
                 shadow_blur = if r >= 12.0 { 22.0 } else { 5.0 };
                 shadow_offset = vec2(0., if r >= 12.0 { 6. } else { 2. });
-                shimmer_strength = if top_shimmer { 0.50 } else { 0.22 };
+                shimmer_strength = if top_shimmer { 0.64 } else { 0.28 };
                 blur_layer = BlurSourceLayer::None;
                 refraction_strength = 0.0;
                 noise_amount = tp.noise_amount.clamp(0.0, 0.0078);
@@ -705,6 +712,19 @@ impl SdfSurfaceStyle {
             accent_color: accent_col,
             shimmer_strength,
             ion_frost: 0.0,
+            anim_time: 0.0,
+            caustic_gain: if tp.id == crate::theme::ThemeId::IonTide
+                && crate::ion::is_ion_preset_active()
+                && !crate::theme::is_low_power_lite_mode()
+                && !crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+                && crate::theme::active_motion_mode() != crate::theme::MotionMode::Off
+                && explicit_surface.is_none()
+            {
+                0.28
+            } else {
+                0.0
+            },
+            ion_tactical_ticks: 0.0,
             mouse_pos,
             refraction_strength,
             blur_mix: default_blur_mix,
@@ -748,6 +768,8 @@ impl SdfSurfaceStyle {
             st.blur_mix = 0.0;
             st.refraction_strength = 0.0;
             st.ion_frost = 0.0;
+            st.caustic_gain = 0.0;
+            st.ion_tactical_ticks = 0.0;
             st.glass_gloss = 0.0;
             st.top_border_boost = 0.0;
             st.shadow_blur = 0.0;
@@ -813,6 +835,8 @@ impl SdfSurfaceStyle {
         let ion_mode = crate::theme::active_ion_window_mode();
         if crate::ion::is_focus_solid_canvas(ion_mode) {
             self.ion_frost = 0.0;
+            self.caustic_gain = 0.0;
+            self.ion_tactical_ticks = 0.0;
             self.refraction_strength = 0.0;
             self.blur_mix = 0.0;
             self.glass_gloss = 0.0;
@@ -825,15 +849,20 @@ impl SdfSurfaceStyle {
             }
             return self;
         }
-        let (glass_blur_px, has_surface_override) =
+        let (glass_blur_px, non_ion_surface_override) =
             crate::theme::with_active_theme_overrides(|ov| {
-                (ov.glass_blur_px, ov.surface_style.is_some())
+                let non_ion = ov.surface_style.is_some()
+                    && ov.surface_style != Some(crate::theme::SurfaceStyleOverride::LiquidGlass);
+                (ov.glass_blur_px, non_ion)
             });
         if crate::theme::is_low_power_lite_mode()
+            || crate::theme::active_motion_mode() == crate::theme::MotionMode::Off
             || glass_blur_px == Some(0)
             || tp.glass_refraction <= 0.005
         {
             self.ion_frost = 0.0;
+            self.caustic_gain = 0.0;
+            self.ion_tactical_ticks = 0.0;
             self.refraction_strength = 0.0;
             self.blur_mix = 0.0;
             self.blur_layer = BlurSourceLayer::None;
@@ -845,12 +874,14 @@ impl SdfSurfaceStyle {
             .map(|px| (px.min(48) as f32 / 24.0).clamp(0.35, 1.25))
             .unwrap_or(1.0);
 
-        let mix_val = if tp.id == crate::theme::ThemeId::IonTide {
+        let mix_val = if crate::ion::is_ion_preset_active() && tp.id == crate::theme::ThemeId::IonTide {
             let amount = glass_blur_px
                 .map(|px| px.min(48) as f32 / 48.0)
                 .unwrap_or((tp.glass_refraction / 0.06).clamp(0.45, 1.0));
-            if !has_surface_override {
+            if !non_ion_surface_override {
                 self.ion_frost = amount.clamp(0.35, 0.62);
+                self.caustic_gain = 0.78;
+                self.ion_tactical_ticks = 0.72;
             }
             (0.36 + 0.12 * amount).clamp(0.34, 0.50)
         } else {
@@ -885,12 +916,15 @@ impl SdfSurfaceStyle {
     #[inline]
     pub fn with_inner_l1_glass(mut self, tp: &ThemePalette, strength_scale: f32) -> Self {
         let ion_mode = crate::theme::active_ion_window_mode();
-        let (glass_blur_px, has_surface_override) =
+        let (glass_blur_px, non_ion_surface_override) =
             crate::theme::with_active_theme_overrides(|ov| {
-                (ov.glass_blur_px, ov.surface_style.is_some())
+                let non_ion = ov.surface_style.is_some()
+                    && ov.surface_style != Some(crate::theme::SurfaceStyleOverride::LiquidGlass);
+                (ov.glass_blur_px, non_ion)
             });
         if crate::ion::is_focus_solid_canvas(ion_mode)
             || crate::theme::is_low_power_lite_mode()
+            || crate::theme::active_motion_mode() == crate::theme::MotionMode::Off
             || glass_blur_px == Some(0)
             || tp.glass_refraction <= 0.005
         {
@@ -910,7 +944,7 @@ impl SdfSurfaceStyle {
         self.blur_mix = ((0.22 + 0.14 * norm_glass) * scale * blur_scale).clamp(0.18, 0.38);
         self.glass_gloss = self.glass_gloss.max(0.45);
         self.top_border_boost = self.top_border_boost.max(0.70);
-        if tp.id == crate::theme::ThemeId::IonTide && !has_surface_override {
+        if crate::ion::is_ion_preset_active() && tp.id == crate::theme::ThemeId::IonTide && !non_ion_surface_override {
             self.ion_frost = (0.42 * scale).clamp(0.20, 0.62);
         }
         self
@@ -976,6 +1010,141 @@ impl SoulGfxGlEngine {
 }
 
 static GLOBAL_SOUL_GFX: Mutex<Option<SoulGfxGlEngine>> = Mutex::new(None);
+
+pub const ION_MAX_ORBS: usize = 17;
+pub const ION_MAX_RIPPLES: usize = 8;
+pub const ION_MAX_DIVE_RINGS: usize = 3;
+pub const ION_MAX_MORPH_ORBS: usize = 12;
+
+/// 全站共享的 ION 星潮 v6.2 物理流体帧状态（每帧由主循环写入一次，供所有 SDF 组件与全屏 OpenGL 3.3 着色器共享）。
+#[derive(Debug, Clone, Copy)]
+pub struct IonFluidFrameState {
+    pub elapsed: f32,
+    pub mouse_uv: [f32; 2],
+    #[allow(dead_code)]
+    pub mouse_vel: [f32; 2],
+    pub has_mouse: bool,
+    pub click_uv: [f32; 2],
+    pub click_age: f32,
+    /// 6 颗兼容快照 `[x_uv, y_uv, radius, phase]`（取自前 6 颗主力水珠）
+    pub droplets: [[f32; 4]; 6],
+    /// 17 颗实时 Smooth-Min 物理融珠 `[x_aspect, y_aspect, radius, tint(0=cyan,1=gold)]`（GLSL 中心宽高比坐标系）
+    pub orbs: [[f32; 4]; ION_MAX_ORBS],
+    /// 8 组实时扩散波纹 `[x_aspect, y_aspect, age, strength]`
+    pub ripples: [[f32; 4]; ION_MAX_RIPPLES],
+    /// 当前奇点潮涌/点击爆发强度（衰减回 0）
+    pub surge: f32,
+    /// 页面切换融核→裂变进度（`0.0..=1.0`，`1.0` 休眠）
+    #[allow(dead_code)]
+    pub transition_t: f32,
+    #[allow(dead_code)]
+    pub transition_origin: [f32; 2],
+    /// v6.2 一镜到底深潜光学状态
+    pub oneshot_active: bool,
+    pub depth_z: f32,
+    pub dim_bg: f32,
+    pub drop_gain: f32,
+    /// 3 槽位并发水压透镜环 `[cx_aspect, cy_aspect, radius, signed_strength]`
+    pub dive_rings: [[f32; 4]; ION_MAX_DIVE_RINGS],
+    /// 12 颗 Smooth-Min 可打断重组融珠 `[x_aspect, y_aspect, radius, tint]`
+    pub morph_orbs: [[f32; 4]; ION_MAX_MORPH_ORBS],
+    pub morph_alpha: f32,
+    /// 解析悬链线水晶弯液面桥 `[ax, ay, bx, by]` & `[active_strength, waist_r]`
+    pub bridge_seg: [f32; 4],
+    pub bridge_meta: [f32; 2],
+    /// 抛物线飞入对话舱的彩虹水珠 `[x_aspect, y_aspect, radius, glow]`
+    pub flight_orb: [f32; 4],
+    /// 双纹理球面棱镜水波切壁纸 `[ox_aspect, oy_aspect, radius, active_strength]`
+    pub wp_wave: [f32; 4],
+    /// 当前 & 上一张壁纸纹理及 Cover UV `[u0, v0, u1, v1]`
+    pub cur_wp_tex: Option<egui::TextureId>,
+    pub cur_wp_cover_uv: [f32; 4],
+    pub prev_wp_tex: Option<egui::TextureId>,
+    pub prev_wp_cover_uv: [f32; 4],
+    /// 实时光学协议参数快照
+    pub optics: crate::ion::IonOpticsConfig,
+}
+
+impl Default for IonFluidFrameState {
+    fn default() -> Self {
+        let mut orbs = [[0.0_f32; 4]; ION_MAX_ORBS];
+        for i in 0..ION_MAX_ORBS {
+            let a = (i as f32 / (ION_MAX_ORBS - 1) as f32) * std::f32::consts::TAU;
+            let is_hero = i < 3;
+            let rad = if is_hero {
+                0.072 + (i % 2) as f32 * 0.020
+            } else if i == ION_MAX_ORBS - 1 {
+                0.068
+            } else {
+                0.028 + (i % 4) as f32 * 0.011
+            };
+            let orbit = if is_hero {
+                0.13 + i as f32 * 0.075
+            } else {
+                0.25 + (i % 4) as f32 * 0.095
+            };
+            orbs[i] = [
+                a.cos() * orbit - 0.08,
+                a.sin() * orbit * 0.78 + 0.04,
+                rad,
+                if i % 3 == 0 { 1.0 } else { 0.0 },
+            ];
+        }
+        Self {
+            elapsed: 0.0,
+            mouse_uv: [0.5, 0.5],
+            mouse_vel: [0.0, 0.0],
+            has_mouse: false,
+            click_uv: [0.5, 0.5],
+            click_age: -1.0,
+            droplets: [
+                [0.92, 0.16, 0.056, 0.0],
+                [0.90, 0.50, 0.042, 1.1],
+                [0.93, 0.84, 0.050, 2.4],
+                [0.48, 0.22, 0.044, 0.7],
+                [0.08, 0.84, 0.043, 3.2],
+                [0.55, 0.88, 0.036, 4.0],
+            ],
+            orbs,
+            ripples: [[0.0, 0.0, 99.0, 0.0]; ION_MAX_RIPPLES],
+            surge: 0.0,
+            transition_t: 1.0,
+            transition_origin: [0.5, 0.5],
+            oneshot_active: false,
+            depth_z: 0.0,
+            dim_bg: 0.14,
+            drop_gain: 1.0,
+            dive_rings: [[0.0; 4]; ION_MAX_DIVE_RINGS],
+            morph_orbs: [[0.0; 4]; ION_MAX_MORPH_ORBS],
+            morph_alpha: 0.0,
+            bridge_seg: [0.0; 4],
+            bridge_meta: [0.0, 0.016],
+            flight_orb: [0.0; 4],
+            wp_wave: [0.0; 4],
+            cur_wp_tex: None,
+            cur_wp_cover_uv: [0.0, 0.0, 1.0, 1.0],
+            prev_wp_tex: None,
+            prev_wp_cover_uv: [0.0, 0.0, 1.0, 1.0],
+            optics: crate::ion::IonOpticsConfig::default(),
+        }
+    }
+}
+
+static GLOBAL_ION_FLUID: Mutex<Option<IonFluidFrameState>> = Mutex::new(None);
+
+pub fn update_ion_fluid_frame(state: IonFluidFrameState) {
+    if let Ok(mut g) = GLOBAL_ION_FLUID.lock() {
+        *g = Some(state);
+    }
+}
+
+pub fn current_ion_fluid_frame() -> IonFluidFrameState {
+    GLOBAL_ION_FLUID
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .unwrap_or_default()
+}
 
 /// 在 `AgentSoulApp::new(cc)` 中启用 `soul_gfx` OpenGL 3.3 硬件管线（首帧惰性编译着色器）。
 pub fn enable_gl_if_present(cc: &eframe::CreationContext<'_>) -> bool {
@@ -1142,6 +1311,7 @@ pub fn effective_gl_blur_mix(style: &SdfSurfaceStyle, has_blur_tex: bool) -> f32
         || style.blur_layer == BlurSourceLayer::None
         || crate::theme::is_low_power_lite_mode()
         || crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+        || crate::theme::active_motion_mode() == crate::theme::MotionMode::Off
     {
         return 0.0;
     }
@@ -1317,8 +1487,16 @@ pub(crate) unsafe fn emit_gl_sdf_draw(
     if let Some(loc) = &u.border_w {
         gl.uniform_1_f32(Some(loc), style.border_width * ppp);
     }
+    let ion_optics_allowed = !crate::theme::is_low_power_lite_mode()
+        && !crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode())
+        && crate::theme::active_motion_mode() != crate::theme::MotionMode::Off;
     if let Some(loc) = &u.dual_rail_glow {
-        gl.uniform_1_f32(Some(loc), style.dual_rail_glow.max(0.0));
+        let dg = if ion_optics_allowed {
+            style.dual_rail_glow.max(0.0)
+        } else {
+            0.0
+        };
+        gl.uniform_1_f32(Some(loc), dg);
     }
     if let Some(loc) = &u.double_inset {
         gl.uniform_1_f32(
@@ -1399,6 +1577,76 @@ pub(crate) unsafe fn emit_gl_sdf_draw(
     if let Some(loc) = &u.ion_frost {
         gl.uniform_1_f32(Some(loc), eff_ion_frost);
     }
+    let fluid_snap = current_ion_fluid_frame();
+    if let Some(loc) = &u.time {
+        let raw_t = if style.anim_time > 0.0001 {
+            style.anim_time
+        } else {
+            fluid_snap.elapsed
+        };
+        let t = if ion_optics_allowed && raw_t.is_finite() {
+            match crate::theme::active_motion_mode() {
+                crate::theme::MotionMode::Full => raw_t.rem_euclid(6283.185),
+                crate::theme::MotionMode::Reduced => (raw_t * 0.22).rem_euclid(6283.185),
+                crate::theme::MotionMode::Off => 0.0,
+            }
+        } else {
+            0.0
+        };
+        gl.uniform_1_f32(Some(loc), t);
+    }
+    if let Some(loc) = &u.caustic_gain {
+        let cg = if ion_optics_allowed && style.caustic_gain.is_finite() {
+            style.caustic_gain.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        gl.uniform_1_f32(Some(loc), cg);
+    }
+    if let Some(loc) = &u.ion_tactical_ticks {
+        let tt = if ion_optics_allowed && style.ion_tactical_ticks.is_finite() {
+            style.ion_tactical_ticks.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        gl.uniform_1_f32(Some(loc), tt);
+    }
+    if let Some(loc) = &u.click_uv {
+        gl.uniform_2_f32(Some(loc), fluid_snap.click_uv[0], fluid_snap.click_uv[1]);
+    }
+    if let Some(loc) = &u.click_age {
+        let age = if ion_optics_allowed && fluid_snap.click_age >= 0.0 {
+            fluid_snap.click_age
+        } else {
+            -1.0
+        };
+        gl.uniform_1_f32(Some(loc), age);
+    }
+    if let Some(loc) = &u.global_mouse_uv {
+        gl.uniform_2_f32(Some(loc), fluid_snap.mouse_uv[0], fluid_snap.mouse_uv[1]);
+    }
+    if let Some(loc) = &u.has_global_mouse {
+        gl.uniform_1_f32(
+            Some(loc),
+            if ion_optics_allowed && fluid_snap.has_mouse { 1.0 } else { 0.0 },
+        );
+    }
+    if let Some(loc) = &u.panel_warp {
+        let warp = if ion_optics_allowed && style.caustic_gain > 0.01 {
+            (fluid_snap.optics.panel_warp_px / 34.0).clamp(0.0, 1.8)
+        } else {
+            0.0
+        };
+        gl.uniform_1_f32(Some(loc), warp);
+    }
+    if let Some(loc) = &u.surge {
+        let sg = if ion_optics_allowed {
+            fluid_snap.surge.clamp(0.0, 2.2)
+        } else {
+            0.0
+        };
+        gl.uniform_1_f32(Some(loc), sg);
+    }
     if let Some(loc) = &u.refract_gain {
         gl.uniform_1_f32(Some(loc), eff_refract);
     }
@@ -1406,10 +1654,20 @@ pub(crate) unsafe fn emit_gl_sdf_draw(
         gl.uniform_1_f32(Some(loc), eff_blur_mix);
     }
     if let Some(loc) = &u.glass_gloss {
-        gl.uniform_1_f32(Some(loc), style.glass_gloss.clamp(0.0, 1.2));
+        let gg = if ion_optics_allowed {
+            style.glass_gloss.clamp(0.0, 1.2)
+        } else {
+            0.0
+        };
+        gl.uniform_1_f32(Some(loc), gg);
     }
     if let Some(loc) = &u.top_border_boost {
-        gl.uniform_1_f32(Some(loc), style.top_border_boost.clamp(0.0, 1.2));
+        let tb = if ion_optics_allowed {
+            style.top_border_boost.clamp(0.0, 1.2)
+        } else {
+            0.0
+        };
+        gl.uniform_1_f32(Some(loc), tb);
     }
 
     if let Some(tex) = blur_tex_opt.filter(|_| eff_blur_mix > 0.002) {
@@ -1426,6 +1684,9 @@ pub(crate) unsafe fn emit_gl_sdf_draw(
     }
 
     eng.quad.draw(gl);
+    gl.active_texture(glow::TEXTURE1);
+    gl.bind_texture(glow::TEXTURE_2D, None);
+    gl.active_texture(glow::TEXTURE0);
 }
 
 #[inline]
@@ -1463,6 +1724,10 @@ mod tests {
 
     #[test]
     fn sdf_surface_and_stencil_clipping_fallback_across_all_7_themes_and_3_shapes() {
+        let _guard=crate::theme::TEST_GLOBAL_THEME_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let before=crate::theme::active_ui_preset();
+        use crate::ui_preset::UiPreset;
+        crate::theme::set_active_ui_preset(UiPreset::IonStarTide);
         let rect = Rect::from_min_size(pos2(24.0, 24.0), vec2(240.0, 120.0));
         for theme in ThemeId::ALL {
             let tp = theme.palette();
@@ -1501,6 +1766,14 @@ mod tests {
                     shell.blur_mix
                 );
                 assert!(shell.ion_frost > 0.);
+                for other in [UiPreset::Classic,UiPreset::TideArc] {
+                    crate::theme::set_active_ui_preset(other);
+                    let normal=SdfSurfaceStyle::from_theme(&tp,None,None,None,None,true,None);
+                    let surface=normal.with_outer_l1_glass(&tp);
+                    assert_eq!(surface.ion_frost,0.0);
+                    assert_eq!(surface.caustic_gain,0.0);
+                }
+                crate::theme::set_active_ui_preset(UiPreset::IonStarTide);
             }
             let min_a = if tp.is_light { 228 } else { 196 };
             assert!(
@@ -1517,6 +1790,7 @@ mod tests {
             );
         }
 
+        crate::theme::set_active_ui_preset(before);
         // 验证 Hexagon 尖顶/平顶与非对称 Chamfer45 多边形顶点数正确
         let asym = fallback_cpu::build_shape_perimeter_points(
             rect,

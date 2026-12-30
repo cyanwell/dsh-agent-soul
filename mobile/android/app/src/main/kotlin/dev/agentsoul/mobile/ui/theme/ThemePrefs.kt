@@ -29,7 +29,13 @@ data class AppearancePrefs(
      * 社区主题被删掉了或读不出来时，按 [themeId] 走（themeId 也是 null 就跟随系统）。
      */
     val communityId: String? = null,
-)
+    val uiPreset: UiPreset = UiPreset.IonStarTide,
+    val wallpapers: Map<UiPreset,SoulThemeId> = emptyMap(),
+) {
+    val wallpaper: SoulThemeId? get() = wallpapers[uiPreset]
+    fun withWallpaper(id: SoulThemeId?): AppearancePrefs =
+        copy(wallpapers = if (id == null) wallpapers - uiPreset else wallpapers + (uiPreset to id))
+}
 
 class ThemePrefs private constructor(context: Context) {
     private val sp = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -44,12 +50,28 @@ class ThemePrefs private constructor(context: Context) {
         readingDim = sp.getBoolean(K_READING_DIM, true),
         lowPower = sp.getBoolean(K_LOW_POWER, false),
         communityId = sp.getString(K_COMMUNITY, null),
+        uiPreset = UiPreset.resolve(sp.getString(K_PRESET, null)),
+        wallpapers = UiPreset.entries.mapNotNull { preset ->
+            SoulThemeId.fromSlug(sp.getString(K_WALL+ preset.id,null))?.let { preset to it }
+        }.toMap(),
     )
 
     /** 用一套社区主题（U-14）；null = 不用社区主题，回到旗舰主题那一项。 */
     fun setCommunity(id: String?) {
         sp.edit().apply { if (id == null) remove(K_COMMUNITY) else putString(K_COMMUNITY, id) }.apply()
         _state.value = _state.value.copy(communityId = id)
+    }
+
+    fun setPreset(preset: UiPreset) {
+        sp.edit().putString(K_PRESET, preset.id).apply()
+        _state.value = _state.value.copy(uiPreset = preset)
+    }
+
+    fun setWallpaper(id: SoulThemeId?) {
+        val before = _state.value
+        val key = K_WALL + before.uiPreset.id
+        sp.edit().apply { if (id == null) remove(key) else putString(key, id.slug) }.apply()
+        _state.value = before.withWallpaper(id)
     }
 
     fun setLowPower(on: Boolean) {
@@ -89,6 +111,8 @@ class ThemePrefs private constructor(context: Context) {
 
     companion object {
         private const val FILE = "appearance"
+        private const val K_PRESET = "ui_preset"
+        private const val K_WALL = "wallpaper."
         private const val K_THEME = "theme"
         private const val FOLLOW_SYSTEM = "follow-system"
         internal fun readTheme(value: String?): SoulThemeId? =
@@ -121,8 +145,8 @@ class ThemePrefs private constructor(context: Context) {
         fun effectiveMotion(p: AppearancePrefs, systemOff: Boolean): MotionMode =
             if (p.lowPower) MotionMode.Off else p.motion ?: if (systemOff) MotionMode.Off else MotionMode.Full
 
-        /** 实际画不画背景图：开着低功耗时不画（不解码大图）；用社区主题时也不画（手机不加载主题包里的背景图，U-14）。 */
-        fun effectiveBackdrop(p: AppearancePrefs): Boolean = p.backdrop && !p.lowPower && p.communityId == null
+        /** 社区主题不解码外来图。用户明确选择内置壁纸时可以显示，低功耗一律关闭。 */
+        fun effectiveBackdrop(p: AppearancePrefs): Boolean = p.backdrop && !p.lowPower && (p.communityId == null || p.wallpaper != null)
 
         /** 实际生效的主题：用户选过的优先，否则跟随系统明暗。 */
         fun effectiveTheme(p: AppearancePrefs, systemDark: Boolean): SoulThemeId =

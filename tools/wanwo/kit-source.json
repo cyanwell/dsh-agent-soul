@@ -1,0 +1,186 @@
+{
+  "vendor": "Synapse_Ikaros",
+  "edition": "0.4.5",
+  "files": 604,
+  "tree": "e09896c059594b790fec9a881abae03345031883f433eec0077c565cb9a44bd8",
+  "parts": {
+    "engineering-kit": 276,
+    "modules": 264,
+    "template": 20,
+    "tools": 7,
+    "docs": 8,
+    "legacy": 4,
+    "user-level": 16
+  },
+  "modules": [
+    {
+      "id": "autocommit",
+      "entry": "modules/autocommit/module.json",
+      "files": 5,
+      "detect": [
+        "ops/autocommit.py"
+      ],
+      "hasSetup": false,
+      "hasHooks": false
+    },
+    {
+      "id": "autoloop",
+      "entry": "modules/autoloop/module.json",
+      "files": 21,
+      "detect": [
+        "ops/autoloop/auto_driver.py"
+      ],
+      "hasSetup": false,
+      "hasHooks": false
+    },
+    {
+      "id": "booktrans",
+      "entry": "modules/booktrans/module.json",
+      "files": 88,
+      "detect": [],
+      "hasSetup": true,
+      "hasHooks": false
+    },
+    {
+      "id": "checks",
+      "entry": "modules/checks/module.json",
+      "files": 5,
+      "detect": [
+        "ops/checks.py"
+      ],
+      "hasSetup": false,
+      "hasHooks": false
+    },
+    {
+      "id": "codeindex",
+      "entry": "modules/codeindex/module.json",
+      "files": 7,
+      "detect": [
+        "knowledge/tools/code_scan.py"
+      ],
+      "hasSetup": false,
+      "hasHooks": false
+    },
+    {
+      "id": "collab",
+      "entry": "modules/collab/module.json",
+      "files": 8,
+      "detect": [],
+      "hasSetup": true,
+      "hasHooks": false
+    },
+    {
+      "id": "coscientist",
+      "entry": "modules/coscientist/module.json",
+      "files": 5,
+      "detect": [
+        "ops/autoloop/cosci.py"
+      ],
+      "hasSetup": false,
+      "hasHooks": false
+    },
+    {
+      "id": "count",
+      "entry": "modules/count/module.json",
+      "files": 5,
+      "detect": [
+        "ops/count.py"
+      ],
+      "hasSetup": false,
+      "hasHooks": false
+    },
+    {
+      "id": "data",
+      "entry": "modules/data/module.json",
+      "files": 8,
+      "detect": [],
+      "hasSetup": true,
+      "hasHooks": true
+    },
+    {
+      "id": "dispatch",
+      "entry": "modules/dispatch/module.json",
+      "files": 8,
+      "detect": [
+        "ops/dispatch_check.py"
+      ],
+      "hasSetup": false,
+      "hasHooks": true
+    },
+    {
+      "id": "inbox",
+      "entry": "modules/inbox/module.json",
+      "files": 6,
+      "detect": [
+        "ops/inbox.py"
+      ],
+      "hasSetup": false,
+      "hasHooks": false
+    },
+    {
+      "id": "kb",
+      "entry": "modules/kb/module.json",
+      "files": 29,
+      "detect": [
+        "knowledge/tools/kb.py"
+      ],
+      "hasSetup": false,
+      "hasHooks": true
+    },
+    {
+      "id": "kbviz",
+      "entry": "modules/kbviz/module.json",
+      "files": 8,
+      "detect": [
+        "knowledge/tools/render.py"
+      ],
+      "hasSetup": false,
+      "hasHooks": false
+    },
+    {
+      "id": "overleaf",
+      "entry": "modules/overleaf/module.json",
+      "files": 7,
+      "detect": [],
+      "hasSetup": false,
+      "hasHooks": false
+    },
+    {
+      "id": "paper",
+      "entry": "modules/paper/module.json",
+      "files": 18,
+      "detect": [
+        "ops/paper/paper_gate.py",
+        "ops/paper/paper_audit.py"
+      ],
+      "hasSetup": false,
+      "hasHooks": false
+    },
+    {
+      "id": "release",
+      "entry": "modules/release/module.json",
+      "files": 6,
+      "detect": [],
+      "hasSetup": false,
+      "hasHooks": false
+    },
+    {
+      "id": "tasks",
+      "entry": "modules/tasks/module.json",
+      "files": 5,
+      "detect": [
+        "ops/tasks.py"
+      ],
+      "hasSetup": false,
+      "hasHooks": false
+    },
+    {
+      "id": "uiux",
+      "entry": "modules/uiux/module.json",
+      "files": 18,
+      "detect": [],
+      "hasSetup": false,
+      "hasHooks": false
+    }
+  ]
+}

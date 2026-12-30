@@ -22,6 +22,7 @@ pub use cognitive_panel::render_cognitive_panel_with_actions;
 pub use committee_panel::render_committee_panel;
 pub use dejavu_panel::render_dejavu_panel;
 pub use echo_panel::render_echo_panel;
+pub(crate) use echo_panel::render_echo_starmap_subtab;
 #[allow(unused_imports)]
 pub use echo_v3_observatory::{render_echo_v3_observatory_subtab, EchoV3ObservatoryState};
 pub use federation_panel::render_federation_panel;
@@ -1802,6 +1803,8 @@ impl MemoryReceipt {
 pub struct PanelsState {
     // ── ECHO / JOUSKA 记忆主轴 + 8 子页状态 ──
     pub echo_sub_tab: EchoSubTab,
+    pub(crate) echo_workspace_snapshot:Option<crate::models::EchoWorkspaceResponse>,
+    pub(crate) echo_workspace_request:Option<std::sync::mpsc::Receiver<Result<crate::models::EchoWorkspaceResponse,String>>>,
     pub echo_jouska_active: Option<JouskaMemoryAxis>,
     pub echo_last_seen_sub_tab: EchoSubTab,
     pub echo_topic_filter: String,
@@ -2076,6 +2079,8 @@ impl Default for PanelsState {
     fn default() -> Self {
         Self {
             echo_sub_tab: EchoSubTab::Search,
+            echo_workspace_snapshot:None,
+            echo_workspace_request:None,
             echo_jouska_active: Some(JouskaMemoryAxis::RoundRecall),
             echo_last_seen_sub_tab: EchoSubTab::Search,
             echo_topic_filter: "all".to_string(),

@@ -1,0 +1,216 @@
+{
+  "kit": "0.4.1",
+  "edition": "9.1",
+  "schema": "kit-flow/1",
+  "design": "logic-circuit-v8",
+  "binding": [
+    "project",
+    "target",
+    "task",
+    "round",
+    "version"
+  ],
+  "intent": [
+    "goal",
+    "deliverable",
+    "boundary",
+    "acceptance",
+    "assumptions"
+  ],
+  "checkpoint": [
+    "role",
+    "owner",
+    "in_flight",
+    "evidence",
+    "pending"
+  ],
+  "provisional": [
+    "assumptions",
+    "version",
+    "discard_cost",
+    "pending"
+  ],
+  "study": [
+    "sources",
+    "risks",
+    "alternatives",
+    "methods",
+    "plan",
+    "monitor",
+    "checks",
+    "outcomes",
+    "deviations"
+  ],
+  "explore": [
+    "signals",
+    "diagnosis",
+    "search",
+    "branches",
+    "baseline",
+    "metric",
+    "decision"
+  ],
+  "signals": [
+    "plateau",
+    "contradiction",
+    "unexpected_good",
+    "unexpected_bad",
+    "noise",
+    "insufficient_data",
+    "cost_imbalance",
+    "baseline_advanced"
+  ],
+  "classes": [
+    "measurement",
+    "implementation",
+    "assumption",
+    "method",
+    "goal_boundary"
+  ],
+  "roles": {
+    "coordinator": [
+      "P0"
+    ],
+    "planner": [
+      "P1"
+    ],
+    "executor": [
+      "P2",
+      "P3",
+      "P4",
+      "P5",
+      "P6"
+    ],
+    "reviewer": [
+      "P7"
+    ]
+  },
+  "host_only": [
+    "P8",
+    "P9"
+  ],
+  "platforms": {
+    "astra": [
+      "coordinator",
+      "planner",
+      "executor",
+      "reviewer"
+    ],
+    "deepseek": [
+      "executor"
+    ],
+    "agy": [
+      "executor"
+    ]
+  },
+  "states": {
+    "alignment": [
+      "aligned",
+      "wait_alignment",
+      "wait_input",
+      "ready",
+      "provisional",
+      "reconcile",
+      "blocked",
+      "stopped"
+    ],
+    "study": [
+      "planned",
+      "blocked",
+      "stopped",
+      "needs_evidence",
+      "archived",
+      "inconclusive"
+    ],
+    "handoff": [
+      "provisional",
+      "missing_scope",
+      "writer_conflict",
+      "not_authorized",
+      "wait_inputs",
+      "repair",
+      "review_conflict",
+      "wait_review",
+      "missing_permission",
+      "stop",
+      "ready_to_verify",
+      "verified"
+    ]
+  },
+  "artifacts": {
+    "source": "workflow.json",
+    "ports": "interfaces.md",
+    "coordination": "01-collaboration.png",
+    "research": "02-research.png",
+    "index": "README.md",
+    "guidance": "PROTOCOL.md",
+    "choices": "DECISIONS.md",
+    "references": "sources/README.md",
+    "topology": "03-conversation-topology.png",
+    "offline_view": "03-conversation-topology.html",
+    "conversations": "03-conversation-topology.json"
+  },
+  "anchors": {
+    "intake": [
+      "E02",
+      "E20",
+      "E27",
+      "E03"
+    ],
+    "concurrent": [
+      "E04",
+      "E05",
+      "E06",
+      "E22"
+    ],
+    "delivery": [
+      "E07",
+      "E08",
+      "E15",
+      "E16"
+    ],
+    "plan": [
+      "R15",
+      "R16",
+      "R17",
+      "R05",
+      "R06",
+      "R18"
+    ],
+    "runtime": [
+      "R07",
+      "R08",
+      "R19",
+      "R20",
+      "R21",
+      "R22",
+      "R23",
+      "R24",
+      "R12",
+      "R02"
+    ],
+    "account": [
+      "R13",
+      "R09",
+      "R14"
+    ]
+  },
+  "interfaces": {
+    "X01": "E04.r→R01.j",
+    "X02": "R14.r→E06.r"
+  },
+  "external_dispatch": false,
+  "auto_publish": false,
+  "hierarchy": {
+    "owner": "owner",
+    "entry": "always_on_agent",
+    "label": "Always On Agent",
+    "display_zh": "常驻助手",
+    "project_key": "project",
+    "project_lead": "P0",
+    "workers_report_to": "parent",
+    "grants_authority": false,
+    "requires_product": false,
+    "direct_worker_to_owner": false
+  }
+}

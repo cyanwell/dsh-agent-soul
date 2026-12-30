@@ -51,7 +51,7 @@ fun SoulThemeId.backdropRes(): Int = when (this) {
  * 用户在「外观」里关掉背景图时只铺纯色 surface_0。
  */
 @Composable
-fun ThemeBackdrop(enabled: Boolean, modifier: Modifier = Modifier, imageAlpha: Float = 1f) {
+fun ThemeBackdrop(enabled: Boolean, modifier: Modifier = Modifier, imageAlpha: Float = 1f, wallpaper: SoulThemeId? = null) {
     val p = Soul.palette
     if (!enabled) {
         Box(modifier.fillMaxSize().background(p.surface0))
@@ -59,10 +59,10 @@ fun ThemeBackdrop(enabled: Boolean, modifier: Modifier = Modifier, imageAlpha: F
     }
     val ctx = LocalContext.current
     val widthPx = with(androidx.compose.ui.platform.LocalDensity.current) { LocalConfiguration.current.screenWidthDp * density }.toInt()
-    var bmp by remember(p.id) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(p.id, widthPx) {
+    val res = (wallpaper ?: p.id).backdropRes()
+    var bmp by remember(res) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(res, widthPx) {
         bmp = withContext(Dispatchers.IO) {
-            val res = p.id.backdropRes()
             val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeResource(ctx.resources, res, o)
             var s = 1

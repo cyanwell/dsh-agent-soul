@@ -24,7 +24,7 @@ use egui::{
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::{PI, TAU};
 
-pub(super) fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, elapsed: f32) {
+pub(crate) fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, elapsed: f32) {
     let tp = active_palette();
 
     // 首次进入 3D 记忆星图时按需懒加载拓扑

@@ -1156,7 +1156,7 @@ function computePending() {
 
   for (const r of S.rows) {
     const f = r.f;
-    if (f.key === 'autonomy.hostMutationPolicy') continue;
+    if (f.readOnly || f.wired === false || f.key === 'autonomy.hostMutationPolicy') continue;
     if (f.type === 'secret') {
       if (r.clear && r.clear.checked) {
         patch[f.key] = null;
@@ -1406,6 +1406,13 @@ async function loadPersonaViz() {
 function buildFieldControl(f) {
   const wrap = document.createElement('div');
 
+  if (f.readOnly || f.wired===false) {
+    const info=document.createElement('output');
+    info.className='lock-badge';info.dataset.fixed=f.key;
+    info.textContent=f.key==='ledger.backend'?'SQLite · 固定后端':String(f.display??'当前不可修改');
+    wrap.appendChild(info);
+    return {wrap,input:info};
+  }
   // 安全红线字段只读锁定
   if (f.key === 'autonomy.hostMutationPolicy') {
     const badge = document.createElement('div');
@@ -1590,9 +1597,9 @@ function renderConfigForm(d) {
         '<div class="field-label">' + escapeHtml(f.label) + '</div>' +
         '<div class="field-key">' + escapeHtml(f.key) + '</div>' +
         '<div class="field-badges">' +
-          (f.wired === false ? '<span class="as-pill bad">未接线</span>' : '') +
+          (f.wired === false ? '<span class="as-pill">只读</span>' : '') +
           (f.source === 'env' ? '<span class="as-pill warn">ENV ' + escapeHtml(f.envVar || '') + '</span>' : '') +
-          (f.restart ? '<span class="as-pill info">需重启</span>' : '') +
+          (f.restart && !f.readOnly && f.wired !== false ? '<span class="as-pill info">需重启</span>' : '') +
         '</div>';
 
       const right = document.createElement('div');

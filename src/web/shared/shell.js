@@ -5,6 +5,8 @@
 
 import { apiGet, apiPost, createPoller, escapeHtml, copyText } from './api.js';
 import { themeEngine, classifyThemeGroup } from './theme-engine.js';
+import { attachPresetUi, presetPicker } from './preset-ui.js';
+import { attachWallpaper } from './wallpaper.js';
 
 export { themeEngine };
 
@@ -222,6 +224,9 @@ function bindCardSpotlight() {
   document.addEventListener(
     'pointermove',
     (e) => {
+      const policy = document.documentElement.dataset;
+      if (policy.windowMode === 'focus' || ['off','zen','reduced'].includes(policy.motion) ||
+          policy.uiPreset !== 'ion-star-tide' || !e.target?.closest?.('.as-card')) return;
       pendingEvt = e;
       if (!raf) raf = requestAnimationFrame(flush);
     },
@@ -271,7 +276,7 @@ export function initShell({
 
   const navHtml = NAV_ITEMS.map((item) => {
     const isAct = normalizedActive === item.id;
-    return `<a class="as-nav-item${isAct ? ' active' : ''}" href="${item.href}"${
+    return `<a data-workspace="${item.id}" class="as-nav-item${isAct ? ' active' : ''}" href="${item.href}"${
       isAct ? ' aria-current="page"' : ''
     }>${item.icon}<span>${item.label}</span></a>`;
   }).join('');
@@ -287,7 +292,13 @@ export function initShell({
       </a>
       ${verHtml}
     </div>
-    <nav class="as-nav" aria-label="主工作台导航">${navHtml}</nav>
+    <button type="button" id="as-nav-toggle" class="as-chip" aria-expanded="false" aria-controls="as-workspaces">
+      <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6">
+        <path d="M2 3h12M2 8h9M2 13h12"/>
+      </svg>
+      <span>${escapeHtml(NAV_ITEMS.find(item => item.id === normalizedActive)?.label || '工作台')}</span>
+    </button>
+    <nav id="as-workspaces" class="as-nav" aria-label="主工作台导航">${navHtml}</nav>
     <div class="as-topbar-right">
       ${extraRightHtml ? `<div class="as-topbar-extra" id="as-topbar-extra">${extraRightHtml}</div>` : ''}
       <a id="as-chip-hosts" class="as-chip as-chip-hide-md" href="/lumen" title="正在检测宿主连接…">
@@ -318,9 +329,29 @@ export function initShell({
   `;
 
   document.body.insertBefore(topbar, document.body.firstChild);
+  const layout = attachPresetUi({report: toast});
+  const wallpaper = attachWallpaper({engine:themeEngine,layout,report:toast});
   // Keep the selected destination in view without scrolling the document.
   const nav = topbar.querySelector('.as-nav');
   const activeLink = nav?.querySelector('[aria-current="page"]');
+  const navToggle = topbar.querySelector('#as-nav-toggle');
+  const compactNav = window.matchMedia('(max-width: 760px)');
+  const navIsOpen = () => navToggle.getAttribute('aria-expanded') === 'true';
+  function closeNav() { navToggle.setAttribute('aria-expanded', 'false'); }
+  function leaveNav(ev) {
+    if (navIsOpen() && !navToggle.contains(ev.target) && !nav.contains(ev.target)) closeNav();
+  }
+  function onNavToggle() {
+    if (navIsOpen()) return closeNav();
+    setPopoverOpen(false);
+    navToggle.setAttribute('aria-expanded', 'true');
+    (activeLink || nav.querySelector('a'))?.focus({preventScroll:true});
+  }
+  navToggle.setAttribute('aria-label', '切换工作台，当前为' + navToggle.textContent.trim());
+  navToggle.addEventListener('click', onNavToggle);
+  nav.addEventListener('click', closeNav);
+  compactNav.addEventListener('change', closeNav);
+  document.addEventListener('focusin', leaveNav);
   if (activeLink) {
     const reveal = () => {
       if (!nav.isConnected || nav.scrollWidth <= nav.clientWidth) return;
@@ -373,6 +404,8 @@ export function initShell({
   popover.id = 'as-theme-popover';
   popover.className = 'as-theme-popover as-theme-popover-wide';
   popover.setAttribute('role', 'dialog');
+  popover.inert = true;
+  popover.hidden = true;
   popover.setAttribute('aria-label', `${resolveDynamicThemeCount()} 主题快切`);
   document.body.appendChild(popover);
 
@@ -456,6 +489,7 @@ export function initShell({
         <span class="as-tp-title">✦ 主题快切 (${all.length})</span>
         <span class="as-tp-current-badge" title="${escapeHtml(badgeTxt)}">${escapeHtml(badgeTxt)}</span>
       </div>
+      ${presetPicker()}
       <div class="as-tp-tabs" role="tablist">
         ${groupTabs.map((g) => `<button type="button" class="as-tp-tab${popoverGroup === g.id ? ' active' : ''}" data-tp-group="${g.id}">${escapeHtml(g.label)}</button>`).join('')}
       </div>
@@ -480,11 +514,14 @@ export function initShell({
         <a class="as-tp-link" href="/themes">打开 4-Tab 主题中心 →</a>
       </div>
     `;
+    layout.sync();
   }
 
   function setPopoverOpen(next) {
     popoverOpen = Boolean(next);
     if (popoverOpen) renderPopover();
+    popover.inert = !popoverOpen;
+    popover.hidden = !popoverOpen;
     popover.classList.toggle('open', popoverOpen);
     if (themeBtn) {
       themeBtn.classList.toggle('as-theme-btn-active', popoverOpen);
@@ -927,6 +964,7 @@ export function initShell({
 
   // ── 4. 全局事件与生命状态轮询 ───────────────────────────────────────────────
   function onDocPointerDown(ev) {
+    leaveNav(ev);
     if (!popoverOpen) return;
     if (popover.contains(ev.target) || (themeBtn && themeBtn.contains(ev.target))) return;
     setPopoverOpen(false);
@@ -943,7 +981,8 @@ export function initShell({
     if (ev.key === 'Escape') {
       if (fbModal.classList.contains('open')) closeFeedbackModal();
       else if (updateModal.classList.contains('open')) closeUpdateModal();
-      else if (popoverOpen) setPopoverOpen(false);
+      else if (popoverOpen) { setPopoverOpen(false); themeBtn?.focus(); }
+      else if (navIsOpen()) { closeNav(); navToggle.focus({preventScroll:true}); }
     }
   }
 
@@ -1053,6 +1092,12 @@ export function initShell({
 
   function destroy() {
     poller.stop();
+    wallpaper.destroy();
+    layout.destroy();
+    navToggle.removeEventListener('click', onNavToggle);
+    nav.removeEventListener('click', closeNav);
+    compactNav.removeEventListener('change', closeNav);
+    document.removeEventListener('focusin', leaveNav);
     if (themeBtn) themeBtn.removeEventListener('click', onThemeBtnClick);
     if (updateBtn) updateBtn.removeEventListener('click', openUpdateModal);
     if (fbBtn) fbBtn.removeEventListener('click', openFeedbackModal);
@@ -1074,6 +1119,10 @@ export function initShell({
     openUpdateModal,
     setTheme: applyTheme,
     getTheme: () => (document.documentElement.getAttribute('data-color-scheme') === 'light' || document.documentElement.getAttribute('data-theme') === 'paper' ? 'paper' : 'dark'),
+    getPreset: layout.get,
+    setPreset: layout.set,
+    setWallpaper: wallpaper.select,
+    showAppearanceLayer: wallpaper.switchLayer,
     getIonWindowMode,
     setIonWindowMode,
     toggleIonFocusMode,

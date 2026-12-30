@@ -1573,9 +1573,6 @@ impl crate::AgentSoulApp {
                                                     remote_theme,
                                                     &merged_ov,
                                                 );
-                                                if remote_theme == ThemeId::TideLetterR2 {
-                                                    self.prepare_shell_for_theme(remote_theme);
-                                                }
                                                 if merged_ov.sync_avatar_on_theme_change {
                                                     self.avatar_custom_active = false;
                                                 }

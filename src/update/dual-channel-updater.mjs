@@ -295,9 +295,68 @@ function normalizeHighlightsList(rawHighlights, notes) {
   return extractHighlightsFromNotes(notes, 6);
 }
 
+function matchesDesktopReleaseAsset(asset, version) {
+  if (!asset) return true;
+  const object = typeof asset === "object" ? asset : {};
+  const url = typeof asset === "string" ? asset :
+    object.browser_download_url || object.downloadUrl || object.url;
+  const name = typeof object.name === "string" ? object.name : "";
+  if (/\.apk$/i.test(name || String(url || ""))) return true; // Android has its own release track.
+  if (typeof url === "string" && url) {
+    const m = url.match(/\/releases\/download\/([^/?#]+)\/([^/?#]+)(?:[?#].*)?$/i);
+    if (m) {
+      try {
+        const tag = decodeURIComponent(m[1]);
+        const leaf = decodeURIComponent(m[2]);
+        if (!parseSemver(tag) || compareSemver(tag, version) !== 0 || (name && name !== leaf)) return false;
+        const loc = new URL(url);
+        if (loc.hostname === "github.com" &&
+            !loc.pathname.toLowerCase().startsWith("/" + "cyanwell/dsh-agent-soul" + "/releases/download/")) return false;
+        if (!name) return matchesDesktopReleaseAsset({ name:leaf }, version);
+      } catch { return false; }
+    } else if (url.includes("/releases/download/")) return false;
+  }
+  const n = name.match(/^(?:AgentSoul-(?:Setup-)?|SHA256SUMS-)(v?\d+\.\d+\.\d+.*?)(?:-portable\.zip|-htmlpatch\.zip|\.exe|\.msi|\.txt)$/i);
+  return !n || !!parseSemver(n[1]) && compareSemver(n[1], version) === 0;
+}
+function listedAssetsFit(raw,tag) {
+  const items = Array.isArray(raw.assets) ? raw.assets : [];
+  const flat = raw.assets && !Array.isArray(raw.assets) ? raw.assets : {};
+  for (const item of items) {
+    if (/\.(exe|msi|txt|zip|7z|dmg|deb|rpm)$/i.test(item?.name||"")&&!matchesDesktopReleaseAsset(item,tag)) return false;
+  }
+  for (const source of [raw, flat]) {
+    for (const kind of ["installer","portable","htmlPatch","download","sha256"]) {
+      if (!matchesDesktopReleaseAsset({url:source[kind+"Url"],name:source[kind+"Name"]},tag))return false;
+      if (kind!=="sha256"&&!matchesDesktopReleaseAsset(source[kind],tag))return false;
+    }
+  }
+  return true;
+}
+
+// A slot name is not proof of a release. Cross-check the identity at both
+// ingestion and recommendation, including callers holding older cached data.
+export function releaseMatchesTrack(raw, channel) {
+  if (!raw || typeof raw !== 'object' || raw.draft === true || raw.available === false ||
+      raw.artifactsPending === true || !['stable','preview'].includes(channel)) return false;
+  const version = raw.version || raw.tag || raw.tag_name;
+  const parsed = parseSemver(version);
+  const preview = channel === 'preview';
+  if (!parsed || parsed.isPrerelease !== preview) return false;
+  if (raw.channel && raw.channel !== channel) return false;
+  if (raw.prerelease != null && raw.prerelease !== preview) return false;
+  if ([raw.tag, raw.tag_name].some(tag => tag && (!parseSemver(tag) || !isSameVersion(version, tag)))) return false;
+  const branch = preview ? 'v4main' : 'ASstable';
+  if ([raw.branch, raw.sourceBranch].some(ref => ref && ref !== branch)) return false;
+  // A published GitHub tag can still name the repo default branch in
+  // target_commitish. It is metadata, not the installer channel.
+  if (!listedAssetsFit(raw, version)) return false;
+  return true;
+}
+
 function normalizeStructuredChannelEntry(raw, channel, topLevel = {}) {
   if (!raw || typeof raw !== 'object') return null;
-  if (raw.available === false) return null;
+  if (!releaseMatchesTrack(raw, channel)) return null;
 
   const rawVersion = raw.version || raw.tag || raw.tag_name || '';
   const version = stripVersionPrefix(rawVersion);
@@ -328,7 +387,7 @@ function normalizeStructuredChannelEntry(raw, channel, topLevel = {}) {
 
   return {
     ...labels,
-    branch: raw.branch || raw.sourceBranch || raw.target_commitish || (channel === 'preview' ? 'v4main' : 'ASstable'),
+    branch: channel === 'preview' ? 'v4main' : 'ASstable',
     version,
     tag,
     name: String(raw.name || `AgentSoul v${version}`).trim(),
@@ -354,7 +413,7 @@ function normalizeStructuredChannelEntry(raw, channel, topLevel = {}) {
 }
 
 function normalizeGitHubReleaseEntry(raw, channel) {
-  if (!raw || typeof raw !== 'object' || raw.draft === true) return null;
+  if (!releaseMatchesTrack(raw, channel)) return null;
   const version = stripVersionPrefix(raw.tag_name || raw.name || '');
   if (!version || !parseSemver(version)) return null;
 
@@ -381,7 +440,7 @@ function normalizeGitHubReleaseEntry(raw, channel) {
 
   return {
     ...labels,
-    branch: raw.target_commitish || (channel === 'preview' ? 'v4main' : 'ASstable'),
+    branch: channel === 'preview' ? 'v4main' : 'ASstable',
     version,
     tag,
     name: String(raw.name || tag || `AgentSoul v${version}`).trim(),
@@ -408,14 +467,7 @@ function normalizeGitHubReleaseEntry(raw, channel) {
 
 function pickBestGitHubRelease(list, channel) {
   const preferredBranch = channel === 'preview' ? 'v4main' : 'asstable';
-  const candidates = list.filter((item) => {
-    if (!item || typeof item !== 'object' || item.draft === true) return false;
-    const version = stripVersionPrefix(item.tag_name || item.name || '');
-    const parsed = parseSemver(version);
-    if (!parsed) return false;
-    const isPre = Boolean(item.prerelease) || parsed.isPrerelease;
-    return channel === 'preview' ? isPre : !isPre;
-  });
+  const candidates = list.filter(item => releaseMatchesTrack(item, channel));
 
   if (candidates.length === 0) return null;
 
@@ -508,10 +560,10 @@ export function evaluateDualChannelUpdate({
   const enablePreview = Boolean(normalizedPrefs.enablePreviewUpdates);
   const activeChannel = enablePreview ? 'preview' : 'stable';
 
-  const stableValid = latestStable && latestStable.version && parseSemver(latestStable.version)
+  const stableValid = latestStable?.version && releaseMatchesTrack(latestStable, 'stable')
     ? latestStable
     : null;
-  const previewValid = latestPreview && latestPreview.version && parseSemver(latestPreview.version)
+  const previewValid = latestPreview?.version && releaseMatchesTrack(latestPreview, 'preview')
     ? latestPreview
     : null;
 
@@ -667,9 +719,10 @@ export function createDualChannelUpdater(opts = {}) {
     return updatePrefs({ dismissedVersion: cleaned });
   }
 
-  async function fetchUpstreamReleases({ force = false } = {}) {
+  async function fetchUpstreamReleases({ force = false, includePreview = false } = {}) {
     const now = nowFn();
-    if (!force && cacheTtlMs > 0 && cachedFetch && (now - cachedFetch.at) < cacheTtlMs) {
+    if (!force && cacheTtlMs > 0 && cachedFetch && (!includePreview || cachedFetch.previewChecked)
+        && (now - cachedFetch.at) < cacheTtlMs) {
       return {
         ok: true,
         cached: true,
@@ -693,7 +746,10 @@ export function createDualChannelUpdater(opts = {}) {
 
     const errors = [];
     const curVer = getCurrentVersion();
-
+    // A valid stable-only snapshot must not mask an opt-in preview. When
+    // crossing sources, never downgrade a newer stable or lose its metadata.
+    let stable = null, preview = null, used = null;
+    const newer = (left, right) => !left || (right && compareSemver(right.version, left.version) > 0) ? right : left;
     for (const url of sources) {
       try {
         const payload = await fetchJsonWithTimeout(url, {
@@ -706,26 +762,26 @@ export function createDualChannelUpdater(opts = {}) {
           errors.push(`${url}: 未解析出任何可用发行版`);
           continue;
         }
-        cachedFetch = {
-          at: nowFn(),
-          source: url,
-          latestStable,
-          latestPreview,
-        };
-        return {
-          ok: true,
-          cached: false,
-          source: url,
-          latestStable,
-          latestPreview,
-          errors,
-        };
+        const nextStable = newer(stable, latestStable);
+        const nextPreview = newer(preview, latestPreview);
+        if (!used || nextStable !== stable || nextPreview !== preview) used = url;
+        stable = nextStable;
+        preview = nextPreview;
+        if (stable && (!includePreview || (preview && compareSemver(preview.version, stable.version) > 0))) break;
+        // A current live catalog can explicitly report that no preview is
+        // available. An empty static placeholder makes no such claim.
+        if (stable && !payload.channels && payload.preview?.available === false && !payload.stale) break;
       } catch (err) {
         const msg = err && err.message ? err.message : String(err);
         errors.push(`${url}: ${msg}`);
       }
     }
 
+    if (stable || preview) {
+      cachedFetch = { at: nowFn(), source: used, latestStable: stable, latestPreview: preview,
+        previewChecked: includePreview || Boolean(preview && (!stable || compareSemver(preview.version, stable.version) > 0)) };
+      return { ok: true, cached: false, source: used, latestStable: stable, latestPreview: preview, errors };
+    }
     return {
       ok: false,
       cached: Boolean(cachedFetch),
@@ -749,12 +805,12 @@ export function createDualChannelUpdater(opts = {}) {
       : storedPrefs;
 
     const checkedAt = new Date(nowFn()).toISOString();
-    const upstream = await fetchUpstreamReleases({ force });
+    const upstream = await fetchUpstreamReleases({ force, includePreview: effectivePrefs.enablePreviewUpdates });
 
     // 更新 lastCheckedAt（仅当网络拉取成功或显式检查时尽力写盘，不阻断返回）
     if (upstream.ok) {
       try {
-        saveUpdatePrefsAtomic(prefsPath, { ...storedPrefs, lastCheckedAt: checkedAt });
+        saveUpdatePrefsAtomic(prefsPath, { ...getPrefs(), lastCheckedAt: checkedAt });
       } catch { /* ignore persistence failure during check */ }
     }
 

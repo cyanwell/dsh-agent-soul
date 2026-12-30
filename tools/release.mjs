@@ -1,7 +1,7 @@
-// release.mjs —— 一键发布：白名单打包 → 切版本 → 校验 → （可选）重启
+// release.mjs —— 本地安装。先组装和校验，再同步插件与切换指针。
 // ============================================================================
 // 用法：
-//   node tools/release.mjs               # 打包到下一个版本号，校验，切过去
+//   node tools/release.mjs               # 默认选择下一预览号，校验后在本机切换
 //   node tools/release.mjs --dry         # 只报告要做什么
 //   node tools/release.mjs --restart     # 打包 + 校验 + 切 + 重启 core
 //   node tools/release.mjs --to=1.0.8    # 指定版本号
@@ -11,6 +11,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFileSync, spawn } from 'node:child_process'
+import { payloadReport } from './preview-workbench.mjs'
+import { activateLocalPreview } from './workbench/local-activation.mjs'
 import {
   listPayloadFiles,
   PAYLOAD_TREES,
@@ -46,15 +48,21 @@ const log = (m) => console.log(m)
 const NL = String.fromCharCode(10)
 
 function nextVersion (cur) {
-  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(cur)
-  if (!m) return ''
-  return m[1] + '.' + m[2] + '.' + (Number(m[3]) + 1)
+  const match = /^(\d+\.\d+)\.(\d+)(?:-preview\.(\d+))?$/.exec(cur)
+  if (!match) return ''
+  const [, minor, patch, build] = match
+  return build == null
+    ? minor + '.' + (Number(patch) + 1) + '-preview.1'
+    : minor + '.' + patch + '-preview.' + (Number(build) + 1)
 }
 
 // ---------- ① 定版本号 ----------
 const cur = fs.readFileSync(path.join(APP, 'current.txt'), 'utf8').trim()
 const target = TO || nextVersion(cur)
-if (!target) { log('✗ 版本号读不出来：' + cur); process.exit(1) }
+if (!/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[a-z0-9-]+(?:\.[a-z0-9-]+)*)?$/i.test(target)) {
+  log('✗ 需要有效的版本号，无法推断时请显式指定 --to=X.Y.Z-preview.N')
+  process.exit(1)
+}
 const verDir = path.join(APP, target)
 log('当前版本 = ' + cur)
 log('目标版本 = ' + target)
@@ -68,7 +76,18 @@ if (fs.existsSync(verDir)) {
 // ---------- ② 复制载荷 ----------
 log('')
 log('[1/4] 复制载荷')
-fs.mkdirSync(verDir, { recursive: true })
+// The copy list alone cannot detect modules absent from the Git index.
+const delivery = payloadReport(DEV)
+if (delivery.missing.length || delivery.developmentOnly.length) {
+  log('✗ 候选输入缺失或含开发工具，未切换版本')
+  for (const p of [...delivery.missing, ...delivery.developmentOnly]) log('  ' + p)
+  process.exit(1)
+}
+for (const name of ['src/core-entry.mjs', 'src/index.mjs']) {
+  if (!fs.existsSync(path.join(DEV, name))) throw Error('缺少运行入口 ' + name)
+}
+if (fs.lstatSync(APP).isSymbolicLink()) throw Error('拒绝写入重定向的 app 目录')
+fs.mkdirSync(verDir)
 let fileCount = 0
 for (const rel of listPayloadFiles(DEV)) {
   const dst = path.join(verDir, rel)
@@ -76,25 +95,20 @@ for (const rel of listPayloadFiles(DEV)) {
   fs.copyFileSync(path.join(DEV, rel), dst)
   fileCount++
 }
-try {
-  const pkgPath = path.join(DEV, 'package.json')
-  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
-  if (pkg.version !== target) {
-    pkg.version = target
-    fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + NL, 'utf8')
-    log('        package.json version -> ' + target)
-  }
-} catch (e) { log('        (package.json version 没同步上：' + (e && e.message) + ')') }
-fs.copyFileSync(path.join(DEV, 'package.json'), path.join(verDir, 'package.json'))
+const originalPackage = fs.readFileSync(path.join(DEV, 'package.json'))
+const pkg = JSON.parse(originalPackage.toString('utf8'))
+const nextPackage = pkg.version === target ? originalPackage
+  : Buffer.from(JSON.stringify({ ...pkg, version: target }, null, 2) + NL)
+fs.writeFileSync(path.join(verDir, 'package.json'), nextPackage, { flag: 'wx' })
 log('  ' + fileCount + ' 个文件（白名单清单：' + PARTS.join('/') + '）')
 
-// 同步仓库跟踪的一等插件（plugins/ -> <ROOT>/plugins/，与 make-dist.mjs 一致）
+// 仅收集路径。两个校验都通过之前不写系统插件和版本指针。
+const plugins = []
 {
   const pluginSrc = path.join(DEV, 'plugins')
-  const pluginDst = path.join(ROOT, 'plugins')
   if (fs.existsSync(pluginSrc)) {
     const isTracked = trackedMatcher(gitTrackedSet(DEV))
-    const copyPlugins = (from, to, rel = '') => {
+    const planPlugins = (from, rel = '') => {
       let n = 0
       for (const e of fs.readdirSync(from, { withFileTypes: true })) {
         const r = rel ? rel + '/' + e.name : e.name
@@ -103,18 +117,16 @@ log('  ' + fileCount + ' 个文件（白名单清单：' + PARTS.join('/') + '�
         if (fs.lstatSync(abs).isSymbolicLink()) continue
         if (e.isDirectory()) {
           if (e.name === 'node_modules' || e.name.startsWith('_')) continue
-          n += copyPlugins(abs, path.join(to, e.name), r)
+          n += planPlugins(abs, r)
         } else {
           if (!isTracked('plugins/' + r)) continue
-          fs.mkdirSync(to, { recursive: true })
-          fs.copyFileSync(abs, path.join(to, e.name))
+          plugins.push({ rel: r, source: abs })
           n++
         }
       }
       return n
     }
-    const pn = copyPlugins(pluginSrc, pluginDst)
-    log('  plugins/ 同步 ' + pn + ' 个跟踪文件 -> ' + pluginDst)
+    log('  plugins/ 待同步 ' + planPlugins(pluginSrc) + ' 个跟踪文件')
   }
 }
 log('  ★ 不复制 data/ —— 那是运行时目录，不是载荷')
@@ -134,24 +146,17 @@ log('[2/4] VERSION.txt 写好')
 
 // ---------- ④ 校验（切之前）----------
 log('[3/4] 校验载荷')
-const curTxt = path.join(APP, 'current.txt')
-fs.writeFileSync(curTxt, target + NL, 'utf8')
-let verifyOk = false
 try {
-  execFileSync(process.execPath, [path.join(DEV, 'tools/verify-payload.mjs')], { stdio: 'inherit' })
-  execFileSync(process.execPath, [path.join(DEV, '.githooks/privacy-guard.mjs'), '--check-dir', verDir, '--check-ids'], { stdio: 'inherit' })
-  verifyOk = true
-} catch {
-  verifyOk = false
-}
-if (!verifyOk) {
-  log('')
-  log('✗ 校验失败 —— 回滚 current.txt 到 ' + cur)
-  fs.writeFileSync(curTxt, cur + NL, 'utf8')
-  log('  （' + target + ' 目录保留，没激活）')
+  const verifyOpts = { stdio: 'inherit', windowsHide: true, cwd: DEV,
+    env: { ...process.env, AGENT_SOUL_DEV: path.resolve(DEV), AGENT_SOUL_PROD: path.resolve(ROOT) } }
+  execFileSync(process.execPath, [path.resolve(DEV, 'tools/verify-payload.mjs'), '--candidate=' + target], verifyOpts)
+  execFileSync(process.execPath, [path.resolve(DEV, '.githooks/privacy-guard.mjs'), '--check-dir', path.resolve(verDir), '--check-ids'], verifyOpts)
+  activateLocalPreview({ dev: DEV, root: ROOT, before: cur, target, plugins, originalPackage, nextPackage })
+} catch (error) {
+  log('✗ 候选校验或激活失败，已保留目录供检查。' + error.message)
   process.exit(1)
 }
-log('  ✓ 载荷和 dev 源逐文件一致')
+log('  ✓ 完成载荷校验和共享文件切换')
 
 // ---------- ⑤ 重启（可选）----------
 log('[4/4] 已切到 ' + target)
@@ -163,10 +168,28 @@ if (RESTART) {
       process.env.SOUL_ONEBOT_WS_TOKEN = String(cfg.networks?.wsServers?.[0]?.accessToken || '')
     }
   } catch (e) { log('  ✗ 读不到 token：' + e.message) }
-  try { execFileSync('taskkill', ['/IM', 'AgentSoul.exe', '/F'], { stdio: 'ignore' }) } catch {}
-  await new Promise((r) => setTimeout(r, 2500))
-  const env = { ...process.env }
-  spawn(path.join(ROOT, 'AgentSoul.exe'), [], { cwd: ROOT, detached: true, stdio: 'ignore', windowsHide: true, env }).unref()
+  // The install path, not the image name alone, identifies this instance.
+  // Never force an application to exit or relaunch over a live process.
+  const launcher = path.resolve(ROOT, 'AgentSoul.exe')
+  const env = { ...process.env, AGENT_SOUL_SELECTED_LAUNCHER: launcher }
+  try {
+    if (process.platform !== 'win32' || !fs.lstatSync(launcher).isFile()) throw Error('No local Windows launcher')
+    execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', [
+      "$ErrorActionPreference = 'Stop'",
+      "$apps = @(Get-Process -Name AgentSoul -ErrorAction SilentlyContinue)",
+      'foreach ($application in $apps) {',
+      '  if (-not $application.Path) { exit 2 }',
+      '  if ($application.Path -ine $env:AGENT_SOUL_SELECTED_LAUNCHER) { continue }',
+      '  if (-not $application.CloseMainWindow() -or -not $application.WaitForExit(15000)) { exit 3 }',
+      '}',
+    ].join(NL)], { env, windowsHide: true, stdio: 'ignore', timeout: 20000 })
+  } catch {
+    log('  未能确认选中实例已正常退出，保留现场，本次不会强制重启。')
+    process.exit(2)
+  }
+  const child = spawn(launcher, [], { cwd: ROOT, detached: true, stdio: 'ignore', windowsHide: true, env })
+  await new Promise((resolve, reject) => { child.once('error', reject); child.once('spawn', resolve) })
+  child.unref()
   log('  ✓ 已拉起（等约 30 秒让它连上）')
 } else {
   log('  （没有 --restart，core 还在跑旧内存；要生效请重启）')

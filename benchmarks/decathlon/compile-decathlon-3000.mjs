@@ -21,11 +21,10 @@ import assert from 'node:assert/strict';
 import { grade, tasks as s1Tasks } from './score.mjs';
 import { checkSeals, recordHash as s1RecordHash, paperHash as s1PaperHash } from './replay.mjs';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(HERE, '../..');
+import { DEFAULT_CORPUS_ROOT } from '../v4/v4-utils.mjs';
+export { DEFAULT_CORPUS_ROOT };
 
-export const DEFAULT_CORPUS_ROOT =
-  process.env.AGENTSOUL_V4_CORPUS_ROOT || path.resolve(REPO_ROOT, '..', 'bench', 'v43-corpus');
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 export const CORPUS_PLACEHOLDER = '<CORPUS_ROOT>';
 

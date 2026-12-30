@@ -29,12 +29,14 @@ fun AgentSoulTheme(darkTheme: Boolean = isSystemInDarkTheme(), content: @Composa
     val palette = remember(picked, prefs.themeId, darkTheme) {
         picked?.let { dev.agentsoul.mobile.ui.theme.community.CommunityThemes.palette(it) } ?: SoulPalettes.of(ThemePrefs.effectiveTheme(prefs, darkTheme))
     }
-    SoulTheme(
-        palette = palette,
-        motion = ThemePrefs.effectiveMotion(prefs, systemOff),
-        fontScale = prefs.fontScale,
-        content = content,
-    )
+    CompositionLocalProvider(LocalUiPreset provides prefs.uiPreset) {
+        SoulTheme(
+            palette = palette,
+            motion = ThemePrefs.effectiveMotion(prefs, systemOff),
+            fontScale = prefs.fontScale,
+            content = content,
+        )
+    }
 }
 
 /** 指定色板、动效档和字号倍率的主题（预览、测试、主题卡里的小样都用它）。 */

@@ -1,0 +1,209 @@
+{
+  "origin": "Synapse_Ikaros",
+  "template": "0.4.5",
+  "modules": [
+    {
+      "id": "autocommit",
+      "version": "1.0.0",
+      "summary": "本地自动提交：完工提交、改前快照、一键退回",
+      "requires": []
+    },
+    {
+      "id": "autoloop",
+      "version": "3.1.0",
+      "summary": "自主迭代研究：方向组合、假设池、检索、经验与门禁",
+      "requires": [
+        "kb"
+      ]
+    },
+    {
+      "id": "booktrans",
+      "version": "1.0.0",
+      "summary": "书籍翻译：拆章、公式、术语、做图、终审工具",
+      "requires": [
+        "kb",
+        "inbox",
+        "tasks",
+        "dispatch"
+      ]
+    },
+    {
+      "id": "checks",
+      "version": "1.0.0",
+      "summary": "统一测试：一条命令跑项目登记的检查并计数",
+      "requires": []
+    },
+    {
+      "id": "codeindex",
+      "version": "1.0.0",
+      "summary": "代码索引：查符号、文件和依赖，压缩前后台更新",
+      "requires": []
+    },
+    {
+      "id": "collab",
+      "version": "1.1.0",
+      "summary": "多人协作和云端共享区：正式表述上云、原话只存本机",
+      "requires": [
+        "kb"
+      ]
+    },
+    {
+      "id": "coscientist",
+      "version": "1.1.0",
+      "summary": "构思锦标赛：评审、Elo 排序、进化与元评审",
+      "requires": [
+        "autoloop"
+      ]
+    },
+    {
+      "id": "count",
+      "version": "1.0.0",
+      "summary": "计数和度量：字数、页数、条数按同一口径算",
+      "requires": []
+    },
+    {
+      "id": "data",
+      "version": "1.8.1",
+      "summary": "数据目录清单：用途、保留期、隐私级别，只出删除候选",
+      "requires": []
+    },
+    {
+      "id": "dispatch",
+      "version": "1.0.0",
+      "summary": "派活护栏：任务书检查、总协调和派活 skill",
+      "requires": [
+        "kb",
+        "inbox"
+      ]
+    },
+    {
+      "id": "inbox",
+      "version": "1.0.0",
+      "summary": "收件箱和待决汇总：各线回报、要用户定的事",
+      "requires": []
+    },
+    {
+      "id": "kb",
+      "version": "1.0.1",
+      "summary": "知识库：决定记录、知识条目、交接、查询和索引",
+      "requires": []
+    },
+    {
+      "id": "kbviz",
+      "version": "1.0.0",
+      "summary": "知识库图谱页：条目关系画成可离线打开的网页",
+      "requires": [
+        "kb"
+      ]
+    },
+    {
+      "id": "overleaf",
+      "version": "1.3.0",
+      "summary": "在线协作的 LaTeX 文档：写锁、备份、本地编译查页数",
+      "requires": []
+    },
+    {
+      "id": "paper",
+      "version": "1.0.0",
+      "summary": "学术论文流水线：立项门禁、数源绑定、起草与审稿修订",
+      "requires": [
+        "kb",
+        "autoloop",
+        "release",
+        "overleaf"
+      ]
+    },
+    {
+      "id": "release",
+      "version": "1.1.0",
+      "summary": "单一数源：程序出发布包，文档和图表只读它",
+      "requires": []
+    },
+    {
+      "id": "tasks",
+      "version": "1.0.0",
+      "summary": "到期待办：有时间点的事登记，开工先看到期的",
+      "requires": []
+    },
+    {
+      "id": "uiux",
+      "version": "0.1.0",
+      "summary": "统一界面设计：令牌、组件、交互契约和检查",
+      "requires": []
+    }
+  ],
+  "groups": [
+    {
+      "name": "basic",
+      "modules": [
+        "kb",
+        "inbox",
+        "tasks",
+        "autocommit"
+      ],
+      "includes": []
+    },
+    {
+      "name": "book-translation",
+      "modules": [
+        "booktrans"
+      ],
+      "includes": [
+        "coordinator"
+      ]
+    },
+    {
+      "name": "code",
+      "modules": [
+        "codeindex",
+        "checks"
+      ],
+      "includes": [
+        "basic"
+      ]
+    },
+    {
+      "name": "coordinator",
+      "modules": [
+        "dispatch",
+        "count"
+      ],
+      "includes": [
+        "basic"
+      ]
+    },
+    {
+      "name": "research",
+      "modules": [
+        "autoloop",
+        "coscientist",
+        "release",
+        "overleaf",
+        "paper"
+      ],
+      "includes": [
+        "coordinator"
+      ]
+    },
+    {
+      "name": "team",
+      "modules": [
+        "collab",
+        "data"
+      ],
+      "includes": [
+        "basic"
+      ]
+    },
+    {
+      "name": "writing",
+      "modules": [
+        "overleaf",
+        "release"
+      ],
+      "includes": [
+        "basic"
+      ]
+    }
+  ]
+}

@@ -2001,6 +2001,100 @@ export class SessionStore {
     return lst;
   }
 
+  /** Re-open one locally recorded frame. Bounded even for multi-GB logs.
+   * The caller must verify session identity, the expected digest and revocations.
+   * Pointers never come from HTTP parameters. A rotated or rewritten file fails closed. */
+  readFrameAt(id, {offset, bytes, seq} = {}) {
+    if(!Number.isSafeInteger(offset)||offset<1||!Number.isSafeInteger(bytes)||bytes<3||
+      bytes>192*1024||!Number.isSafeInteger(seq)||seq<1)return null;
+    let fd;
+    try {
+      const {rootAbs,targetAbs}=this.#resolveSafeSessionDir(this.root,id);
+      this.#assertNotSymlink(rootAbs);
+      this.#assertNotSymlink(targetAbs);
+      const file=path.join(targetAbs,'frames.jsonl');
+      if(!this.#assertNotSymlink(file).isFile())return null;
+      fd=fs.openSync(file,'r');
+      const buf=Buffer.alloc(bytes+1);
+      if(fs.readSync(fd,buf,0,buf.length,offset-1)!==buf.length||buf[0]!==10||buf[bytes]!==10)return null;
+      const frame=JSON.parse(buf.toString('utf8',1,bytes));
+      return frame?.seq===seq ? frame : null;
+    }catch{return null;}
+    finally {if(fd!==undefined)fs.closeSync(fd);}
+  }
+
+  /**
+   * Bounded, fresh evidence suffix for an explicit OneChat reference.
+   * Unlike a display tail, never skip an unreadable line. It may contain
+   * a withdrawal. No model, summary or secondary transcript is involved.
+   */
+  readEvidenceWindow(id, {trackRevision=false}={}) {
+    return this.#readEvidence(id,trackRevision?'track':'read');
+  }
+
+  // Check the actual bytes on every dispatch. Metadata alone cannot distinguish
+  // an in-place edit with the same file size or a resumed append.
+  evidenceRevision(id,prior=null) {
+    return this.#readEvidence(id,'revision',prior);
+  }
+
+  #readEvidence(id, mode, prior=null) {
+    let fd;
+    try {
+      const {rootAbs,targetAbs}=this.#resolveSafeSessionDir(this.root,id);
+      this.#assertNotSymlink(rootAbs);
+      this.#assertNotSymlink(targetAbs);
+      const file=path.join(targetAbs,'frames.jsonl');
+      const origin=this.#assertNotSymlink(file);
+      if(!origin.isFile()||origin.nlink!==1)return null;
+      // A length change can only invalidate the receipt. Matching length
+      // alone never authorizes reuse of a selected proof.
+      if(mode==='revision'&&prior&&!prior.startsWith(origin.size+':'))return null;
+      fd=fs.openSync(file,'r');
+      const same=st=>st.isFile()&&st.ino===origin.ino&&st.dev===origin.dev&&st.size===origin.size&&
+        st.mtimeMs===origin.mtimeMs&&st.ctimeMs===origin.ctimeMs;
+      if(!same(fs.fstatSync(fd)))return null;
+      const size=Math.min(origin.size,2*1024*1024);
+      const offset=origin.size-size;
+      const check=mode==='revision';
+      const hash=mode==='read'?null:crypto.createHash('sha256').update(id+'\0'+origin.size+'\0');
+      const buffer=Buffer.allocUnsafe(check?Math.min(size,128*1024):size);
+      let cursor=0,last;
+      while(cursor<size){
+        const pos=check?0:cursor;
+        const n=fs.readSync(fd,buffer,pos,Math.min(size-cursor,buffer.length),offset+cursor);
+        if(n<=0)return null;
+        hash?.update(buffer.subarray(pos,pos+n));
+        last=buffer[pos+n-1];
+        cursor+=n;
+      }
+      if(!same(fs.fstatSync(fd))||!same(fs.lstatSync(file))||last!==10)return null;
+      const revision=hash?origin.size+':'+hash.digest('hex'):null;
+      if(check)return revision;
+      const frames=[];
+      let end=size-1, previous=null;
+      const decoder=new TextDecoder('utf-8',{fatal:true});
+      while(end>0&&frames.length<1024){
+        const start=buffer.lastIndexOf(10,end-1)+1;
+        if(start===0&&offset>0)break;
+        const line=decoder.decode(buffer.subarray(start,end)).trim();
+        end=start-1;
+        if(!line)continue;
+        const frame=JSON.parse(line);
+        if(frame?.type===FRAME.SESSION){
+          if(offset+start!==0||frame.id!==id)return null;
+          break;
+        }
+        if(!frame||typeof frame.type!=='string'||!Number.isSafeInteger(frame.seq)||frame.seq<1||
+           (previous!==null&&frame.seq+1!==previous))return null;
+        previous=frame.seq;
+        frames.push(frame);
+      }
+      return {frames:frames.reverse(),truncated:offset>0||end>0,bytes:size,...(revision?{revision}:{})};
+    } catch {return null;}
+    finally {if(fd!==undefined)fs.closeSync(fd);}
+  }
+
   #invalidateSessionCaches(sid) {
     this.frameCountByStamp.delete(sid);
     this.cache.delete(sid);

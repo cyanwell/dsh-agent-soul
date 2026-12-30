@@ -197,11 +197,933 @@ pub fn focus_solid_canvas_color(is_dark: bool) -> Color32 {
     }
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+/// ION v6.3 五层深海潜航深度（零顶栏零侧栏一镜到底 · 全站 UI 完整重排 · 零压暗净海）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IonDepth {
+    Surface = 0,
+    Dialogue = 1,
+    MemoryAbyss = 2,
+    Workshop = 3,
+    OpticsCore = 4,
+}
+
+impl Default for IonDepth {
+    fn default() -> Self {
+        Self::Surface
+    }
+}
+
+impl IonDepth {
+    pub const ALL: [Self; 5] = [
+        Self::Surface,
+        Self::Dialogue,
+        Self::MemoryAbyss,
+        Self::Workshop,
+        Self::OpticsCore,
+    ];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::Surface,
+            1 => Self::Dialogue,
+            2 => Self::MemoryAbyss,
+            3 => Self::Workshop,
+            _ => Self::OpticsCore,
+        }
+    }
+
+    pub fn meters(self) -> i32 {
+        match self {
+            Self::Surface => 0,
+            Self::Dialogue => -120,
+            Self::MemoryAbyss => -480,
+            Self::Workshop => -800,
+            Self::OpticsCore => -1200,
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Surface => "0m · 净海",
+            Self::Dialogue => "-120m · 对话",
+            Self::MemoryAbyss => "-480m · 记忆",
+            Self::Workshop => "-800m · 工坊",
+            Self::OpticsCore => "-1200m · 核芯",
+        }
+    }
+
+    pub fn dim_bg(self) -> f32 {
+        match self {
+            Self::Surface => 0.0,
+            Self::Dialogue => 0.0,
+            Self::MemoryAbyss => 0.0,
+            Self::Workshop => 0.0,
+            Self::OpticsCore => 0.0,
+        }
+    }
+
+    pub fn drop_gain(self) -> f32 {
+        match self {
+            Self::Surface => 1.00,
+            Self::Dialogue => 0.30,
+            Self::MemoryAbyss => 0.14,
+            Self::Workshop => 0.12,
+            Self::OpticsCore => 0.14,
+        }
+    }
+}
+
+/// ION v6.2 可扩展壁纸包分组（支持星潮 01–08 / P3R 画廊 / 本地导入自定义壁纸）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IonWallpaperPack {
+    Ion8,
+    P3r,
+    Custom,
+}
+
+impl Default for IonWallpaperPack {
+    fn default() -> Self {
+        Self::Ion8
+    }
+}
+
+/// ION v6.2 物理光学协议模式（5 模式，含默认「✦ 星蝶共鸣」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IonOpticsMode {
+    Orbit,
+    Singularity,
+    Fission,
+    Overdrive,
+    Butterfly,
+}
+
+impl Default for IonOpticsMode {
+    fn default() -> Self {
+        Self::Butterfly
+    }
+}
+
+impl IonOpticsMode {
+    pub const ALL: [Self; 5] = [
+        Self::Orbit,
+        Self::Singularity,
+        Self::Fission,
+        Self::Overdrive,
+        Self::Butterfly,
+    ];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Orbit => "潮汐公转",
+            Self::Singularity => "奇点融核",
+            Self::Fission => "裂变飞溅",
+            Self::Overdrive => "极度夸张",
+            Self::Butterfly => "星蝶共鸣",
+        }
+    }
+
+    pub fn badge_en(self) -> &'static str {
+        match self {
+            Self::Orbit => "ORBIT",
+            Self::Singularity => "SINGULARITY",
+            Self::Fission => "FISSION",
+            Self::Overdrive => "OVERDRIVE",
+            Self::Butterfly => "BUTTERFLY",
+        }
+    }
+}
+
+/// ION v3.0 星潮连换画廊单条元数据（仿 P3R 侧栏色环一键切换多风格壁纸）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IonGalleryEntry {
+    pub slug: &'static str,
+    pub code: &'static str,
+    pub title_zh: &'static str,
+    pub mood_zh: &'static str,
+    pub accent_rgb: [u8; 3],
+}
+
+pub const ION_WALLPAPER_GALLERY: [IonGalleryEntry; 8] = [
+    IonGalleryEntry {
+        slug: "gpt4k-cozy-knit",
+        code: "01",
+        title_zh: "深夜星海 · 软萌针织",
+        mood_zh: "冰蓝露肩星空毛衣 · 默认主视觉",
+        accent_rgb: [0x9D, 0xBE, 0xFF],
+    },
+    IonGalleryEntry {
+        slug: "gpt4k-techwear",
+        code: "02",
+        title_zh: "机能光学 · 双侧高马尾",
+        mood_zh: "工业光学机能外衣 · 主推连换",
+        accent_rgb: [0xFF, 0xE1, 0x00],
+    },
+    IonGalleryEntry {
+        slug: "endfield-observatory",
+        code: "03",
+        title_zh: "终末观测站 · 星潮领航",
+        mood_zh: "极光机能观测廊道",
+        accent_rgb: [0xFF, 0xD8, 0x4D],
+    },
+    IonGalleryEntry {
+        slug: "aurora-droplet",
+        code: "04",
+        title_zh: "极光水珠 · 灵动特写",
+        mood_zh: "近景折光轻盈星潮",
+        accent_rgb: [0x74, 0xF9, 0xFF],
+    },
+    IonGalleryEntry {
+        slug: "gpt4k-oriental-moon",
+        code: "05",
+        title_zh: "月华星潮 · 轻纱新中式",
+        mood_zh: "双髻蓝蝶靛蓝轻纱",
+        accent_rgb: [0x66, 0xE6, 0xBB],
+    },
+    IonGalleryEntry {
+        slug: "gpt4k-street-pop",
+        code: "06",
+        title_zh: "星潮霓虹 · 活力街头",
+        mood_zh: "虹彩雨衣双麻花辫",
+        accent_rgb: [0x5E, 0xE6, 0xFF],
+    },
+    IonGalleryEntry {
+        slug: "gpt4k-celestial-gown",
+        code: "07",
+        title_zh: "星穹华尔兹 · 幻想礼裙",
+        mood_zh: "月冠蓝蝶星光长裙",
+        accent_rgb: [0xB8, 0xA8, 0xFF],
+    },
+    IonGalleryEntry {
+        slug: "classic-tide",
+        code: "08",
+        title_zh: "月蝶星潮 · 经典原画",
+        mood_zh: "深海月蓝初始典藏",
+        accent_rgb: [0x55, 0xF4, 0xF1],
+    },
+];
+
+/// ION v3.0 光学协议可持久化实时参数（默认即概念设计满血张力）。
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IonOpticsConfig {
+    pub mode: IonOpticsMode,
+    /// Snell 折射率 (`1.10..=1.85`)
+    pub ior: f32,
+    /// Cauchy 3 通道色散 (`0.000..=0.160`)
+    pub dispersion: f32,
+    /// 焦散聚光投射倍率 (`0.00..=2.00`)
+    pub caustic: f32,
+    /// Smooth-Min 水珠融合黏度 (`0.020..=0.180`)
+    pub viscosity: f32,
+    /// 全局液态面板扭曲强度 px (`0.0..=60.0`)
+    pub panel_warp_px: f32,
+    /// 星河与水流强度 (`0.30..=2.00`)
+    pub star_flow_gain: f32,
+    /// 星潮连换画廊当前壁纸索引 (`0..ION_WALLPAPER_GALLERY.len()`)
+    pub wallpaper_index: usize,
+    /// `0.35×` 慢镜赏析开关（v6.2）
+    #[serde(default)]
+    pub slow_mo: bool,
+    /// 当前活跃壁纸包（`Ion8` / `P3r` / `Custom`）
+    #[serde(default)]
+    pub active_pack: IonWallpaperPack,
+    /// 瓷白「白昼协议」开关（v6.2，无需改动 `ThemeId::IonTide` 即可实时双协议切换）
+    #[serde(default)]
+    pub light_mode: bool,
+}
+
+impl Default for IonOpticsConfig {
+    fn default() -> Self {
+        Self {
+            mode: IonOpticsMode::Butterfly,
+            ior: 1.52,
+            dispersion: 0.095,
+            caustic: 1.05,
+            viscosity: 0.060,
+            panel_warp_px: 34.0,
+            star_flow_gain: 1.35,
+            wallpaper_index: 0,
+            slow_mo: false,
+            active_pack: IonWallpaperPack::Ion8,
+            light_mode: false,
+        }
+    }
+}
+
+impl IonOpticsConfig {
+    // Appearance layers stay independent when resetting a motion preset.
+    fn reset_optics(self) -> Self {
+        Self {
+            wallpaper_index: self.wallpaper_index,
+            active_pack: self.active_pack,
+            light_mode: self.light_mode,
+            ..Self::default()
+        }
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        let clamp_f = |v: f32, lo: f32, hi: f32, fb: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { fb }
+        };
+        self.ior = clamp_f(self.ior, 1.10, 1.85, 1.52);
+        self.dispersion = clamp_f(self.dispersion, 0.0, 0.16, 0.095);
+        self.caustic = clamp_f(self.caustic, 0.0, 2.0, 1.05);
+        self.viscosity = clamp_f(self.viscosity, 0.02, 0.18, 0.060);
+        self.panel_warp_px = clamp_f(self.panel_warp_px, 0.0, 60.0, 34.0);
+        self.star_flow_gain = clamp_f(self.star_flow_gain, 0.30, 2.0, 1.35);
+        self.wallpaper_index = self
+            .wallpaper_index
+            .min(ION_WALLPAPER_GALLERY.len().saturating_sub(1));
+        self
+    }
+}
+
+static GLOBAL_ION_OPTICS: Mutex<IonOpticsConfig> = Mutex::new(IonOpticsConfig {
+    mode: IonOpticsMode::Butterfly,
+    ior: 1.52,
+    dispersion: 0.095,
+    caustic: 1.05,
+    viscosity: 0.060,
+    panel_warp_px: 34.0,
+    star_flow_gain: 1.35,
+    wallpaper_index: 0,
+    slow_mo: false,
+    active_pack: IonWallpaperPack::Ion8,
+    light_mode: false,
+});
+static ION_BURST_COUNTER: AtomicU64 = AtomicU64::new(0);
+static ION_UI_FISSION_EVENT: Mutex<Option<([f32; 2], f32)>> = Mutex::new(None);
+static ION_TAB_TRANSITION_EVENT: Mutex<Option<[f32; 2]>> = Mutex::new(None);
+static ION_OPTICS_DIRTY: AtomicU64 = AtomicU64::new(0);
+static GALLERY_SELECTION: Mutex<Option<usize>> = Mutex::new(None);
+pub(crate) fn take_gallery_selection() -> Option<usize> {
+    GALLERY_SELECTION.lock().ok()?.take()
+}
+
+pub const ION_TACTICAL_YELLOW: Color32 = Color32::from_rgb(0xFF, 0xE1, 0x00);
+pub const ION_TACTICAL_INK: Color32 = Color32::from_rgb(0x0B, 0x11, 0x1C);
+
+#[inline]
+pub fn active_ion_optics_config() -> IonOpticsConfig {
+    GLOBAL_ION_OPTICS
+        .lock()
+        .map(|g| *g)
+        .unwrap_or_default()
+}
+
+pub fn set_active_ion_optics_config(cfg: IonOpticsConfig) {
+    let clean = cfg.sanitized();
+    if let Ok(mut g) = GLOBAL_ION_OPTICS.lock() {
+        *g = clean;
+    }
+    ION_OPTICS_DIRTY.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 选择星潮连换画廊指定壁纸并触发水珠融裂转场。
+pub fn select_ion_gallery(index: usize, origin_uv: [f32; 2]) -> usize {
+    let clamped = index.min(ION_WALLPAPER_GALLERY.len().saturating_sub(1));
+    let mut cfg = active_ion_optics_config();
+    cfg.wallpaper_index = clamped;
+    cfg.active_pack = IonWallpaperPack::Ion8;
+    if let Ok(mut slot) = GALLERY_SELECTION.lock() { *slot=Some(clamped); }
+    set_active_ion_optics_config(cfg);
+    emit_ion_tab_transition(origin_uv);
+    emit_ion_ui_fission_burst(origin_uv, 1.45);
+    clamped
+}
+
+/// 在星潮连换画廊 `01..08` 之间循环步进（支持负向回环）。
+pub fn step_ion_gallery(delta: isize, origin_uv: [f32; 2]) -> usize {
+    let len = ION_WALLPAPER_GALLERY.len() as isize;
+    let cur = active_ion_optics_config()
+        .wallpaper_index
+        .min(ION_WALLPAPER_GALLERY.len().saturating_sub(1)) as isize;
+    let next = (cur + delta).rem_euclid(len) as usize;
+    select_ion_gallery(next, origin_uv)
+}
+
+#[inline]
+pub fn ion_optics_dirty_epoch() -> u64 {
+    ION_OPTICS_DIRTY.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn request_ion_singularity_burst() {
+    ION_BURST_COUNTER.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn take_ion_singularity_burst_requests() -> u64 {
+    ION_BURST_COUNTER.swap(0, Ordering::Relaxed)
+}
+
+#[inline]
+pub fn emit_ion_ui_fission_burst(uv: [f32; 2], strength: f32) {
+    if let Ok(mut g) = ION_UI_FISSION_EVENT.lock() {
+        let clamped_uv = [uv[0].clamp(0.0, 1.0), uv[1].clamp(0.0, 1.0)];
+        let s = strength.clamp(0.25, 1.8);
+        *g = Some(match *g {
+            Some((prev_uv, prev_s)) if prev_s > s => (prev_uv, prev_s),
+            _ => (clamped_uv, s),
+        });
+    }
+}
+
+#[inline]
+pub fn drain_ion_ui_fission_burst() -> Option<([f32; 2], f32)> {
+    ION_UI_FISSION_EVENT.lock().ok().and_then(|mut g| g.take())
+}
+
+#[inline]
+pub fn emit_ion_tab_transition(origin_uv: [f32; 2]) {
+    if let Ok(mut g) = ION_TAB_TRANSITION_EVENT.lock() {
+        *g = Some([origin_uv[0].clamp(0.0, 1.0), origin_uv[1].clamp(0.0, 1.0)]);
+    }
+}
+
+#[inline]
+pub fn drain_ion_tab_transition() -> Option<[f32; 2]> {
+    ION_TAB_TRANSITION_EVENT.lock().ok().and_then(|mut g| g.take())
+}
+
+#[inline]
+pub fn is_ion_preset_active() -> bool {
+    theme::active_ui_preset_id() == "ion-star-tide"
+}
+
 pub fn active(tp: &ThemePalette) -> bool {
-    tp.id == ThemeId::IonTide
-        && !tp.use_chamfer
+    // Navigation belongs to is_ion_preset_active(). Only a compatible
+    // surface may request the optical treatments inside that shell.
+    is_ion_preset_active() && !theme::is_low_power_lite_mode()
+        && theme::active_effective_surface_style(tp) == theme::SurfaceStyleOverride::LiquidGlass
+}
+
+/// 渲染 ION 概念设计同款「光学协议控制台」（2×2 模式 + 6 滑杆 + 奇点爆发 + 恢复默认），
+/// 供主题中心预设 03 卡片区与顶栏快捷弹层共同复用。
+pub fn render_ion_optics_control_panel(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    compact: bool,
+) -> Option<IonOpticsConfig> {
+    let mut cfg = active_ion_optics_config();
+    let mut changed = false;
+    let mut gallery_already_committed = false;
+    let focus_solid = is_focus_solid_canvas(theme::active_ion_window_mode());
+    let live_optics = !focus_solid
         && !theme::is_low_power_lite_mode()
-        && theme::active_surface_style_override().is_none()
+        && active_motion_mode() != MotionMode::Off;
+
+    let frame_resp = egui::Frame::NONE
+        .inner_margin(egui::Margin::same(0))
+        .show(ui, |ui| {
+            let inner_bg = if tp.is_light {
+                palette::with_alpha(tp.surface_1, 240)
+            } else {
+                Color32::from_rgba_unmultiplied(8, 22, 42, if focus_solid { 255 } else { 226 })
+            };
+            let bg_slot = ui.painter().add(Shape::Noop);
+            let inner = egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(if compact { 12 } else { 14 }, if compact { 10 } else { 12 }))
+                .show(ui, |ui| {
+                    // The inner frame has already deducted both horizontal margins.
+                    let panel_w = ui.available_width().max(1.0);
+                    ui.set_max_width(panel_w);
+                    // Header with -45° subtle diagonal hatch + #FFE100 live mode badge
+                    let (hdr_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+                    let hp = ui.painter().with_clip_rect(hdr_rect);
+                    let hatch_col = palette::with_alpha(tp.accent_primary, 24);
+                    let mut hx = hdr_rect.left() - hdr_rect.height();
+                    while hx < hdr_rect.right() + hdr_rect.height() {
+                        hp.line_segment(
+                            [pos2(hx, hdr_rect.bottom()), pos2(hx + hdr_rect.height(), hdr_rect.top())],
+                            Stroke::new(3.0_f32, hatch_col),
+                        );
+                        hx += 12.0;
+                    }
+                    hp.line_segment(
+                        [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
+                        Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 92)),
+                    );
+                    hp.text(
+                        pos2(hdr_rect.left() + 8.0, hdr_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        "光学协议控制台",
+                        FontId::proportional(13.0),
+                        tp.text_primary,
+                    );
+                    let badge_text = cfg.mode.badge_en();
+                    let badge_w = (badge_text.len() as f32 * 7.8 + 16.0).max(58.0);
+                    let badge_r = Rect::from_min_size(
+                        pos2(hdr_rect.right() - badge_w - 4.0, hdr_rect.center().y - 10.0),
+                        vec2(badge_w, 20.0),
+                    );
+                    let bp_pts = soul_gfx::fallback_cpu::build_shape_perimeter_points(
+                        badge_r,
+                        soul_gfx::ClipShape::Chamfer45 { corners: [5.0, 0.0, 5.0, 0.0] },
+                    );
+                    hp.add(Shape::convex_polygon(bp_pts, ION_TACTICAL_YELLOW, Stroke::NONE));
+                    hp.text(
+                        badge_r.center(),
+                        Align2::CENTER_CENTER,
+                        badge_text,
+                        FontId::monospace(11.0),
+                        ION_TACTICAL_INK,
+                    );
+
+                    ui.add_space(10.0);
+
+                    // 5-Mode selector (with Butterfly spanning highlight)
+                    let gap = 6.0;
+                    let cols = if panel_w < 158.0 { 1 } else if panel_w < 236.0 { 2 }
+                        else if compact || panel_w < 520.0 { 3 } else { 5 };
+                    let btn_w = ((panel_w - gap * (cols - 1) as f32) / cols as f32).floor().max(1.0);
+                    egui::Grid::new(ui.id().with("ion_optics_modes"))
+                        .spacing(vec2(gap, gap))
+                        .show(ui, |ui| {
+                            for (i, mode) in IonOpticsMode::ALL.iter().enumerate() {
+                                let selected = cfg.mode == *mode;
+                                let (br, bresp) = ui.allocate_exact_size(vec2(btn_w, 28.0), Sense::click());
+                                if bresp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                let pts = soul_gfx::fallback_cpu::build_shape_perimeter_points(
+                                    br,
+                                    soul_gfx::ClipShape::Chamfer45 { corners: [6.0, 1.5, 6.0, 1.5] },
+                                );
+                                let fill = if selected {
+                                    if *mode == IonOpticsMode::Butterfly {
+                                        Color32::from_rgb(0x55, 0xF4, 0xF1)
+                                    } else {
+                                        ION_TACTICAL_YELLOW
+                                    }
+                                } else if bresp.hovered() {
+                                    palette::with_alpha(tp.accent_primary, 42)
+                                } else {
+                                    palette::with_alpha(tp.bg_input, 210)
+                                };
+                                let stroke = if selected {
+                                    Stroke::new(1.1_f32, ION_TACTICAL_YELLOW)
+                                } else {
+                                    Stroke::new(0.9_f32, palette::with_alpha(tp.hairline, bresp.hovered().then_some(220).unwrap_or(140)))
+                                };
+                                ui.painter().add(Shape::convex_polygon(pts, fill, stroke));
+                                ui.painter().text(
+                                    br.center(),
+                                    Align2::CENTER_CENTER,
+                                    mode.label_zh(),
+                                    FontId::proportional(12.0),
+                                    if selected { ION_TACTICAL_INK } else { tp.text_primary },
+                                );
+                                if bresp.clicked() {
+                                    cfg.mode = *mode;
+                                    changed = true;
+                                    if matches!(*mode, IonOpticsMode::Fission | IonOpticsMode::Overdrive | IonOpticsMode::Butterfly) {
+                                        request_ion_singularity_burst();
+                                    }
+                                    let screen = ui.ctx().screen_rect();
+                                    let uv = [
+                                        ((br.center().x - screen.left()) / screen.width().max(1.0)).clamp(0.0, 1.0),
+                                        ((br.center().y - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0),
+                                    ];
+                                    emit_ion_ui_fission_burst(uv, 1.0);
+                                }
+                                if (i + 1) % cols == 0 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+
+                    ui.add_space(10.0);
+
+                    // 6 concept sliders (2 columns on wide screens, 1 column in compact popover)
+                    let two_col = !compact && ui.available_width() >= 540.0;
+                    let slider_row = |ui: &mut Ui, label: &str, val_txt: String, v: &mut f32, range: std::ops::RangeInclusive<f32>, step: f64| -> bool {
+                        let mut hit = false;
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(label).size(11.8).color(tp.text_secondary));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(crate::ui_kit::mono_meta(val_txt, 11.8, tp.accent_primary));
+                                });
+                            });
+                            let sl = egui::Slider::new(v, range)
+                                .step_by(step)
+                                .show_value(false)
+                                .trailing_fill(true);
+                            let width = ui.available_width().max(1.0);
+                            ui.spacing_mut().slider_width = width;
+                            let r = ui.add_sized(vec2(width, 18.0), sl);
+                            if r.changed() {
+                                hit = true;
+                            }
+                        });
+                        hit
+                    };
+
+                    ui.scope(|ui| {
+                        let visuals = ui.visuals_mut();
+                        visuals.widgets.inactive.bg_fill = palette::with_alpha(tp.bg_input, 220);
+                        visuals.widgets.hovered.bg_fill = palette::with_alpha(tp.accent_primary, 96);
+                        visuals.widgets.active.bg_fill = ION_TACTICAL_YELLOW;
+                        visuals.selection.bg_fill = palette::with_alpha(tp.accent_primary, 190);
+                        if two_col {
+                            let half = (ui.available_width() - 18.0) * 0.5;
+                            ui.columns(2, |cols| {
+                                cols[0].set_max_width(half);
+                                cols[1].set_max_width(half);
+                                changed |= slider_row(&mut cols[0], "折射率 · Snell IOR", format!("{:.2}", cfg.ior), &mut cfg.ior, 1.10..=1.85, 0.01);
+                                cols[0].add_space(6.0);
+                                changed |= slider_row(&mut cols[0], "焦散聚光投射", format!("{:.2}×", cfg.caustic), &mut cfg.caustic, 0.0..=2.0, 0.05);
+                                cols[0].add_space(6.0);
+                                changed |= slider_row(&mut cols[0], "全局液态面板扭曲", format!("{:.0} px", cfg.panel_warp_px), &mut cfg.panel_warp_px, 0.0..=60.0, 1.0);
+
+                                changed |= slider_row(&mut cols[1], "物理色散 · Cauchy RGB", format!("{:.3}", cfg.dispersion), &mut cfg.dispersion, 0.0..=0.16, 0.005);
+                                cols[1].add_space(6.0);
+                                changed |= slider_row(&mut cols[1], "水珠融合黏度 · smin", format!("{:.3}", cfg.viscosity), &mut cfg.viscosity, 0.02..=0.18, 0.005);
+                                cols[1].add_space(6.0);
+                                changed |= slider_row(&mut cols[1], "星河与水流强度", format!("{:.2}×", cfg.star_flow_gain), &mut cfg.star_flow_gain, 0.30..=2.0, 0.05);
+                            });
+                        } else {
+                            changed |= slider_row(ui, "折射率 · Snell IOR", format!("{:.2}", cfg.ior), &mut cfg.ior, 1.10..=1.85, 0.01);
+                            changed |= slider_row(ui, "物理色散 · Cauchy RGB", format!("{:.3}", cfg.dispersion), &mut cfg.dispersion, 0.0..=0.16, 0.005);
+                            changed |= slider_row(ui, "焦散聚光投射", format!("{:.2}×", cfg.caustic), &mut cfg.caustic, 0.0..=2.0, 0.05);
+                            changed |= slider_row(ui, "水珠融合黏度 · smin", format!("{:.3}", cfg.viscosity), &mut cfg.viscosity, 0.02..=0.18, 0.005);
+                            changed |= slider_row(ui, "全局液态面板扭曲", format!("{:.0} px", cfg.panel_warp_px), &mut cfg.panel_warp_px, 0.0..=60.0, 1.0);
+                            changed |= slider_row(ui, "星河与水流强度", format!("{:.2}×", cfg.star_flow_gain), &mut cfg.star_flow_gain, 0.30..=2.0, 0.05);
+                        }
+                    });
+
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let slow_w = 88.0;
+                        let reset_w = 82.0;
+                        let spacing = ui.spacing().item_spacing.x;
+                        let available = ui.available_width();
+                        let rest = available - slow_w - reset_w - 2.0 * spacing;
+                        let burst_w = if rest >= 110.0 { rest.floor() } else { available };
+                        let (br, bresp) = ui.allocate_exact_size(vec2(burst_w, 32.0), Sense::click());
+                        if bresp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let bpts = soul_gfx::fallback_cpu::build_shape_perimeter_points(
+                            br,
+                            soul_gfx::ClipShape::Chamfer45 { corners: [8.0, 2.0, 8.0, 2.0] },
+                        );
+                        let bfill = if bresp.hovered() {
+                            Color32::from_rgb(0xFF, 0xEC, 0x4A)
+                        } else {
+                            ION_TACTICAL_YELLOW
+                        };
+                        ui.painter().add(Shape::convex_polygon(bpts, bfill, Stroke::NONE));
+                        ui.painter().text(
+                            br.center(),
+                            Align2::CENTER_CENTER,
+                            "触发奇点潮涌爆发",
+                            FontId::proportional(12.2),
+                            ION_TACTICAL_INK,
+                        );
+                        if bresp.clicked() {
+                            request_ion_singularity_burst();
+                            emit_ion_ui_fission_burst([0.5, 0.5], 1.55);
+                        }
+
+                        let (sr, sresp) = ui.allocate_exact_size(vec2(slow_w, 32.0), Sense::click());
+                        if sresp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let spts = soul_gfx::fallback_cpu::build_shape_perimeter_points(
+                            sr,
+                            soul_gfx::ClipShape::Chamfer45 { corners: [6.0, 2.0, 6.0, 2.0] },
+                        );
+                        ui.painter().add(Shape::convex_polygon(
+                            spts,
+                            if cfg.slow_mo {
+                                ION_TACTICAL_YELLOW
+                            } else if sresp.hovered() {
+                                palette::with_alpha(tp.accent_primary, 42)
+                            } else {
+                                palette::with_alpha(tp.bg_input, 200)
+                            },
+                            Stroke::new(0.9_f32, if cfg.slow_mo { ION_TACTICAL_YELLOW } else { palette::with_alpha(tp.hairline, 180) }),
+                        ));
+                        ui.painter().text(
+                            sr.center(),
+                            Align2::CENTER_CENTER,
+                            "0.35× 慢镜",
+                            FontId::proportional(11.6),
+                            if cfg.slow_mo { ION_TACTICAL_INK } else { tp.text_primary },
+                        );
+                        if sresp.clicked() {
+                            cfg.slow_mo = !cfg.slow_mo;
+                            changed = true;
+                        }
+
+                        let (rr, rresp) = ui.allocate_exact_size(vec2(reset_w, 32.0), Sense::click());
+                        if rresp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let rpts = soul_gfx::fallback_cpu::build_shape_perimeter_points(
+                            rr,
+                            soul_gfx::ClipShape::Chamfer45 { corners: [6.0, 2.0, 6.0, 2.0] },
+                        );
+                        ui.painter().add(Shape::convex_polygon(
+                            rpts,
+                            if rresp.hovered() { palette::with_alpha(tp.accent_primary, 42) } else { palette::with_alpha(tp.bg_input, 200) },
+                            Stroke::new(0.9_f32, palette::with_alpha(tp.hairline, 180)),
+                        ));
+                        ui.painter().text(
+                            rr.center(),
+                            Align2::CENTER_CENTER,
+                            "恢复默认",
+                            FontId::proportional(12.0),
+                            tp.text_primary,
+                        );
+                        if rresp.clicked() {
+                            cfg = cfg.reset_optics();
+                            changed = true;
+                        }
+                    });
+
+                    // Theme Center has its own Wallpaper tab. The standalone
+                    // quick palette keeps its existing wallpaper shortcuts.
+                    if !compact { return; }
+                    ui.add_space(10.0);
+                    ui.painter().line_segment(
+                        [
+                            pos2(ui.max_rect().left(), ui.cursor().top()),
+                            pos2(ui.max_rect().right(), ui.cursor().top()),
+                        ],
+                        Stroke::new(0.8_f32, palette::with_alpha(tp.hairline, 110)),
+                    );
+                    ui.add_space(8.0);
+
+                    let cur_entry = &ION_WALLPAPER_GALLERY
+                        [cfg.wallpaper_index.min(ION_WALLPAPER_GALLERY.len() - 1)];
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                        ui.label(
+                            crate::ui_kit::bold_text("星潮连换画廊 · 01–08", 12.0, tp.text_primary),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}/08 · {}",
+                                cur_entry.code, cur_entry.title_zh
+                            ))
+                            .size(11.5)
+                            .color(tp.accent_primary),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                        let nav_btn = |ui: &mut Ui, label: &str, min_w: f32, active_btn: bool| -> egui::Response {
+                            let (nr, nresp) = ui.allocate_exact_size(vec2(min_w, 24.0), Sense::click());
+                            if nresp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let npts = soul_gfx::fallback_cpu::build_shape_perimeter_points(
+                                nr,
+                                soul_gfx::ClipShape::Chamfer45 { corners: [5.0, 1.5, 5.0, 1.5] },
+                            );
+                            let nfill = if active_btn {
+                                ION_TACTICAL_YELLOW
+                            } else if nresp.hovered() {
+                                palette::with_alpha(tp.accent_primary, 48)
+                            } else {
+                                palette::with_alpha(tp.bg_input, 205)
+                            };
+                            let nstroke = if active_btn {
+                                Stroke::new(1.0_f32, ION_TACTICAL_YELLOW)
+                            } else {
+                                Stroke::new(0.8_f32, palette::with_alpha(tp.hairline, 155))
+                            };
+                            ui.painter().add(Shape::convex_polygon(npts, nfill, nstroke));
+                            ui.painter().text(
+                                nr.center(),
+                                Align2::CENTER_CENTER,
+                                label,
+                                FontId::monospace(11.0),
+                                if active_btn { ION_TACTICAL_INK } else { tp.text_primary },
+                            );
+                            nresp
+                        };
+                        let screen = ui.ctx().screen_rect();
+                        let uv_of = |r: Rect| {
+                            [
+                                ((r.center().x - screen.left()) / screen.width().max(1.0)).clamp(0.0, 1.0),
+                                ((r.center().y - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0),
+                            ]
+                        };
+                        let prev_r = nav_btn(ui, "< 上一张", 66.0, false);
+                        if prev_r.clicked() {
+                            let next = step_ion_gallery(-1, uv_of(prev_r.rect));
+                            cfg.wallpaper_index = next;
+                            gallery_already_committed = true;
+                        }
+                        let next_r = nav_btn(ui, "下一张 >", 66.0, false);
+                        if next_r.clicked() {
+                            let next = step_ion_gallery(1, uv_of(next_r.rect));
+                            cfg.wallpaper_index = next;
+                            gallery_already_committed = true;
+                        }
+                        let rand_r = nav_btn(ui, "随机", 46.0, false);
+                        if rand_r.clicked() {
+                            let ticks = (ui.input(|i| i.time) * 1000.0) as usize;
+                            let mut pick = (ticks ^ (cfg.wallpaper_index.wrapping_mul(13) + 3))
+                                % ION_WALLPAPER_GALLERY.len();
+                            if pick == cfg.wallpaper_index {
+                                pick = (pick + 1) % ION_WALLPAPER_GALLERY.len();
+                            }
+                            cfg.wallpaper_index = select_ion_gallery(pick, uv_of(rand_r.rect));
+                            gallery_already_committed = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                        let screen = ui.ctx().screen_rect();
+                        for (idx, entry) in ION_WALLPAPER_GALLERY.iter().enumerate() {
+                            let selected = idx == cfg.wallpaper_index;
+                            let (cr, cresp) = ui.allocate_exact_size(vec2(32.0, 22.0), Sense::click());
+                            if cresp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let cpts = soul_gfx::fallback_cpu::build_shape_perimeter_points(
+                                cr,
+                                soul_gfx::ClipShape::Chamfer45 { corners: [4.5, 1.0, 4.5, 1.0] },
+                            );
+                            let accent = Color32::from_rgb(
+                                entry.accent_rgb[0],
+                                entry.accent_rgb[1],
+                                entry.accent_rgb[2],
+                            );
+                            let cfill = if selected {
+                                ION_TACTICAL_YELLOW
+                            } else if cresp.hovered() {
+                                palette::with_alpha(accent, 52)
+                            } else {
+                                palette::with_alpha(tp.bg_input, 200)
+                            };
+                            let cstroke = if selected {
+                                Stroke::new(1.0_f32, ION_TACTICAL_YELLOW)
+                            } else {
+                                Stroke::new(0.8_f32, palette::with_alpha(accent, if cresp.hovered() { 215 } else { 110 }))
+                            };
+                            ui.painter().add(Shape::convex_polygon(cpts, cfill, cstroke));
+                            ui.painter().text(
+                                cr.center(),
+                                Align2::CENTER_CENTER,
+                                entry.code,
+                                FontId::monospace(11.0),
+                                if selected { ION_TACTICAL_INK } else { tp.text_primary },
+                            );
+                            if cresp
+                                .on_hover_text(format!("{} {} · {}", entry.code, entry.title_zh, entry.mood_zh))
+                                .clicked()
+                            {
+                                let uv = [
+                                    ((cr.center().x - screen.left()) / screen.width().max(1.0)).clamp(0.0, 1.0),
+                                    ((cr.center().y - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0),
+                                ];
+                                cfg.wallpaper_index = select_ion_gallery(idx, uv);
+                                gallery_already_committed = true;
+                            }
+                        }
+                    });
+                });
+
+            let rect = inner.response.rect;
+            let mut st = SdfSurfaceStyle::from_theme(tp, None, Some(inner_bg), Some(tp.accent_primary), None, true, None);
+            st.shape = soul_gfx::ClipShape::Chamfer45 { corners: [12.0, 3.0, 12.0, 3.0] };
+            st.border_width = 1.05;
+            st.border_color = palette::with_alpha(tp.accent_primary, 165);
+            st.border_color_alt = palette::with_alpha(tp.accent_secondary, 150);
+            if live_optics {
+                st = st.with_outer_l1_glass(tp);
+                st.dual_rail_glow = 0.24;
+                st.caustic_gain = 0.85;
+                st.ion_tactical_ticks = 0.90;
+                st.surface_role = soul_gfx::SurfaceRole::FloatingChrome;
+            }
+            let bg_shapes = soul_gfx::build_sdf_surface_shapes(rect, &st);
+            ui.painter().set(bg_slot, Shape::Vec(bg_shapes));
+        });
+    let _ = frame_resp;
+
+    if changed {
+        cfg = cfg.sanitized();
+        set_active_ion_optics_config(cfg);
+        ui.ctx().request_repaint();
+        Some(cfg)
+    } else if gallery_already_committed {
+        ui.ctx().request_repaint();
+        Some(active_ion_optics_config())
+    } else {
+        None
+    }
+}
+
+/// 灵境舞台概念同款 4 格实时光学遥测条（`IOR | DISP | CAUSTIC | VISC`，左挂 2px `#FFE100` 标条）。
+pub fn paint_ion_telemetry_strip(p: &Painter, origin: Pos2, width: f32, tp: &ThemePalette) {
+    if width < 220.0 {
+        return;
+    }
+    let cfg = active_ion_optics_config();
+    let gap = 6.0;
+    let cw = (width - gap * 3.0) / 4.0;
+    let ch = 36.0;
+    let items = [
+        ("IOR", format!("{:.2}", cfg.ior)),
+        ("DISP", format!("{:.3}", cfg.dispersion)),
+        ("CAUSTIC", format!("{:.2}×", cfg.caustic)),
+        ("VISC", format!("{:.3}", cfg.viscosity)),
+    ];
+    for (i, (k, v)) in items.iter().enumerate() {
+        let cr = Rect::from_min_size(pos2(origin.x + i as f32 * (cw + gap), origin.y), vec2(cw, ch));
+        let pts = soul_gfx::fallback_cpu::build_shape_perimeter_points(
+            cr,
+            soul_gfx::ClipShape::Chamfer45 { corners: [5.0, 0.0, 5.0, 0.0] },
+        );
+        let cell_bg = if tp.is_light {
+            palette::with_alpha(tp.surface_1, 232)
+        } else {
+            Color32::from_rgba_unmultiplied(8, 22, 42, 198)
+        };
+        p.add(Shape::convex_polygon(
+            pts,
+            cell_bg,
+            Stroke::new(0.85_f32, palette::with_alpha(tp.accent_primary, 96)),
+        ));
+        p.line_segment(
+            [pos2(cr.left() + 0.5, cr.top() + 5.0), pos2(cr.left() + 0.5, cr.bottom() - 1.0)],
+            Stroke::new(2.2_f32, ION_TACTICAL_YELLOW),
+        );
+        p.text(
+            pos2(cr.left() + 9.0, cr.top() + 11.0),
+            Align2::LEFT_CENTER,
+            *k,
+            FontId::monospace(11.0),
+            palette::with_alpha(tp.text_secondary, 225),
+        );
+        p.text(
+            pos2(cr.left() + 9.0, cr.top() + 25.0),
+            Align2::LEFT_CENTER,
+            v.as_str(),
+            FontId::monospace(12.2),
+            tp.text_primary,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -257,31 +1179,117 @@ mod ion_04_tests {
         assert_eq!(focus_solid_canvas_color(true), Color32::from_rgb(0x04, 0x0D, 0x22));
         assert_eq!(focus_solid_canvas_color(false), Color32::from_rgb(0xFA, 0xF6, 0xEE));
     }
+
+    #[test]
+    fn ion_active_accepts_liquid_glass_manifest_style_only() {
+        use crate::theme;
+        use crate::soul_gfx::SdfSurfaceStyle;
+        use crate::theme::{
+            active_theme_overrides, set_active_theme_overrides, set_low_power_lite_mode,
+            is_low_power_lite_mode, SurfaceStyleOverride, ThemeId, ThemeOverrides,
+        };
+
+        let _lock = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let saved_ov = active_theme_overrides();
+        let preset = theme::active_ui_preset();
+        theme::set_active_ui_preset(crate::ui_preset::UiPreset::IonStarTide);
+        let saved_lite = is_low_power_lite_mode();
+        let saved_mode = crate::theme::active_ion_window_mode();
+        let saved_motion = crate::theme::active_motion_mode();
+        set_low_power_lite_mode(false);
+        crate::theme::set_active_ion_window_mode(IonWindowMode::Together);
+        let tp = ThemeId::IonTide.palette();
+
+        let run = |style: Option<SurfaceStyleOverride>| {
+            let ov = ThemeOverrides {
+                surface_style: style,
+                motion_mode: crate::theme::MotionMode::Full,
+                ..ThemeOverrides::default()
+            };
+            set_active_theme_overrides(ov);
+            let is_act = super::active(&tp);
+            let base = SdfSurfaceStyle::from_theme(&tp, None, None, None, None, true, None);
+            let outer = base.clone().with_outer_l1_glass(&tp);
+            let inner = base.with_inner_l1_glass(&tp, 0.85);
+            (is_act, outer.ion_frost, outer.caustic_gain, inner.ion_frost)
+        };
+
+        let (act_none, of_none, cg_none, if_none) = run(None);
+        let (act_lg, of_lg, cg_lg, if_lg) = run(Some(SurfaceStyleOverride::LiquidGlass));
+        let (act_ch, of_ch, cg_ch, if_ch) = run(Some(SurfaceStyleOverride::Chamfer));
+        let shell_unchanged = super::is_ion_preset_active();
+        theme::set_active_ui_preset(crate::ui_preset::UiPreset::Classic);
+        let (on_classic, outer_classic, gain_classic, inner_classic) = run(None);
+        theme::set_active_ui_preset(preset);
+
+        set_active_theme_overrides(saved_ov);
+        set_low_power_lite_mode(saved_lite);
+        crate::theme::set_active_ion_window_mode(saved_mode);
+        crate::theme::set_active_motion_mode(saved_motion);
+
+        assert!(shell_unchanged);
+        assert!(!on_classic && outer_classic == 0.0 && gain_classic == 0.0 && inner_classic == 0.0);
+        assert!(act_none && of_none > 0.0 && cg_none > 0.0 && if_none > 0.0);
+        assert!(act_lg && of_lg > 0.0 && cg_lg > 0.0 && if_lg > 0.0);
+        assert!(!act_ch && of_ch == 0.0 && cg_ch == 0.0 && if_ch == 0.0);
+    }
 }
 
 /// Place a foreground line on a high-contrast rounded key. Reflect the accent
 /// at the top edge without revealing the background through the text.
 pub fn key(p: &Painter, rect: Rect, color: Color32, hover: f32, pressed: bool) -> Color32 {
     let tp = active_palette();
-    let fill = palette::mix_color(color, tp.text_primary, 0.09 + 0.13 * hover, 255);
+    let fill = palette::mix_color(color, tp.text_primary, 0.08 + 0.14 * hover, 255);
     let inset = if pressed && active_motion_mode() == MotionMode::Full {
-        1.0
+        1.1
     } else {
         0.0
     };
     let r = rect.shrink(inset);
     let radius = (r.height() * 0.46).min(16.);
     let cr = CornerRadius::same(radius.round() as u8);
+    // 液态焦散外晕：悬停双光轨冰青/星蓝轻辉
     p.rect_filled(
-        r.translate(vec2(0., 1.4)).expand(1.0 + 0.6 * hover),
+        r.translate(vec2(0., 1.6)).expand(1.2 + 1.4 * hover),
         cr,
-        palette::with_alpha(color, (22. + hover * 22.) as u8),
+        palette::with_alpha(color, (24. + hover * 34.) as u8),
     );
+    if hover > 0.05 {
+        p.rect_stroke(
+            r.expand(1.5),
+            cr,
+            Stroke::new(
+                1.0_f32,
+                palette::with_alpha(tp.accent_secondary, (42. * hover) as u8),
+            ),
+            StrokeKind::Outside,
+        );
+    }
     p.rect_filled(r, cr, fill);
+    // 顶边 1px 镜面高光折射丝
+    let spec_y = r.top() + 1.0;
+    let spec_pad = (radius * 0.65).min(r.width() * 0.25);
+    p.line_segment(
+        [pos2(r.left() + spec_pad, spec_y), pos2(r.right() - spec_pad, spec_y)],
+        Stroke::new(
+            1.0_f32,
+            palette::with_alpha(Color32::WHITE, (118. + 78. * hover) as u8),
+        ),
+    );
     p.rect_stroke(
         r,
         cr,
-        Stroke::new(0.85_f32, palette::with_alpha(tp.text_primary, 105)),
+        Stroke::new(
+            0.95_f32,
+            palette::mix_color(
+                palette::with_alpha(tp.text_primary, 118),
+                Color32::from_rgb(0xFF, 0xE1, 0x00),
+                0.28 * hover,
+                (128. + 84. * hover) as u8,
+            ),
+        ),
         StrokeKind::Inside,
     );
     theme::contrast_on(fill)
@@ -522,10 +1530,18 @@ fn draw_reading(p: &Painter, origin: Pos2, width: f32, tp: &ThemePalette,
     p.text(origin + vec2(width, 0.), Align2::RIGHT_CENTER, text, FontId::monospace(12.), tp.text_primary);
     let start = origin + vec2(0., 12.);
     p.line_segment([start, start + vec2(width, 0.)], Stroke::new(2.0_f32, palette::with_alpha(tp.hairline, 160)));
+    // 终末地微刻度标尺（0% / 25% / 50% / 75% / 100%）
+    let tick_col = palette::with_alpha(tp.accent_primary, 86);
+    for q in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+        let tx = start.x + width * q;
+        let th = if q == 0.0 || q == 0.5 || q == 1.0 { 3.5 } else { 2.0 };
+        p.line_segment([pos2(tx, start.y - th), pos2(tx, start.y + th)], Stroke::new(0.8_f32, tick_col));
+    }
     if let Some(v) = value {
         let end = start + vec2(width * (v * 0.01).clamp(0., 1.), 0.);
         if v > 0. { p.line_segment([start, end], Stroke::new(2.0_f32, tint)); }
-        p.circle_filled(end, 2.4, tint);
+        p.circle_filled(end, 2.5, tint);
+        p.circle_stroke(end, 4.2, Stroke::new(0.75_f32, palette::with_alpha(tint, 110)));
     }
 }
 
@@ -560,13 +1576,30 @@ pub fn stage_deck(
     let bold = theme::bold_family_for(ui.ctx());
     let signature = Rect::from_min_size(at(0., -2.), vec2(111., 26.));
     crate::ui_kit::paint_ion_signature(ui, signature, "ion_stage_deck");
+    let eyebrow = if w >= 360. {
+        "A G E N T S O U L  /  I O N · S T A R - T I D E"
+    } else {
+        "A G E N T S O U L  /  I O N"
+    };
     p.text(
         at(128., 12.),
         Align2::LEFT_CENTER,
-        "A G E N T S O U L   /   I O N",
-        FontId::monospace(11.6),
+        eyebrow,
+        FontId::monospace(11.4),
         tp.accent_highlight,
     );
+    // 终末地工业黄精密菱形光学定位点
+    let tag_mark = at(120., 12.);
+    p.add(Shape::convex_polygon(
+        vec![
+            tag_mark + vec2(0., -3.0),
+            tag_mark + vec2(3.0, 0.),
+            tag_mark + vec2(0., 3.0),
+            tag_mark + vec2(-3.0, 0.),
+        ],
+        Color32::from_rgb(0xFF, 0xE1, 0x00),
+        Stroke::NONE,
+    ));
     let title_size = (w * 0.14).min(54.) * unit;
     let title_at = at(0., 66. + 5. * (1. - enter));
     let title = p.text(
@@ -683,11 +1716,26 @@ pub fn stage_deck(
         true,
         None,
     );
-    style.border_color = palette::with_alpha(tp.accent_primary, (76. + 126. * e) as u8);
-    style.border_color_alt = palette::with_alpha(tp.accent_secondary, 110);
-    style.shadow_blur = 10.;
+    style.border_color = palette::with_alpha(tp.accent_primary, (96. + 132. * e) as u8);
+    style.border_color_alt = palette::with_alpha(tp.accent_secondary, 138);
+    style.dual_rail_glow = 0.14 + 0.18 * e;
+    style.shadow_blur = 14.;
     if active(tp) {
         style = style.with_outer_l1_glass(tp);
+        let optics_live = style.blur_layer != soul_gfx::BlurSourceLayer::None
+            && !theme::is_low_power_lite_mode()
+            && !is_focus_solid_canvas(theme::active_ion_window_mode())
+            && active_motion_mode() != MotionMode::Off;
+        if optics_live {
+            style.caustic_gain = 0.65;
+            style.ion_tactical_ticks = 0.75;
+            let t_raw = ui.input(|i| i.time as f32);
+            style.anim_time = match active_motion_mode() {
+                MotionMode::Full => t_raw,
+                MotionMode::Reduced => t_raw * 0.22,
+                MotionMode::Off => 0.0,
+            };
+        }
     }
     soul_gfx::paint_sdf_surface(p, recall, &style);
     let anchor = recall.left_top() + vec2(20., 21.);
@@ -777,6 +1825,10 @@ pub fn stage_deck(
         draw_reading(p, pos2(left + 5., data_y), slot, tp, "上下文", ctx.watermark_pct, level);
         draw_reading(p, pos2(left + w - 5. - slot, data_y), slot, tp, "缓存命中", ctx.cache_hit_pct, tp.accent_secondary);
     }
+    let tele_y = data_y + 34.;
+    if active(tp) && tele_y + 38. < bounds.bottom() && w >= 240. {
+        paint_ion_telemetry_strip(p, pos2(left, tele_y), w, tp);
+    }
     if echo.has_focus() || diag.has_focus() {
         let selected = if echo.has_focus() { recall } else { core };
         p.rect_stroke(selected.expand(2.), CornerRadius::same(18),
@@ -832,7 +1884,7 @@ fn rise(ui: &Ui) -> f32 {
     }
 }
 
-/// 4.5.1 ION v2.0 首页轻圆角建议胶囊（高 36px，r=20，无重阴影、无投影裁切，彻底取代 118px 重卡片）。
+/// ION v6.5 首页 45° 切角战术玻璃建议片（对齐 Endfield × Star-Tide 协议，含编号徽章与顶部黄刻线）。
 fn suggestion_pill(
     ui: &mut Ui,
     entry: (IconKind, &str, &str, &str, Color32),
@@ -841,12 +1893,12 @@ fn suggestion_pill(
     let (kind, title, detail, prompt, ink) = entry;
     let tp = active_palette();
     let scale = theme::font_scale();
-    let label_font = FontId::proportional(theme::scaled_px(13.0));
+    let label_font = FontId::proportional(theme::scaled_px(12.6));
     let galley = ui
         .painter()
         .layout_no_wrap(title.to_owned(), label_font, tp.text_primary);
     let pill_h = (36.0 * scale.clamp(0.95, 1.18)).round();
-    let pill_w = (galley.size().x + 44.0).clamp(112.0, 240.0).ceil();
+    let pill_w = (galley.size().x + 70.0).clamp(132.0, 256.0).ceil();
     let (hit, resp) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::click());
     let focused = resp.hovered() || resp.has_focus();
     let pressed = resp.is_pointer_button_down_on();
@@ -859,39 +1911,71 @@ fn suggestion_pill(
     };
     let p = ui.painter();
     let base_fill = if tp.is_light {
-        palette::mix_color(tp.surface_1, ink, 0.04 + 0.08 * hover, 228)
+        palette::mix_color(tp.surface_1, ink, 0.04 + 0.08 * hover, 224)
     } else {
         palette::mix_color(
-            Color32::from_rgba_unmultiplied(10, 24, 45, 168),
+            Color32::from_rgba_unmultiplied(8, 22, 42, 166),
             ink,
-            0.05 + 0.12 * hover,
-            (168.0 + 48.0 * hover) as u8,
+            0.05 + 0.13 * hover,
+            (166.0 + 48.0 * hover) as u8,
         )
     };
     let border_col = if tp.is_light {
-        palette::mix_color(tp.hairline, ink, 0.25 + 0.45 * hover, (115.0 + 95.0 * hover) as u8)
+        palette::mix_color(tp.hairline, ink, 0.25 + 0.45 * hover, (118.0 + 96.0 * hover) as u8)
     } else {
         palette::mix_color(
-            Color32::from_rgba_unmultiplied(159, 189, 236, 56),
+            palette::with_alpha(tp.accent_primary, 118),
             ink,
             0.22 + 0.52 * hover,
-            (60.0 + 118.0 * hover) as u8,
+            (118.0 + 108.0 * hover) as u8,
         )
     };
-    let radius = CornerRadius::same((pill_h * 0.5).round().min(20.0) as u8);
-    p.rect_filled(rect, radius, base_fill);
-    p.rect_stroke(rect, radius, Stroke::new(1.0_f32, border_col), StrokeKind::Inside);
+    let pts = soul_gfx::fallback_cpu::build_shape_perimeter_points(
+        rect,
+        soul_gfx::ClipShape::Chamfer45 {
+            corners: [8.0, 2.0, 8.0, 2.0],
+        },
+    );
+    let eff_border = if hover > 0.08 && !tp.is_light {
+        palette::mix_color(border_col, ION_TACTICAL_YELLOW, 0.35 * hover, (124.0 + 112.0 * hover) as u8)
+    } else {
+        border_col
+    };
+    p.add(Shape::convex_polygon(pts, base_fill, Stroke::new(1.0_f32, eff_border)));
+    let tick_col = if tp.is_light {
+        Color32::from_rgb(0x9C, 0x7A, 0x00)
+    } else {
+        ION_TACTICAL_YELLOW
+    };
+    p.line_segment(
+        [rect.left_top() + vec2(0.0, 7.5), rect.left_top() + vec2(7.5, 0.0)],
+        Stroke::new(1.8_f32, tick_col),
+    );
+    let code_rect = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(20.0, 16.0));
+    p.rect_stroke(
+        code_rect,
+        CornerRadius::same(2),
+        Stroke::new(0.85_f32, palette::with_alpha(if hover > 0.2 { tick_col } else { ink }, 170)),
+        StrokeKind::Inside,
+    );
+    p.text(
+        code_rect.center(),
+        Align2::CENTER_CENTER,
+        format!("{:02}", n + 1),
+        FontId::monospace(11.0),
+        if hover > 0.2 { tick_col } else { ink },
+    );
     paint_icon(
         p,
-        pos2(rect.left() + 18.0, rect.center().y),
-        14.0,
+        pos2(rect.left() + 39.0, rect.center().y),
+        13.5,
         kind,
         palette::mix_color(ink, tp.text_primary, 0.20 * hover, 255),
         0.0,
     );
     p.galley(
         pos2(
-            rect.left() + 31.0,
+            rect.left() + 52.0,
             rect.center().y - galley.size().y * 0.5 - 0.5,
         ),
         galley,
@@ -959,8 +2043,16 @@ pub fn welcome(
         let end = pos2(hero.right() - 9., y + 6.);
         let arrived = if active_motion_mode() == MotionMode::Full { intro } else { 1. };
         let head = start + (end - start) * arrived;
-        p.line_segment([start, head], Stroke::new(0.9_f32, palette::with_alpha(tp.accent_secondary, 128)));
-        ray(&p, head, 3.2, tp.accent_primary);
+        p.line_segment([start, head], Stroke::new(0.95_f32, palette::with_alpha(tp.accent_secondary, 148)));
+        // 终末地微光学基准刻度
+        let mid_tick = start + (end - start) * 0.5;
+        if (head.x - start.x) > (mid_tick.x - start.x) {
+            p.line_segment(
+                [mid_tick + vec2(0., -3.0), mid_tick + vec2(0., 3.0)],
+                Stroke::new(0.85_f32, palette::with_alpha(Color32::from_rgb(0xFF, 0xE1, 0x00), 175)),
+            );
+        }
+        ray(&p, head, 3.6, tp.accent_primary);
     }
     p.text(
         pos2(x, y + if shallow { 42.0 } else { 54.0 }),
@@ -1028,6 +2120,42 @@ pub fn welcome(
 mod tests {
     use super::*;
     #[test]
+    fn optics_reset_preserves_gallery_selection_and_light_mode() {
+        let before = IonOpticsConfig { wallpaper_index: 5, active_pack: IonWallpaperPack::P3r,
+            light_mode: true, slow_mo: true, ior: 1.2, ..IonOpticsConfig::default() };
+        let reset = before.reset_optics();
+        assert_eq!(reset.wallpaper_index, 5);
+        assert_eq!(reset.active_pack, before.active_pack);
+        assert!(reset.light_mode);
+        assert_eq!(reset.ior, IonOpticsConfig::default().ior);
+        assert!(!reset.slow_mo);
+    }
+
+    #[test]
+    fn optics_grid_stays_within_the_parent_at_narrow_and_desktop_widths() {
+        let _lock = crate::theme::TEST_GLOBAL_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tp = ThemeId::IonTide.palette();
+        for width in [292.0, 368.0, 762.0, 1280.0] {
+            let ctx = egui::Context::default();
+            crate::theme::install_cjk_fonts(&ctx);
+            crate::theme::apply_theme_for(&ctx,ThemeId::IonTide);
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.,0.),vec2(width,1320.))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input,|ctx|{
+                    egui::CentralPanel::default().show(ctx,|ui|{
+                        let right=ui.max_rect().right();
+                        let _=render_ion_optics_control_panel(ui,&tp,width<400.0);
+                        assert!(ui.min_rect().right()<=right+1.0,"optics overflow {} -> {} (limit {})",width,ui.min_rect().right(),right);
+                    });
+                });
+            }
+        }
+    }
+
+    #[test]
     fn narrow_and_wide_stage_scenery_are_separate_from_the_actor() {
         let wide = include_bytes!("../assets/v22/themes/agentsoul-ion/stage-sea-wide.webp");
         let tall = include_bytes!("../assets/v22/themes/agentsoul-ion/stage-sea-portrait.webp");
@@ -1064,5 +2192,29 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn ion_gallery_catalog_and_wrapping_work_cleanly() {
+        assert_eq!(ION_WALLPAPER_GALLERY.len(), 8);
+        let mut cfg = IonOpticsConfig::default();
+        cfg.wallpaper_index = 99;
+        assert_eq!(cfg.sanitized().wallpaper_index, 7);
+
+        let legacy: IonOpticsConfig = serde_json::from_str(
+            r#"{"mode":"overdrive","ior":1.5,"dispersion":0.09,"caustic":1.0,"viscosity":0.06,"panelWarpPx":32,"starFlowGain":1.3}"#,
+        )
+        .expect("legacy IonOpticsConfig without wallpaperIndex");
+        assert_eq!(legacy.wallpaper_index, 0);
+        assert!(!legacy.slow_mo);
+        assert_eq!(legacy.active_pack, IonWallpaperPack::Ion8);
+        assert_eq!(IonOpticsMode::ALL.len(), 5);
+        assert_eq!(IonOpticsMode::default(), IonOpticsMode::Butterfly);
+
+        let prev = active_ion_optics_config();
+        let _ = select_ion_gallery(0, [0.5, 0.5]);
+        assert_eq!(step_ion_gallery(-1, [0.5, 0.5]), 7);
+        assert_eq!(step_ion_gallery(1, [0.5, 0.5]), 0);
+        set_active_ion_optics_config(prev);
     }
 }

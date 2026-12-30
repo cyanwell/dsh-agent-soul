@@ -61,6 +61,15 @@ uniform float u_blur_mix;
 uniform float u_glass_gloss;
 uniform float u_top_border_boost;
 uniform float u_ion_frost;
+uniform float u_time;
+uniform float u_caustic_gain;
+uniform float u_ion_tactical_ticks;
+uniform vec2 u_click_uv;
+uniform float u_click_age;
+uniform vec2 u_global_mouse_uv;
+uniform float u_has_global_mouse;
+uniform float u_panel_warp;
+uniform float u_surge;
 uniform float u_has_blur_tex;
 uniform sampler2D u_blur_tex;
 
@@ -168,15 +177,46 @@ void main() {
             vec2 scr_uv = gl_FragCoord.xy / max(u_screen_px, vec2(1.0));
             vec2 edge_v = vec2(p.x, -p.y);
             vec2 edge_dir = edge_v / max(length(edge_v), 1e-4);
-            // ST-LG-1 有界曲面玻璃外缘折射（u_refract_gain <= 0.06，仅弯外 24pt，正文与人脸零波纹）
-            float lens = smoothstep(-24.0 * ppp_safe, 0.0, d);
-            float bend = clamp(u_refract_gain, 0.0, 0.06) * 0.25;
-            vec2 refr_uv = clamp(scr_uv + edge_dir * lens * bend, vec2(0.002), vec2(0.998));
-            float disp = lens * lens * ((u_is_light > 0.5) ? 0.0008 : 0.0016);
+            // ST-LG-1 有界曲面玻璃外缘折射（u_refract_gain <= 0.06，仅弯外 26pt，正文与人脸零波纹）
+            float lens = smoothstep(-26.0 * ppp_safe, 0.0, d);
+            float bend = clamp(u_refract_gain, 0.0, 0.06) * 0.32;
+            vec2 warp_vec = edge_dir * lens * bend;
+            float ripple_ca = 0.0;
+            if (u_caustic_gain > 0.01) {
+                // 连续液态星潮波纹扭曲 + u_panel_warp / u_surge 放大 + 光标局部表面张力隆起 + 点击冲击波扭曲
+                float warp_amp = 0.55 + clamp(u_panel_warp, 0.0, 1.8) * 0.95 + clamp(u_surge, 0.0, 2.2) * 0.65;
+                float ph1 = u_time * 1.45 + (p.x * 0.026 + p.y * 0.019) / ppp_safe;
+                float ph2 = u_time * 0.98 - (p.x * 0.017 - p.y * 0.029) / ppp_safe;
+                vec2 wave_dir = vec2(sin(ph1) * cos(ph2), cos(ph1 * 0.8 + ph2));
+                warp_vec += wave_dir * u_caustic_gain * (0.28 + 0.72 * lens) * warp_amp * 0.0056;
+
+                if (u_has_global_mouse > 0.5) {
+                    vec2 m_uv = vec2(u_global_mouse_uv.x, 1.0 - u_global_mouse_uv.y);
+                    vec2 md = scr_uv - m_uv;
+                    float mdist = length(md * vec2(u_screen_px.x / max(u_screen_px.y, 1.0), 1.0));
+                    float m_pull = exp(-(mdist * mdist) * 42.0) * u_caustic_gain * (0.28 + 0.72 * lens);
+                    warp_vec += (md / max(length(md), 1e-5)) * m_pull * 0.0085;
+                    ripple_ca += m_pull;
+                }
+                if (u_click_age >= 0.0 && u_click_age < 1.65) {
+                    vec2 c_uv = vec2(u_click_uv.x, 1.0 - u_click_uv.y);
+                    vec2 cd_v = scr_uv - c_uv;
+                    float cd = length(cd_v * vec2(u_screen_px.x / max(u_screen_px.y, 1.0), 1.0));
+                    float cr = (cd - u_click_age * 0.72) * 14.0;
+                    float ring = exp(-u_click_age * 2.1) * exp(-(cr * cr)) * u_caustic_gain;
+                    warp_vec += (cd_v / max(length(cd_v), 1e-5)) * sin(cd * 48.0 - u_click_age * 16.0) * ring * 0.0098;
+                    ripple_ca += ring * 1.45;
+                }
+            }
+            vec2 refr_uv = clamp(scr_uv + warp_vec, vec2(0.002), vec2(0.998));
+            float disp_scale = 1.0 + clamp(u_caustic_gain, 0.0, 1.0) * 2.35 + ripple_ca * 1.4;
+            float disp = (lens * lens * ((u_is_light > 0.5) ? 0.0008 : 0.0016) + ripple_ca * 0.0014) * disp_scale;
+            vec2 disp_raw = edge_dir + warp_vec * 24.0;
+            vec2 disp_dir = disp_raw / max(length(disp_raw), 1e-5);
             vec3 blur_rgb = vec3(
-                texture(u_blur_tex, clamp(refr_uv + edge_dir * disp, vec2(0.002), vec2(0.998))).r,
+                texture(u_blur_tex, clamp(refr_uv + disp_dir * disp, vec2(0.002), vec2(0.998))).r,
                 texture(u_blur_tex, refr_uv).g,
-                texture(u_blur_tex, clamp(refr_uv - edge_dir * disp, vec2(0.002), vec2(0.998))).b
+                texture(u_blur_tex, clamp(refr_uv - disp_dir * disp, vec2(0.002), vec2(0.998))).b
             );
             // Apple/JOUSKA Vibrancy 色彩提纯（深色 1.42x，浅色 1.16x），杜绝暗色玻璃发灰发脏
             float blur_luma = dot(blur_rgb, vec3(0.2126, 0.7152, 0.0722));
@@ -196,7 +236,7 @@ void main() {
         if (u_glass_gloss > 0.002) {
             vec2 np = clamp(inner_px / max(u_inner_size, vec2(1.0)), vec2(0.0), vec2(1.0));
             float diag135 = (np.x + np.y) * 0.5;
-            float sheen = (0.085 * pow(1.0 - diag135, 2.2) + 0.018 * smoothstep(0.65, 1.0, diag135)) * u_glass_gloss;
+            float sheen = (0.085 * pow(max(1.0 - diag135, 1e-4), 2.2) + 0.018 * smoothstep(0.65, 1.0, diag135)) * u_glass_gloss;
             body_rgb = clamp(body_rgb + u_rim_col * sheen * ((u_is_light > 0.5) ? 0.55 : 0.90), 0.0, 1.0);
         }
 
@@ -290,8 +330,8 @@ void main() {
             // 3c. 精确 SDF 梯度迎光高光细丝与鼠标邻近热点扫光 (Bevel Specular Rim & Hover Sweep)
             float rim_band = 1.0 - smoothstep(0.2, 1.75, abs(d + 0.85));
             float top_light = clamp(dot(sdf_n, normalize(vec2(-0.55, 0.83))) * 0.5 + 0.5, 0.0, 1.0);
-            float bevel_glint = pow(clamp(dot(sdf_n, normalize(vec2(0.707, 0.707))), 0.0, 1.0), 3.0) * 0.28;
-            float rim_power = clamp(pow(top_light, 1.6) + bevel_glint, 0.0, 1.0);
+            float bevel_glint = pow(clamp(dot(sdf_n, normalize(vec2(0.707, 0.707))), 1e-4, 1.0), 3.0) * 0.28;
+            float rim_power = clamp(pow(max(top_light, 1e-4), 1.6) + bevel_glint, 0.0, 1.0);
             float rim_a = rim_band * rim_power * u_shimmer_gain * ((u_is_light > 0.5) ? 0.52 : 0.38) * fill_aa;
             if (rim_a > 0.002) {
                 vec4 rim_pm = vec4(u_rim_col * rim_a, rim_a);
@@ -338,6 +378,91 @@ void main() {
                 if (lo_a > 0.002) {
                     vec4 lo_pm = vec4(vec3(0.0), lo_a);
                     accum = lo_pm + accum * (1.0 - lo_pm.a);
+                }
+            }
+
+            // 3c-4. 次世代 ION 星潮组件级焦散色散棱镜缘 + 边缘微露珠融合 + 点击物理水波涟漪
+            if (u_caustic_gain > 0.01) {
+                float edge_band = smoothstep(-22.0 * ppp_safe, -0.6 * ppp_safe, d);
+                float ang_p = atan(p.y, p.x);
+                float wave1 = 0.5 + 0.5 * sin(ang_p * 3.0 + u_time * 1.05 + d * 0.16 / ppp_safe);
+                float wave2 = 0.5 + 0.5 * cos(ang_p * 5.0 - u_time * 0.78 - d * 0.11 / ppp_safe);
+                float wprod = max(wave1 * wave2, 0.0);
+                float caustic_net = wprod * sqrt(wprod) * edge_band * u_caustic_gain;
+                float rim_line = 1.0 - smoothstep(0.35 * ppp_safe, 2.2 * ppp_safe, abs(d + 1.35 * ppp_safe));
+
+                // 沿面板顶缘与右缘缓缓滑行的 2 颗物理微露珠（Smooth-Min 表面张力晶莹亮点）
+                vec2 bead1 = vec2(sin(u_time * 0.42) * half_b.x * 0.72, -half_b.y + 1.5 * ppp_safe);
+                vec2 bead2 = vec2(half_b.x - 1.5 * ppp_safe, cos(u_time * 0.36 + 1.4) * half_b.y * 0.65);
+                float b1_d = length(p - bead1) / max(10.0 * ppp_safe, 1.0);
+                float b2_d = length(p - bead2) / max(8.5 * ppp_safe, 1.0);
+                float bead_glow = (exp(-(b1_d * b1_d) * 2.2) + exp(-(b2_d * b2_d) * 2.4)) * edge_band * u_caustic_gain;
+
+                // 3 通道 Cauchy 虹彩色散棱镜边
+                float ca_ph = ang_p * 2.0 - u_time * 0.72;
+                vec3 prism_col = vec3(
+                    0.56 + 0.44 * sin(ca_ph),
+                    0.76 + 0.24 * sin(ca_ph + 2.094),
+                    0.90 + 0.10 * sin(ca_ph + 4.188)
+                );
+                vec3 caustic_col = mix(prism_col, u_rim_col, 0.28);
+
+                // 光标接近时的液态张力粘连高光（Smooth-Min 边缘拉丝聚焦）
+                float m_focus = 1.0;
+                float m_bridge = 0.0;
+                if (u_has_mouse > 0.5) {
+                    float md = length(inner_px - u_mouse_px);
+                    float mu = md / max(95.0 * ppp_safe, 1.0);
+                    float m_k = exp(-(mu * mu));
+                    m_focus += m_k * 1.45;
+                    m_bridge = m_k * rim_line * u_caustic_gain * 0.55;
+                }
+
+                // 全站点击扩散物理冲击波扫过玻璃面板
+                float click_wave = 0.0;
+                if (u_click_age >= 0.0 && u_click_age < 1.65) {
+                    vec2 scr_uv_c = gl_FragCoord.xy / max(u_screen_px, vec2(1.0));
+                    vec2 c_uv = vec2(u_click_uv.x, 1.0 - u_click_uv.y);
+                    float c_dist = length((scr_uv_c - c_uv) * vec2(u_screen_px.x / max(u_screen_px.y, 1.0), 1.0));
+                    float c_u = (c_dist - u_click_age * 0.72) * 18.0;
+                    click_wave = exp(-u_click_age * 2.15) * exp(-(c_u * c_u)) * u_caustic_gain * 0.42;
+                }
+
+                float c_a = clamp(
+                    (caustic_net * 0.22 + rim_line * edge_band * u_caustic_gain * 0.34 + bead_glow * 0.36) * m_focus
+                    + m_bridge + click_wave,
+                    0.0,
+                    0.56
+                ) * ((u_is_light > 0.5) ? 0.48 : 1.0) * fill_aa;
+                if (c_a > 0.002) {
+                    vec3 final_c = mix(caustic_col, vec3(0.95, 0.99, 1.0), clamp(bead_glow * 0.45 + click_wave, 0.0, 0.65));
+                    vec4 c_pm = vec4(final_c * c_a, c_a);
+                    accum = c_pm + accum * (1.0 - c_pm.a);
+                }
+            }
+
+            // 3c-5. ION × 终末地四角精密光学微角标（6pt 内缩，5pt 臂长，1px 锐利 L 型）
+            if (u_ion_tactical_ticks > 0.01 && u_inner_size.x > 48.0 * ppp_safe && u_inner_size.y > 28.0 * ppp_safe) {
+                float inset_t = 5.5 * ppp_safe;
+                float arm = 5.2 * ppp_safe;
+                float th = 0.68 * ppp_safe;
+                vec2 edge_d = half_b - abs(p) - vec2(inset_t);
+                float h_arm = (1.0 - smoothstep(th, th + 0.45 * ppp_safe, abs(edge_d.y)))
+                    * step(-0.2 * ppp_safe, edge_d.x) * (1.0 - smoothstep(arm - 0.5 * ppp_safe, arm, edge_d.x));
+                float v_arm = (1.0 - smoothstep(th, th + 0.45 * ppp_safe, abs(edge_d.x)))
+                    * step(-0.2 * ppp_safe, edge_d.y) * (1.0 - smoothstep(arm - 0.5 * ppp_safe, arm, edge_d.y));
+                float tick_mask = max(h_arm, v_arm);
+                float corner_dot = (1.0 - smoothstep(0.9 * ppp_safe, 1.8 * ppp_safe, length(edge_d)));
+                // 左上/右下点缀工业黄 #FFE100，右上/左下保持冰青 #55F4F1
+                bool diag_yellow = (p.x < 0.0 && p.y < 0.0) || (p.x > 0.0 && p.y > 0.0);
+                vec3 tick_col = diag_yellow
+                    ? vec3(1.0, 0.882, 0.0)
+                    : vec3(0.333, 0.957, 0.945);
+                float t_a = clamp(max(tick_mask * 0.62, corner_dot * 0.88) * u_ion_tactical_ticks, 0.0, 0.85)
+                    * ((u_is_light > 0.5) ? 0.55 : 1.0) * fill_aa;
+                if (t_a > 0.002) {
+                    vec4 t_pm = vec4(tick_col * t_a, t_a);
+                    accum = t_pm + accum * (1.0 - t_pm.a);
                 }
             }
         }
@@ -540,13 +665,13 @@ vec4 eval_accretion_disk(
     float n1 = eh_fbm(vec2(cos(rot1 + log_r * 2.8), sin(rot1 + log_r * 2.8)) * (2.0 + log_r * 1.2) + drift1);
     float n2 = eh_fbm(vec2(cos(rot2 * 2.0 + log_r * 3.8), sin(rot2 * 2.0 + log_r * 3.8)) * 2.4 + drift2);
 
-    float silk1 = pow(max(0.0, 0.5 + 0.5 * sin(sp1 + n1 * 3.0)), 1.9);
-    float silk2 = pow(max(0.0, 0.5 + 0.5 * cos(sp2 + n2 * 2.6)), 2.3);
+    float silk1 = pow(max(1e-4, 0.5 + 0.5 * sin(sp1 + n1 * 3.0)), 1.9);
+    float silk2 = pow(max(1e-4, 0.5 + 0.5 * cos(sp2 + n2 * 2.6)), 2.3);
     float mist = smoothstep(0.30, 0.86, n1 * 0.62 + n2 * 0.38) * 0.30;
     float wisps = clamp(silk1 * 0.58 + silk2 * 0.42 + mist, 0.0, 1.35);
 
     float inner_fade = smoothstep(r_inner * 0.94, r_inner + 0.022, disk_r);
-    float outer_fade = pow(max(0.0, smoothstep(r_outer, r_horizon * 1.48, disk_r)), 1.50);
+    float outer_fade = pow(max(1e-4, smoothstep(r_outer, r_horizon * 1.48, disk_r)), 1.50);
     float collar_u = (disk_r - (r_inner + 0.022)) / 0.036;
     float inner_collar = exp(-(collar_u * collar_u)) * 0.95;
 
@@ -609,7 +734,7 @@ void main() {
     if (dr > -0.015) {
         float pc_u = (dr - 0.003) / 0.0075;
         float photon_core = exp(-(pc_u * pc_u)) * 1.32;
-        float photon_bloom = exp(-pow(max(0.0, dr) / 0.044, 1.60)) * 0.58;
+        float photon_bloom = exp(-pow(max(1e-4, dr) / 0.044, 1.60)) * 0.58;
 
         float swirl_a = eh_fbm(
             vec2(cos(ang * 2.0 - t * 0.18), sin(ang * 2.0 - t * 0.18)) * 2.2
@@ -626,7 +751,7 @@ void main() {
             * smoothstep(0.46, 0.90, sin(ang * 2.0 - 1.4 + t * 0.11) * 0.5 + 0.5);
         float lensing_arcs = (arc1 * 0.64 + arc2 * 0.42 + arc3 * 0.26) * smoothstep(0.55, 0.18, r);
 
-        float outer_corona = exp(-pow(max(0.0, dr) / 0.18, 1.55)) * 0.24 * smoothstep(0.56, 0.24, r);
+        float outer_corona = exp(-pow(max(1e-4, dr) / 0.18, 1.55)) * 0.24 * smoothstep(0.56, 0.24, r);
         float halo_e = (photon_core + photon_bloom * 0.72 + lensing_arcs + outer_corona) * gain;
 
         vec3 h_col = mix(c_abyss, c_electric, smoothstep(0.05, 0.34, halo_e));
@@ -654,7 +779,7 @@ void main() {
         // 1.5px 锋利冰青 Fresnel 光边 (#7AEBFF)
         float fp_u = max(0.0, r_horizon - r) / max(px_unit * 1.65, 0.0022);
         float fresnel_px = exp(-(fp_u * fp_u));
-        float fresnel_soft = pow(max(0.0, 1.0 - ndv), 3.2);
+        float fresnel_soft = pow(max(1e-4, 1.0 - ndv), 3.2);
         vec3 fresnel_cyan = mix(vec3(0.478, 0.922, 1.00), vec3(1.00, 0.72, 0.44), rm * 0.70);
 
         if (u_is_light > 0.5) {
@@ -727,6 +852,653 @@ void main() {
 }
 "#;
 
+/// ION 星潮 × 终末地物理光学全屏叠加着色器（GLSL 330 Core）。
+/// 特性：
+/// - 3 组非对称星潮水波 + 鼠标指针高斯尾迹 + 点击同心冲击波；
+/// - 26° 倾角深空星河与两层闪烁微星点点；
+/// - Smooth-Min (k = 0.065) 活体水珠物理融合群 + 光标磁吸跟随水珠；
+/// - Snell 折射 + 3 通道 Cauchy RGB 物理色散 + 投影焦散光斑 + Schlick Fresnel 轮廓光；
+/// - 终末地极细光学十字标尺与克制的工业黄/冰青基准微标；
+/// - Premultiplied Alpha 输出，按 `u_reading_mask` 自动压柔正文阅读区对比度。
+pub const FRAG_ION_STAR_TIDE: &str = r#"#version 330 core
+in vec2 v_uv;
+out vec4 frag_color;
+
+uniform vec2 u_size_px;
+uniform float u_time;
+uniform float u_is_light;
+uniform float u_intensity;
+uniform float u_reading_mask;
+uniform vec2 u_mouse_uv;
+uniform vec2 u_mouse_vel;
+uniform float u_has_mouse;
+uniform vec2 u_click_uv;
+uniform float u_click_age;
+uniform vec3 u_accent_primary;
+uniform vec3 u_accent_secondary;
+uniform vec3 u_accent_tactical;
+uniform vec3 u_bg_void;
+uniform vec4 u_orbs[17];
+uniform vec4 u_ripples[8];
+uniform float u_ior;
+uniform float u_disp;
+uniform float u_caustic;
+uniform float u_visc;
+uniform float u_star_gain;
+uniform float u_warp_gain;
+uniform float u_surge;
+uniform float u_has_backdrop;
+uniform sampler2D u_backdrop_tex;
+uniform float u_has_prev_backdrop;
+uniform sampler2D u_prev_backdrop_tex;
+uniform vec4 u_wp_cover_uv;
+uniform vec4 u_prev_wp_cover_uv;
+uniform vec4 u_wp_wave;
+uniform float u_oneshot_active;
+uniform float u_depth_z;
+uniform float u_dim_bg;
+uniform float u_drop_gain;
+uniform vec4 u_dive_rings[3];
+uniform vec4 u_morph_orbs[12];
+uniform float u_morph_alpha;
+uniform vec4 u_bridge_seg;
+uniform vec2 u_bridge_meta;
+uniform vec4 u_flight_orb;
+
+float ist_hash21(vec2 p) {
+    p = fract(p * vec2(234.34, 435.345));
+    p += dot(p, p + 34.23);
+    return fract(p.x * p.y);
+}
+
+vec2 ist_hash22(vec2 p) {
+    float n = sin(dot(p, vec2(41.0, 289.0)));
+    return fract(vec2(262144.0, 32768.0) * n);
+}
+
+float ist_smin(float a, float b, float k) {
+    float h = max(k - abs(a - b), 0.0) / max(k, 1e-4);
+    return min(a, b) - h * h * k * 0.25;
+}
+
+vec3 ist_soft_tone(vec3 x) {
+    vec3 c = max(x, vec3(0.0));
+    return c / (c + vec3(0.65)) * 1.48;
+}
+
+float ist_water_height(vec2 p, float t) {
+    float w = 0.0;
+    w += sin(p.x * 4.8 + t * 1.15 + sin(p.y * 3.1 - t * 0.65) * 1.3) * 0.011;
+    w += cos(p.y * 5.6 - t * 0.92 + sin(p.x * 2.9 + t * 0.52) * 1.1) * 0.009;
+    w += sin((p.x + p.y) * 7.5 + t * 1.4) * 0.004;
+    for (int i = 0; i < 8; i++) {
+        vec4 rp = u_ripples[i];
+        if (rp.w > 0.001) {
+            float d = length(p - rp.xy);
+            float front = rp.z * 0.95;
+            float env_u = (d - front) * 9.5;
+            float env = exp(-(env_u * env_u)) * exp(-rp.z * 1.35) * rp.w;
+            w += sin((d - front) * 46.0) * env * 0.032;
+        }
+    }
+    return w * (0.45 + 0.55 * clamp(u_warp_gain, 0.0, 2.0));
+}
+
+vec3 ist_star_layer(vec2 uv, float scale, float density, float t) {
+    vec2 gv = fract(uv * scale) - 0.5;
+    vec2 id = floor(uv * scale);
+    vec2 rnd = ist_hash22(id);
+    vec2 sp = (rnd - 0.5) * 0.72;
+    float d = length(gv - sp);
+    float seed = ist_hash21(id + 3.17);
+    if (seed < density) {
+        return vec3(0.0);
+    }
+    float tw = 0.52 + 0.48 * sin(t * (1.2 + rnd.x * 2.8) + seed * 42.0);
+    float core = smoothstep(0.075 + 0.045 * rnd.y, 0.004, d);
+    float rays = 0.0;
+    if (seed > 0.945) {
+        float ax = smoothstep(0.024, 0.0, abs(gv.y - sp.y)) * smoothstep(0.36, 0.0, abs(gv.x - sp.x));
+        float ay = smoothstep(0.024, 0.0, abs(gv.x - sp.x)) * smoothstep(0.36, 0.0, abs(gv.y - sp.y));
+        rays = (ax + ay) * 0.72 * tw;
+    }
+    vec3 col = mix(vec3(0.76, 0.93, 1.0), u_accent_tactical * 0.85 + 0.15, step(0.78, rnd.x));
+    return col * (core * tw + rays) * (1.1 + 0.6 * rnd.y);
+}
+
+// 统一光学叠加场景：实时弯曲真实壁纸 + 终末地精密坐标网格 + #FFE100 准星 + 星轨同心环 + 闪烁星群
+vec3 ist_eval_optical_overlay(vec2 p, float aspect, float t, float read_calm) {
+    float wh = ist_water_height(p, t);
+    vec2 wp = p + vec2(wh * 0.50, -wh * 0.42);
+    float sg = clamp(u_star_gain, 0.25, 2.2);
+
+    vec3 col = vec3(0.0);
+
+    // 26° 倾角星河光雾带
+    float ang = -0.45;
+    float ca = cos(ang);
+    float sa = sin(ang);
+    vec2 rp = vec2(wp.x * ca - wp.y * sa, wp.x * sa + wp.y * ca);
+    float band = exp(-(rp.y * rp.y) * 8.5);
+    float neb = 0.5 + 0.5 * sin(rp.x * 2.8 + t * 0.25 + sin(rp.y * 7.5 - t * 0.18));
+    vec3 neb_col = mix(u_accent_primary * 0.22, u_accent_tactical * 0.14, neb * 0.45) * band * (0.45 + 0.22 * u_surge) * sg;
+    col += neb_col;
+
+    // 流动焦散光网
+    float c1 = sin(wp.x * 7.0 + sin(wp.y * 4.5 + t * 0.85) * 1.4 - t * 0.5);
+    float c2 = cos(wp.y * 8.2 - sin(wp.x * 5.2 - t * 0.72) * 1.3 + t * 0.45);
+    float c_base = clamp(0.5 + 0.5 * sin((c1 + c2) * 2.6), 0.0, 1.0);
+    float c_sq = c_base * c_base;
+    float caustic_net = c_sq * c_sq * c_base;
+    col += mix(u_accent_primary, u_accent_secondary, 0.32) * caustic_net * 0.22 * sg;
+
+    // 终末地精密光学坐标网格（细次格 + 主格 + #FFE100 十字对准星）
+    vec2 fw_min = max(fwidth(wp * 10.0), vec2(0.002));
+    vec2 g_minor = abs(fract(wp * 10.0 - 0.5) - 0.5) / fw_min;
+    float l_minor = 1.0 - min(min(g_minor.x, g_minor.y), 1.0);
+    vec2 fw_maj = max(fwidth(wp * 2.5 - 0.5), vec2(0.002));
+    vec2 g_major = abs(fract(wp * 2.5 - 0.5) - 0.5) / fw_maj;
+    float l_major = 1.0 - min(min(g_major.x, g_major.y), 1.0);
+    col += u_accent_secondary * l_minor * (u_is_light > 0.5 ? 0.05 : 0.085);
+    col += u_accent_primary * l_major * (u_is_light > 0.5 ? 0.11 : 0.16);
+
+    vec2 mc = fract(wp * 2.5 - 0.5) - 0.5;
+    float cross_x = step(abs(mc.y), 0.0030) * step(abs(mc.x), 0.026);
+    float cross_y = step(abs(mc.x), 0.0030) * step(abs(mc.y), 0.026);
+    col += u_accent_tactical * max(cross_x, cross_y) * (u_is_light > 0.5 ? 0.40 : 0.58);
+
+    // 扫描光刃（极其克制）
+    float scan_u = (fract((wp.x * 0.45 - wp.y * 0.32) - t * 0.08) - 0.5);
+    float scan = exp(-(scan_u * scan_u) * 900.0);
+    col += u_accent_tactical * scan * 0.09;
+
+    // 中心星轨同心弧
+    float r_dist = length(wp - vec2(-0.08, 0.02));
+    float ring1 = smoothstep(0.0038, 0.0008, abs(r_dist - 0.36));
+    float ring2 = smoothstep(0.0028, 0.0008, abs(r_dist - 0.56));
+    col += u_accent_primary * (ring1 * 0.22 + ring2 * 0.13);
+
+    // 三层闪烁星群 + 四芒衍射星芒
+    vec3 st = vec3(0.0);
+    st += ist_star_layer(wp + vec2(t * 0.004, -t * 0.002), 7.5, 0.83, t);
+    st += ist_star_layer(wp * 1.15 - vec2(t * 0.006, t * 0.003), 13.0, 0.87, t * 1.2) * 0.85;
+    st += ist_star_layer(rp * 0.9 + vec2(0.0, t * 0.003), 22.0, 0.80 - 0.16 * band, t * 0.9) * (0.45 + 0.85 * band);
+    col += st * 0.95 * sg;
+
+    return col * read_calm;
+}
+
+vec3 ist_linear_to_srgb(vec3 c) {
+    vec3 cl = clamp(c, 0.0, 1.0);
+    vec3 lo = cl * 12.92;
+    vec3 hi = 1.055 * pow(max(cl, vec3(1e-5)), vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, step(vec3(0.0031308), cl));
+}
+
+vec3 ist_sample_wp_oneshot(vec2 uv_top, sampler2D tex, vec4 cov, float ready) {
+    vec3 base = mix(vec3(0.02, 0.048, 0.105), vec3(0.925, 0.952, 0.982), u_is_light);
+    if (ready > 0.5) {
+        float zoom = 1.0 + u_depth_z * 0.042;
+        vec2 focal = vec2(0.68, 0.44);
+        vec2 zuv = clamp((uv_top - focal) / zoom + focal, vec2(0.001), vec2(0.999));
+        vec2 tuv = mix(cov.xy, cov.zw, zuv);
+        // egui_glow uploads textures as GL_SRGB8_ALPHA8 (hardware decodes to linear)
+        // and disables FRAMEBUFFER_SRGB for custom paint callbacks. Encode back to sRGB.
+        vec3 wp = ist_linear_to_srgb(texture(tex, clamp(tuv, vec2(0.001), vec2(0.999))).rgb);
+        return mix(wp, mix(vec3(0.95, 0.97, 0.995), wp, 0.80), u_is_light);
+    }
+    return base;
+}
+
+vec3 ist_eval_oneshot_scene(vec2 p, float aspect, float t, float inside_drop) {
+    float wh = ist_water_height(p, t);
+    vec2 wp = p + vec2(wh * 0.44, -wh * 0.36);
+    vec2 uv_top = vec2(wp.x / max(aspect, 0.2) + 0.5, 0.5 - wp.y);
+
+    vec3 col = ist_sample_wp_oneshot(uv_top, u_backdrop_tex, u_wp_cover_uv, u_has_backdrop);
+    if (u_wp_wave.w > 0.005 && u_has_prev_backdrop > 0.5) {
+        vec2 wd = p - u_wp_wave.xy;
+        float wdist = length(wd);
+        vec2 wdir = wd / max(wdist, 1e-4);
+        float wedge = u_wp_wave.z;
+        float wdiff = (wdist - wedge) * 13.0;
+        float band = exp(-(wdiff * wdiff)) * u_wp_wave.w;
+        float mix_in = 1.0 - smoothstep(wedge - 0.028, wedge + 0.028, wdist);
+        vec2 refr_off = wdir * band * 0.054 * (0.65 + 0.35 * sin((wdist - wedge) * 48.0));
+        float cdw = clamp(u_disp, 0.0, 0.16) * 0.26 * band;
+        vec2 p_c = wp + refr_off;
+        vec2 p_r = p_c - wdir * cdw;
+        vec2 p_b = p_c + wdir * cdw;
+        vec2 uv_c = vec2(p_c.x / max(aspect, 0.2) + 0.5, 0.5 - p_c.y);
+        vec2 uv_r = vec2(p_r.x / max(aspect, 0.2) + 0.5, 0.5 - p_r.y);
+        vec2 uv_b = vec2(p_b.x / max(aspect, 0.2) + 0.5, 0.5 - p_b.y);
+        vec3 c_new = vec3(
+            ist_sample_wp_oneshot(uv_r, u_backdrop_tex, u_wp_cover_uv, u_has_backdrop).r,
+            ist_sample_wp_oneshot(uv_c, u_backdrop_tex, u_wp_cover_uv, u_has_backdrop).g,
+            ist_sample_wp_oneshot(uv_b, u_backdrop_tex, u_wp_cover_uv, u_has_backdrop).b
+        );
+        vec3 c_old = vec3(
+            ist_sample_wp_oneshot(uv_r, u_prev_backdrop_tex, u_prev_wp_cover_uv, u_has_prev_backdrop).r,
+            ist_sample_wp_oneshot(uv_c, u_prev_backdrop_tex, u_prev_wp_cover_uv, u_has_prev_backdrop).g,
+            ist_sample_wp_oneshot(uv_b, u_prev_backdrop_tex, u_prev_wp_cover_uv, u_has_prev_backdrop).b
+        );
+        col = mix(c_old, c_new, mix_in);
+        vec3 wprism = 0.5 + 0.5 * cos(6.28318 * (wdist * 7.0 - wedge * 5.0 + vec3(0.0, 0.33, 0.67)));
+        float crest_d = (wdist - wedge) * 34.0;
+        float crest_hi = exp(-(crest_d * crest_d)) * u_wp_wave.w;
+        col += mix(
+            wprism * crest_hi * 0.92 + vec3(0.82, 0.96, 1.0) * band * 0.26,
+            vec3(0.05, 0.38, 0.76) * crest_hi * 0.42 + wprism * crest_hi * 0.40,
+            u_is_light
+        );
+    }
+
+    // Zero dimming scrim: keep 4K wallpaper & character portrait 100% crisp & vivid.
+    // Restrict subtle Endfield coordinate grid & stars strictly to the left non-face zone.
+    float left_zone = 1.0 - smoothstep(0.08, 0.56, uv_top.x);
+
+    float shaft_d = (wp.x + 0.32 - 0.12 * sin(t * 0.4)) * 2.6;
+    float shaft = exp(-(shaft_d * shaft_d)) * smoothstep(-0.5, 0.55, wp.y) * (u_depth_z * 0.045) * left_zone;
+    col += vec3(0.12, 0.68, 0.95) * shaft * (1.0 - u_is_light);
+
+    vec2 g_maj = abs(fract(wp * 2.4 - 0.5) - 0.5) / max(fwidth(wp * 2.4), vec2(0.002));
+    float l_maj = 1.0 - min(min(g_maj.x, g_maj.y), 1.0);
+    float gf = mix(0.0, 0.58, max(left_zone * 0.82, inside_drop));
+    col = mix(col, mix(vec3(0.48, 0.84, 1.0), vec3(0.06, 0.14, 0.24), u_is_light), l_maj * 0.095 * gf);
+    vec2 mc = fract(wp * 2.4 - 0.5) - 0.5;
+    float rc = max(step(abs(mc.y), 0.0030) * step(abs(mc.x), 0.026), step(abs(mc.x), 0.0030) * step(abs(mc.y), 0.026));
+    col = mix(col, mix(u_accent_tactical, vec3(0.76, 0.56, 0.0), u_is_light), rc * 0.40 * gf);
+
+    vec3 st = ist_star_layer(wp + vec2(t * 0.004, -t * 0.002), 8.0, 0.87, t)
+            + ist_star_layer(wp * 1.15 - vec2(t * 0.006, t * 0.003), 14.0, 0.90, t * 1.2) * 0.72;
+    col += st * mix(0.78, 0.08, u_is_light) * clamp(u_star_gain, 0.25, 2.2) * (left_zone * 0.85 + inside_drop * 0.42);
+    return col;
+}
+
+vec3 ist_eval_full_scene(vec2 p, float aspect, float t) {
+    if (u_oneshot_active > 0.5) {
+        return ist_eval_oneshot_scene(p, aspect, t, 1.0);
+    }
+    vec3 ov = ist_eval_optical_overlay(p, aspect, t, 1.0);
+    if (u_has_backdrop > 0.5) {
+        vec2 uv = clamp(p / vec2(max(aspect, 0.2), 1.0) + vec2(0.5), vec2(0.003), vec2(0.997));
+        vec3 tex_c = texture(u_backdrop_tex, uv).rgb;
+        return tex_c * 1.18 + ov * 1.28;
+    }
+    vec3 bg_dark = mix(vec3(0.028, 0.045, 0.082), vec3(0.012, 0.020, 0.036), clamp(length(p) * 0.92, 0.0, 1.0));
+    vec3 bg_light = mix(vec3(0.945, 0.958, 0.976), vec3(0.845, 0.880, 0.925), clamp(length(p) * 0.92, 0.0, 1.0));
+    return mix(bg_dark, bg_light, u_is_light) + ov;
+}
+
+vec2 ist_orb_field(vec2 p) {
+    float d = 1e5;
+    float gold_w = 0.0;
+    float w_sum = 0.0;
+    float k = clamp(u_visc, 0.020, 0.180);
+    bool first = true;
+    for (int i = 0; i < 17; i++) {
+        vec4 o = u_orbs[i];
+        if (o.z <= 0.001) {
+            continue;
+        }
+        float di = length(p - o.xy) - o.z;
+        float w = exp(-max(di, 0.0) * 14.0);
+        gold_w += w * o.w;
+        w_sum += w;
+        if (first) {
+            d = di;
+            first = false;
+        } else {
+            d = ist_smin(d, di, k);
+        }
+    }
+    if (u_flight_orb.z > 0.001) {
+        float df = length(p - u_flight_orb.xy) - u_flight_orb.z;
+        float wf = exp(-max(df, 0.0) * 12.0);
+        gold_w += wf;
+        w_sum += wf;
+        d = first ? df : ist_smin(d, df, 0.045);
+    }
+    float tint = (w_sum > 1e-4) ? (gold_w / w_sum) : 0.0;
+    return vec2(d, tint);
+}
+
+// Analytic catenary hourglass crystal-water meniscus bridge (flush to glass borders)
+float ist_bridge_field(vec2 p, float t) {
+    if (u_bridge_meta.x <= 0.005) {
+        return 1e5;
+    }
+    vec2 a = u_bridge_seg.xy;
+    vec2 b = u_bridge_seg.zw;
+    float span = max(b.x - a.x, 0.008);
+    float u = (p.x - a.x) / span;
+    float uc = clamp(u, 0.0, 1.0);
+    float wr = max(u_bridge_meta.y, 0.008);
+    float s = (uc - 0.5) * 2.0;
+    float flare = pow(max(abs(s), 1e-4), 2.15);
+    float pulse = sin(t * 2.0) * 0.0012;
+    float bead_pos = 0.5 + 0.30 * sin(t * 1.35);
+    float bead_u = (uc - bead_pos) * 4.2;
+    float bead = exp(-(bead_u * bead_u)) * 0.0038;
+    float half_h = mix(wr * 0.66, min(0.032, wr * 1.85), flare) + pulse + bead;
+    float cy = mix(a.y, b.y, uc);
+    float dx = max(a.x - p.x, p.x - b.x) - 0.002;
+    float dy = abs(p.y - cy) - half_h;
+    float corner = 0.003;
+    vec2 q = vec2(dx, dy) + corner;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - corner;
+}
+
+// 3 concurrent pressurized concentric dive/surface lens rings + trailing micro-bubbles
+vec2 ist_dive_ring_field(vec2 p, float t) {
+    float d = 1e5;
+    float dir_w = 0.0;
+    float ws = 0.0;
+    bool first = true;
+    for (int i = 0; i < 3; i++) {
+        vec4 rg = u_dive_rings[i];
+        float s = abs(rg.w);
+        if (s <= 0.005) {
+            continue;
+        }
+        vec2 rel = p - rg.xy;
+        float ang = (dot(rel, rel) > 1e-8) ? atan(rel.y, rel.x) : 0.0;
+        float rad = rg.z + sin(ang * 5.0 + t * 2.4 + float(i) * 2.1) * 0.011 * s;
+        float thick = mix(0.010, 0.036, s) * (0.86 + 0.18 * cos(ang * 7.0 - t * 3.1));
+        float dr = abs(length(rel) - rad) - thick;
+        for (int b = 0; b < 4; b++) {
+            float ba = float(b) * 1.5708 + float(i) * 0.7 + t * (rg.w > 0.0 ? 0.6 : -0.6);
+            vec2 bp = rg.xy + vec2(cos(ba), sin(ba)) * (rad - (rg.w > 0.0 ? 0.055 : -0.055));
+            dr = ist_smin(dr, length(p - bp) - (0.014 + 0.012 * s), 0.030);
+        }
+        float w = exp(-max(dr, 0.0) * 12.0) * s;
+        dir_w += w * (rg.w > 0.0 ? 1.0 : -1.0);
+        ws += w;
+        if (first) {
+            d = dr;
+            first = false;
+        } else {
+            d = ist_smin(d, dr, 0.036);
+        }
+    }
+    return vec2(d, ws > 1e-4 ? dir_w / ws : 0.0);
+}
+
+// 12 Smooth-Min retargetable morphing droplets for interruptible cross-depth transitions
+float ist_morph_field(vec2 p) {
+    if (u_morph_alpha <= 0.005) {
+        return 1e5;
+    }
+    float d = 1e5;
+    bool first = true;
+    for (int i = 0; i < 12; i++) {
+        vec4 mo = u_morph_orbs[i];
+        if (mo.z <= 0.001) {
+            continue;
+        }
+        float di = length(p - mo.xy) - mo.z;
+        if (first) {
+            d = di;
+            first = false;
+        } else {
+            d = ist_smin(d, di, 0.082);
+        }
+    }
+    return d;
+}
+
+float ist_dome_height(vec2 p, float t) {
+    float d = ist_orb_field(p).x;
+    if (u_oneshot_active > 0.5) {
+        d = min(d, ist_bridge_field(p, t));
+        d = min(d, ist_dive_ring_field(p, t).x);
+        d = min(d, ist_morph_field(p));
+    }
+    float inside = max(-d, 0.0);
+    float h = sqrt(clamp(inside * 0.44 + inside * inside * 1.85, 0.0, 0.38));
+    return h + ist_water_height(p, t) * 0.36;
+}
+
+void main() {
+    float aspect = u_size_px.x / max(u_size_px.y, 1.0);
+    vec2 p = (v_uv - 0.5) * vec2(aspect, 1.0);
+    float t = mod(u_time, 6283.1853);
+    float gain = clamp(u_intensity, 0.0, 1.25);
+
+    // ── One-Shot v6.2 Full-Frame Optical Canvas Branch ────────────────────────
+    if (u_oneshot_active > 0.5) {
+        float e = 0.0035;
+        float wh_c = ist_water_height(p, t);
+        vec2 gr = vec2(-(ist_water_height(p + vec2(e, 0.0), t) - wh_c), -(ist_water_height(p + vec2(0.0, e), t) - wh_c))
+                * (1.0 + clamp(u_warp_gain, 0.0, 2.0) * 1.4);
+        vec3 bg = ist_eval_oneshot_scene(p + gr, aspect, t, 0.0);
+
+        vec3 l_dir = normalize(vec3(-0.48, 0.62, 0.78));
+        vec2 off_s = -l_dir.xy * 0.068;
+        vec2 f = ist_orb_field(p);
+        vec2 rf = ist_dive_ring_field(p, t);
+        float d_orb = f.x;
+        float d_br = ist_bridge_field(p, t);
+        float d_ring = rf.x;
+        float d_morph = ist_morph_field(p);
+        float d_trans = min(d_ring, d_morph);
+        float tint = (d_br < d_orb) ? 0.36 : f.y;
+        if (d_ring < d_orb && d_ring < d_br) { tint = rf.y > 0.0 ? 0.72 : 0.22; }
+        else if (d_morph < d_orb && d_morph < d_br) { tint = 0.52; }
+        float d = min(min(d_orb, d_br), d_trans);
+
+        float flight_boost = (u_flight_orb.z > 0.001 && length(p - u_flight_orb.xy) < 0.16) ? 1.0 : 0.0;
+        float bridge_boost = (u_bridge_meta.x > 0.01 && d_br < 0.12) ? u_bridge_meta.x : 0.0;
+        float trans_boost = (d_ring < 0.12 || (u_morph_alpha > 0.01 && d_morph < 0.12)) ? 1.0 : 0.0;
+        float a_mask = max(u_drop_gain, max(flight_boost, max(bridge_boost, trans_boost)));
+
+        if (a_mask > 0.01) {
+            float d_sh = min(min(ist_orb_field(p - off_s).x, ist_bridge_field(p - off_s, t)),
+                             min(ist_dive_ring_field(p - off_s, t).x, ist_morph_field(p - off_s)));
+            bg *= mix(1.0, mix(0.50, 0.80, u_is_light), smoothstep(0.068, -0.024, d_sh) * 0.60 * a_mask);
+            if (u_caustic > 0.001) {
+                vec2 cb = p - off_s * 1.24;
+                vec2 da = normalize(l_dir.xy + vec2(1e-4));
+                float d_r = min(min(ist_orb_field(cb - da * u_disp * 0.13).x, ist_bridge_field(cb - da * u_disp * 0.13, t)),
+                                min(ist_dive_ring_field(cb - da * u_disp * 0.13, t).x, ist_morph_field(cb - da * u_disp * 0.13)));
+                float d_g = min(min(ist_orb_field(cb).x, ist_bridge_field(cb, t)),
+                                min(ist_dive_ring_field(cb, t).x, ist_morph_field(cb)));
+                float d_b = min(min(ist_orb_field(cb + da * u_disp * 0.13).x, ist_bridge_field(cb + da * u_disp * 0.13, t)),
+                                min(ist_dive_ring_field(cb + da * u_disp * 0.13, t).x, ist_morph_field(cb + da * u_disp * 0.13)));
+                float c_r = smoothstep(0.036, -0.006, d_r) * smoothstep(-0.052, -0.002, d_r);
+                float c_g = smoothstep(0.036, -0.006, d_g) * smoothstep(-0.052, -0.002, d_g);
+                float c_b = smoothstep(0.036, -0.006, d_b) * smoothstep(-0.052, -0.002, d_b);
+                float hot_u = d_g + 0.014;
+                float hot = exp(-(hot_u * hot_u) * 2400.0);
+                vec3 c_rgb = vec3(c_r, c_g, c_b) * (0.30 + 0.68 * hot) * u_caustic;
+                vec3 c_dark = c_rgb * vec3(1.0, 0.90, 0.56) * 0.54;
+                vec3 c_light = mix(bg, vec3(0.02, 0.46, 0.84), clamp(c_b * hot * u_caustic * 0.58, 0.0, 0.65));
+                c_light = mix(c_light, vec3(0.94, 0.68, 0.02), clamp(c_r * hot * u_caustic * 0.46, 0.0, 0.55));
+                bg = mix(bg + c_dark, mix(bg, c_light, a_mask), u_is_light);
+            }
+        }
+
+        float edge_orb = (1.0 - smoothstep(-0.0028, 0.0028, d_orb)) * max(u_drop_gain, flight_boost);
+        float edge_br = (1.0 - smoothstep(-0.0020, 0.0020, d_br)) * u_bridge_meta.x;
+        float edge_ring = 1.0 - smoothstep(-0.0026, 0.0026, d_ring);
+        float edge_morph = (1.0 - smoothstep(-0.0026, 0.0026, d_morph)) * u_morph_alpha;
+        float edge_tr = max(edge_ring, edge_morph);
+        float edge_mask = max(max(edge_orb, edge_br), edge_tr);
+        if (edge_mask <= 0.001) {
+            float aura = exp(-max(d, 0.0) * 30.0);
+            bg += mix(vec3(0.30, 0.86, 1.0), vec3(1.0, 0.88, 0.10), tint * 0.68) * aura * 0.22 * a_mask * (1.0 - u_is_light);
+            frag_color = vec4(clamp(bg, 0.0, 1.0), 1.0);
+            return;
+        }
+
+        float h_c = ist_dome_height(p, t);
+        vec3 n = normalize(vec3(-(ist_dome_height(p + vec2(e, 0.0), t) - h_c) * 12.0, -(ist_dome_height(p + vec2(0.0, e), t) - h_c) * 12.0, 1.0));
+        vec3 v = vec3(0.0, 0.0, 1.0);
+        float ior_c = clamp(u_ior, 1.10, 1.85);
+        float disp_c = clamp(u_disp, 0.0, 0.16);
+        vec3 r_r = refract(-v, n, 1.0 / max(1.02, ior_c - disp_c));
+        vec3 r_g = refract(-v, n, 1.0 / max(1.02, ior_c));
+        vec3 r_b = refract(-v, n, 1.0 / max(1.02, ior_c + disp_c));
+        float th = clamp(h_c * 0.50, 0.02, 0.24);
+        float mag = 0.26 + th * 2.35;
+        vec3 refr = vec3(
+            ist_eval_oneshot_scene(p + r_r.xy * mag, aspect, t, 1.0).r,
+            ist_eval_oneshot_scene(p + r_g.xy * mag, aspect, t, 1.0).g,
+            ist_eval_oneshot_scene(p + r_b.xy * mag, aspect, t, 1.0).b
+        );
+        vec3 trans = refr * exp(-mix(vec3(0.32, 0.08, 0.02), vec3(0.04, 0.14, 0.42), tint) * th * 6.4);
+        float ndv = max(dot(n, v), 0.0);
+        float rim = pow(max(1e-4, 1.0 - ndv), 2.0);
+        vec3 prism = 0.5 + 0.5 * cos(6.28318 * (n.x * 0.72 - n.y * 0.48 + vec3(0.0, 0.33, 0.67) + t * 0.10));
+        trans += prism * rim * clamp(disp_c * 8.4, 0.0, 1.0) * 0.85;
+        float f0 = pow((ior_c - 1.0) / (ior_c + 1.0), 2.0);
+        float fr = f0 + (1.0 - f0) * pow(max(1e-4, 1.0 - ndv), 3.4);
+        vec3 drop_col = mix(trans, mix(vec3(0.08, 0.28, 0.52), vec3(0.84, 0.96, 1.0), smoothstep(-0.25, 0.88, n.y)), fr * 0.52);
+        vec3 h1 = normalize(l_dir + v);
+        drop_col += vec3(1.0) * pow(max(dot(n, h1), 1e-4), 120.0) * 1.18;
+        drop_col += vec3(0.76, 0.96, 1.0) * pow(max(dot(n, h1), 1e-4), 22.0) * 0.18;
+        drop_col += vec3(1.0, 0.88, 0.08) * pow(max(dot(n, normalize(normalize(vec3(0.62, -0.52, 0.65)) + v)), 1e-4), 84.0) * 0.62;
+        float ct = exp(-abs(d) * 260.0);
+        drop_col = mix(drop_col + vec3(0.88, 0.97, 1.0) * ct * 0.74, mix(drop_col, vec3(0.05, 0.22, 0.44), ct * 0.70), u_is_light);
+        if (edge_tr > 0.05 || flight_boost > 0.5) {
+            vec3 dir_tint = (rf.y < 0.0 && edge_ring > edge_morph) ? vec3(0.52, 0.95, 1.0) : vec3(1.0, 0.88, 0.08);
+            drop_col += prism * 0.28 + dir_tint * smoothstep(0.024, 0.0, abs(d)) * 0.46;
+        } else if (bridge_boost > 0.25 && edge_br > 0.05) {
+            float b_rim = smoothstep(0.014, 0.0, abs(d_br));
+            float by = mix(u_bridge_seg.y, u_bridge_seg.w, clamp((p.x - u_bridge_seg.x) / max(u_bridge_seg.z - u_bridge_seg.x, 1e-4), 0.0, 1.0));
+            float core_u = (p.y - by) * 220.0;
+            float core_line = exp(-(core_u * core_u));
+            drop_col += mix(
+                prism * 0.26 + vec3(0.78, 0.96, 1.0) * core_line * 0.22 + vec3(1.0, 0.88, 0.16) * b_rim * 0.32,
+                vec3(0.04, 0.30, 0.58) * b_rim * 0.42 + prism * 0.20 - vec3(0.08, 0.04, 0.0) * core_line * 0.10,
+                u_is_light
+            );
+        }
+        vec3 mapped = drop_col / (drop_col + vec3(0.82)) * 1.62;
+        frag_color = vec4(clamp(mix(bg, mapped, edge_mask), 0.0, 1.0), 1.0);
+        return;
+    }
+
+    // 阅读与角色面部避让柔区
+    float read_zone = 1.0 - smoothstep(0.18, 0.72, length((v_uv - vec2(0.42, 0.52)) * vec2(1.15, 1.0)));
+    float read_calm = mix(1.0, 0.34, clamp(u_reading_mask * read_zone, 0.0, 1.0));
+
+    // 水面涟漪轻度扭曲叠加层网格与星群
+    float e = 0.0035;
+    float wh_c = ist_water_height(p, t);
+    float wh_x = ist_water_height(p + vec2(e, 0.0), t) - wh_c;
+    float wh_y = ist_water_height(p + vec2(0.0, e), t) - wh_c;
+    vec2 global_refr = vec2(-wh_x, -wh_y) * (1.2 + clamp(u_warp_gain, 0.0, 2.0) * 1.8);
+
+    vec3 base_col = ist_eval_optical_overlay(p + global_refr, aspect, t, read_calm);
+    float base_lum = max(max(base_col.r, base_col.g), base_col.b);
+    float alpha = clamp(base_lum * (u_is_light > 0.5 ? 0.55 : 0.85), 0.0, 0.56);
+
+    vec2 field = ist_orb_field(p);
+    float d = field.x;
+    float tint = field.y;
+
+    // 投影焦散（3 通道分离 RGB 聚光）
+    vec3 l_dir = normalize(vec3(-0.48, 0.62, 0.78));
+    vec2 off_shadow = -l_dir.xy * 0.064;
+    if (u_caustic > 0.001) {
+        vec2 caust_base = p - off_shadow * 1.18;
+        vec2 disp_axis = l_dir.xy / max(length(l_dir.xy), 1e-5);
+        float d_r = ist_orb_field(caust_base - disp_axis * u_disp * 0.12).x;
+        float d_g = ist_orb_field(caust_base).x;
+        float d_b = ist_orb_field(caust_base + disp_axis * u_disp * 0.12).x;
+        float c_r = smoothstep(0.036, -0.006, d_r) * smoothstep(-0.052, -0.002, d_r);
+        float c_g = smoothstep(0.036, -0.006, d_g) * smoothstep(-0.052, -0.002, d_g);
+        float c_b = smoothstep(0.036, -0.006, d_b) * smoothstep(-0.052, -0.002, d_b);
+        float hot_u = d_g + 0.014;
+        float hot = exp(-(hot_u * hot_u) * 2600.0);
+        vec3 caust_rgb = vec3(c_r, c_g, c_b) * (0.28 + 0.65 * hot) * u_caustic;
+        vec3 caust_col = caust_rgb * mix(vec3(0.75, 0.96, 1.0), vec3(1.0, 0.90, 0.56), tint * 0.55) * 0.58 * read_calm;
+        base_col += caust_col;
+        alpha = max(alpha, clamp(max(max(caust_col.r, caust_col.g), caust_col.b) * 0.72, 0.0, 0.45));
+    }
+
+    // 外缘霓虹光晕
+    if (d > 0.003) {
+        float aura = exp(-max(d, 0.0) * 32.0);
+        vec3 aura_col = mix(u_accent_primary, u_accent_tactical, tint * 0.55) * aura * 0.18 * read_calm;
+        base_col += aura_col;
+        alpha = max(alpha, clamp(aura * 0.18 * read_calm, 0.0, 0.25));
+    }
+
+    // 17 颗 Smooth-Min 融合水珠本体：Snell 折射 + 3 通道 Cauchy RGB 色散 + Beer-Lambert 吸收 + Fresnel + 双高光
+    float edge_mask = 1.0 - smoothstep(-0.003, 0.003, d);
+    if (edge_mask > 0.002) {
+        float h_c = ist_dome_height(p, t);
+        float hx = ist_dome_height(p + vec2(e, 0.0), t) - h_c;
+        float hy = ist_dome_height(p + vec2(0.0, e), t) - h_c;
+        vec3 n = normalize(vec3(-hx * 11.5, -hy * 11.5, 1.0));
+        vec3 v = vec3(0.0, 0.0, 1.0);
+
+        float ior_c = clamp(u_ior, 1.10, 1.85);
+        float disp_c = clamp(u_disp, 0.0, 0.16);
+        float ior_r = max(1.02, ior_c - disp_c);
+        float ior_g = max(1.02, ior_c);
+        float ior_b = max(1.02, ior_c + disp_c);
+        vec3 ref_r = refract(-v, n, 1.0 / ior_r);
+        vec3 ref_g = refract(-v, n, 1.0 / ior_g);
+        vec3 ref_b = refract(-v, n, 1.0 / ior_b);
+
+        float thickness = clamp(h_c * 0.48, 0.02, 0.22);
+        vec2 uv_r = p + ref_r.xy * (0.28 + thickness * 2.5);
+        vec2 uv_g = p + ref_g.xy * (0.28 + thickness * 2.5);
+        vec2 uv_b = p + ref_b.xy * (0.28 + thickness * 2.5);
+
+        vec3 refracted = vec3(
+            ist_eval_full_scene(uv_r, aspect, t).r,
+            ist_eval_full_scene(uv_g, aspect, t).g,
+            ist_eval_full_scene(uv_b, aspect, t).b
+        );
+
+        vec3 sigma = mix(vec3(0.55, 0.14, 0.04), vec3(0.08, 0.22, 0.58), tint);
+        vec3 absorb = exp(-sigma * thickness * 8.2);
+        vec3 transmitted = refracted * absorb;
+
+        float ndv = max(dot(n, v), 0.0);
+        float rim_base = max(1.0 - ndv, 0.0);
+        float rim = rim_base * rim_base * sqrt(max(rim_base, 1e-5));
+        vec3 prism_hue = 0.5 + 0.5 * cos(6.28318 * (n.x * 0.65 - n.y * 0.45 + vec3(0.0, 0.33, 0.67) + t * 0.08));
+        transmitted += prism_hue * rim * clamp(disp_c * 7.2, 0.0, 0.92) * 0.72;
+
+        float f0_r = (ior_c - 1.0) / (ior_c + 1.0);
+        float f0 = f0_r * f0_r;
+        float fr_s = max(1.0 - ndv, 0.0);
+        float fr_sq = fr_s * fr_s;
+        float fresnel = f0 + (1.0 - f0) * fr_sq * fr_s * sqrt(max(fr_s, 1e-5));
+        vec3 env_sky = mix(vec3(0.08, 0.26, 0.46), vec3(0.76, 0.94, 1.0), smoothstep(-0.3, 0.9, n.y));
+        vec3 drop_col = mix(transmitted, env_sky, fresnel * 0.60);
+
+        vec3 h1 = normalize(l_dir + v);
+        float spec1 = pow(max(dot(n, h1), 1e-4), 120.0);
+        float spec_broad = pow(max(dot(n, h1), 1e-4), 20.0);
+        vec3 l2 = normalize(vec3(0.62, -0.52, 0.65));
+        float spec2 = pow(max(dot(n, normalize(l2 + v)), 1e-4), 80.0);
+        drop_col += vec3(1.0) * spec1 * 1.08;
+        drop_col += vec3(0.72, 0.94, 1.0) * spec_broad * 0.16;
+        drop_col += mix(u_accent_tactical, vec3(0.92, 0.72, 0.0), tint) * spec2 * 0.52;
+
+        float contour = exp(-abs(d) * 260.0);
+        drop_col += vec3(0.84, 0.95, 1.0) * contour * 0.58;
+
+        base_col = mix(base_col, drop_col, edge_mask);
+        float drop_a = clamp((0.68 + rim * 0.26 + spec1 * 0.25 + contour * 0.20) * read_calm, 0.0, 0.94);
+        alpha = max(alpha, edge_mask * drop_a);
+    }
+
+    vec3 out_rgb = ist_soft_tone(base_col * gain);
+    float out_a = clamp(alpha * gain, 0.0, 0.94);
+    if (out_a <= 0.002) {
+        discard;
+    }
+    frag_color = vec4(out_rgb * out_a, out_a);
+}
+"#;
+
 pub struct SdfUniforms {
     pub surface_center: Option<glow::UniformLocation>,
     pub inner_size: Option<glow::UniformLocation>,
@@ -766,8 +1538,60 @@ pub struct SdfUniforms {
     pub glass_gloss: Option<glow::UniformLocation>,
     pub top_border_boost: Option<glow::UniformLocation>,
     pub ion_frost: Option<glow::UniformLocation>,
+    pub time: Option<glow::UniformLocation>,
+    pub caustic_gain: Option<glow::UniformLocation>,
+    pub ion_tactical_ticks: Option<glow::UniformLocation>,
+    pub click_uv: Option<glow::UniformLocation>,
+    pub click_age: Option<glow::UniformLocation>,
+    pub global_mouse_uv: Option<glow::UniformLocation>,
+    pub has_global_mouse: Option<glow::UniformLocation>,
+    pub panel_warp: Option<glow::UniformLocation>,
+    pub surge: Option<glow::UniformLocation>,
     pub has_blur_tex: Option<glow::UniformLocation>,
     pub blur_tex: Option<glow::UniformLocation>,
+}
+
+pub struct IonStarTideUniforms {
+    pub size_px: Option<glow::UniformLocation>,
+    pub time: Option<glow::UniformLocation>,
+    pub is_light: Option<glow::UniformLocation>,
+    pub intensity: Option<glow::UniformLocation>,
+    pub reading_mask: Option<glow::UniformLocation>,
+    pub mouse_uv: Option<glow::UniformLocation>,
+    pub mouse_vel: Option<glow::UniformLocation>,
+    pub has_mouse: Option<glow::UniformLocation>,
+    pub click_uv: Option<glow::UniformLocation>,
+    pub click_age: Option<glow::UniformLocation>,
+    pub accent_primary: Option<glow::UniformLocation>,
+    pub accent_secondary: Option<glow::UniformLocation>,
+    pub accent_tactical: Option<glow::UniformLocation>,
+    pub bg_void: Option<glow::UniformLocation>,
+    pub orbs: Option<glow::UniformLocation>,
+    pub ripples: Option<glow::UniformLocation>,
+    pub ior: Option<glow::UniformLocation>,
+    pub disp: Option<glow::UniformLocation>,
+    pub caustic: Option<glow::UniformLocation>,
+    pub visc: Option<glow::UniformLocation>,
+    pub star_gain: Option<glow::UniformLocation>,
+    pub warp_gain: Option<glow::UniformLocation>,
+    pub surge: Option<glow::UniformLocation>,
+    pub has_backdrop: Option<glow::UniformLocation>,
+    pub backdrop_tex: Option<glow::UniformLocation>,
+    pub has_prev_backdrop: Option<glow::UniformLocation>,
+    pub prev_backdrop_tex: Option<glow::UniformLocation>,
+    pub wp_cover_uv: Option<glow::UniformLocation>,
+    pub prev_wp_cover_uv: Option<glow::UniformLocation>,
+    pub wp_wave: Option<glow::UniformLocation>,
+    pub oneshot_active: Option<glow::UniformLocation>,
+    pub depth_z: Option<glow::UniformLocation>,
+    pub dim_bg: Option<glow::UniformLocation>,
+    pub drop_gain: Option<glow::UniformLocation>,
+    pub dive_rings: Option<glow::UniformLocation>,
+    pub morph_orbs: Option<glow::UniformLocation>,
+    pub morph_alpha: Option<glow::UniformLocation>,
+    pub bridge_seg: Option<glow::UniformLocation>,
+    pub bridge_meta: Option<glow::UniformLocation>,
+    pub flight_orb: Option<glow::UniformLocation>,
 }
 
 pub struct NebulaFallbackUniforms {
@@ -825,6 +1649,8 @@ pub struct SoulGfxPrograms {
     pub horizon_u: EventHorizonUniforms,
     pub nebula_prog: glow::Program,
     pub nebula_u: NebulaFallbackUniforms,
+    pub ion_tide_prog: glow::Program,
+    pub ion_tide_u: IonStarTideUniforms,
 }
 
 impl SoulGfxPrograms {
@@ -879,6 +1705,18 @@ impl SoulGfxPrograms {
                 return Err(e);
             }
         };
+        let ion_tide_prog = match compile_program(gl, VERT_NDC_QUAD, FRAG_ION_STAR_TIDE) {
+            Ok(p) => p,
+            Err(e) => {
+                gl.delete_program(sdf_prog);
+                gl.delete_program(down_prog);
+                gl.delete_program(up_prog);
+                gl.delete_program(rack_prog);
+                gl.delete_program(horizon_prog);
+                gl.delete_program(nebula_prog);
+                return Err(e);
+            }
+        };
 
         let sdf_u = SdfUniforms {
             surface_center: gl.get_uniform_location(sdf_prog, "u_surface_center"),
@@ -919,6 +1757,15 @@ impl SoulGfxPrograms {
             glass_gloss: gl.get_uniform_location(sdf_prog, "u_glass_gloss"),
             top_border_boost: gl.get_uniform_location(sdf_prog, "u_top_border_boost"),
             ion_frost: gl.get_uniform_location(sdf_prog, "u_ion_frost"),
+            time: gl.get_uniform_location(sdf_prog, "u_time"),
+            caustic_gain: gl.get_uniform_location(sdf_prog, "u_caustic_gain"),
+            ion_tactical_ticks: gl.get_uniform_location(sdf_prog, "u_ion_tactical_ticks"),
+            click_uv: gl.get_uniform_location(sdf_prog, "u_click_uv"),
+            click_age: gl.get_uniform_location(sdf_prog, "u_click_age"),
+            global_mouse_uv: gl.get_uniform_location(sdf_prog, "u_global_mouse_uv"),
+            has_global_mouse: gl.get_uniform_location(sdf_prog, "u_has_global_mouse"),
+            panel_warp: gl.get_uniform_location(sdf_prog, "u_panel_warp"),
+            surge: gl.get_uniform_location(sdf_prog, "u_surge"),
             has_blur_tex: gl.get_uniform_location(sdf_prog, "u_has_blur_tex"),
             blur_tex: gl.get_uniform_location(sdf_prog, "u_blur_tex"),
         };
@@ -965,6 +1812,49 @@ impl SoulGfxPrograms {
             is_light: gl.get_uniform_location(nebula_prog, "u_is_light"),
         };
 
+        let ion_tide_u = IonStarTideUniforms {
+            size_px: gl.get_uniform_location(ion_tide_prog, "u_size_px"),
+            time: gl.get_uniform_location(ion_tide_prog, "u_time"),
+            is_light: gl.get_uniform_location(ion_tide_prog, "u_is_light"),
+            intensity: gl.get_uniform_location(ion_tide_prog, "u_intensity"),
+            reading_mask: gl.get_uniform_location(ion_tide_prog, "u_reading_mask"),
+            mouse_uv: gl.get_uniform_location(ion_tide_prog, "u_mouse_uv"),
+            mouse_vel: gl.get_uniform_location(ion_tide_prog, "u_mouse_vel"),
+            has_mouse: gl.get_uniform_location(ion_tide_prog, "u_has_mouse"),
+            click_uv: gl.get_uniform_location(ion_tide_prog, "u_click_uv"),
+            click_age: gl.get_uniform_location(ion_tide_prog, "u_click_age"),
+            accent_primary: gl.get_uniform_location(ion_tide_prog, "u_accent_primary"),
+            accent_secondary: gl.get_uniform_location(ion_tide_prog, "u_accent_secondary"),
+            accent_tactical: gl.get_uniform_location(ion_tide_prog, "u_accent_tactical"),
+            bg_void: gl.get_uniform_location(ion_tide_prog, "u_bg_void"),
+            orbs: gl.get_uniform_location(ion_tide_prog, "u_orbs"),
+            ripples: gl.get_uniform_location(ion_tide_prog, "u_ripples"),
+            ior: gl.get_uniform_location(ion_tide_prog, "u_ior"),
+            disp: gl.get_uniform_location(ion_tide_prog, "u_disp"),
+            caustic: gl.get_uniform_location(ion_tide_prog, "u_caustic"),
+            visc: gl.get_uniform_location(ion_tide_prog, "u_visc"),
+            star_gain: gl.get_uniform_location(ion_tide_prog, "u_star_gain"),
+            warp_gain: gl.get_uniform_location(ion_tide_prog, "u_warp_gain"),
+            surge: gl.get_uniform_location(ion_tide_prog, "u_surge"),
+            has_backdrop: gl.get_uniform_location(ion_tide_prog, "u_has_backdrop"),
+            backdrop_tex: gl.get_uniform_location(ion_tide_prog, "u_backdrop_tex"),
+            has_prev_backdrop: gl.get_uniform_location(ion_tide_prog, "u_has_prev_backdrop"),
+            prev_backdrop_tex: gl.get_uniform_location(ion_tide_prog, "u_prev_backdrop_tex"),
+            wp_cover_uv: gl.get_uniform_location(ion_tide_prog, "u_wp_cover_uv"),
+            prev_wp_cover_uv: gl.get_uniform_location(ion_tide_prog, "u_prev_wp_cover_uv"),
+            wp_wave: gl.get_uniform_location(ion_tide_prog, "u_wp_wave"),
+            oneshot_active: gl.get_uniform_location(ion_tide_prog, "u_oneshot_active"),
+            depth_z: gl.get_uniform_location(ion_tide_prog, "u_depth_z"),
+            dim_bg: gl.get_uniform_location(ion_tide_prog, "u_dim_bg"),
+            drop_gain: gl.get_uniform_location(ion_tide_prog, "u_drop_gain"),
+            dive_rings: gl.get_uniform_location(ion_tide_prog, "u_dive_rings"),
+            morph_orbs: gl.get_uniform_location(ion_tide_prog, "u_morph_orbs"),
+            morph_alpha: gl.get_uniform_location(ion_tide_prog, "u_morph_alpha"),
+            bridge_seg: gl.get_uniform_location(ion_tide_prog, "u_bridge_seg"),
+            bridge_meta: gl.get_uniform_location(ion_tide_prog, "u_bridge_meta"),
+            flight_orb: gl.get_uniform_location(ion_tide_prog, "u_flight_orb"),
+        };
+
         Ok(Self {
             sdf_prog,
             sdf_u,
@@ -978,6 +1868,8 @@ impl SoulGfxPrograms {
             horizon_u,
             nebula_prog,
             nebula_u,
+            ion_tide_prog,
+            ion_tide_u,
         })
     }
 
@@ -988,6 +1880,7 @@ impl SoulGfxPrograms {
         gl.delete_program(self.rack_prog);
         gl.delete_program(self.horizon_prog);
         gl.delete_program(self.nebula_prog);
+        gl.delete_program(self.ion_tide_prog);
     }
 }
 
@@ -1045,6 +1938,7 @@ mod tests {
             ("FRAG_RACK_FOCUS", FRAG_RACK_FOCUS),
             ("FRAG_EVENT_HORIZON", FRAG_EVENT_HORIZON),
             ("FRAG_NEBULA_FALLBACK", FRAG_NEBULA_FALLBACK),
+            ("FRAG_ION_STAR_TIDE", FRAG_ION_STAR_TIDE),
         ] {
             assert!(
                 src.starts_with("#version 330 core"),
@@ -1052,6 +1946,27 @@ mod tests {
             );
             assert!(src.contains("void main()"), "{name} missing main()");
         }
+        assert!(FRAG_SDF_SURFACE.contains("u_caustic_gain"));
+        assert!(FRAG_SDF_SURFACE.contains("u_ion_tactical_ticks"));
+        assert!(FRAG_ION_STAR_TIDE.contains("ist_smin"));
+        assert!(FRAG_ION_STAR_TIDE.contains("refract("));
+        assert!(FRAG_ION_STAR_TIDE.contains("u_reading_mask"));
+        assert!(FRAG_ION_STAR_TIDE.contains("u_accent_tactical"));
+        assert!(FRAG_ION_STAR_TIDE.contains("u_orbs[17]"));
+        assert!(FRAG_ION_STAR_TIDE.contains("u_ripples[8]"));
+        assert!(FRAG_ION_STAR_TIDE.contains("u_ior"));
+        assert!(FRAG_ION_STAR_TIDE.contains("u_disp"));
+        assert!(FRAG_ION_STAR_TIDE.contains("u_backdrop_tex"));
+        assert!(FRAG_ION_STAR_TIDE.contains("u_prev_backdrop_tex"));
+        assert!(FRAG_ION_STAR_TIDE.contains("u_wp_wave"));
+        assert!(FRAG_ION_STAR_TIDE.contains("ist_bridge_field"));
+        assert!(FRAG_ION_STAR_TIDE.contains("ist_dive_ring_field"));
+        assert!(FRAG_ION_STAR_TIDE.contains("ist_morph_field"));
+        assert!(FRAG_ION_STAR_TIDE.contains("u_flight_orb"));
+        assert!(FRAG_SDF_SURFACE.contains("u_panel_warp"));
+        assert!(FRAG_SDF_SURFACE.contains("u_surge"));
+        assert!(FRAG_SDF_SURFACE.contains("u_click_uv"));
+        assert!(FRAG_SDF_SURFACE.contains("u_global_mouse_uv"));
         assert!(FRAG_SDF_SURFACE.contains("sd_chamfer45_box"));
         assert!(FRAG_SDF_SURFACE.contains("sd_hexagon_fitted"));
         assert!(FRAG_SDF_SURFACE.contains("u_double_inset"));

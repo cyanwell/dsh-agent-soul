@@ -1640,6 +1640,8 @@ export class AgentLoop {
     };
     const activateTurnToolGroup = (group) => this.activateSessionToolGroup(sessionId, group);
     const baseLlmCallOpts = (turnOpts && turnOpts.llmCall) || {};
+    const isContextCurrent = typeof baseLlmCallOpts.isContextCurrent === 'function'
+      ? baseLlmCallOpts.isContextCurrent : null;
     const currentTurnId = (turnOpts && typeof turnOpts.turnId === 'string' && turnOpts.turnId.trim())
       ? turnOpts.turnId.trim()
       : ('turn_' + Date.now().toString(36) + '_' + crypto.randomBytes(4).toString('hex'));
@@ -2263,7 +2265,12 @@ export class AgentLoop {
             return { ...m, content: joined || '[图片]' };
           })
         : messages;
-      const llmPromise = Promise.resolve().then(() => this.llm.chatRetry(repairToolMessageProtocol(outboundMessages), specs, onDelta, 3, callOpts));
+      const llmPromise = Promise.resolve().then(() => {
+        if (signal?.aborted || (isContextCurrent && !isContextCurrent())) {
+          throw Object.assign(new Error('turn aborted'), { name: 'AbortError', __turnAborted: true });
+        }
+        return this.llm.chatRetry(repairToolMessageProtocol(outboundMessages), specs, onDelta, 3, callOpts);
+      });
       if (!signal) return llmPromise;
       if (signal.aborted) {
         llmPromise.catch(() => {});
@@ -2665,6 +2672,14 @@ export class AgentLoop {
         }
       }
 
+      // Policy approval and hooks can yield. A previous approval does not
+      // validate a quote which was withdrawn while the operator was away.
+      const changedContext = () => ({
+        res: { ok: false, denied: true, errorCode: 'CONTEXT_CHANGED', error: 'context changed' },
+        durationMs: Math.max(0, Date.now() - callStartedAt), execKey,
+      });
+      if (isContextCurrent && !isContextCurrent()) return changedContext();
+
       // 3) ProjectHooks pre-tool（deny-first，阻断时不执行 handler）
       if (activeProjectHooks) {
         try {
@@ -2710,6 +2725,8 @@ export class AgentLoop {
           };
         }
       }
+
+      if (activeProjectHooks && isContextCurrent && !isContextCurrent()) return changedContext();
 
       // 4) RunStore tool intent（仅在启用 tracked TaskRun 时落库）
       if (hasTrackedRun && typeof taskRunManager.store.recordToolIntent === 'function') {
@@ -2767,6 +2784,7 @@ export class AgentLoop {
         r = await executionToolExecutor.execute(call.name, call.args, {
           ...runContext,
           ...turnSecurityContext,
+          ...(isContextCurrent ? { isContextCurrent } : {}),
           sessionId: turnSecurityContext.sessionId,
           turnId: currentTurnId,
           step: steps,
@@ -4629,6 +4647,11 @@ export class AgentLoop {
           });
         }
         return finishAborted('after-llm', (result && result.text) || '');
+      }
+
+      if (isContextCurrent && result?.toolCalls?.length && !isContextCurrent()) {
+        finishTrackedRunStep(currentRunStepId, { ok: false, error: 'context changed', toolCount: 0 });
+        return finishAborted('before-tools');
       }
 
       if(waitForDelegation && Array.isArray(result?.toolCalls)){

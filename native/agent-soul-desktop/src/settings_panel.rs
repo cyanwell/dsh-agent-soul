@@ -792,7 +792,12 @@ pub fn render_settings_panel_with_addons(
     let total_h = ui.available_height().max(240.0);
     let in_tide_arc =
         crate::theme::active_desktop_shell_mode() == crate::theme::DesktopShellMode::TideArc;
-    if total_w >= 860.0 && !in_tide_arc {
+    let in_ion_oneshot = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(egui::Id::new("ion_oneshot_shell_active")))
+        .unwrap_or(false);
+    let hide_internal_nav = in_tide_arc || in_ion_oneshot;
+    if total_w >= 860.0 && !hide_internal_nav {
         let sidebar_w = 196.0_f32;
         let gap = 12.0_f32;
         let right_w = (total_w - sidebar_w - gap).max(320.0);
@@ -843,7 +848,7 @@ pub fn render_settings_panel_with_addons(
                     theme_assets,
                     dual_updater.as_deref_mut(),
                     elapsed,
-                    !in_tide_arc,
+                    !hide_internal_nav,
                 );
                 if page_action.is_some() {
                     theme_center_action = page_action;

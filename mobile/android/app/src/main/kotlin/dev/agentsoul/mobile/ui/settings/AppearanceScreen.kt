@@ -39,6 +39,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.agentsoul.mobile.ui.theme.backdropRes
 import dev.agentsoul.mobile.ui.components.CardTitle
 import dev.agentsoul.mobile.ui.components.SemanticBadge
 import dev.agentsoul.mobile.ui.components.SoulCard
@@ -91,7 +92,17 @@ fun AppearanceScreen(modifier: Modifier = Modifier) {
                 Text("当前：${communityName?.let { "社区主题「$it」" } ?: SoulPalettes.of(applied).id.displayName} · 字号 ${(prefs.fontScale * 100).roundToInt()}% · ${motion.label}", style = Soul.type.caption)
 
                 SoulCard {
-                    CardTitle("主题") {
+                    CardTitle("01  界面预设")
+                    Text("选择工作方式，保留当前主题。宽屏潮汐采用侧栏，手机保留易触达的导航。", style = Soul.type.caption)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        dev.agentsoul.mobile.ui.theme.UiPreset.entries.forEach { preset ->
+                            SoulChip(preset.displayName, selected = prefs.uiPreset == preset,
+                                onClick = { store.setPreset(preset) }, modifier = Modifier.testTag("preset_" + preset.id))
+                        }
+                    }
+                }
+                SoulCard {
+                    CardTitle("02  主题") {
                         if (dirty) SemanticBadge("预览中", Soul.palette.warn)
                     }
                     FollowSystemRow(selected = previewSlug == FOLLOW, systemTheme = ThemePrefs.effectiveTheme(prefs.copy(themeId = null), systemDark)) { previewSlug = FOLLOW }
@@ -133,11 +144,25 @@ fun AppearanceScreen(modifier: Modifier = Modifier) {
                 }
 
                 SoulCard {
-                    CardTitle("主题背景图") {
+                    CardTitle("03  壁纸") {
                         if (prefs.lowPower) SemanticBadge("低功耗中", Soul.palette.warn)
                         androidx.compose.material3.Switch(checked = prefs.backdrop, onCheckedChange = { store.setBackdrop(it) }, modifier = Modifier.testTag("appearance_backdrop"))
                     }
-                    Text("每套主题一张背景图（和电脑端同一组），上面盖一层渐深的遮罩保证字看得清。关掉就是纯色底。", style = Soul.type.caption)
+                    Text("只改背景，每个预设独立保存。低功耗和灵境互动人物优先使用纯净背景。", style = Soul.type.caption)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SoulChip("随主题", selected = prefs.wallpaper == null, onClick = { store.setWallpaper(null) },
+                            modifier = Modifier.testTag("wallpaper_auto"))
+                        SoulThemeId.entries.distinctBy { it.backdropRes() }.forEach { bg ->
+                            SoulChip(bg.shortLabel, selected = prefs.wallpaper == bg,
+                                onClick = { store.setWallpaper(bg) }, modifier = Modifier.testTag("wallpaper_" + bg.slug))
+                        }
+                    }
+                    if (prefs.backdrop && !prefs.lowPower && prefs.wallpaper != null) {
+                        dev.agentsoul.mobile.ui.theme.ThemeBackdrop(
+                            enabled = true, wallpaper = prefs.wallpaper,
+                            modifier = Modifier.fillMaxWidth().height(136.dp).testTag("appearance_background_preview"),
+                        )
+                    }
                     // 2.6：阅读场景自动降暗（电脑端 theme_center.rs:2926-2960 @5dad624 的开关 1）
                     androidx.compose.foundation.layout.Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("阅读场景自动降暗背景", style = Soul.type.body, modifier = Modifier.weight(1f))

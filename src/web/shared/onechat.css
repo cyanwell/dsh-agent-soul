@@ -1,0 +1,175 @@
+/* OneChat. Layout belongs to the preset. Colours and component finish inherit the theme. */
+html,body{height:100%;overflow:hidden}
+
+#onechat,#oc-dialog {
+  --oc-line:var(--as-ui-line, var(--border-subtle));
+  --oc-soft:var(--text-secondary); --oc-primary:var(--text-primary);
+  --oc-surface:var(--bg-surface-strong,var(--bg-canvas));
+  --oc-active:var(--as-ui-active,var(--bg-canvas)); --oc-spot:var(--accent-ice);
+  --oc-radius:var(--as-ui-radius,14px); color:var(--oc-primary);
+  --oc-ink:color-mix(in srgb,var(--oc-spot) 38%,var(--oc-primary));
+  --oc-width:var(--as-ui-reading-width,760px); --oc-pad:clamp(14px,2vw,30px); font-size:14px;
+}
+#onechat{display:grid;grid-template-columns:clamp(220px,18vw,292px) minmax(0,1fr) clamp(262px,21vw,340px);
+  position:relative;gap:var(--as-ui-gap,12px);max-width:1880px;margin:auto;height:100dvh;
+  padding:calc(var(--topbar-h,48px) + 12px) 14px 14px;box-sizing:border-box}
+#onechat [hidden],#oc-dialog [hidden]{display:none!important}
+#onechat :is(h1,h2,h3,p,pre,ul),#oc-dialog :is(h2,p){margin:0}
+#onechat h2,#oc-dialog h2{font-size:17px;line-height:1.45}
+#onechat h3{font-size:14px;font-weight:650}
+#onechat button,#oc-dialog button{line-height:1.35;min-height:32px;font-size:13px;font-weight:550}
+#onechat :is(button,a),#oc-dialog button{touch-action:manipulation;transition:background-color var(--as-ui-motion,150ms),border-color var(--as-ui-motion,150ms)}
+#onechat button:enabled,#oc-dialog button:enabled{cursor:pointer}
+#onechat button:disabled{opacity:.5;cursor:not-allowed}
+#onechat button:not([class]),#oc-dialog button:not([class]){background:transparent;border:1px solid transparent;border-radius:calc(var(--oc-radius) * .54);padding:5px 8px;color:var(--oc-soft)}
+#onechat button:not([class]):hover:enabled,#oc-dialog button:not([class]):hover:enabled{background:var(--oc-active);color:var(--oc-primary)}
+#onechat :is(a,button[aria-pressed=true]),#oc-dialog a{color:var(--oc-ink)}
+#onechat a:hover,#oc-dialog a:hover{text-decoration:underline}
+#onechat :is(p,small),#oc-dialog :is(p,small){font-size:12px;line-height:1.7;color:var(--oc-soft);overflow-wrap:anywhere}
+.oc-sr{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip-path:inset(100%)}
+#onechat>.as-ui-panel{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;
+  border:1px solid var(--oc-line);border-radius:var(--oc-radius);background:color-mix(in srgb,var(--bg-canvas) 93%, transparent)}
+#onechat :is(.oc-brand,.oc-bar,.oc-sidehead),#oc-dialog :is(header,footer),.oc-row,.oc-baseline,#oc-recent{
+  display:flex;align-items:center;justify-content:space-between;gap:10px}
+#onechat :is(.oc-brand,.oc-bar,.oc-sidehead){padding:16px 18px;min-height:80px;flex:none}
+#onechat .oc-brand h1{font-size:24px;letter-spacing:-.9px;line-height:1.25}
+.oc-brand h1 span{color:var(--oc-ink);font-weight:450}
+#onechat #oc-new{font-size:20px;padding:0;flex:0 0 34px}
+#onechat #oc-home{margin:4px 12px 0;display:flex;align-items:center;text-align:left;gap:9px;padding:10px 13px;min-height:48px;flex:none}
+#onechat #oc-home[aria-pressed=true],#onechat .oc-item[aria-current=true]{
+  color:var(--oc-primary);background:var(--oc-active);border-color:color-mix(in srgb,var(--oc-spot) 60%,var(--oc-line))}
+#oc-home small{margin-inline-start:auto}
+#oc-home i{height:11px;width:11px;box-shadow:0 0 12px var(--oc-spot);border:2px solid var(--oc-ink);border-radius:50%}
+#oc-orbit{width:100%;height:clamp(154px,23vh,258px);position:relative;overflow:hidden;flex:none;isolation:isolate;
+  background:radial-gradient(closest-side at 50% 45%,color-mix(in srgb,var(--oc-spot) 10%,transparent),transparent)}
+#oc-orbit svg{position:absolute;inset:0;width:100%;height:100%;color:var(--oc-ink);opacity:.48;z-index:-1}
+#oc-orbit #oc-hub,#oc-orbit button{position:absolute;transform:translate(-50%,-50%);display:grid;place-items:center}
+#oc-orbit #oc-hub{width:36px;height:36px;left:50%;top:49%;color:var(--oc-primary);border-radius:50%;background:radial-gradient(circle at 30% 27%,var(--oc-surface),var(--oc-active));
+  box-shadow:0 0 0 4px color-mix(in srgb,var(--oc-spot) 12%,transparent),0 0 30px color-mix(in srgb,var(--oc-spot) 38%,transparent);border:1px solid var(--oc-spot);font:650 12px/1 var(--font-mono,monospace)}
+#oc-orbit .oc-node{height:36px;width:36px;display:grid;padding:0;background:var(--oc-surface);border:1px solid var(--oc-line);color:var(--oc-primary);border-radius:50%;font-size:12px}
+#oc-orbit .oc-node:is(:hover,[aria-pressed=true]){border-color:var(--oc-spot);background:var(--oc-active);box-shadow:0 0 22px color-mix(in srgb,var(--oc-spot) 28%,transparent)}
+#oc-orbit .oc-node[data-running=true]::after{content:'';position:absolute;top:-1px;right:0;background:var(--oc-spot);width:8px;height:8px;border-radius:50%}
+#oc-recent{padding:8px 18px 12px;color:var(--oc-soft);font-size:12px;border-bottom:1px solid var(--oc-line)}
+#oc-topics,.oc-reader,.oc-scroll{min-height:0;flex:auto;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-gutter:stable}
+#oc-topics{display:flex;flex-direction:column;padding:8px;gap:3px}
+#oc-topics>p{padding:4px 10px}
+#onechat .oc-item{flex:none;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 6px;align-items:center;
+  padding:11px;background:transparent;border:1px solid transparent;color:inherit;text-align:left;border-radius:calc(var(--oc-radius)*.7)}
+.oc-item b,.oc-heading h2,.oc-heading p{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+#oc-topics .oc-item:hover{background:var(--oc-active)}
+.oc-item time{font-size:12px;color:var(--oc-soft)}
+.oc-item small{grid-column:1/-1}
+.oc-foot{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;padding:14px 15px;gap:10px;font-size:12px;border-top:1px solid var(--oc-line)}
+#oc-link{width:100%}
+#onechat .oc-bar{padding-inline:var(--oc-pad);border-bottom:1px solid var(--oc-line);min-height:94px}
+.oc-heading{min-width:0;flex:1}
+#onechat .oc-heading h2{font-size:20px}
+.oc-caption{font:600 12px/1.6 var(--font-mono,monospace);letter-spacing:.13em;color:var(--oc-ink)}
+.oc-actions,.oc-tools,.oc-controls,#oc-attachments,#oc-bounds,#oc-routing{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+@media(min-width:1181px),(max-width:820px){#oc-back{display:none}}
+#oc-context-toggle,#oc-tabs{display:none}
+.oc-reader{display:flex;flex-direction:column;position:relative;isolation:isolate;overflow-anchor:none}
+#oc-log{width:min(100%,var(--oc-width));margin-inline:auto;padding:var(--oc-pad);flex:auto;display:flex;flex-direction:column;gap:26px}
+.oc-msg{word-break:break-word;max-width:94%;align-self:flex-start}
+.oc-msg[data-side=user]{align-self:flex-end;max-width:88%}
+.oc-msg header{display:flex;align-items:center;gap:10px;color:var(--oc-soft);font:12px/1.5 var(--font-mono,monospace);margin-bottom:7px}
+.oc-msg[data-side=user] header{justify-content:flex-end}
+.oc-msg header b{font-family:inherit;font-size:13px;color:var(--oc-ink)}
+.oc-msg[data-side=user] header b{color:var(--oc-soft)}
+.oc-msg .oc-content{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.85;font-size:15px}
+.oc-msg[data-side=user] .oc-content{background:var(--oc-active);padding:12px 16px;border-radius:var(--oc-radius) var(--oc-radius) 4px var(--oc-radius)}
+.oc-msg[data-retired=true] .oc-content{text-decoration:line-through;opacity:.72}
+.oc-welcome{margin:auto 0;position:relative;min-height:250px;display:flex;flex-direction:column;justify-content:center;
+  isolation:isolate;overflow:hidden;padding:24px;background:linear-gradient(128deg,var(--oc-surface),var(--oc-active));border:1px solid var(--oc-line);border-radius:var(--oc-radius)}
+#onechat .oc-welcome h2{line-height:1.28;font-size:clamp(24px,2.3vw,38px);letter-spacing:-.025em;margin:12px 0}
+#onechat .oc-welcome p{max-width:70%;font-size:14px;color:var(--oc-primary)}
+.oc-welcome svg{position:absolute;left:60%;top:-8%;height:116%;opacity:.88;z-index:-1;pointer-events:none}
+.oc-flow{border-top:1px solid var(--oc-line);padding:14px var(--oc-pad) 12px;max-height:55%;overflow:auto;flex:none}
+.oc-flow>*{max-width:var(--oc-width);margin-inline:auto}
+#onechat #oc-notice{margin:0 auto 8px;color:var(--oc-primary);background:var(--oc-active)}
+#onechat #oc-notice[data-state=error]{border-color:var(--status-bad,#ee5f7c)}
+#oc-attachments,#oc-job,#oc-routing{padding-bottom:8px}
+#oc-routing{font-size:13px}
+#oc-routing button,#oc-attachments button{min-height:27px;padding:4px 8px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.oc-editor{padding:10px 12px 9px;border:1px solid var(--oc-line);border-radius:var(--oc-radius);background:color-mix(in srgb,var(--bg-input) 88%,transparent)}
+.oc-editor:focus-within{border-color:var(--oc-spot);box-shadow:0 0 0 2px color-mix(in srgb,var(--oc-spot) 12%,transparent)}
+#oc-text{display:block;box-sizing:border-box;margin:0;width:100%;min-height:59px;max-height:24vh;
+  border:0;box-shadow:none;background:transparent;color:var(--oc-primary);padding:5px;outline:none;font:inherit;font-size:15px;line-height:1.65;resize:vertical}
+#oc-text::placeholder{color:var(--oc-soft)}
+.oc-tools{gap:4px}
+#oc-send,#oc-confirm{margin-inline-start:auto;min-width:76px;padding:7px 14px;border:1px solid var(--oc-spot);color:var(--bg-canvas);background:var(--oc-ink)}
+#oc-send:enabled:hover,#oc-confirm:enabled:hover{background:var(--oc-primary)}
+.oc-check{align-items:center;display:flex;gap:5px;cursor:pointer;font-size:13px;min-height:32px;padding-inline:6px;color:var(--oc-soft)}
+.oc-check:has(:checked){color:var(--oc-ink)}
+.oc-check input,#oc-dialog input[type=checkbox]{appearance:auto;accent-color:var(--oc-spot);width:16px;height:16px;margin:0}
+#oc-bounds{font-size:12px;color:var(--oc-soft);padding-top:8px;gap:6px 12px}
+#oc-bounds input{min-height:28px;width:62px;padding-inline:6px}
+.oc-baseline{color:var(--oc-soft);font-size:12px;min-height:20px;margin-top:7px;overflow-wrap:anywhere}
+#oc-send-hint{flex:none}
+#onechat .oc-sidehead{border-bottom:1px solid var(--oc-line)}
+.oc-scroll section{padding:20px 18px;overflow-wrap:anywhere}
+.oc-scroll section+section{border-top:1px solid var(--oc-line)}
+.oc-scroll .oc-row{margin-bottom:12px;font-size:12px}
+#oc-select{width:100%;margin-top:10px}
+#oc-jobs,#oc-work,#oc-guide,#oc-sources{display:grid;gap:9px}
+#oc-jobs .oc-task{text-align:left;padding:10px;background:var(--oc-active);border:1px solid var(--oc-line);color:var(--oc-primary);border-radius:calc(var(--oc-radius)*.7);overflow-wrap:anywhere}
+#oc-jobs .oc-task small{display:block;margin-top:4px}
+#onechat .oc-controls{gap:5px;line-height:1.6}
+#onechat .oc-controls strong{font-size:13px;margin-inline-end:auto}
+#onechat .oc-controls button{min-height:28px;font-size:12px}
+#onechat .oc-controls [data-cmd=stop]{border-color:var(--status-bad,#ec6571)}
+.oc-step{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--oc-soft);line-height:1.6}
+.oc-step::before{content:'';width:7px;height:7px;flex:none;border:1px solid var(--oc-line);border-radius:50%}
+.oc-step[data-now=true]{color:var(--oc-ink)}
+.oc-step[data-now=true]::before{background:var(--oc-spot)}
+#oc-dialog{box-sizing:border-box;width:min(510px,94vw);padding:20px 22px;max-height:84dvh;overflow:auto;
+  border-radius:var(--oc-radius);border:1px solid var(--oc-line);background:var(--oc-surface)}
+#oc-dialog::backdrop{background:color-mix(in srgb,var(--bg-void) 70%,transparent)}
+#oc-body{padding:16px 0;display:grid;gap:12px;overflow-wrap:anywhere}
+#oc-body :is(select,input:not([type=checkbox]),textarea){width:100%;box-sizing:border-box;color:inherit;background:var(--bg-input);font:inherit;
+  border:1px solid var(--oc-line);border-radius:calc(var(--oc-radius)*.5);padding:8px 10px;min-height:38px;min-width:0}
+#oc-body .oc-option{display:flex;align-items:flex-start;gap:10px;padding:10px;background:var(--oc-active);font-size:13px;line-height:1.6;cursor:pointer;white-space:pre-wrap}
+#oc-body .oc-option input{margin-top:3px;flex:none}
+#oc-body .oc-option span{min-width:0;overflow-wrap:anywhere}
+#oc-body .oc-option span>div{max-height:13em;overflow:auto;scrollbar-width:thin}
+#oc-body .oc-search-source{grid-template-columns:minmax(0,1fr) auto}
+#oc-body .oc-search-source input{min-width:0}
+#oc-body>div{display:grid;gap:6px;min-width:0}
+#oc-dialog #oc-issue{color:var(--oc-primary);border-inline-start:3px solid var(--status-warn);padding:6px 10px;margin-bottom:10px}
+@media(max-width:1180px){
+  #onechat{grid-template-columns:234px minmax(0,1fr)}
+  #onechat .oc-monitor{display:none}
+  #oc-context-toggle{display:inline-block}
+  #onechat[data-pane=context] .oc-monitor{display:flex}
+  #onechat[data-pane=context] .oc-room{display:none}
+}
+@media(max-width:820px){
+  #onechat{grid-template-columns:1fr;grid-template-rows:40px minmax(0,1fr);gap:6px;padding:calc(var(--topbar-h,48px) + 6px) 8px max(8px,env(safe-area-inset-bottom))}
+  #oc-tabs{display:flex;gap:4px}
+  #oc-tabs button{flex:auto}
+  #oc-tabs [aria-current=page]{background:var(--oc-active)!important;color:var(--oc-primary)!important}
+  #onechat:not([data-pane=chat]) .oc-room,#onechat:not([data-pane=topics]) .oc-rail,#oc-context-toggle{display:none}
+  #onechat .oc-bar{padding:9px 12px;min-height:70px}
+  #onechat .oc-heading h2{font-size:17px}
+  .oc-actions button{padding-inline:8px;font-size:12px}
+  #onechat .oc-welcome{padding:17px;min-height:215px}
+  .oc-welcome svg{left:65%;opacity:.54}
+  #oc-log{gap:18px}
+  #oc-send-hint,.oc-heading p{display:none}
+  #oc-text{min-height:48px}
+  #onechat .oc-flow{padding:9px;max-height:57%}
+  #oc-send{min-width:56px;padding-inline:10px}
+  #onechat .oc-tools button{padding-inline:6px}
+  #onechat .oc-tools{gap:3px}
+  #onechat .oc-tools button,#onechat .oc-check{font-size:12px;min-height:36px}
+  #onechat .oc-tools .oc-check{padding-inline:2px}
+}
+@media(max-height:690px){#oc-orbit{height:128px}.oc-flow{max-height:59%}}
+@media (prefers-reduced-motion:no-preference){
+  :root:not([data-motion=off]):not([data-reduced-motion=true]) .oc-welcome svg{animation:oc-enter 700ms ease-out both}
+  @keyframes oc-enter{from{opacity:0;transform:translateX(12px)}to{opacity:.84;transform:none}}
+}
+#oc-guide details summary{cursor:pointer;min-height:28px}
+#oc-guide details button{width:100%;text-align:left;margin-bottom:5px;padding:8px;white-space:normal}
+#oc-guide details[open] summary{color:var(--oc-ink)}
+#oc-guide{padding-block-start:10px}

@@ -2,8 +2,8 @@
   publish-release.ps1 — 一条命令发 GitHub Release（优先 PAT REST 直连，无有效令牌或 401 时自动回退到本机 gh CLI）
 
   用法：
-    .\tools\publish-release.ps1 -Tag 1.0.64 -NotesFile .\notes.md -Title "AgentSoul v4 1.0.64" ^
-      -Files @("dist\AgentSoul-Setup-1.0.64.exe","dist\AgentSoul-1.0.64-portable.zip")
+    .\tools\publish-release.ps1 -Tag v1.0.64-preview.1 -NotesFile .\notes.md -Title "AgentSoul v4 1.0.64" ^
+      -Files @("dist\AgentSoul-Setup-1.0.64-preview.1.exe","dist\AgentSoul-1.0.64-preview.1-portable.zip")
 
   鉴权优先级（脚本内部绝不打印任何凭据，绝不调用 gh auth token）：
     1. 环境变量 GITHUB_TOKEN / GITHUB_TOKEN_FILE，或 %USERPROFILE%\.config\agent-soul\github-token（长度 ≥ 20）
@@ -17,7 +17,9 @@ param(
   [string]$Repo = "cyanwell/dsh-agent-soul",
   # ★ 覆盖模式：先删同名旧附件（或 gh --clobber），再上传新的。默认 false（同名跳过），
   #   因为「重跑一次不该悄悄替换线上东西」——要替换得你明说。
-  [switch]$Replace
+  [switch]$Replace,
+  [ValidateSet('preview','stable')][string]$Channel = 'preview',
+  [switch]$PlanOnly
 )
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -47,6 +49,27 @@ if ($hasNotesFile) {
 $hasTitle = $PSBoundParameters.ContainsKey("Title") -and -not [string]::IsNullOrWhiteSpace($Title)
 $effectiveTitle = if ($hasTitle) { $Title } else { $Tag }
 $escapedTag = [uri]::EscapeDataString([string]$Tag)
+
+# Validate both the tag and the intended channel before reading credentials.
+# Existing release metadata must also agree before editing or uploading.
+$IsPreviewRelease = $Channel -eq 'preview'
+$targetBranch = if ($IsPreviewRelease) { 'v4main' } else { 'ASstable' }
+$semver = '^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|[a-z0-9-]*[a-z-][a-z0-9-]*)(?:\.(?:0|[1-9]\d*|[a-z0-9-]*[a-z-][a-z0-9-]*))*))?$'
+if ($Tag -notmatch $semver) { throw 'Invalid SemVer release tag' }
+if ($IsPreviewRelease -ne [bool]$Matches[4]) {
+  throw 'Tag does not match the channel. Use vX.Y.Z-preview.1 for preview, or -Channel stable with vX.Y.Z for an approved stable release.'
+}
+$tagVersion = $Tag -replace '^v',''
+foreach ($inputFile in $resolvedFiles) {
+  $leaf = [IO.Path]::GetFileName($inputFile)
+  if ($leaf -match '^(?:AgentSoul-Setup-|AgentSoul-|SHA256SUMS-)(\d+\.\d+\.\d+.*?)(?:-portable\.zip|-htmlpatch\.zip|\.exe|\.txt)$' -and $Matches[1] -cne $tagVersion) {
+    throw 'A versioned attachment does not match the release tag'
+  }
+}
+if ($PlanOnly) {
+  [ordered]@{ tag=$Tag; channel=$Channel; target=$targetBranch; prerelease=$IsPreviewRelease; files=$resolvedFiles.Count; network=$false } | ConvertTo-Json -Compress
+  return
+}
 
 function Get-GhHttpErrorDetails($ErrorRecord) {
   $exception = $ErrorRecord.Exception
@@ -194,13 +217,19 @@ if ($useGhCli) {
   Write-Output ("使用本机 gh CLI 发布（" + $ghExe + "）")
 
   # 1. 探测 Release 是否已存在
-  $viewRes = Invoke-GhCli -GhExe $ghExe -Arguments @("release", "view", $Tag, "--repo", $Repo, "--json", "id,name,assets")
+  $viewRes = Invoke-GhCli -GhExe $ghExe -Arguments @("release", "view", $Tag, "--repo", $Repo, "--json", "id,name,assets,isPrerelease,isDraft")
   $existing = @{}
   if ($viewRes.ExitCode -ne 0) {
     if ($viewRes.StdErr -match "release not found") {
       Write-Output "release 不存在，创建中…"
       $createArgs = New-Object "System.Collections.Generic.List[string]"
       foreach ($a in @("release", "create", $Tag, "--repo", $Repo, "--title", $effectiveTitle)) { $createArgs.Add($a) }
+      $createArgs.Add("--target")
+      $createArgs.Add($targetBranch)
+      if ($IsPreviewRelease) {
+        $createArgs.Add("--prerelease")
+        $createArgs.Add("--latest=false")
+      }
       if ($hasNotesFile) {
         $createArgs.Add("--notes-file")
         $createArgs.Add($resolvedNotesFile)
@@ -221,6 +250,8 @@ if ($useGhCli) {
     if (-not [string]::IsNullOrWhiteSpace($viewRes.StdOut)) {
       $ghRelease = $viewRes.StdOut | ConvertFrom-Json
     }
+    if (!$ghRelease -or $null -eq $ghRelease.isPrerelease -or $ghRelease.isDraft -or
+        [bool]$ghRelease.isPrerelease -ne $IsPreviewRelease) { throw 'Existing GitHub release has a different channel or is a draft' }
     $relName = if ($ghRelease -and $ghRelease.name) { [string]$ghRelease.name } else { $Tag }
     $relId = if ($ghRelease -and $ghRelease.id) { [string]$ghRelease.id } else { "unknown" }
     Write-Output ("找到已存在的 release: " + $relName + " (id " + $relId + ")")
@@ -280,11 +311,15 @@ if ($useGhCli) {
 # 1. 取 release（没有就建）
 if ($releaseLookup -and $releaseLookup.PSObject.Properties["__GhNotFound"] -and $releaseLookup.__GhNotFound) {
   Write-Output "release 不存在，创建中…"
-  $payload = @{ tag_name = $Tag; name = $effectiveTitle; draft = $false; prerelease = $false } | ConvertTo-Json -Compress
+  $body = @{ tag_name = $Tag; name = $effectiveTitle; draft = $false; prerelease = $IsPreviewRelease; target_commitish = $targetBranch }
+  if ($IsPreviewRelease) { $body.make_latest = 'false' }
+  $payload = $body | ConvertTo-Json -Compress
   $release = Invoke-GhRestMethod -Method Post -Uri "https://api.github.com/repos/$Repo/releases" -Headers $headers -Body $payload -ContentType "application/json; charset=utf-8"
   Write-Output ("已创建 release id=" + $release.id)
 } else {
   $release = $releaseLookup
+  if (!$release -or $null -eq $release.prerelease -or $release.draft -or
+      [bool]$release.prerelease -ne $IsPreviewRelease) { throw 'Existing GitHub release has a different channel or is a draft' }
   Write-Output ("找到已存在的 release: " + $release.name + " (id " + $release.id + ")")
 }
 

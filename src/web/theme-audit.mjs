@@ -2159,6 +2159,42 @@ export function sanitizeThemeSvg(svgInput, opts = {}) {
 
 // ── Unified ThemeAssetGraph Builder ─────────────────────────────────────────
 
+// Optional v1.1 wallpaper collection. Use the same image and path validation
+// for inventory, import, preview and export. Never admit an unreferenced file.
+export function normalizeWallpaperGallery(value, issues = []) {
+  if (value == null) return undefined;
+  const fail = (index, reason) => issues.push({
+    code: 'R2_INVALID_WALLPAPER_GALLERY',
+    path: '/wallpaperGallery' + (index == null ? '' : '/' + index),
+    message: reason,
+  });
+  if (!Array.isArray(value) || value.length > 32) {
+    fail(null, 'Expected a list of at most 32 wallpapers');
+    return undefined;
+  }
+  const seenIds = new Set(), seenPaths = new Set(), entries = [];
+  value.forEach((item, index) => {
+    const { id, asset, label } = isPlainObject(item) ? item : {};
+    if(isPlainObject(item)&&Object.keys(item).some(key=>!['id','asset','label'].includes(key))){
+      fail(index,'A wallpaper may only declare id, label and asset');
+      return;
+    }
+    if (typeof id !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id) ||
+        typeof label !== 'string' || !label.trim() || label.length > 96 || /[\u0000-\u001f<>]/.test(label) ||
+        typeof asset !== 'string' || !isValidAssetKey(asset) ||
+        !isAllowedAssetKeyForRole(asset, 'scene') || !/\.(?:png|webp|jpe?g)$/i.test(asset)) {
+      fail(index, 'Expected a wallpaper ID, plain label and safe local image path');
+    } else if (seenIds.has(id) || seenPaths.has(asset.toLowerCase())) {
+      fail(index, 'Duplicate wallpaper ID or image path');
+    } else {
+      seenIds.add(id);
+      seenPaths.add(asset.toLowerCase());
+      entries.push({ id, label: label.trim(), asset });
+    }
+  });
+  return entries.length ? entries : undefined;
+}
+
 export function buildThemeAssetGraph(manifest, opts = {}) {
   const nodes = new Map();
   const inlineDataUris = [];
@@ -2279,6 +2315,11 @@ export function buildThemeAssetGraph(manifest, opts = {}) {
       }
     }
   }
+  const gallery = normalizeWallpaperGallery(manifest?.wallpaperGallery, errors);
+  gallery?.forEach(({ asset }, index) => addNode(asset, {
+    role: 'scene', expectedKinds: ['png', 'jpeg', 'webp'],
+    referencedBy: '/wallpaperGallery/' + index + '/asset',
+  }));
   const scenes = manifest?.sceneSlots ?? manifest?.stageIllustrations;
   if (isPlainObject(scenes)) {
     for (const [slotName, slot] of Object.entries(scenes)) {

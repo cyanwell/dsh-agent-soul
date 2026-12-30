@@ -457,6 +457,7 @@ export function runUiDesignGate({ rootDir = DEFAULT_ROOT, rootFontPx: explicitRo
       path.join(webDir, 'shared', 'theme-surfaces.css'),
       path.join(webDir, 'onyx.css'),
       path.join(webDir, 'shared', 'base.css'),
+      path.join(webDir, 'shared', 'preset-ui.css'),
       path.join(webDir, 'shared', 'components.css'),
       path.join(webDir, 'shared', 'ion-motion-v3.css'),
     ];

@@ -15,19 +15,19 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * 12 套主题的对比度门禁：照搬电脑端 theme.rs 的 verify_all_themes_wcag_compliance（同一组前景、背景、阈值），
+ * 13 套主题的对比度门禁：照搬电脑端 theme.rs 的 verify_all_themes_wcag_compliance（同一组前景、背景、阈值），
  * 再加上手机端映射给 Material3 的 on* 色必须够用。纯计算，不碰引擎。
  */
 @RunWith(AndroidJUnit4::class)
 class UiThemeContrastTest {
 
     @Test
-    fun twelveThemesInDesktopOrder() {
-        // 顺序同电脑端 ThemeId::ALL（theme.rs:406-419 @v4.2.4-preview.1）：2.5 的 8 套 + 2.6 新增 3 套 + v4.2.3 的 Tide R2
+    fun builtInThemesMatchMobilePaletteRegistry() {
+        // Verify every mobile entry. Desktop-only themes keep separate IDs.
         assertEquals(
             listOf(
                 "abyssal-biolume", "obsidian-prism", "spatial-astral-study", "neo-celadon-editorial", "sunlit-conservatory", "astrolabe-lattice", "golden-dusk-study", "gemini-starcat",
-                "p3r-reload", "horizon-porcelain", "horizon-void", "tide-letter-r2",
+                "p3r-reload", "horizon-porcelain", "horizon-void", "tide-letter-r2", "agentsoul-ion",
             ),
             SoulThemeId.entries.map { it.slug },
         )
@@ -86,11 +86,15 @@ class UiThemeContrastTest {
     @Test
     fun motionAndThemeDefaults() {
         val none = AppearancePrefs()
-        // 没选过：动效跟随系统「移除动画」，主题跟随系统明暗
+        // 首次安装采用 ION。仅在用户主动选择跟随系统时根据系统明暗切换。
         assertEquals(MotionMode.Off, ThemePrefs.effectiveMotion(none, systemOff = true))
         assertEquals(MotionMode.Full, ThemePrefs.effectiveMotion(none, systemOff = false))
-        assertEquals(SoulThemeId.Abyssal, ThemePrefs.effectiveTheme(none, systemDark = true))
-        assertEquals(SoulThemeId.Celadon, ThemePrefs.effectiveTheme(none, systemDark = false))
+        assertEquals(SoulThemeId.IonTide, ThemePrefs.effectiveTheme(none, systemDark = true))
+        assertEquals(SoulThemeId.IonTide, ThemePrefs.effectiveTheme(none, systemDark = false))
+        val follow = none.copy(themeId = null)
+        assertEquals(SoulThemeId.Abyssal, ThemePrefs.effectiveTheme(follow, systemDark = true))
+        assertEquals(SoulThemeId.Celadon, ThemePrefs.effectiveTheme(follow, systemDark = false))
+        assertEquals(SoulThemeId.entries.toSet(), SoulPalettes.all.map { it.id }.toSet())
         // 用户明确选过的优先
         val chosen = AppearancePrefs(themeId = SoulThemeId.Starcat, motion = MotionMode.Reduced)
         assertEquals(MotionMode.Reduced, ThemePrefs.effectiveMotion(chosen, systemOff = true))

@@ -36,9 +36,11 @@ function walkAll (dir, base, out) {
   return out
 }
 
-const cur = fs.readFileSync(path.join(APP, 'current.txt'), 'utf8').trim()
+const flag = process.argv.slice(2).find(arg => arg.startsWith('--candidate='))
+const cur = flag ? flag.slice('--candidate='.length) : fs.readFileSync(path.join(APP, 'current.txt'), 'utf8').trim()
+if (!/^\d+\.\d+\.\d+(?:-[a-z0-9-]+(?:\.[a-z0-9-]+)*)?$/i.test(cur)) throw Error('候选版本号无效')
 const verDir = path.join(APP, cur)
-console.log('current.txt = ' + cur)
+console.log((flag ? 'candidate = ' : 'current.txt = ') + cur)
 console.log('版本目录    = ' + verDir)
 if (!fs.existsSync(verDir)) {
   console.log('✗ 版本目录不存在')
@@ -48,7 +50,15 @@ if (!fs.existsSync(verDir)) {
 let total = 0, missing = 0, diff = 0, extra = 0
 const missList = [], diffList = [], extraList = []
 
+if (flag) {
+  const readPackage = root => JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
+  const manifest = { ...readPackage(DEV), version: cur }
+  if (JSON.stringify(readPackage(verDir)) !== JSON.stringify(manifest)) throw Error('候选 package.json 与预期不符')
+}
 const expected = listPayloadFiles(DEV)
+if (flag && !['src/core-entry.mjs', 'src/index.mjs'].every(name => expected.includes(name))) {
+  throw Error('缺少必需的已跟踪入口')
+}
 const expectedSet = new Set(expected)
 for (const rel of expected) {
   total++

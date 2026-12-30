@@ -1437,12 +1437,12 @@
   /* ION keeps the hero inside the empty transcript. Nothing is drawn over
      an existing message, and opening a conversation removes the whole cover. */
   .ion-intro,.history-close,.history-shade { display:none; }
-  html[data-theme="agentsoul-ion"] .chat-start {
+  html[data-ui-preset="ion-star-tide"] .chat-start {
     background:none;box-shadow:none;border:none;padding:0;text-align:left;
     display:block;width:min(100%,820px);margin:auto;flex:none;
   }
-  html[data-theme="agentsoul-ion"] .chat-start .start-plain { display:none; }
-  html[data-theme="agentsoul-ion"] .ion-intro { display:block;width:100%;min-width:0;container-type:inline-size; }
+  html[data-ui-preset="ion-star-tide"] .chat-start .start-plain { display:none; }
+  html[data-ui-preset="ion-star-tide"] .ion-intro { display:block;width:100%;min-width:0;container-type:inline-size; }
   .ion-lead {
     position:relative;isolation:isolate;overflow:hidden;
     padding:clamp(24px,5.6cqi,52px);min-height:clamp(235px,43cqi,360px);
@@ -1479,10 +1479,10 @@
   .ion-quick small {margin-top:3px;color:var(--text-secondary);font-size:13px;}
   .ion-quick svg {flex:none;width:26px;height:26px;color:var(--tint);stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;fill:none;}
   .ion-quick > :is(a,button):is(:hover,:focus-visible) { border-color:var(--tint);color:var(--text-primary); }
-  html[data-theme="agentsoul-ion"] .chat-pane {background:linear-gradient(158deg,color-mix(in srgb,var(--bg-elevated) 86%,transparent),color-mix(in srgb,var(--bg-void) 93%,transparent));}
-  html[data-theme="agentsoul-ion"] .chat-pane .as-card {backdrop-filter:none;-webkit-backdrop-filter:none;}
-  html[data-theme="agentsoul-ion"] :is(.stage-bar,.composer) {background:color-mix(in srgb,var(--bg-elevated) 40%,transparent);}
-  html[data-theme="agentsoul-ion"] #inp:focus {box-shadow:0 0 0 2px var(--ion-ice);outline:none;}
+  html[data-ui-preset="ion-star-tide"] .chat-pane {background:linear-gradient(158deg,color-mix(in srgb,var(--bg-elevated) 86%,transparent),color-mix(in srgb,var(--bg-void) 93%,transparent));}
+  html[data-ui-preset="ion-star-tide"] .chat-pane .as-card {backdrop-filter:none;-webkit-backdrop-filter:none;}
+  html[data-ui-preset="ion-star-tide"] :is(.stage-bar,.composer) {background:color-mix(in srgb,var(--bg-elevated) 40%,transparent);}
+  html[data-ui-preset="ion-star-tide"] #inp:focus {box-shadow:0 0 0 2px var(--ion-ice);outline:none;}
   @container (max-width:556px) {
     .ion-quick {grid-template-columns:1fr;gap:8px;margin-top:10px;}
     .ion-quick > :is(a,button) {flex-direction:row;align-items:center;gap:12px;padding:11px 14px;}
@@ -1794,62 +1794,62 @@
     line-height: 1.5;
   }
   /* ION · 月蝶星潮。压力刻度由当前会话读数驱动，静止时无需动画。 */
-  html[data-theme="agentsoul-ion"] .chat-pane {
+  html[data-ui-preset="ion-star-tide"] .chat-pane {
     border-color:color-mix(in srgb,var(--ion-iris,#86a8ff) 18%,transparent);
     box-shadow:inset 0 1px 0 #d2edff10,0 18px 42px #01091d20;
   }
-  html[data-theme="agentsoul-ion"] .ion-lead {
+  html[data-ui-preset="ion-star-tide"] .ion-lead {
     border-radius:22px;box-shadow:0 12px 34px #00103132,inset 0 1px 0 #c8e9ff18;
   }
-  html[data-theme="agentsoul-ion"] .ion-lead::after {
+  html[data-ui-preset="ion-star-tide"] .ion-lead::after {
     content:"";position:absolute;pointer-events:none;right:8%;bottom:-26%;z-index:-1;
     width:64%;aspect-ratio:2.6;transform:rotate(-19deg);
     border:1px solid color-mix(in srgb,var(--ion-ice,#70e8f2) 30%,transparent);
     border-radius:50%;box-shadow:0 -9px 0 -8px #a7adff5e,0 -24px 0 -23px #a7adff45;
   }
-  html[data-theme="agentsoul-ion"] .ion-quick > :is(a,button) {
+  html[data-ui-preset="ion-star-tide"] .ion-quick > :is(a,button) {
     border-radius:16px;
     background:radial-gradient(ellipse at 0% 0%,color-mix(in srgb,var(--tint) 11%,transparent),transparent 83%),color-mix(in srgb,var(--bg-elevated) 86%,transparent);
     box-shadow:inset 0 1px 0 #b8e5ff11;
   }
-  html[data-theme="agentsoul-ion"] :is(.ion-quick > *,#btnHuanqi,#btnSend,#btnPickImg):focus-visible {
+  html[data-ui-preset="ion-star-tide"] :is(.ion-quick > *,#btnHuanqi,#btnSend,#btnPickImg):focus-visible {
     outline:2px solid var(--ion-ice,#81edfc);outline-offset:3px;
   }
-  html[data-theme="agentsoul-ion"] .lung-strip {
+  html[data-ui-preset="ion-star-tide"] .lung-strip {
     --dial:var(--ion-ice,#70f4ed);
     background:linear-gradient(105deg,color-mix(in srgb,var(--dial) 8%,transparent),transparent 72%),color-mix(in srgb,var(--bg-input) 82%,transparent);
     border:1px solid color-mix(in srgb,var(--dial) 29%,transparent);border-radius:14px;
     padding:10px 13px;gap:13px;
   }
-  html[data-theme="agentsoul-ion"] .lung-strip.lv-pending {--dial:var(--text-secondary)}
-  html[data-theme="agentsoul-ion"] .lung-strip.lv-warn {--dial:var(--accent-gold,#f6d291)}
-  html[data-theme="agentsoul-ion"] .lung-strip.lv-alert {--dial:#ffc380}
-  html[data-theme="agentsoul-ion"] .lung-strip.lv-emergency {--dial:#ffa6ac;animation:none}
-  html[data-theme="agentsoul-ion"] .lung-dot {
+  html[data-ui-preset="ion-star-tide"] .lung-strip.lv-pending {--dial:var(--text-secondary)}
+  html[data-ui-preset="ion-star-tide"] .lung-strip.lv-warn {--dial:var(--accent-gold,#f6d291)}
+  html[data-ui-preset="ion-star-tide"] .lung-strip.lv-alert {--dial:#ffc380}
+  html[data-ui-preset="ion-star-tide"] .lung-strip.lv-emergency {--dial:#ffa6ac;animation:none}
+  html[data-ui-preset="ion-star-tide"] .lung-dot {
     display:inline-block;flex:0 0 17px;width:17px;height:17px;box-shadow:none;animation:none;
     background:conic-gradient(from 218deg,var(--dial) var(--ion-load,0%),color-mix(in srgb,var(--dial) 23%,transparent) 0);
     mask:radial-gradient(circle,transparent 46%,black 51%);border-radius:50%;
   }
-  html[data-theme="agentsoul-ion"] .lung-track {height:6px;background:var(--border-subtle);border:0}
-  html[data-theme="agentsoul-ion"] .lung-lv-badge,
-  html[data-theme="agentsoul-ion"] #lungPct {color:var(--dial);font-variant-numeric:tabular-nums}
-  html[data-theme="agentsoul-ion"] .lung-seg-prefix {background:var(--ion-iris,#95afff)}
-  html[data-theme="agentsoul-ion"] .lung-seg-hot {background:var(--dial)}
-  html[data-theme="agentsoul-ion"] .lung-seg-warm {background:#b99cf4}
-  html[data-theme="agentsoul-ion"] .lung-title {flex-wrap:wrap}
-  html[data-theme="agentsoul-ion"] .lung-nums {font-size:12px}
-  html[data-theme="agentsoul-ion"] #btnSend {border-radius:14px;background:linear-gradient(123deg,#67eee7,#9bd8ff);color:#06233a;box-shadow:0 6px 24px #38bbff19}
-  html[data-theme="agentsoul-ion"] .composer:focus-within .lung-strip {border-color:color-mix(in srgb,var(--dial) 60%,transparent)}
-  html[data-theme="agentsoul-ion"] #inp {border-radius:14px;}
+  html[data-ui-preset="ion-star-tide"] .lung-track {height:6px;background:var(--border-subtle);border:0}
+  html[data-ui-preset="ion-star-tide"] .lung-lv-badge,
+  html[data-ui-preset="ion-star-tide"] #lungPct {color:var(--dial);font-variant-numeric:tabular-nums}
+  html[data-ui-preset="ion-star-tide"] .lung-seg-prefix {background:var(--ion-iris,#95afff)}
+  html[data-ui-preset="ion-star-tide"] .lung-seg-hot {background:var(--dial)}
+  html[data-ui-preset="ion-star-tide"] .lung-seg-warm {background:#b99cf4}
+  html[data-ui-preset="ion-star-tide"] .lung-title {flex-wrap:wrap}
+  html[data-ui-preset="ion-star-tide"] .lung-nums {font-size:12px}
+  html[data-ui-preset="ion-star-tide"] #btnSend {border-radius:14px;background:linear-gradient(123deg,#67eee7,#9bd8ff);color:#06233a;box-shadow:0 6px 24px #38bbff19}
+  html[data-ui-preset="ion-star-tide"] .composer:focus-within .lung-strip {border-color:color-mix(in srgb,var(--dial) 60%,transparent)}
+  html[data-ui-preset="ion-star-tide"] #inp {border-radius:14px;}
   @media (prefers-reduced-motion:no-preference) {
-    html[data-theme="agentsoul-ion"]:not([data-motion="off"],[data-motion="reduced"]) .lung-seg {transition:width .28s cubic-bezier(.2,.8,.2,1)}
-    html[data-theme="agentsoul-ion"]:not([data-motion="off"],[data-motion="reduced"]) .ion-quick svg {transition:transform .2s ease}
-    html[data-theme="agentsoul-ion"]:not([data-motion="off"],[data-motion="reduced"]) .ion-quick > :hover svg {transform:scale(1.07) rotate(-5deg)}
+    html[data-ui-preset="ion-star-tide"]:not([data-motion="off"],[data-motion="reduced"]) .lung-seg {transition:width .28s cubic-bezier(.2,.8,.2,1)}
+    html[data-ui-preset="ion-star-tide"]:not([data-motion="off"],[data-motion="reduced"]) .ion-quick svg {transition:transform .2s ease}
+    html[data-ui-preset="ion-star-tide"]:not([data-motion="off"],[data-motion="reduced"]) .ion-quick > :hover svg {transform:scale(1.07) rotate(-5deg)}
   }
   @media(max-width:720px){
-    html[data-theme="agentsoul-ion"] .lung-strip {padding:7px 9px;gap:6px}
-    html[data-theme="agentsoul-ion"] .lung-nums {font-size:11.5px}
-    html[data-theme="agentsoul-ion"] .ion-lead {border-radius:16px}
+    html[data-ui-preset="ion-star-tide"] .lung-strip {padding:7px 9px;gap:6px}
+    html[data-ui-preset="ion-star-tide"] .lung-nums {font-size:11.5px}
+    html[data-ui-preset="ion-star-tide"] .ion-lead {border-radius:16px}
   }
   html:is([data-motion="off"],[data-motion="reduced"]) :is(.lung-seg,.lung-fill,.lung-dot,.lung-strip) {animation:none!important;transition:none!important}
   @media(prefers-reduced-motion:reduce){:is(.lung-seg,.lung-fill,.lung-dot,.lung-strip,.ion-signal circle){animation:none!important;transition:none!important}}
@@ -1866,7 +1866,7 @@
             <path d="M4 24 21.6 19.7 39.2 14 51 9.7 80.4 4 98 6.86" stroke="currentColor" stroke-width="1.1"/>
             <g fill="currentColor"><circle cx="4" cy="24" r="2.4"/><circle cx="21.6" cy="19.7" r="2.4"/><circle cx="39.2" cy="14" r="2.4"/><circle cx="51" cy="9.7" r="2.4"/><circle cx="80.4" cy="4" r="2.4"/><circle cx="98" cy="6.86" r="2.4"/></g>
           </svg>
-          <span>ION &nbsp; / &nbsp; 月蝶星潮</span>
+          <span>ION &nbsp; / &nbsp; 星潮工作台</span>
         </div>
         <h1>想从哪里<br>接着聊？</h1>
         <p>开启一段新对话，或从一条记忆出发。</p>
@@ -1899,6 +1899,7 @@
       <button class="as-btn as-btn-primary" id="btnNew" type="button" style="padding:5px 10px;font-size:12px">+ 新会话</button>
       <button class="as-btn as-btn-ghost history-close" id="btnCloseHistory" type="button" aria-label="收起会话栏">×</button>
     </div>
+    <a href="/onechat" id="goOneChat" class="as-btn as-btn-ghost" style="margin:8px 10px 0;flex:none;justify-content:space-between;text-decoration:none" title="在独立工作区按话题分流。当前会话需手动选择接入。">OneChat <span>话题分流与持续任务 →</span></a>
     <div class="search-wrap">
       <div class="search-row">
         <input class="as-input" id="searchInput" type="search" placeholder="过滤标题，Enter 走 Rust 全文检索…" autocomplete="off">
@@ -2012,8 +2013,6 @@
               <span class="composer-ghost-tag">Tab 采纳</span>
             </div>
           </div>
-          <button class="as-btn as-btn-ghost composer-revert-btn" id="btnRevertEnhance" type="button" style="display:none" title="撤回提示词增强，一键恢复刚才手敲的原稿">撤回原稿</button>
-          <button class="as-btn as-btn-ghost composer-assist-btn" id="btnEnhance" type="button" style="display:none" title="一键增强提示词 (Alt+Shift+E)">✨ 增强</button>
           <button class="as-btn as-btn-primary" id="btnSend" type="button" style="height:46px;min-width:88px">发送</button>
           <button class="as-btn as-btn-danger" id="btnAbort" type="button" style="height:46px;display:none;min-width:86px">⏹ 停止</button>
         </div>
@@ -2025,6 +2024,9 @@
               <button type="button" data-max-steps="300">300 步</button>
               <button type="button" data-max-steps="0">∞ 无限</button>
             </div>
+            <button class="as-btn as-btn-ghost composer-assist-btn" id="btnWanwo" type="button" title="本机整理草稿或建议下一句，不调用模型">万我智库</button>
+          <button class="as-btn as-btn-ghost composer-revert-btn" id="btnRevertEnhance" type="button" style="display:none" title="撤回提示词增强，一键恢复刚才手敲的原稿">撤回原稿</button>
+          <button class="as-btn as-btn-ghost composer-assist-btn" id="btnEnhance" type="button" style="display:none" title="按配置调用模型增强草稿 (Alt+Shift+E)">模型增强</button>
             <span id="composerHint">模型状态检测中…</span>
           </div>
           <span id="composerState" style="white-space:nowrap;flex:none">SSE /api/turn · 实时流式</span>
@@ -4586,7 +4588,11 @@ function growInput() {
   ta.style.height = Math.min(ta.scrollHeight, 180) + 'px';
 }
 
+$('goOneChat').addEventListener('click', e=>{
+  e.currentTarget.href='/onechat'+(S.sid?'#link='+encodeURIComponent(S.sid):'');
+});
 $('inp').addEventListener('input', () => {
+  clearEnhanceRevert();
   growInput();
   if ($('inp').value !== '') {
     clearIntentGhost(true);
@@ -4611,7 +4617,8 @@ $('inp').addEventListener('keydown', (e) => {
   }
 });
 $('btnSend').addEventListener('click', sendMessage);
-if ($('btnEnhance')) $('btnEnhance').addEventListener('click', triggerPromptEnhance);
+$('btnWanwo').addEventListener('click', () => triggerPromptEnhance(true));
+if ($('btnEnhance')) $('btnEnhance').addEventListener('click', () => triggerPromptEnhance(false));
 if ($('btnRevertEnhance')) $('btnRevertEnhance').addEventListener('click', revertPromptEnhance);
 $('btnAbort').addEventListener('click', stopActiveTurn);
 if ($('stepCapGroup')) {
@@ -4668,11 +4675,10 @@ $('btnCloseHistory').addEventListener('click', () => setHistory(false));
 $('historyShade').addEventListener('click', () => setHistory(false));
 document.addEventListener('keydown', event => {
   if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey && (event.code === 'KeyE' || event.key === 'E' || event.key === 'e')) {
-    if (CA.promptEnhance.enabled) {
-      event.preventDefault();
-      triggerPromptEnhance();
-      return;
-    }
+    if (event.isComposing || event.repeat) return;
+    event.preventDefault();
+    triggerPromptEnhance(!CA.promptEnhance.enabled);
+    return;
   }
   if (event.key === 'Escape' && $('paneLeft').classList.contains('open') &&
       !$('modalBackdrop').classList.contains('open')) setHistory(false);
@@ -4829,7 +4835,7 @@ if ($('btnPtcToggle')) {
 
 /* ── Wave 9：输入框意图预测 (Beta) 与提示词增强 (Beta) ── */
 const CA = {
-  intentPredict: { enabled: true, provider: '', model: '', idleDelayMs: 650 },
+  intentPredict: { enabled: false, provider: '', model: '', idleDelayMs: 650 },
   promptEnhance: { enabled: false, provider: '', model: '' },
   ghostText: '',
   predictTimer: null,
@@ -4852,13 +4858,13 @@ function applyComposerConfig(cfg) {
   };
   const idleRaw = Number(fieldVal('composer.intentPredict.idleDelayMs', 650));
   CA.intentPredict = {
-    enabled: Boolean(fieldVal('composer.intentPredict.enabled', true)),
+    enabled: fieldVal('composer.intentPredict.enabled', false) === true,
     provider: String(fieldVal('composer.intentPredict.provider', '') || '').trim(),
     model: String(fieldVal('composer.intentPredict.model', '') || '').trim(),
     idleDelayMs: Number.isFinite(idleRaw) ? Math.max(200, Math.min(5000, Math.round(idleRaw))) : 650,
   };
   CA.promptEnhance = {
-    enabled: Boolean(fieldVal('composer.promptEnhance.enabled', false)),
+    enabled: fieldVal('composer.promptEnhance.enabled', false) === true,
     provider: String(fieldVal('composer.promptEnhance.provider', '') || '').trim(),
     model: String(fieldVal('composer.promptEnhance.model', '') || '').trim(),
   };
@@ -4986,24 +4992,37 @@ function scheduleIntentPredict() {
 }
 
 function clearEnhanceRevert() {
+  if (CA.enhanceAc) {
+    CA.enhanceAc.abort();
+    CA.enhanceAc=null;
+    setEnhanceBusyUi(false);
+  }
   CA.lastOriginal = null;
+  CA.lastEnhanced = null;
+  CA.lastSid = null;
   const btn = $('btnRevertEnhance');
   if (btn) btn.style.display = 'none';
 }
 
-function setEnhanceBusyUi(busy) {
-  CA.enhancing = busy;
-  const btn = $('btnEnhance');
-  if (!btn) return;
-  btn.classList.toggle('busy', busy);
-  btn.textContent = busy ? '增强中…' : '✨ 增强';
-  btn.title = busy ? '点击取消本次提示词增强' : '一键增强提示词 (Alt+Shift+E)';
+function setEnhanceBusyUi(busy,localOnly=false) {
+  CA.enhancing=busy;
+  for (const [id,local] of [['btnWanwo',true],['btnEnhance',false]]) {
+    const btn=$(id);
+    if(!btn)continue;
+    const current=busy&&local===localOnly;
+    btn.classList.toggle('busy',current);
+    btn.disabled=busy&&!current;
+    btn.textContent=current?'取消':local?'万我智库':'模型增强';
+    btn.title=current?'取消当前请求':local?'本机整理草稿或建议下一句，不调用模型':'按配置调用模型增强草稿 (Alt+Shift+E)';
+  }
 }
 
 function revertPromptEnhance() {
   if (CA.lastOriginal == null) return;
   const orig = CA.lastOriginal;
+  const valid=CA.lastSid===S.sid&&CA.lastEnhanced===$('inp').value;
   clearEnhanceRevert();
+  if (!valid) return toast('草稿已更改，保留现在的内容','info');
   const inp = $('inp');
   inp.value = orig;
   growInput();
@@ -5011,8 +5030,8 @@ function revertPromptEnhance() {
   toast('已恢复原稿', 'info');
 }
 
-async function triggerPromptEnhance() {
-  if (!CA.promptEnhance.enabled) return;
+async function triggerPromptEnhance(localOnly = !CA.promptEnhance.enabled) {
+  if (!localOnly && !CA.promptEnhance.enabled) return;
   if (CA.enhancing && CA.enhanceAc) {
     try { CA.enhanceAc.abort(); } catch {}
     CA.enhanceAc = null;
@@ -5022,49 +5041,53 @@ async function triggerPromptEnhance() {
   }
   const inp = $('inp');
   const raw = inp ? String(inp.value || '') : '';
-  if (!raw.trim()) {
-    toast('请先输入一段草稿再增强', 'warn');
+  const predicting = localOnly&&!raw.trim()&&!!S.sid;
+  const targetSid=S.sid, targetFrames=S.frameCount;
+  if (!raw.trim() && !predicting) {
+    toast('请先输入一段草稿，或选择已有会话查看本地建议', 'warn');
     if (inp) inp.focus();
     return;
   }
   clearIntentGhost(true);
   const ac = new AbortController();
   CA.enhanceAc = ac;
-  setEnhanceBusyUi(true);
+  setEnhanceBusyUi(true,localOnly);
   try {
-    const resp = await fetch('/api/composer/enhance', {
+    const resp = await fetch(predicting?'/api/composer/predict':'/api/composer/enhance', {
       method: 'POST',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         text: raw,
-        sessionId: S.sid || '',
+        localOnly,
+        sessionId: targetSid || '',
       }),
       signal: ac.signal,
     });
     const data = await resp.json().catch(() => null);
-    if (ac.signal.aborted) return;
+    if (ac.signal.aborted||CA.enhanceAc!==ac||S.sid!==targetSid||S.frameCount!==targetFrames||inp.value!==raw)return;
     if (!resp.ok || !data || !data.ok) {
       toast('提示词增强失败：' + ((data && data.error) || ('HTTP ' + resp.status)), 'bad');
       return;
     }
-    const enhanced = String(data.enhanced || '').trim();
-    if (!enhanced) {
-      toast('未生成有效增强结果', 'warn');
+    const enhanced = String((predicting?data.suggestion:data.enhanced) || '');
+    if (!enhanced.trim()||enhanced===raw) {
+      toast('没有合适的补充，已保留原稿', 'info');
       return;
     }
-    CA.lastOriginal = typeof data.original === 'string' ? data.original : raw;
+    CA.lastOriginal = raw;
+    CA.lastEnhanced = enhanced;
+    CA.lastSid = targetSid;
     inp.value = enhanced;
     growInput();
     inp.focus();
     const rev = $('btnRevertEnhance');
     if (rev) rev.style.display = '';
-    toast('提示词已增强（可点「撤回原稿」恢复）', 'ok');
+    toast(predicting?'已填入本地建议，等待你确认发送':localOnly?'已补充本地建议，可撤回原稿':'模型增强完成，可撤回原稿','ok');
   } catch (err) {
     if (ac.signal.aborted) return;
     toast('提示词增强异常：' + (err && err.message ? err.message : String(err)), 'bad');
   } finally {
-    if (CA.enhanceAc === ac) CA.enhanceAc = null;
-    setEnhanceBusyUi(false);
+    if (CA.enhanceAc === ac) { CA.enhanceAc = null; setEnhanceBusyUi(false); }
   }
 }
 

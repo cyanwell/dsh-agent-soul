@@ -6,6 +6,8 @@
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import {isDialogueFrame} from '../../memory/echo-context-scheduler.mjs';
+import {buildAdvisor,predictLocally} from '../../harness/wanwo-advisor.mjs';
 
 const PREDICT_PATH = '/api/composer/predict';
 const ENHANCE_PATH = '/api/composer/enhance';
@@ -26,7 +28,7 @@ export function isComposerAssistRoutePath(pathname) {
 function sendJson(res, status, payload, customJson) {
   if (res.writableEnded) return;
   if (typeof customJson === 'function') {
-    customJson(res, status, payload);
+    customJson(res, status, payload, {'Cache-Control':'no-store'});
     return;
   }
   const body = JSON.stringify(payload);
@@ -39,7 +41,7 @@ function sendJson(res, status, payload, customJson) {
 
 async function readJsonBody(req, customReadBody) {
   if (typeof customReadBody === 'function') {
-    const raw = await customReadBody(req);
+    const raw = await customReadBody(req,{maxBytes:MAX_BODY_BYTES});
     if (raw && typeof raw === 'object') return raw;
     if (typeof raw === 'string') return raw.trim() ? JSON.parse(raw) : {};
     return {};
@@ -141,7 +143,7 @@ function normalizeDialogueTurns(frames) {
   if (!Array.isArray(frames) || !frames.length) return [];
   const turns = [];
   for (const f of frames) {
-    if (!f || typeof f !== 'object') continue;
+    if (!isDialogueFrame(f)) continue;
     const roleRaw = String(f.type || f.role || '').toLowerCase();
     if (roleRaw !== 'user' && roleRaw !== 'assistant') continue;
     const text = extractFrameText(f);
@@ -204,11 +206,15 @@ async function readRecentSessionDialogue(store, sessionId) {
   if (sid === '.' || sid === '..' || /[\\/\0]/.test(sid)) return [];
 
   try {
+    if(typeof store.readHeader==='function'){
+      const h=store.readHeader(sid)?.header;
+      if(!h||h.id!==sid||h.revoked||h?.archived||h?.deleted||h?.accessDenied||h?.readable===false||h?.source?.chatKey||h?.source?.isGroup)return [];
+    }
     if (typeof store.tailFramesAsync === 'function') {
       const res = await store.tailFramesAsync(sid, 24);
       return normalizeDialogueTurns(res && res.frames ? res.frames : res);
     }
-    if (store.cache instanceof Map && store.cache.has(sid)) {
+    if (typeof store.dir!=='function'&&store.cache instanceof Map && store.cache.has(sid)) {
       const cached = store.cache.get(sid);
       if (cached && Array.isArray(cached.frames)) {
         return normalizeDialogueTurns(cached.frames.slice(-24));
@@ -382,6 +388,15 @@ export async function handleComposerAssistRoutes(req, res, url, ctx = {}) {
     const sessionId = String(body.sessionId ?? '').trim();
     const explicitHint = sanitizeWorkspaceHint(body.workspaceHint);
     const workspaceBase = explicitHint || sanitizeWorkspaceHint(config && config.workspace);
+    if (config?.composer?.intentPredict?.enabled===false&&body.localOnly!==true) {
+      sendJson(res,200,{ok:true,source:'disabled',suggestion:'',model:'',provider:'',tookMs:0},json);
+      return true;
+    }
+    if (body.localOnly===true) {
+      const turns = sessionId ? await readRecentSessionDialogue(store,sessionId) : [];
+      sendJson(res,200,{ok:true,suggestion:predictLocally(turns),source:'wanwo-local',provider:'',model:'',tookMs:Date.now()-t0},json);
+      return true;
+    }
 
     if (!sessionId) {
       sendJson(res, 200, { ok: true, suggestion: '', provider, model, tookMs: 0 }, json);
@@ -430,7 +445,7 @@ export async function handleComposerAssistRoutes(req, res, url, ctx = {}) {
       });
       if (guard.isClientDisconnected() || res.writableEnded) return true;
       const rawText = (reply && (reply.text ?? reply.content)) || '';
-      const suggestion = cleanPredictSuggestion(rawText);
+      const suggestion = cleanPredictSuggestion(rawText) || predictLocally(turns);
       sendJson(res, 200, {
         ok: true,
         suggestion,
@@ -463,6 +478,11 @@ export async function handleComposerAssistRoutes(req, res, url, ctx = {}) {
       return true;
     }
 
+    if (body.localOnly===true||config?.composer?.promptEnhance?.enabled===false) {
+      const advice = buildAdvisor(rawText,{mode:body.mode==='compact'?'compact':'balanced'});
+      sendJson(res,200,{ok:true,source:'wanwo-local',original:rawText,...advice,provider:'',model:'',tookMs:Date.now()-t0},json);
+      return true;
+    }
     const { provider, model } = resolveComposerModel(body, config, 'promptEnhance');
     const llmClient = loop && loop.llm;
     if (!llmClient || typeof llmClient.chat !== 'function') {
@@ -473,6 +493,7 @@ export async function handleComposerAssistRoutes(req, res, url, ctx = {}) {
     const sessionId = String(body.sessionId ?? '').trim();
     const workspaceBase = sanitizeWorkspaceHint(body.workspaceHint) || sanitizeWorkspaceHint(config && config.workspace);
     const turns = sessionId ? await readRecentSessionDialogue(store, sessionId) : [];
+    const advice = buildAdvisor(rawText,{mode:'compact'});
     const ctxText = formatContextBlock(turns, workspaceBase);
 
     const messages = [
@@ -480,6 +501,8 @@ export async function handleComposerAssistRoutes(req, res, url, ctx = {}) {
         role: 'system',
         content: [
           '你是提示词增强专家。你的任务是将用户草稿润色并结构化增强为目标明确、边界清晰、验收标准具体、可直接执行的提示词。',
+          ...(advice.planOnly ? ['用户明确限定只读或暂停执行。不得把问题改成执行指令。'] : []),
+          ...(advice.suitable ? ['可供参考的本地检查项，仅限原文已涉及的任务范围。', ...advice.checks] : []),
           '硬性约束：',
           '1. 严格保持与用户输入相同的语言（中文输入输出中文，英文输入输出英文）；',
           '2. 结合提供的对话与工作区上下文补全必要约束，但严禁捏造上下文中不存在的文件路径、函数名、接口或事实；',

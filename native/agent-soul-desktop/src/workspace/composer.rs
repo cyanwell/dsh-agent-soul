@@ -216,6 +216,7 @@ pub enum ComposerAction {
     DroppedImageBytes { media_type: String, bytes: Vec<u8> },
     ShowNotice { text: String, ok: bool },
     TriggerPromptEnhance,
+    TriggerLocalAdvice,
     RevertPromptEnhance,
 }
 
@@ -252,6 +253,8 @@ pub struct ComposerUiState {
     pub enhance_req_id: u64,
     pub enhance_busy: bool,
     pub pre_enhance_draft: Option<String>,
+    enhancement_input: Option<String>,
+    enhancement_output: Option<String>,
 }
 
 impl Default for ComposerUiState {
@@ -285,6 +288,8 @@ impl Default for ComposerUiState {
             enhance_req_id: 0,
             enhance_busy: false,
             pre_enhance_draft: None,
+            enhancement_input: None,
+            enhancement_output: None,
         }
     }
 }
@@ -389,10 +394,17 @@ impl ComposerUiState {
     pub fn on_session_or_stream_change(&mut self) {
         self.cancel_intent_prediction();
         self.predict_last_key = None;
+        self.invalidate_enhancement();
+    }
+
+    pub fn invalidate_enhancement(&mut self) {
         if self.enhance_busy {
-            self.enhance_busy = false;
             self.enhance_req_id = self.enhance_req_id.wrapping_add(1).max(1);
         }
+        self.enhance_busy = false;
+        self.enhancement_input = None;
+        self.enhancement_output = None;
+        self.pre_enhance_draft = None;
     }
 
     /// 空闲防抖推进：满足条件且经过 `idle_delay_ms` 后，按 `(session_id, frame_count)` 去重返回一次 `req_id`。
@@ -480,10 +492,16 @@ impl ComposerUiState {
 
     /// 触发一次提示词增强请求，返回唯一 `req_id`。
     pub fn begin_prompt_enhance(&mut self, input_text: &str) -> Option<u64> {
-        if !self.prompt_enhance_enabled || self.enhance_busy || input_text.trim().is_empty() {
+        if !self.prompt_enhance_enabled { return None; }
+        self.begin_local_advice(input_text)
+    }
+
+    pub fn begin_local_advice(&mut self, input_text: &str) -> Option<u64> {
+        if self.enhance_busy || input_text.trim().is_empty() {
             return None;
         }
         self.enhance_req_id = self.enhance_req_id.wrapping_add(1).max(1);
+        self.enhancement_input = Some(input_text.to_owned());
         self.enhance_busy = true;
         Some(self.enhance_req_id)
     }
@@ -496,21 +514,17 @@ impl ComposerUiState {
         enhanced: String,
         input_text: &mut String,
     ) -> bool {
-        if req_id != self.enhance_req_id {
+        if req_id != self.enhance_req_id || !self.enhance_busy {
             return false;
         }
         self.enhance_busy = false;
-        let clean_enhanced = enhanced.trim().to_string();
-        if clean_enhanced.is_empty() {
+        let Some(backup) = self.enhancement_input.take() else {return false;};
+        if backup != *input_text || original != backup || enhanced.trim().is_empty() || enhanced == backup {
             return false;
         }
-        let backup = if original.trim().is_empty() {
-            input_text.clone()
-        } else {
-            original
-        };
         self.pre_enhance_draft = Some(backup);
-        *input_text = clean_enhanced;
+        self.enhancement_output = Some(enhanced.clone());
+        *input_text = enhanced;
         self.predict_cursor_to_end = true;
         true
     }
@@ -520,6 +534,9 @@ impl ComposerUiState {
         let Some(orig) = self.pre_enhance_draft.take() else {
             return false;
         };
+        if self.enhancement_output.take().as_deref() != Some(input_text.as_str()) {
+            return false;
+        }
         *input_text = orig;
         self.predict_cursor_to_end = true;
         true
@@ -548,6 +565,7 @@ impl ComposerUiState {
 
 const SLASH_ITEMS: &[(&str, &str, &str)] = &[
     ("/plan", "进入规划模式，拆解步骤与审阅方案", "规划"),
+    ("/onechat", "单入口话题分流与持续任务", "OneChat"),
     (
         "/team",
         "切至原生智能体团队指挥台 (Swarm x Committee)",
@@ -1331,7 +1349,8 @@ pub fn render_composer(
 
                 // Wave 9：Alt+Shift+E 快捷键触发提示词增强 (Beta)
                 if !streaming
-                    && composer_state.prompt_enhance_enabled
+                    && !read_only_archived
+                    && !composer_state.ime_composing
                     && !composer_state.enhance_busy
                     && !input_text.trim().is_empty()
                 {
@@ -1405,6 +1424,9 @@ pub fn render_composer(
                             .min_size(vec2(ui.available_width().max(180.0), target_h - 4.0))
                             .show(ui);
 
+                        if te_out.response.changed() {
+                            composer_state.invalidate_enhancement();
+                        }
                         if composer_state.predict_cursor_to_end {
                             let end_idx = input_text.chars().count();
                             te_out.state.cursor.set_char_range(Some(
@@ -1735,12 +1757,14 @@ pub fn render_composer(
                         }
 
                         // Wave 9：提示词增强 (Beta) 一键增强按钮（紧邻发送按钮左侧）+ 撤回原稿轻量胶囊
-                        if !streaming && composer_state.prompt_enhance_enabled {
+                        if !streaming && !read_only_archived {
                             let can_enhance = !input_text.trim().is_empty() && !composer_state.enhance_busy;
                             let enh_lbl = if composer_state.enhance_busy {
                                 "增强中..."
+                            } else if composer_state.prompt_enhance_enabled {
+                                "模型增强"
                             } else {
-                                "增强"
+                                "万我智库"
                             };
                             let enh_galley = ui.painter().layout_no_wrap(
                                 enh_lbl.to_string(),
@@ -1796,13 +1820,22 @@ pub fn render_composer(
                                 );
                             }
                             if eresp
-                                .on_hover_text("一键增强提示词 (Alt+Shift+E)")
+                                .on_hover_text(if composer_state.prompt_enhance_enabled {
+                                    "使用已配置的模型增强 (Alt+Shift+E)"
+                                } else {
+                                    "万我智库只在本机整理草稿 (Alt+Shift+E)"
+                                })
                                 .clicked()
                                 && can_enhance
                             {
                                 actions.push(ComposerAction::TriggerPromptEnhance);
                             }
 
+                            if composer_state.prompt_enhance_enabled && can_enhance
+                                && crate::ui_kit::micro_pill_button(ui,"智库",tp.accent_secondary,false)
+                                    .on_hover_text("只在本机整理，保留原文").clicked() {
+                                actions.push(ComposerAction::TriggerLocalAdvice);
+                            }
                             if composer_state.pre_enhance_draft.is_some() {
                                 if crate::ui_kit::micro_pill_button(
                                     ui,
@@ -1951,6 +1984,9 @@ pub fn render_composer(
     );
     let motion_mode = crate::theme::active_motion_mode();
     let ion_focus_solid = crate::ion::is_focus_solid_canvas(crate::theme::active_ion_window_mode());
+    let ion_no_optics = ion_focus_solid
+        || motion_mode == crate::theme::MotionMode::Off
+        || crate::theme::is_low_power_lite_mode();
     let focus_anim = crate::ui_motion::animate_bool(
         ui.ctx(),
         te_id.with("ws_comp_focus_v451"),
@@ -1967,40 +2003,47 @@ pub fn render_composer(
             comp_st.shape = ClipShape::Chamfer45 {
                 corners: [0.0, 14.0, 0.0, 14.0],
             };
-            comp_st.surface_role = if ion_focus_solid {
+            comp_st.surface_role = if ion_no_optics {
                 SurfaceRole::Solid
             } else {
                 SurfaceRole::FloatingChrome
             };
+            comp_st.dual_rail_glow = if ion_no_optics {
+                0.0
+            } else {
+                0.24 + 0.34 * focus_anim
+            };
             comp_st.fill_top =
-                Color32::from_rgba_unmultiplied(11, 29, 51, if ion_focus_solid { 255 } else { 246 });
+                Color32::from_rgba_unmultiplied(11, 29, 51, if ion_no_optics { 255 } else { 216 });
             comp_st.fill_bottom =
-                Color32::from_rgba_unmultiplied(19, 25, 53, if ion_focus_solid { 255 } else { 250 });
-            comp_st.border_width = 1.0 + 0.25 * focus_anim;
+                Color32::from_rgba_unmultiplied(19, 25, 53, if ion_no_optics { 255 } else { 226 });
+            comp_st.border_width = 1.1 + 0.30 * focus_anim;
             comp_st.border_color = palette::mix_color(
-                Color32::from_rgba_unmultiplied(112, 234, 255, 158),
-                Color32::from_rgba_unmultiplied(92, 237, 255, 245),
+                Color32::from_rgba_unmultiplied(85, 244, 241, 188),
+                Color32::from_rgba_unmultiplied(92, 237, 255, 248),
                 focus_anim,
-                (158.0 + 87.0 * focus_anim) as u8,
+                (188.0 + 60.0 * focus_anim) as u8,
             );
             comp_st.border_color_alt = palette::mix_color(
-                Color32::from_rgba_unmultiplied(173, 150, 255, 158),
-                Color32::from_rgba_unmultiplied(167, 151, 255, 245),
-                focus_anim,
-                (158.0 + 87.0 * focus_anim) as u8,
+                Color32::from_rgba_unmultiplied(143, 174, 255, 182),
+                Color32::from_rgba_unmultiplied(255, 225, 0, 212),
+                focus_anim * 0.45,
+                (182.0 + 60.0 * focus_anim) as u8,
             );
-            comp_st.blur_layer = if ion_focus_solid {
+            comp_st.blur_layer = if ion_no_optics {
                 BlurSourceLayer::None
             } else {
                 BlurSourceLayer::L1StageBackdrop
             };
-            comp_st.blur_mix = if ion_focus_solid { 0.0 } else { 0.22 };
-            comp_st.refraction_strength = 0.0;
-            comp_st.glass_gloss = if ion_focus_solid { 0.0 } else { 0.45 };
-            comp_st.top_border_boost = 0.6;
-            comp_st.shadow_blur = if ion_focus_solid { 0.0 } else { 3.5 };
-            comp_st.shadow_offset = vec2(0.0, 1.5);
-            comp_st.shadow_color = Color32::from_rgba_unmultiplied(2, 8, 22, 72);
+            comp_st.blur_mix = if ion_no_optics { 0.0 } else { 0.42 };
+            comp_st.refraction_strength = if ion_no_optics { 0.0 } else { 0.056 };
+            comp_st.caustic_gain = if ion_no_optics { 0.0 } else { 0.90 };
+            comp_st.ion_tactical_ticks = if ion_no_optics { 0.0 } else { 0.84 };
+            comp_st.glass_gloss = if ion_no_optics { 0.0 } else { 0.92 };
+            comp_st.top_border_boost = if ion_no_optics { 0.0 } else { 0.95 };
+            comp_st.shadow_blur = if ion_no_optics { 0.0 } else { 14.0 };
+            comp_st.shadow_offset = vec2(0.0, 4.0);
+            comp_st.shadow_color = Color32::from_rgba_unmultiplied(2, 12, 32, 108);
         }
         ComposerShellStyle::EditorialFlat => {
             comp_st.surface_role = SurfaceRole::Solid;
@@ -2528,6 +2571,36 @@ fn paint_circular_send_button(
             17.5_f32
         };
         let c = hit.center();
+        if crate::ion::active(tp) {
+            let btn_rect = Rect::from_center_size(c, vec2(36.0, 30.0));
+            let pts = crate::soul_gfx::fallback_cpu::build_shape_perimeter_points(
+                btn_rect,
+                crate::soul_gfx::ClipShape::Chamfer45 {
+                    corners: [6.0, 1.5, 6.0, 1.5],
+                },
+            );
+            if enabled {
+                let fill = if resp.hovered() {
+                    Color32::from_rgb(0xFF, 0xEC, 0x48)
+                } else {
+                    crate::ion::ION_TACTICAL_YELLOW
+                };
+                p.add(Shape::convex_polygon(pts, fill, Stroke::new(1.0_f32, crate::ion::ION_TACTICAL_YELLOW)));
+                let ink = crate::ion::ION_TACTICAL_INK;
+                p.line_segment([pos2(c.x, c.y + 5.2), pos2(c.x, c.y - 4.8)], Stroke::new(2.1_f32, ink));
+                p.add(Shape::line(vec![pos2(c.x - 4.4, c.y - 0.6), pos2(c.x, c.y - 5.2), pos2(c.x + 4.4, c.y - 0.6)], Stroke::new(2.1_f32, ink)));
+            } else {
+                p.add(Shape::convex_polygon(
+                    pts,
+                    palette::with_alpha(tp.bg_input, 128),
+                    Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 118)),
+                ));
+                let muted = palette::with_alpha(tp.accent_primary, 165);
+                p.line_segment([pos2(c.x, c.y + 4.8), pos2(c.x, c.y - 4.2)], Stroke::new(1.7_f32, muted));
+                p.add(Shape::line(vec![pos2(c.x - 4.0, c.y - 0.4), pos2(c.x, c.y - 4.6), pos2(c.x + 4.0, c.y - 0.4)], Stroke::new(1.7_f32, muted)));
+            }
+            return resp;
+        }
         if enabled {
             let (top_col, bot_col, icon_col) = match shell_style {
                 ComposerShellStyle::IonChamfer14 => (

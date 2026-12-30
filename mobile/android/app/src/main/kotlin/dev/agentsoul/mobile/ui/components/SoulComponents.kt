@@ -60,7 +60,16 @@ fun SoulCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val p = Soul.palette
-    val shape = p.cardShape()
+    val profile = Soul.components
+    val shape = when (Soul.preset) {
+        dev.agentsoul.mobile.ui.theme.UiPreset.Classic ->
+            androidx.compose.foundation.shape.RoundedCornerShape(profile.radius.dp)
+        dev.agentsoul.mobile.ui.theme.UiPreset.TideArc ->
+            androidx.compose.foundation.shape.RoundedCornerShape(topStart = 3.dp, topEnd = profile.radius.dp,
+                bottomStart = profile.radius.dp, bottomEnd = 3.dp)
+        dev.agentsoul.mobile.ui.theme.UiPreset.IonStarTide ->
+            if (p.chamfer != null) p.cardShape() else androidx.compose.foundation.shape.RoundedCornerShape(profile.radius.dp)
+    }
     var m = modifier
         .clip(shape)
         .background(p.glassBrush(accentBar ?: p.accentPrimary), shape)
@@ -70,7 +79,7 @@ fun SoulCard(
     // 求固有高度会直接崩（「Asking for intrinsic measurements of SubcomposeLayout layouts is not supported」）
     Column(
         m.leftBar(accentBar).padding(start = if (accentBar != null) 3.dp else 0.dp).padding(padding),
-        verticalArrangement = Arrangement.spacedBy(SoulSpacing.itemY),
+        verticalArrangement = Arrangement.spacedBy((profile.gap - 2).dp),
         content = content,
     )
 }
