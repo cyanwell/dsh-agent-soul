@@ -1290,3 +1290,182 @@ impl ImageGenClient {
         Ok(saved_path)
     }
 }
+
+// ────────────────────────── 7. SpeakUpScheduler ──────────────────────────
+
+/// 返回当前本机时区的 `(YYYY-MM-DD, hour 0..=23)`，供主动搭话清醒时段与每日计数跨天重置使用。
+pub fn current_local_day_and_hour() -> (String, u8) {
+    let now = chrono::Local::now();
+    let day_key = now.format("%Y-%m-%d").to_string();
+    let hour = now.format("%H").to_string().parse::<u8>().unwrap_or(12).min(23);
+    (day_key, hour)
+}
+
+/// 生成 `[0.0, 1.0)` 区间内的伪随机均匀浮点数（零外部 crate 依赖）。
+pub fn random_unit_f64() -> f64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(now_millis());
+    let v = hasher.finish();
+    // 取高 53 位映射至 [0.0, 1.0)
+    ((v >> 11) as f64) / ((1u64 << 53) as f64)
+}
+
+/// 判定给定小时 `hour (0..=23)` 是否落在清醒时段 `[awake_from, awake_to]` 内。
+/// - `awake_from == awake_to`：视为全天 24 小时均清醒；
+/// - `awake_from < awake_to`：常规闭区间（如 8..=23）；
+/// - `awake_from > awake_to`：跨午夜闭区间（如 22..=6）。
+pub fn is_hour_in_awake_window(hour: u8, awake_from: u8, awake_to: u8) -> bool {
+    let h = hour.min(23);
+    let from = awake_from.min(23);
+    let to = awake_to.min(23);
+    if from == to {
+        return true;
+    }
+    if from < to {
+        h >= from && h <= to
+    } else {
+        h >= from || h <= to
+    }
+}
+
+/// 主动私聊搭话单次调度判定结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpeakUpDecision {
+    Skip(&'static str),
+    Trigger { idle_minutes: u64, is_nudge: bool },
+}
+
+/// 主动私聊搭话调度器内存态（每日计数 + 下一次检测时间窗）。
+#[derive(Debug, Clone, Default)]
+pub struct SpeakUpSchedulerState {
+    pub day_key: String,
+    pub today_count: u32,
+    pub next_check_at_ms: u64,
+}
+
+impl SpeakUpSchedulerState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn sync_day(&mut self, day_key: &str) {
+        if self.day_key != day_key {
+            self.day_key = day_key.to_string();
+            self.today_count = 0;
+        }
+    }
+
+    fn sample_interval_ms(min_minutes: u32, max_minutes: u32, roll_interval: f64) -> u64 {
+        let min_m = min_minutes.max(5) as u64;
+        let max_m = (max_minutes as u64).max(min_m);
+        let span = max_m.saturating_sub(min_m);
+        let r = if roll_interval.is_finite() {
+            roll_interval.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let picked_m = min_m + ((span as f64) * r).round() as u64;
+        picked_m.saturating_mul(60_000)
+    }
+
+    /// 评估一次定时 tick 是否应向主人发起主动私聊搭话。
+    /// `roll_prob` 与 `roll_interval` 由调用方传入 `[0.0, 1.0)` 随机数以便确定性单元测试。
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_tick(
+        &mut self,
+        cfg: &AurabotConfig,
+        now_ms: u64,
+        day_key: &str,
+        local_hour: u8,
+        last_chat_at_ms: Option<u64>,
+        last_role: Option<&str>,
+        roll_prob: f64,
+        roll_interval: f64,
+    ) -> SpeakUpDecision {
+        self.sync_day(day_key);
+
+        if !cfg.enabled || !cfg.speak_up.enabled {
+            return SpeakUpDecision::Skip("disabled");
+        }
+        if cfg.owner_qq.trim().is_empty() {
+            return SpeakUpDecision::Skip("no_owner_qq");
+        }
+
+        // 首次启动先排一个最短间隔，避免进程刚起就立刻打扰主人
+        if self.next_check_at_ms == 0 {
+            let init_wait = (cfg.speak_up.min_interval_minutes.max(5) as u64).saturating_mul(60_000);
+            self.next_check_at_ms = now_ms.saturating_add(init_wait);
+            return SpeakUpDecision::Skip("initialized_window");
+        }
+
+        if now_ms < self.next_check_at_ms {
+            return SpeakUpDecision::Skip("interval_not_elapsed");
+        }
+
+        if !is_hour_in_awake_window(local_hour, cfg.speak_up.awake_from, cfg.speak_up.awake_to) {
+            return SpeakUpDecision::Skip("outside_awake_hours");
+        }
+
+        if !cfg.speak_up.unlimited && self.today_count >= cfg.speak_up.max_per_day {
+            return SpeakUpDecision::Skip("daily_limit_reached");
+        }
+
+        let idle_threshold_ms = (cfg.speak_up.idle_minutes.max(5) as u64).saturating_mul(60_000);
+        let idle_ms = match last_chat_at_ms {
+            Some(ts) if ts > 0 => now_ms.saturating_sub(ts),
+            _ => idle_threshold_ms,
+        };
+        if idle_ms < idle_threshold_ms {
+            return SpeakUpDecision::Skip("not_idle_enough");
+        }
+
+        // 进入窗口且满足空闲条件：无论概率是否命中，都重排下一次检测时间窗
+        let next_gap = Self::sample_interval_ms(
+            cfg.speak_up.min_interval_minutes,
+            cfg.speak_up.max_interval_minutes,
+            roll_interval,
+        );
+        self.next_check_at_ms = now_ms.saturating_add(next_gap);
+
+        let prob = if cfg.speak_up.probability.is_finite() {
+            cfg.speak_up.probability.clamp(0.0, 1.0)
+        } else {
+            0.3
+        };
+        if prob <= 0.0 || (prob < 1.0 && roll_prob >= prob) {
+            return SpeakUpDecision::Skip("probability_missed");
+        }
+
+        let is_nudge = cfg.speak_up.nudge && matches!(last_role, Some("assistant"));
+        let idle_minutes = (idle_ms / 60_000).max(cfg.speak_up.idle_minutes as u64);
+        SpeakUpDecision::Trigger {
+            idle_minutes,
+            is_nudge,
+        }
+    }
+
+    pub fn record_sent(&mut self, day_key: &str) {
+        self.sync_day(day_key);
+        self.today_count = self.today_count.saturating_add(1);
+    }
+
+    pub fn build_prompt_text(idle_minutes: u64, is_nudge: bool, owner_name: &str) -> String {
+        let target = if owner_name.trim().is_empty() {
+            "主人"
+        } else {
+            owner_name.trim()
+        };
+        if is_nudge {
+            format!(
+                "[系统主动搭话提示] 距离上次你和{target}私聊已经过去约 {idle_minutes} 分钟，你上一条消息对方还没回复。请顺着你们最近的语境，用符合自己人设的口吻轻声追问一句或关心一下对方（简短自然，不要刷屏，不要提及本条系统提示）。"
+            )
+        } else {
+            format!(
+                "[系统主动搭话提示] 距离上次你和{target}私聊已经过去约 {idle_minutes} 分钟了。如果你想主动找对方聊两句，请结合你们最近的聊天与当下心情，用符合人设的口吻自然地发 1~2 条简短私聊消息（不要提及本条系统提示）。"
+            )
+        }
+    }
+}

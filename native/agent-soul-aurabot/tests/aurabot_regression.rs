@@ -3489,3 +3489,130 @@ async fn test_26_test_send_image_owner_private_only_and_magic_validation() {
     assert_eq!(gw.calls.lock().unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_speak_up_config_unlimited_probability_and_scheduler() {
+    use agent_soul_aurabot::companion::{
+        is_hour_in_awake_window, SpeakUpDecision, SpeakUpSchedulerState,
+    };
+
+    // 1) 配置归一化：unlimited / probability 钳制与向后兼容默认值
+    let cfg_default = AurabotConfig::from_json_str(
+        &json!({
+            "enabled": true,
+            "ownerQq": "846281146"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(!cfg_default.speak_up.unlimited);
+    assert!((cfg_default.speak_up.probability - 0.3).abs() < 1e-9);
+
+    let cfg_clamped = AurabotConfig::from_json_str(
+        &json!({
+            "enabled": true,
+            "ownerQq": "846281146",
+            "speakUp": {
+                "enabled": true,
+                "idleMinutes": 15,
+                "minIntervalMinutes": 60,
+                "maxIntervalMinutes": 120,
+                "maxPerDay": 2,
+                "unlimited": true,
+                "probability": 1.8,
+                "nudge": true,
+                "awakeFrom": 8,
+                "awakeTo": 23
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(cfg_clamped.speak_up.unlimited);
+    assert!((cfg_clamped.speak_up.probability - 1.0).abs() < 1e-9);
+
+    // 2) 清醒时段：常规区间、跨午夜区间、全天相等区间
+    assert!(is_hour_in_awake_window(8, 8, 23));
+    assert!(is_hour_in_awake_window(23, 8, 23));
+    assert!(!is_hour_in_awake_window(3, 8, 23));
+    assert!(is_hour_in_awake_window(23, 22, 6));
+    assert!(is_hour_in_awake_window(2, 22, 6));
+    assert!(!is_hour_in_awake_window(12, 22, 6));
+    assert!(is_hour_in_awake_window(4, 9, 9));
+
+    // 3) 调度器：首启窗口 -> 空闲不足 -> 概率未命中 -> 命中触发 -> 每日上限拦截 -> unlimited 放行 -> 跨天清零
+    let mut cfg = cfg_clamped.clone();
+    cfg.speak_up.unlimited = false;
+    cfg.speak_up.max_per_day = 1;
+    cfg.speak_up.probability = 0.3;
+
+    let mut sched = SpeakUpSchedulerState::new();
+    let t0 = 1_760_000_000_000u64;
+
+    // 首次 tick 仅初始化等待窗口，防止重启即打扰
+    assert_eq!(
+        sched.evaluate_tick(&cfg, t0, "2026-12-30", 14, Some(t0 - 3_600_000), Some("user"), 0.1, 0.5),
+        SpeakUpDecision::Skip("initialized_window")
+    );
+    let t1 = t0 + 60 * 60_000; // 经过 min_interval = 60m
+
+    // 睡眠时段拦截
+    assert_eq!(
+        sched.evaluate_tick(&cfg, t1, "2026-12-30", 3, Some(t1 - 3_600_000), Some("user"), 0.1, 0.5),
+        SpeakUpDecision::Skip("outside_awake_hours")
+    );
+
+    // 空闲不足（仅 5 分钟 < 15 分钟）
+    assert_eq!(
+        sched.evaluate_tick(&cfg, t1, "2026-12-30", 14, Some(t1 - 5 * 60_000), Some("user"), 0.1, 0.5),
+        SpeakUpDecision::Skip("not_idle_enough")
+    );
+
+    // 概率未命中（roll=0.5 >= 0.3）并自动推进下一个时间窗
+    assert_eq!(
+        sched.evaluate_tick(&cfg, t1, "2026-12-30", 14, Some(t1 - 30 * 60_000), Some("user"), 0.5, 0.0),
+        SpeakUpDecision::Skip("probability_missed")
+    );
+    assert!(sched.next_check_at_ms >= t1 + 60 * 60_000);
+
+    // 下一个窗口命中概率且上一条为 assistant -> 触发 nudge
+    let t2 = sched.next_check_at_ms;
+    assert_eq!(
+        sched.evaluate_tick(&cfg, t2, "2026-12-30", 15, Some(t2 - 20 * 60_000), Some("assistant"), 0.2, 0.0),
+        SpeakUpDecision::Trigger {
+            idle_minutes: 20,
+            is_nudge: true
+        }
+    );
+    sched.record_sent("2026-12-30");
+    assert_eq!(sched.today_count, 1);
+
+    // 达到每日上限（1/1）被拦截
+    let t3 = sched.next_check_at_ms;
+    assert_eq!(
+        sched.evaluate_tick(&cfg, t3, "2026-12-30", 16, Some(t3 - 40 * 60_000), Some("user"), 0.1, 0.0),
+        SpeakUpDecision::Skip("daily_limit_reached")
+    );
+
+    // 开启无上限（unlimited=true）后立刻放行
+    cfg.speak_up.unlimited = true;
+    assert_eq!(
+        sched.evaluate_tick(&cfg, t3, "2026-12-30", 16, Some(t3 - 40 * 60_000), Some("user"), 0.1, 0.0),
+        SpeakUpDecision::Trigger {
+            idle_minutes: 40,
+            is_nudge: false
+        }
+    );
+
+    // 跨天自动重置今日计数
+    cfg.speak_up.unlimited = false;
+    let t4 = sched.next_check_at_ms;
+    assert_eq!(
+        sched.evaluate_tick(&cfg, t4, "2026-12-31", 10, Some(t4 - 60 * 60_000), Some("user"), 0.1, 0.0),
+        SpeakUpDecision::Trigger {
+            idle_minutes: 60,
+            is_nudge: false
+        }
+    );
+    assert_eq!(sched.today_count, 0);
+}

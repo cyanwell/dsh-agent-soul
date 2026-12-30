@@ -427,6 +427,8 @@ function normalizeConfigView(raw) {
       enabled: c.speakUp ? c.speakUp.enabled !== false : true,
       idleMinutes: Number((c.speakUp && c.speakUp.idleMinutes) ?? 40),
       maxPerDay: Number((c.speakUp && c.speakUp.maxPerDay) ?? 4),
+      unlimited: Boolean(c.speakUp && c.speakUp.unlimited),
+      probability: Number((c.speakUp && c.speakUp.probability) ?? 0.3),
       awakeFrom: Number((c.speakUp && c.speakUp.awakeFrom) ?? 8),
       awakeTo: Number((c.speakUp && c.speakUp.awakeTo) ?? 23),
     },
@@ -1740,11 +1742,13 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
           <div class="as-card-header"><h3 class="as-card-title">主动搭话、心情半衰期与出站治理</h3></div>
           <div class="ab-chk-grid">
             <label class="ab-chk"><input type="checkbox" data-bind="speakUp.enabled" data-type="bool"${d.speakUp.enabled ? ' checked' : ''}> 启用主动私聊搭话</label>
+            <label class="ab-chk"><input type="checkbox" data-bind="speakUp.unlimited" data-type="bool"${d.speakUp.unlimited ? ' checked' : ''}> 每日搭话无上限</label>
             <label class="ab-chk"><input type="checkbox" data-bind="mood.enabled" data-type="bool"${d.mood.enabled ? ' checked' : ''}> 启用心情状态机</label>
           </div>
           <div class="ab-form-grid" style="margin-top:8px">
             <div class="as-field"><label class="as-label">静默触发分钟数</label><input class="as-input" type="number" data-bind="speakUp.idleMinutes" data-type="int" value="${d.speakUp.idleMinutes}"></div>
-            <div class="as-field"><label class="as-label">每日搭话上限</label><input class="as-input" type="number" data-bind="speakUp.maxPerDay" data-type="int" value="${d.speakUp.maxPerDay}"></div>
+            <div class="as-field"><label class="as-label">每日搭话上限</label><input class="as-input" type="number" data-bind="speakUp.maxPerDay" data-type="int" value="${d.speakUp.maxPerDay}"${d.speakUp.unlimited ? ' disabled' : ''}></div>
+            <div class="as-field"><label class="as-label">搭话概率 (0~1)</label><input class="as-input" type="number" min="0" max="1" step="0.05" data-bind="speakUp.probability" data-type="float" value="${d.speakUp.probability}"></div>
             <div class="as-field"><label class="as-label">心情半衰期 (小时)</label><input class="as-input" type="number" step="0.5" data-bind="mood.halfLifeHours" data-type="float" value="${d.mood.halfLifeHours}"></div>
             <div class="as-field">
               <label class="as-label">出站宪章档位 (outboundPolicy.tier)</label>
