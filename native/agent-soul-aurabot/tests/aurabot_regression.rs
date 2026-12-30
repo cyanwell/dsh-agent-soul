@@ -3574,3 +3574,139 @@ async fn test_26_test_send_image_owner_private_only_and_magic_validation() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_gif_keyframe_grid_extraction_and_bili_share_scheduler() {
+    use agent_soul_aurabot::companion::{
+        BiliShareDecision, BiliShareHistory, BiliShareSchedulerState, BiliShareTarget,
+        BiliVideoItem,
+    };
+    use agent_soul_aurabot::media::{
+        detect_strict_image_format, extract_gif_keyframe_grid_png, prepare_vision_images,
+        EncodedTurnImage,
+    };
+
+    // 1) 构造真实有效的 6 帧 4x4 GIF（使用 image::codecs::gif::GifEncoder）验证均匀抽 4 帧拼成 2x2 PNG
+    let mut gif_buf = Vec::new();
+    {
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame, Rgba, RgbaImage};
+        let mut enc = GifEncoder::new(&mut gif_buf);
+        for i in 0u8..6 {
+            let img = RgbaImage::from_pixel(4, 4, Rgba([i * 40, 120, 255 - i * 30, 255]));
+            enc.encode_frame(Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(100, 1)))
+                .unwrap();
+        }
+    }
+    let (png_bytes, sampled, total) = extract_gif_keyframe_grid_png(&gif_buf, 4).unwrap();
+    assert_eq!(sampled, 4);
+    assert_eq!(total, 6);
+    assert_eq!(detect_strict_image_format(&png_bytes).map(|f| f.mime), Some("image/png"));
+
+    let encoded_gif = EncodedTurnImage::from_bytes(&gif_buf, Some("dance.gif".into())).unwrap();
+    assert!(encoded_gif.is_animated);
+    assert_eq!(encoded_gif.media_type, "image/gif");
+
+    let (vision_imgs, converted) = prepare_vision_images(&[encoded_gif]);
+    assert_eq!(converted, 1);
+    assert_eq!(vision_imgs.len(), 1);
+    assert_eq!(vision_imgs[0].media_type, "image/png");
+    assert!(vision_imgs[0].is_animated);
+    assert!(vision_imgs[0]
+        .name
+        .as_deref()
+        .unwrap_or("")
+        .contains("4/6"));
+
+    // 2) B 站分享精细配置校验、权重抽选、7 天去重与每日上限
+    let cfg = AurabotConfig::from_json_str(
+        &json!({
+            "enabled": true,
+            "ownerQq": "846281146",
+            "bili": {
+                "enabled": true,
+                "autoBrowse": true,
+                "shareToOwner": true,
+                "shareGroups": ["693713892", "693713892", ""],
+                "shareAtOwner": true,
+                "maxSharesPerDay": 2,
+                "shareAvoidDays": 7,
+                "shareIntervalMinMinutes": 90,
+                "shareIntervalMaxMinutes": 180,
+                "shareWeightGroup": 1,
+                "shareWeightPrivate": 3
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(cfg.bili.share_groups, vec!["693713892"]);
+    assert_eq!(cfg.bili.max_shares_per_day, 2);
+    assert_eq!(cfg.bili.share_weight_group, 1);
+    assert_eq!(cfg.bili.share_weight_private, 3);
+
+    // 权重 3:1 -> roll < 0.75 命中私聊，roll >= 0.75 命中群
+    assert_eq!(
+        BiliShareSchedulerState::pick_share_target(&cfg, 0.5, 0.0),
+        Some(BiliShareTarget::OwnerPrivate)
+    );
+    assert_eq!(
+        BiliShareSchedulerState::pick_share_target(&cfg, 0.8, 0.0),
+        Some(BiliShareTarget::Group("693713892".to_string()))
+    );
+
+    // 调度器：首启窗口 -> 触发 -> 每日上限拦截 -> 跨天重置
+    let mut sched = BiliShareSchedulerState::new();
+    let t0 = 1_760_000_000_000u64;
+    assert_eq!(
+        sched.evaluate_tick(&cfg, t0, "2026-12-30", 0.5, 0.5, 0.0),
+        BiliShareDecision::Skip("initialized_window")
+    );
+    let t1 = t0 + 90 * 60_000;
+    assert_eq!(
+        sched.evaluate_tick(&cfg, t1, "2026-12-30", 0.0, 0.8, 0.0),
+        BiliShareDecision::Trigger(BiliShareTarget::Group("693713892".to_string()))
+    );
+    sched.record_shared("2026-12-30");
+    sched.record_shared("2026-12-30");
+    let t2 = sched.next_check_at_ms;
+    assert_eq!(
+        sched.evaluate_tick(&cfg, t2, "2026-12-30", 0.0, 0.2, 0.0),
+        BiliShareDecision::Skip("daily_share_limit_reached")
+    );
+    assert_eq!(
+        sched.evaluate_tick(&cfg, t2, "2026-12-31", 0.0, 0.2, 0.0),
+        BiliShareDecision::Trigger(BiliShareTarget::OwnerPrivate)
+    );
+
+    // 群分享 prompt 包含 <at:ownerQq> 与完整链接
+    let video = BiliVideoItem {
+        bvid: "BV1TEST12345".into(),
+        title: "测试热门视频".into(),
+        author: "测试UP".into(),
+        views: 125_000,
+        pubdate_sec: 1_760_000_000,
+        desc: "很有趣的视频".into(),
+        url: "https://www.bilibili.com/video/BV1TEST12345".into(),
+    };
+    let prompt = BiliShareSchedulerState::build_share_prompt(
+        &video,
+        &BiliShareTarget::Group("693713892".into()),
+        &cfg,
+    );
+    assert!(prompt.contains("<at:846281146>"));
+    assert!(prompt.contains("https://www.bilibili.com/video/BV1TEST12345"));
+
+    // 去重账本落盘与 7 天窗口校验
+    let dir = std::env::temp_dir().join(format!("as_bili_hist_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut hist = BiliShareHistory::load(&dir);
+    assert!(!hist.is_recently_shared("BV1TEST12345", 7, t0));
+    hist.record_shared("BV1TEST12345", 7, t0);
+    hist.save().unwrap();
+
+    let hist2 = BiliShareHistory::load(&dir);
+    assert!(hist2.is_recently_shared("BV1TEST12345", 7, t0 + 3 * 86_400_000));
+    assert!(!hist2.is_recently_shared("BV1TEST12345", 7, t0 + 8 * 86_400_000));
+    let _ = std::fs::remove_dir_all(&dir);
+}
