@@ -12,6 +12,7 @@ import {
   getProfileLearningOverview,
 } from './lib/learner.mjs';
 import { createTiebaScheduler, DEFAULT_SCHEDULE, normalizeSchedule } from './lib/scheduler.mjs';
+import { syncApprovedProposalToMemory, revokeProposalFromMemory } from './lib/memory-sync.mjs';
 
 export const meta = {
   id: 'tieba-soul',
@@ -28,6 +29,7 @@ const DEFAULT = {
   manualEnabled: true,
   scheduleEnabled: false,
   learningEnabled: false,
+  memorySyncEnabled: false,
   postingEnabled: false,
   perRound: 5,
   commentsPerThread: 0,
@@ -270,6 +272,7 @@ function result(s, op, extra = {}) {
 
 export async function activate(ctx) {
   const pluginDataDir = resolvePluginDataDir(ctx);
+  const soulDataDir = String(ctx.dataDir || path.resolve(pluginDataDir, '..', '..'));
   const s = loadState(pluginDataDir);
   const bdussStore = createBdussStore({ pluginDataDir });
   const timers = new Set();
@@ -741,6 +744,7 @@ export async function activate(ctx) {
         ...globalPatch,
         postingEnabled: s.config.postingEnabled,
         learningEnabled: s.config.learningEnabled,
+        memorySyncEnabled: s.config.memorySyncEnabled,
       });
     }
   }
@@ -897,7 +901,17 @@ export async function activate(ctx) {
           proposalId,
           learningEnabled: Boolean(s.config.learningEnabled),
         });
-        return r.ok ? result(s, 'learn_approve', r) : r;
+        if (!r.ok) return r;
+        let memorySync = { synced: false, reason: 'MEMORY_SYNC_DISABLED' };
+        if (s.config.memorySyncEnabled) {
+          const styleTarget = s.config.profiles?.[profileId]?.styleTarget || profileId;
+          memorySync = syncApprovedProposalToMemory({
+            dataDir: soulDataDir,
+            proposal: r.proposal,
+            styleTarget,
+          });
+        }
+        return result(s, 'learn_approve', { ...r, proposal: undefined, memorySync });
       }
       if (action === 'reject') {
         const r = rejectStyleProposal({ pluginDataDir, profileId, proposalId });
@@ -905,10 +919,13 @@ export async function activate(ctx) {
       }
       if (action === 'revoke') {
         const r = revokeStyleEntry({ pluginDataDir, profileId, proposalId });
-        return r.ok ? result(s, 'learn_revoke', r) : r;
+        if (!r.ok) return r;
+        const memoryRevoke = revokeProposalFromMemory({ dataDir: soulDataDir, proposalId });
+        return result(s, 'learn_revoke', { ...r, memoryRevoke });
       }
       return result(s, 'learn_overview', {
         learningEnabled: s.config.learningEnabled,
+        memorySyncEnabled: Boolean(s.config.memorySyncEnabled),
         cost: s.cost,
         overview: getProfileLearningOverview({ pluginDataDir, profileId }),
       });
@@ -1179,8 +1196,27 @@ export async function activate(ctx) {
           return sendJson(res, 200, {
             ok: true,
             learningEnabled: Boolean(s.config.learningEnabled),
+            memorySyncEnabled: Boolean(s.config.memorySyncEnabled),
             cost: s.cost,
             overview: getProfileLearningOverview({ pluginDataDir, profileId }),
+          });
+        }
+
+        if (method === 'POST' && pathname === '/api/p/tieba-soul/learning/memory-sync') {
+          let body;
+          try { body = await readJsonBody(req); } catch (e) {
+            return sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: String(e?.message || e) });
+          }
+          const nextEnabled = Boolean(body?.enabled);
+          if (nextEnabled && body?.confirm !== true) {
+            return sendJson(res, 400, { ok: false, code: 'CONFIRM_REQUIRED', error: '开启记忆同步需要二次确认' });
+          }
+          s.config.memorySyncEnabled = nextEnabled;
+          s.save();
+          return sendJson(res, 200, {
+            ok: true,
+            memorySyncEnabled: s.config.memorySyncEnabled,
+            config: s.config,
           });
         }
 
@@ -1230,8 +1266,19 @@ export async function activate(ctx) {
             proposalId: body?.proposalId,
             learningEnabled: Boolean(s.config.learningEnabled),
           });
+          let memorySync = { synced: false, reason: 'MEMORY_SYNC_DISABLED' };
+          if (r.ok && s.config.memorySyncEnabled) {
+            const styleTarget = s.config.profiles?.[profileId]?.styleTarget || profileId;
+            memorySync = syncApprovedProposalToMemory({
+              dataDir: soulDataDir,
+              proposal: r.proposal,
+              styleTarget,
+            });
+          }
           return sendJson(res, r.ok ? 200 : 400, {
             ...r,
+            proposal: undefined,
+            memorySync,
             overview: getProfileLearningOverview({ pluginDataDir, profileId }),
           });
         }
@@ -1256,8 +1303,12 @@ export async function activate(ctx) {
           }
           const profileId = String(body?.profile || s.config.activeProfile || 'normal');
           const r = revokeStyleEntry({ pluginDataDir, profileId, proposalId: body?.proposalId });
+          const memoryRevoke = r.ok
+            ? revokeProposalFromMemory({ dataDir: soulDataDir, proposalId: body?.proposalId })
+            : null;
           return sendJson(res, r.ok ? 200 : 400, {
             ...r,
+            memoryRevoke,
             overview: getProfileLearningOverview({ pluginDataDir, profileId }),
           });
         }

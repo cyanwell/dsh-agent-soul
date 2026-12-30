@@ -435,6 +435,7 @@
 
       <div class="status-row">
         <span id="learn-badge" class="badge warn">○ 语料学习已关闭</span>
+        <span id="mem-sync-badge" class="badge info">○ 记忆同步已关闭</span>
         <span id="learn-dir" class="hint"></span>
       </div>
 
@@ -444,11 +445,12 @@
           速读估算 <strong id="learn-digest-tok">0</strong> tok（全文 <strong id="learn-full-tok">0</strong> tok）·
           估算成本 <strong id="learn-cost">¥0.0000</strong>
         </div>
-        <div>安全规则：关闭学习时仅允许只读浏览，绝不写入语料；开启后所有 <code>style.md</code> 更新均需先经下方审批，且支持一键撤销。</div>
+        <div>安全规则：关闭学习时仅允许只读浏览，绝不写入语料；开启记忆同步后仅同步普通档案（<code>normal</code>）的已审批条目到 Soul / AuraBot 记忆（孙吧档案始终隔离），点击「撤销写入」时同步撤回。</div>
       </div>
 
       <div class="actions">
         <button id="btn-learn-toggle" type="button">开启语料学习</button>
+        <button id="btn-mem-sync-toggle" type="button">开启记忆同步（仅 normal）</button>
         <button id="btn-learn-run" type="button" class="primary" disabled>立即执行一轮语料学习</button>
         <button id="btn-learn-refresh" type="button">刷新学习视图</button>
       </div>
@@ -1126,10 +1128,12 @@
 
     // ---------- 语料学习、审批与撤销 ----------
     let learningEnabled = false;
+    let memorySyncEnabled = false;
 
     function renderLearningOverview(payload) {
       if (!payload) return;
       learningEnabled = Boolean(payload.learningEnabled);
+      memorySyncEnabled = Boolean(payload.memorySyncEnabled);
       const ov = payload.overview || {};
       const totals = ov.totals || { runs: 0, fullTokens: 0, digestTokens: 0, estimatedCostCny: 0 };
 
@@ -1138,6 +1142,11 @@
       badge.textContent = learningEnabled ? '✓ 语料学习已开启' : '○ 语料学习已关闭';
       $('btn-learn-toggle').textContent = learningEnabled ? '关闭语料学习' : '开启语料学习';
       $('btn-learn-run').disabled = !learningEnabled;
+
+      const msBadge = $('mem-sync-badge');
+      msBadge.className = 'badge ' + (memorySyncEnabled ? 'ok' : 'info');
+      msBadge.textContent = memorySyncEnabled ? '✓ 记忆同步已开启（仅 normal）' : '○ 记忆同步已关闭';
+      $('btn-mem-sync-toggle').textContent = memorySyncEnabled ? '关闭记忆同步' : '开启记忆同步（仅 normal）';
 
       $('learn-dir').textContent = ov.profileDir ? `独立目录：${ov.profileDir}` : '';
       $('learn-runs').textContent = String(totals.runs || 0);
@@ -1267,13 +1276,36 @@
         body: JSON.stringify({ profile: selectedProfileId, proposalId }),
       });
       if (data?.ok) {
-        const label = action === 'approve' ? '已审批写入当前档案 style.md' : (action === 'revoke' ? '已从 style.md 精确撤销该批次' : '已拒绝该提案');
+        let label = action === 'approve' ? '已审批写入当前档案 style.md' : (action === 'revoke' ? '已从 style.md 精确撤销该批次' : '已拒绝该提案');
+        if (action === 'approve' && data.memorySync?.synced) {
+          label += '，并已同步进入 Soul / AuraBot 记忆';
+        } else if (action === 'approve' && data.memorySync?.reason === 'PROFILE_ISOLATED_FROM_MEMORY') {
+          label += '（当前为隔离档案，未写入 Soul/AuraBot 记忆）';
+        } else if (action === 'revoke' && (data.memoryRevoke?.removedFromAurabot || data.memoryRevoke?.removedFromPersona)) {
+          label += '，并已同步从 Soul / AuraBot 记忆撤回';
+        }
         setFeedback('learn-feedback', label, 'ok');
         await loadLearningOverview(selectedProfileId);
       } else {
         setFeedback('learn-feedback', data?.error || '操作失败', 'error');
       }
     }
+
+    $('btn-mem-sync-toggle').addEventListener('click', async () => {
+      const next = !memorySyncEnabled;
+      if (next && !window.confirm('确认开启「已审批风格同步到 Soul / AuraBot 记忆」吗？\n仅同步 normal 档案的已审批条目（孙吧等隔离档案永不混入），撤销时自动一并撤回。')) return;
+      const { data } = await apiJson('/api/p/tieba-soul/learning/memory-sync', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled: next, confirm: next }),
+      });
+      if (data?.ok) {
+        setFeedback('learn-feedback', next ? '已开启记忆同步（仅 normal 档案）' : '已关闭记忆同步', 'ok');
+        await loadLearningOverview(selectedProfileId);
+      } else {
+        setFeedback('learn-feedback', data?.error || '切换记忆同步失败', 'error');
+      }
+    });
 
     $('btn-learn-toggle').addEventListener('click', async () => {
       const next = !learningEnabled;

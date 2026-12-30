@@ -493,6 +493,7 @@ export function approveStyleProposal({ pluginDataDir, profileId, proposalId, lea
     profileId: safeId,
     stylePath,
     approvedAt,
+    proposal,
   };
 }
 
