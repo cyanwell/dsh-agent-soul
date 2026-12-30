@@ -1,0 +1,1629 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>贴吧观察与语料</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f8fa;
+      --card: #ffffff;
+      --border: #d8dee4;
+      --text: #1f2328;
+      --muted: #59636e;
+      --primary: #0f766e;
+      --primary-hover: #0d635c;
+      --danger: #b42318;
+      --ok-bg: #ecfdf3;
+      --ok-fg: #067647;
+      --warn-bg: #fffaeb;
+      --warn-fg: #b54708;
+      --info-bg: #eff8ff;
+      --info-fg: #175cd3;
+      --err-bg: #fef3f2;
+      --err-fg: #b42318;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1419;
+        --card: #161b22;
+        --border: #30363d;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --primary: #14b8a6;
+        --primary-hover: #0d9488;
+        --ok-bg: #052e16;
+        --ok-fg: #4ade80;
+        --warn-bg: #451a03;
+        --warn-fg: #fbbf24;
+        --info-bg: #172554;
+        --info-fg: #60a5fa;
+        --err-bg: #450a0a;
+        --err-fg: #f87171;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 1.25rem;
+      font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    main {
+      max-width: 860px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+    }
+    h1 { font-size: 1.25rem; margin: 0 0 0.25rem; }
+    h2 { font-size: 1.05rem; margin: 0 0 0.75rem; }
+    h3 { font-size: 0.95rem; margin: 0 0 0.5rem; }
+    .subtitle { margin: 0; color: var(--muted); font-size: 0.9rem; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.125rem;
+    }
+    .status-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.625rem;
+      margin-block-end: 0.75rem;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.22rem 0.65rem;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 0.82rem;
+    }
+    .badge[data-state="logged_in"], .badge.ok { background: var(--ok-bg); color: var(--ok-fg); }
+    .badge[data-state="login_expired"], .badge.warn { background: var(--warn-bg); color: var(--warn-fg); }
+    .badge[data-state="anonymous_readable"], .badge.info { background: var(--info-bg); color: var(--info-fg); }
+    .badge[data-state="backend_unavailable"], .badge.err { background: var(--err-bg); color: var(--err-fg); }
+    .meta-list {
+      margin: 0 0 0.9rem;
+      padding: 0.65rem 0.85rem;
+      background: var(--bg);
+      border-radius: 8px;
+      font-size: 0.875rem;
+      color: var(--muted);
+      display: grid;
+      gap: 0.25rem;
+    }
+    .meta-list strong { color: var(--text); }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-block-end: 0.9rem;
+    }
+    button {
+      font: inherit;
+      padding: 0.5rem 0.9rem;
+      min-height: 40px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      cursor: pointer;
+    }
+    button.primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #ffffff;
+      font-weight: 600;
+    }
+    button.primary:hover:not(:disabled) { background: var(--primary-hover); }
+    button.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
+    button.small { min-height: 36px; padding: 0.35rem 0.7rem; font-size: 0.85rem; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+      outline: 3px solid var(--primary);
+      outline-offset: 2px;
+    }
+    .qr-box {
+      border: 1px dashed var(--border);
+      border-radius: 10px;
+      padding: 1rem;
+      margin-block: 0.75rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 1rem;
+      background: var(--bg);
+    }
+    .qr-box[hidden] { display: none; }
+    .qr-box img {
+      width: 176px;
+      height: 176px;
+      border-radius: 8px;
+      background: #ffffff;
+      padding: 6px;
+      border: 1px solid var(--border);
+    }
+    .qr-info { flex: 1; min-width: 220px; display: flex; flex-direction: column; gap: 0.5rem; }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+      margin-block-end: 0.9rem;
+    }
+    .field label { font-weight: 600; font-size: 0.88rem; }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 0.75rem;
+    }
+    .input-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      align-items: center;
+    }
+    input[type="password"], input[type="text"], input[type="number"], select, textarea {
+      font: inherit;
+      font-size: max(1rem, 1em);
+      padding: 0.5rem 0.75rem;
+      min-height: 40px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+    }
+    .input-row input[type="text"], .input-row input[type="password"], .input-row select {
+      flex: 1;
+      min-width: 180px;
+    }
+    textarea { width: 100%; min-height: 76px; resize: vertical; }
+    .hint { font-size: 0.82rem; color: var(--muted); }
+    .feedback {
+      min-height: 1.4em;
+      font-size: 0.88rem;
+      margin-block-start: 0.4rem;
+    }
+    .feedback.error { color: var(--err-fg); }
+    .feedback.ok { color: var(--ok-fg); }
+    .inline-check {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      margin-block: 0.5rem 0.9rem;
+    }
+    .inline-check input[type="checkbox"] {
+      width: 1.1rem;
+      height: 1.1rem;
+      accent-color: var(--primary);
+    }
+    .forum-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+      margin-block-end: 0.65rem;
+    }
+    .forum-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      align-items: center;
+    }
+    .forum-row .fname-in { flex: 2; min-width: 160px; }
+    .forum-row .weight-in { width: 100px; }
+    .result-summary {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+      align-items: center;
+      margin-block-end: 0.85rem;
+    }
+    .result-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+    .thread-card {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.75rem 0.9rem;
+      background: var(--bg);
+    }
+    .thread-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+      margin-block-end: 0.35rem;
+    }
+    .thread-title { font-weight: 600; font-size: 0.95rem; word-break: break-word; }
+    .thread-meta { font-size: 0.82rem; color: var(--muted); }
+    .floor-list {
+      margin: 0.5rem 0 0;
+      padding-inline-start: 1.25rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+      font-size: 0.85rem;
+    }
+    .fail-card {
+      border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border));
+      background: var(--err-bg);
+      color: var(--err-fg);
+      border-radius: 8px;
+      padding: 0.6rem 0.8rem;
+      font-size: 0.86rem;
+    }
+    pre {
+      margin: 0.75rem 0 0;
+      padding: 0.75rem;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      overflow: auto;
+      max-height: 280px;
+      font-size: 0.82rem;
+    }
+    details { margin-top: 0.65rem; }
+    summary { cursor: pointer; font-weight: 600; padding: 0.25rem 0; }
+    fieldset {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.85rem;
+      margin: 0 0 0.9rem;
+    }
+    legend { font-weight: 600; padding: 0 0.4rem; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>贴吧观察与语料</h1>
+      <p class="subtitle">默认只读浏览；发帖和评论发送保持关闭，不会在未经确认时执行写操作。</p>
+    </header>
+
+    <!-- 1. 账号登录与连接测试 -->
+    <section class="card" aria-labelledby="login-heading">
+      <h2 id="login-heading">贴吧账号登录与连接测试</h2>
+
+      <div class="status-row">
+        <span id="status-badge" class="badge" data-state="anonymous_readable">● 检测中…</span>
+        <span id="status-user" class="hint"></span>
+      </div>
+
+      <div class="meta-list" id="status-meta">
+        <div>状态说明：<strong id="meta-msg">正在读取当前连接状态…</strong></div>
+        <div>凭据来源：<strong id="meta-source">—</strong> · 加密后端：<strong id="meta-backend">—</strong></div>
+        <div>最近检测：<strong id="meta-time">—</strong></div>
+      </div>
+
+      <div class="actions">
+        <button id="btn-qr" type="button" class="primary">扫码登录</button>
+        <button id="btn-test" type="button">测试连接</button>
+        <button id="btn-logout" type="button" class="danger">退出登录</button>
+      </div>
+
+      <div id="qr-box" class="qr-box" hidden>
+        <img id="qr-img" src="" alt="百度贴吧登录二维码" width="176" height="176" referrerpolicy="no-referrer">
+        <div class="qr-info">
+          <div id="qr-status" role="status" aria-live="polite">请使用百度贴吧 App 或百度 App 扫描二维码</div>
+          <div class="hint">扫码确认后将自动通过 Windows DPAPI 加密保存 BDUSS，不落明文。</div>
+          <div class="actions" style="margin-block-end:0">
+            <button id="btn-qr-refresh" type="button">刷新二维码</button>
+            <button id="btn-qr-cancel" type="button">取消</button>
+          </div>
+        </div>
+      </div>
+
+      <details>
+        <summary>备用：手动导入 BDUSS（本地 DPAPI 加密保存）</summary>
+        <form id="bduss-form" method="POST" action="/api/p/tieba-soul/login/bduss" aria-labelledby="bduss-label" style="margin-top:0.75rem">
+          <div class="field">
+            <label id="bduss-label" for="bduss-input">BDUSS 凭据</label>
+            <div class="input-row">
+              <input
+                id="bduss-input"
+                name="bduss"
+                type="password"
+                autocomplete="off"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                aria-describedby="bduss-help"
+                required
+                placeholder="粘贴浏览器 Cookie 中的 BDUSS"
+              >
+              <button id="btn-toggle-bduss" type="button" aria-pressed="false">显示</button>
+              <button id="btn-save-bduss" type="submit" class="primary">加密保存并验证</button>
+            </div>
+            <span id="bduss-help" class="hint">仅发送到本机环回地址并通过 Windows DPAPI 加密保存，绝不写入 state.json 或日志。</span>
+          </div>
+        </form>
+      </details>
+
+      <div id="login-feedback" class="feedback" role="status" aria-live="polite"></div>
+    </section>
+
+    <!-- 2. 学习档案与浏览配置 -->
+    <section class="card" aria-labelledby="config-heading">
+      <h2 id="config-heading">学习档案与手动刷贴配置</h2>
+
+      <form id="config-form" method="POST" action="/api/p/tieba-soul/config" aria-labelledby="config-heading">
+        <fieldset>
+          <legend>学习档案管理（各档案去重与语料互相隔离）</legend>
+          <div class="field" style="margin-block-end:0.65rem">
+            <label for="profile">当前编辑档案</label>
+            <div class="input-row">
+              <select id="profile" name="profile"></select>
+              <button id="btn-profile-activate" type="button" class="small">设为默认激活</button>
+              <button id="btn-profile-new" type="button" class="small">新建档案</button>
+              <button id="btn-profile-rename" type="button" class="small">重命名</button>
+              <button id="btn-profile-delete" type="button" class="small danger">删除档案</button>
+              <button id="btn-refresh" type="button" class="small">刷新</button>
+            </div>
+            <span id="profile-active-hint" class="hint"></span>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>指定贴吧与采样权重</legend>
+          <div id="weighted-rows" class="forum-list"></div>
+          <div class="actions" style="margin-block-end:0.4rem">
+            <button id="btn-add-forum" type="button" class="small">+ 添加贴吧</button>
+          </div>
+          <span class="hint">权重越大，单轮刷贴被抽中的概率越高（例如 NBA 权重 80、孙笑川 权重 20）。</span>
+        </fieldset>
+
+        <fieldset>
+          <legend>随机贴吧池（可选混合采样）</legend>
+          <div class="grid-2">
+            <div class="field" style="margin-block-end:0">
+              <label for="random-pool">随机贴吧池（逗号或换行分隔）</label>
+              <textarea id="random-pool" name="randomPool" placeholder="显卡&#10;图拉丁&#10;steam"></textarea>
+            </div>
+            <div class="field" style="margin-block-end:0">
+              <label for="random-weight">随机池采样概率（0-100%）</label>
+              <input id="random-weight" name="randomWeight" type="number" min="0" max="100" value="15">
+              <span class="hint">当随机贴吧池非空时，每次采样有该概率从随机池均匀抽取一个贴吧。</span>
+            </div>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>抓取数量与评论区设置</legend>
+          <div class="grid-2">
+            <div class="field" style="margin-block-end:0">
+              <label for="count">每次抓取贴数（1-100）</label>
+              <input id="count" name="perRound" type="number" min="1" max="100" value="5" required>
+            </div>
+            <div class="field" style="margin-block-end:0">
+              <label for="threads-per-forum">每吧读取主题数（1-100）</label>
+              <input id="threads-per-forum" name="threadsPerForum" type="number" min="1" max="100" value="25" required>
+            </div>
+            <div class="field" style="margin-block-end:0">
+              <label for="floors-per-thread">每帖读取楼层数（1-200）</label>
+              <input id="floors-per-thread" name="floorsPerThread" type="number" min="1" max="200" value="30" required>
+            </div>
+            <div class="field" style="margin-block-end:0">
+              <label for="comments-per-thread">评论区读取上限（0-6000）</label>
+              <input id="comments-per-thread" name="commentsPerThread" type="number" min="0" max="6000" value="0">
+            </div>
+          </div>
+
+          <div class="inline-check">
+            <input id="comments" name="includeComments" type="checkbox">
+            <label for="comments">查看评论区（抓取首楼楼中楼）</label>
+          </div>
+        </fieldset>
+
+        <div class="actions" style="margin-block-end:0.35rem">
+          <button id="btn-save-config" type="submit" class="primary">保存当前档案配置</button>
+          <button id="btn-browse" type="button">立即刷贴吧（只读）</button>
+        </div>
+        <div id="config-feedback" class="feedback" role="status" aria-live="polite"></div>
+      </form>
+    </section>
+
+    <!-- 3. 语料学习、审批与成本统计 -->
+    <section class="card" aria-labelledby="learn-heading">
+      <h2 id="learn-heading">语料学习、写入前审批与成本统计</h2>
+
+      <div class="status-row">
+        <span id="learn-badge" class="badge warn">○ 语料学习已关闭</span>
+        <span id="mem-sync-badge" class="badge info">○ 记忆同步已关闭</span>
+        <span id="learn-dir" class="hint"></span>
+      </div>
+
+      <div class="meta-list">
+        <div>
+          当前档案累计：<strong id="learn-runs">0</strong> 轮 ·
+          速读估算 <strong id="learn-digest-tok">0</strong> tok（全文 <strong id="learn-full-tok">0</strong> tok）·
+          估算成本 <strong id="learn-cost">¥0.0000</strong>
+        </div>
+        <div>安全规则：关闭学习时仅允许只读浏览，绝不写入语料；开启记忆同步后仅同步普通档案（<code>normal</code>）的已审批条目到 Soul / AuraBot 记忆（孙吧档案始终隔离），点击「撤销写入」时同步撤回。</div>
+      </div>
+
+      <div class="actions">
+        <button id="btn-learn-toggle" type="button">开启语料学习</button>
+        <button id="btn-mem-sync-toggle" type="button">开启记忆同步（仅 normal）</button>
+        <button id="btn-learn-run" type="button" class="primary" disabled>立即执行一轮语料学习</button>
+        <button id="btn-learn-refresh" type="button">刷新学习视图</button>
+      </div>
+      <div id="learn-feedback" class="feedback" role="status" aria-live="polite"></div>
+
+      <h3 style="margin-top:0.85rem">待审批的 <code>style.md</code> 写入提案</h3>
+      <div id="learn-pending" class="result-list">
+        <span class="hint">暂无待审批提案。</span>
+      </div>
+
+      <h3 style="margin-top:0.95rem">来源追踪与已写入记录（支持撤销）</h3>
+      <div id="learn-ledger" class="result-list">
+        <span class="hint">暂无学习记录。</span>
+      </div>
+
+      <details id="learn-style-details">
+        <summary>预览当前档案独立的 <code>style.md</code></summary>
+        <pre id="learn-style-preview">（尚未写入）</pre>
+      </details>
+
+      <details id="learn-stats-details">
+        <summary>预览当前档案最新特征统计（<code>latest.stats.md</code>）</summary>
+        <pre id="learn-stats-preview">（暂无统计）</pre>
+      </details>
+    </section>
+
+    <!-- 4. 定时任务与执行日志 -->
+    <section class="card" aria-labelledby="sched-heading">
+      <h2 id="sched-heading">定时任务与执行日志</h2>
+
+      <div class="status-row">
+        <span id="sched-badge" class="badge warn">○ 定时调度已关闭</span>
+        <span id="sched-running" class="hint"></span>
+      </div>
+
+      <div class="actions">
+        <button id="btn-sched-toggle" type="button">开启定时总开关</button>
+        <button id="btn-sched-pause" type="button">暂停</button>
+        <button id="btn-sched-resume" type="button">恢复</button>
+        <button id="btn-sched-cancel" type="button" class="danger" disabled>取消当前任务</button>
+        <button id="btn-sched-refresh" type="button">刷新</button>
+      </div>
+
+      <form id="sched-form" method="POST" action="/api/p/tieba-soul/schedule" aria-labelledby="sched-heading">
+        <div class="field">
+          <label for="sched-missed">Soul 未启动期间错过任务的处理策略</label>
+          <select id="sched-missed" name="missedPolicy">
+            <option value="catchup_once">重启后补跑 1 次（推荐，避免任务堆积）</option>
+            <option value="skip">直接跳过，等待下一个周期</option>
+          </select>
+        </div>
+
+        <div id="sched-tasks" class="result-list" style="margin-block-end:0.85rem"></div>
+
+        <div class="actions" style="margin-block-end:0.3rem">
+          <button id="btn-sched-save" type="submit" class="primary">保存定时任务配置</button>
+        </div>
+        <div id="sched-feedback" class="feedback" role="status" aria-live="polite"></div>
+      </form>
+
+      <h3 style="margin-top:0.9rem">最近任务日志</h3>
+      <div id="sched-logs" class="result-list">
+        <span class="hint">暂无定时任务执行日志。</span>
+      </div>
+    </section>
+
+    <!-- 5. 刷贴结果列表 -->
+    <section class="card" aria-labelledby="results-heading">
+      <h2 id="results-heading">刷贴结果列表</h2>
+      <div id="result-summary" class="result-summary">
+        <span class="hint">点击「立即刷贴吧（只读）」后，这里会展示成功读取的主题帖与失败原因。</span>
+      </div>
+      <div id="result-failures" class="result-list" style="margin-block-end:0.75rem"></div>
+      <div id="result-items" class="result-list"></div>
+      <details id="raw-details" hidden>
+        <summary>查看原始返回 JSON（排障用）</summary>
+        <pre id="out" aria-live="polite"></pre>
+      </details>
+    </section>
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+
+    const STATE_ICON = {
+      logged_in: '✓ 已登录',
+      login_expired: '⚠ 登录失效',
+      anonymous_readable: '○ 匿名可读',
+      backend_unavailable: '✕ 后端不可用',
+    };
+
+    const SOURCE_LABEL = {
+      dpapi: 'Windows DPAPI 加密存储',
+      env: '环境变量 TIEBA_BDUSS',
+      none: '未配置',
+    };
+
+    function authHeaders(extra = {}) {
+      const h = { ...extra };
+      const token =
+        window.__SOUL_TOKEN ||
+        window.__SOUL_TOKEN__ ||
+        window.__AGENT_SOUL_TOKEN__ ||
+        (() => { try { return localStorage.getItem('soul_token') || ''; } catch { return ''; } })();
+      if (token && !h['x-soul-token']) h['x-soul-token'] = token;
+      return h;
+    }
+
+    async function apiJson(url, opts = {}) {
+      const res = await fetch(url, {
+        ...opts,
+        headers: authHeaders(opts.headers || {}),
+      });
+      const text = await res.text();
+      try {
+        return { httpStatus: res.status, data: JSON.parse(text) };
+      } catch {
+        return { httpStatus: res.status, data: { ok: false, error: text || ('HTTP ' + res.status) } };
+      }
+    }
+
+    function setFeedback(elId, msg, kind = '') {
+      const el = $(elId);
+      el.textContent = msg || '';
+      el.className = 'feedback' + (kind ? ' ' + kind : '');
+    }
+
+    // ---------- 登录状态与扫码 ----------
+    function renderLogin(login) {
+      if (!login) return;
+      const st = login.status || 'anonymous_readable';
+      const badge = $('status-badge');
+      badge.dataset.state = st;
+      badge.textContent = STATE_ICON[st] || (login.statusLabel || st);
+
+      const u = login.user;
+      $('status-user').textContent = u
+        ? `当前账号：${u.nickName || u.userName || ('UID ' + u.userId)}${u.userName && u.nickName && u.userName !== u.nickName ? ' (' + u.userName + ')' : ''}`
+        : '';
+
+      $('meta-msg').textContent = login.message || '—';
+      $('meta-source').textContent = SOURCE_LABEL[login.source] || login.source || '未配置';
+      $('meta-backend').textContent = login.backend || '—';
+      $('meta-time').textContent = login.checkedAt ? new Date(login.checkedAt).toLocaleString() : '尚未检测';
+      $('btn-logout').disabled = !login.hasStoredSecret;
+    }
+
+    let qrTimer = null;
+    let qrSession = null;
+
+    function stopQrPolling(hide = false) {
+      if (qrTimer) {
+        clearTimeout(qrTimer);
+        qrTimer = null;
+      }
+      qrSession = null;
+      if (hide) $('qr-box').hidden = true;
+    }
+
+    async function startQrLogin() {
+      stopQrPolling(true);
+      $('btn-qr').disabled = true;
+      $('btn-qr').textContent = '正在获取二维码…';
+      setFeedback('login-feedback', '正在向百度护照申请登录二维码（约 3~5 秒）…');
+      try {
+        const { data } = await apiJson('/api/p/tieba-soul/login/qr/start', { method: 'POST' });
+        if (!data?.ok || (!data.qrDataUrl && !data.qrUrl) || !data.sign) {
+          setFeedback('login-feedback', '获取二维码失败：' + (data?.error || '未知错误'), 'error');
+          return;
+        }
+        qrSession = { sign: data.sign, gid: data.gid };
+        $('qr-img').src = data.qrDataUrl || data.qrUrl;
+        $('qr-status').textContent = '请使用百度贴吧 App 或百度 App 扫描上方二维码…';
+        $('qr-box').hidden = false;
+        setFeedback('login-feedback', '');
+        pollQrLoop();
+      } catch (e) {
+        setFeedback('login-feedback', '扫码初始化失败：' + String(e), 'error');
+      } finally {
+        $('btn-qr').disabled = false;
+        $('btn-qr').textContent = '扫码登录';
+      }
+    }
+
+    async function pollQrLoop() {
+      if (!qrSession) return;
+      const current = qrSession;
+      try {
+        const { data } = await apiJson('/api/p/tieba-soul/login/qr/poll', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(current),
+        });
+        if (!qrSession || qrSession.sign !== current.sign) return;
+        if (data?.status === 'logged_in') {
+          stopQrPolling(true);
+          renderLogin(data.login);
+          setFeedback('login-feedback', '扫码登录成功，BDUSS 已通过 Windows DPAPI 加密保存！', 'ok');
+          return;
+        }
+        if (data?.status === 'scanned') {
+          $('qr-status').textContent = '已扫码！请在手机上点击确认登录…';
+        } else if (data?.status === 'expired') {
+          stopQrPolling(false);
+          $('qr-status').textContent = '二维码已过期，请点击「刷新二维码」重新获取。';
+          return;
+        } else if (data?.ok === false) {
+          stopQrPolling(false);
+          $('qr-status').textContent = '轮询出错：' + (data?.error || '未知错误');
+          setFeedback('login-feedback', data?.error || '扫码轮询出错', 'error');
+          return;
+        }
+      } catch {
+        if (!qrSession || qrSession.sign !== current.sign) return;
+        $('qr-status').textContent = '轮询网络波动，正在重试…';
+      }
+      qrTimer = setTimeout(pollQrLoop, 2000);
+    }
+
+    async function runConnectionTest() {
+      $('btn-test').disabled = true;
+      setFeedback('login-feedback', '正在执行四态连接测试…');
+      try {
+        const { data } = await apiJson('/api/p/tieba-soul/login/test', { method: 'POST' });
+        if (data?.ok && data.login) {
+          renderLogin(data.login);
+          const ok = data.login.status === 'logged_in' || data.login.status === 'anonymous_readable';
+          setFeedback('login-feedback', `测试完成：${data.login.statusLabel} — ${data.login.message}`, ok ? 'ok' : 'error');
+        } else {
+          setFeedback('login-feedback', data?.error || '连接测试失败', 'error');
+        }
+      } catch (e) {
+        setFeedback('login-feedback', '连接测试异常：' + String(e), 'error');
+      } finally {
+        $('btn-test').disabled = false;
+      }
+    }
+
+    async function doLogout() {
+      $('btn-logout').disabled = true;
+      stopQrPolling(true);
+      try {
+        const { data } = await apiJson('/api/p/tieba-soul/login/logout', { method: 'POST' });
+        if (data?.ok) {
+          renderLogin(data.login);
+          setFeedback('login-feedback', data.login?.message || '已退出登录并清除本地加密凭据', 'ok');
+        } else {
+          setFeedback('login-feedback', data?.error || '退出登录失败', 'error');
+        }
+      } catch (e) {
+        setFeedback('login-feedback', '退出登录异常：' + String(e), 'error');
+      }
+    }
+
+    $('btn-qr').addEventListener('click', startQrLogin);
+    $('btn-qr-refresh').addEventListener('click', startQrLogin);
+    $('btn-qr-cancel').addEventListener('click', () => {
+      stopQrPolling(true);
+      setFeedback('login-feedback', '已取消扫码登录');
+    });
+    $('btn-test').addEventListener('click', runConnectionTest);
+    $('btn-logout').addEventListener('click', doLogout);
+
+    $('btn-toggle-bduss').addEventListener('click', () => {
+      const inp = $('bduss-input');
+      const btn = $('btn-toggle-bduss');
+      const showing = inp.type === 'text';
+      inp.type = showing ? 'password' : 'text';
+      btn.setAttribute('aria-pressed', String(!showing));
+      btn.textContent = showing ? '显示' : '隐藏';
+    });
+
+    $('bduss-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const inp = $('bduss-input');
+      const bduss = inp.value.trim();
+      if (!bduss) {
+        inp.setAttribute('aria-invalid', 'true');
+        inp.focus();
+        setFeedback('login-feedback', '请输入有效的 BDUSS', 'error');
+        return;
+      }
+      inp.removeAttribute('aria-invalid');
+      $('btn-save-bduss').disabled = true;
+      setFeedback('login-feedback', '正在验证并加密保存 BDUSS…');
+      try {
+        const { data } = await apiJson('/api/p/tieba-soul/login/bduss', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ bduss }),
+        });
+        if (data?.ok) {
+          inp.value = '';
+          inp.type = 'password';
+          $('btn-toggle-bduss').setAttribute('aria-pressed', 'false');
+          $('btn-toggle-bduss').textContent = '显示';
+          renderLogin(data.login);
+          setFeedback('login-feedback', 'BDUSS 验证通过，已通过 Windows DPAPI 加密保存！', 'ok');
+        } else {
+          inp.setAttribute('aria-invalid', 'true');
+          setFeedback('login-feedback', data?.error || 'BDUSS 校验失败，未保存', 'error');
+        }
+      } catch (err) {
+        setFeedback('login-feedback', '保存失败：' + String(err), 'error');
+      } finally {
+        $('btn-save-bduss').disabled = false;
+      }
+    });
+
+    // ---------- 档案与浏览配置 ----------
+    let appConfig = null;
+    let profiles = {};
+    let activeProfileId = 'normal';
+    let selectedProfileId = 'normal';
+
+    function createForumRow(fname = '', weight = 10) {
+      const row = document.createElement('div');
+      row.className = 'forum-row';
+
+      const nameInput = document.createElement('input');
+      nameInput.type = 'text';
+      nameInput.className = 'fname-in';
+      nameInput.placeholder = '贴吧名称（如 NBA、孙笑川）';
+      nameInput.value = fname;
+      nameInput.setAttribute('aria-label', '贴吧名称');
+
+      const weightInput = document.createElement('input');
+      weightInput.type = 'number';
+      weightInput.className = 'weight-in';
+      weightInput.min = '1';
+      weightInput.max = '10000';
+      weightInput.value = String(Math.max(1, Number(weight) || 1));
+      weightInput.setAttribute('aria-label', '采样权重');
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'small danger';
+      delBtn.textContent = '删除';
+      delBtn.addEventListener('click', () => {
+        row.remove();
+      });
+
+      row.append(nameInput, weightInput, delBtn);
+      return row;
+    }
+
+    function renderWeightedRows(list = []) {
+      const box = $('weighted-rows');
+      box.innerHTML = '';
+      if (!list.length) {
+        box.append(createForumRow('', 50));
+        return;
+      }
+      for (const item of list) {
+        box.append(createForumRow(item.fname || '', item.weight || 1));
+      }
+    }
+
+    function collectWeightedForums() {
+      const rows = $('weighted-rows').querySelectorAll('.forum-row');
+      const out = [];
+      for (const row of rows) {
+        const fname = row.querySelector('.fname-in')?.value.trim() || '';
+        const weight = Math.max(1, Number(row.querySelector('.weight-in')?.value) || 1);
+        if (fname) out.push({ fname, weight });
+      }
+      return out;
+    }
+
+    function collectRandomPool() {
+      return $('random-pool').value
+        .split(/[\r\n,，]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+
+    function renderProfileSelect(preferId) {
+      const sel = $('profile');
+      sel.innerHTML = '';
+      const ids = Object.keys(profiles);
+      for (const id of ids) {
+        const p = profiles[id];
+        const label = (p?.name || id) + (id === activeProfileId ? '（当前激活）' : '') + ` [${id}]`;
+        sel.add(new Option(label, id));
+      }
+      if (preferId && profiles[preferId]) {
+        selectedProfileId = preferId;
+      } else if (!profiles[selectedProfileId]) {
+        selectedProfileId = activeProfileId in profiles ? activeProfileId : (ids[0] || 'normal');
+      }
+      sel.value = selectedProfileId;
+      syncProfileFields();
+    }
+
+    function syncProfileFields() {
+      const id = $('profile').value;
+      selectedProfileId = id;
+      const p = profiles[id] || {};
+      const wf = Array.isArray(p.weightedForums) && p.weightedForums.length
+        ? p.weightedForums
+        : (Array.isArray(p.forums) ? p.forums.map((f) => ({ fname: f, weight: 10 })) : []);
+      renderWeightedRows(wf);
+      $('random-pool').value = (Array.isArray(p.randomPool) ? p.randomPool : []).join('\n');
+      $('random-weight').value = String(p.randomWeight ?? appConfig?.randomWeight ?? 15);
+      $('count').value = String(p.perRound ?? appConfig?.perRound ?? 5);
+      $('threads-per-forum').value = String(p.threadsPerForum ?? appConfig?.threadsPerForum ?? 25);
+      $('floors-per-thread').value = String(p.floorsPerThread ?? appConfig?.floorsPerThread ?? 30);
+      $('comments-per-thread').value = String(p.commentsPerThread ?? 0);
+      $('comments').checked = Boolean(p.includeComments);
+
+      const isActive = id === activeProfileId;
+      $('btn-profile-activate').disabled = isActive;
+      $('btn-profile-delete').disabled = id === 'normal';
+      $('profile-active-hint').textContent = isActive
+        ? `当前档案「${p.name || id}」已设为默认激活档案。`
+        : `当前全局激活档案为「${profiles[activeProfileId]?.name || activeProfileId}」，点击「设为默认激活」可切换。`;
+      loadLearningOverview(id);
+    }
+
+    async function loadConfig(preferProfileId = null) {
+      try {
+        const { httpStatus, data } = await apiJson('/api/p/tieba-soul/config');
+        if (httpStatus !== 200 || !data?.ok) {
+          setFeedback('config-feedback', data?.error || '读取配置失败', 'error');
+          return;
+        }
+        appConfig = data.config || {};
+        profiles = data.profiles || appConfig.profiles || {};
+        activeProfileId = data.activeProfile || appConfig.activeProfile || 'normal';
+        if (data.login) renderLogin(data.login);
+        renderProfileSelect(preferProfileId || selectedProfileId || activeProfileId);
+      } catch (e) {
+        setFeedback('config-feedback', '读取配置异常：' + String(e), 'error');
+      }
+    }
+
+    async function patchConfig(payload, successMsg, preferId = null) {
+      const { data } = await apiJson('/api/p/tieba-soul/config', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!data?.ok) {
+        setFeedback('config-feedback', data?.error || '配置更新失败', 'error');
+        return null;
+      }
+      appConfig = data.config || appConfig;
+      profiles = data.profiles || profiles;
+      activeProfileId = data.activeProfile || activeProfileId;
+      renderProfileSelect(preferId || data.profileId || selectedProfileId);
+      if (successMsg) setFeedback('config-feedback', successMsg, 'ok');
+      return data;
+    }
+
+    $('profile').addEventListener('change', syncProfileFields);
+    $('btn-add-forum').addEventListener('click', () => {
+      const row = createForumRow('', 10);
+      $('weighted-rows').append(row);
+      row.querySelector('.fname-in')?.focus();
+    });
+    $('btn-refresh').addEventListener('click', async () => {
+      setFeedback('config-feedback', '正在刷新配置…');
+      await loadConfig(selectedProfileId);
+      setFeedback('config-feedback', '配置已刷新', 'ok');
+    });
+
+    $('btn-profile-activate').addEventListener('click', async () => {
+      await patchConfig(
+        { profileAction: 'activate', profile: selectedProfileId },
+        `已将「${profiles[selectedProfileId]?.name || selectedProfileId}」设为默认激活档案`,
+        selectedProfileId,
+      );
+    });
+
+    $('btn-profile-new').addEventListener('click', async () => {
+      const name = window.prompt('请输入新学习档案名称（例如：游戏区、图拉丁）：', '');
+      if (!name || !name.trim()) return;
+      const slug = name.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 24) || ('p-' + Date.now().toString(36));
+      await patchConfig(
+        { profileAction: 'create', profile: slug, name: name.trim() },
+        `已新建学习档案「${name.trim()}」`,
+        slug,
+      );
+    });
+
+    $('btn-profile-rename').addEventListener('click', async () => {
+      const cur = profiles[selectedProfileId]?.name || selectedProfileId;
+      const next = window.prompt('请输入新的档案名称：', cur);
+      if (!next || !next.trim() || next.trim() === cur) return;
+      await patchConfig(
+        { profileAction: 'rename', profile: selectedProfileId, name: next.trim() },
+        `已将档案重命名为「${next.trim()}」`,
+        selectedProfileId,
+      );
+    });
+
+    $('btn-profile-delete').addEventListener('click', async () => {
+      if (selectedProfileId === 'normal') return;
+      const cur = profiles[selectedProfileId]?.name || selectedProfileId;
+      if (!window.confirm(`确定删除学习档案「${cur}」吗？该操作不会影响其他档案。`)) return;
+      await patchConfig(
+        { profileAction: 'delete', profile: selectedProfileId },
+        `已删除学习档案「${cur}」`,
+        'normal',
+      );
+    });
+
+    $('config-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      $('btn-save-config').disabled = true;
+      setFeedback('config-feedback', '正在保存配置…');
+      try {
+        const patch = {
+          weightedForums: collectWeightedForums(),
+          randomPool: collectRandomPool(),
+          randomWeight: Number($('random-weight').value) || 0,
+          perRound: Number($('count').value) || 5,
+          threadsPerForum: Number($('threads-per-forum').value) || 25,
+          floorsPerThread: Number($('floors-per-thread').value) || 30,
+          commentsPerThread: Number($('comments-per-thread').value) || 0,
+          includeComments: $('comments').checked,
+        };
+        await patchConfig(
+          { profileAction: 'update', profile: selectedProfileId, patch },
+          `已保存「${profiles[selectedProfileId]?.name || selectedProfileId}」的浏览与采样配置`,
+          selectedProfileId,
+        );
+      } finally {
+        $('btn-save-config').disabled = false;
+      }
+    });
+
+    // ---------- 手动刷贴与结果渲染 ----------
+    function renderBrowseResults(data) {
+      $('raw-details').hidden = false;
+      $('out').textContent = JSON.stringify(data, null, 2);
+
+      const summary = $('result-summary');
+      const failBox = $('result-failures');
+      const itemBox = $('result-items');
+      summary.innerHTML = '';
+      failBox.innerHTML = '';
+      itemBox.innerHTML = '';
+
+      if (!data?.ok) {
+        const b = document.createElement('span');
+        b.className = 'badge err';
+        b.textContent = '✕ 刷贴失败';
+        const msg = document.createElement('span');
+        msg.textContent = data?.error || data?.code || '未知错误';
+        summary.append(b, msg);
+        return;
+      }
+
+      const items = Array.isArray(data.items) ? data.items : [];
+      const failures = Array.isArray(data.failures) ? data.failures : [];
+
+      const okBadge = document.createElement('span');
+      okBadge.className = 'badge ok';
+      okBadge.textContent = `✓ 成功 ${items.length} 条`;
+
+      const failBadge = document.createElement('span');
+      failBadge.className = failures.length ? 'badge warn' : 'badge info';
+      failBadge.textContent = `失败 ${failures.length} 条`;
+
+      const meta = document.createElement('span');
+      meta.className = 'hint';
+      meta.textContent = `档案：${profiles[data.profile]?.name || data.profile || '—'} · 耗时 ${data.durationMs ?? 0} ms · 只读模式`;
+
+      summary.append(okBadge, failBadge, meta);
+
+      for (const f of failures) {
+        const card = document.createElement('div');
+        card.className = 'fail-card';
+        const label = f.fname ? `【${f.fname}吧】` : `第 ${(f.index ?? 0) + 1} 次采样`;
+        card.textContent = `失败 · ${label}：${f.error || '未知错误'}`;
+        failBox.append(card);
+      }
+
+      if (!items.length && !failures.length) {
+        const empty = document.createElement('div');
+        empty.className = 'hint';
+        empty.textContent = '本次未返回任何帖子，请检查贴吧名称或权重配置。';
+        itemBox.append(empty);
+        return;
+      }
+
+      for (const item of items) {
+        const t = item.thread || {};
+        const card = document.createElement('article');
+        card.className = 'thread-card';
+
+        const head = document.createElement('div');
+        head.className = 'thread-head';
+
+        const fBadge = document.createElement('span');
+        fBadge.className = 'badge info';
+        fBadge.textContent = `${item.forum || '未知'}吧`;
+
+        const sBadge = document.createElement('span');
+        sBadge.className = item.source === 'random' ? 'badge warn' : 'badge ok';
+        sBadge.textContent = item.source === 'random' ? '随机池' : '加权采样';
+
+        const title = document.createElement('span');
+        title.className = 'thread-title';
+        title.textContent = t.title || `(无标题 tid=${t.tid || '—'})`;
+
+        head.append(fBadge, sBadge, title);
+
+        const metaLine = document.createElement('div');
+        metaLine.className = 'thread-meta';
+        const floorCount = item.postsCount ?? (item.posts?.items?.length || item.posts?.posts?.length || 0);
+        const commentCount = item.commentsCount ?? (Array.isArray(item.comments) ? item.comments.length : 0);
+        metaLine.textContent = `TID: ${t.tid || '—'} · 回复数: ${t.reply_num ?? t.replyNum ?? '—'} · 已读楼层: ${floorCount} · 楼中楼: ${commentCount}`;
+
+        card.append(head, metaLine);
+
+        const postRows = item.posts?.items || item.posts?.posts || item.posts?.data?.items || [];
+        if (Array.isArray(postRows) && postRows.length > 0) {
+          const det = document.createElement('details');
+          const sum = document.createElement('summary');
+          sum.textContent = `展开楼层预览（前 ${Math.min(5, postRows.length)} 楼）`;
+          det.append(sum);
+
+          const ol = document.createElement('ol');
+          ol.className = 'floor-list';
+          for (const p of postRows.slice(0, 5)) {
+            const li = document.createElement('li');
+            const author = p.author || p.user_name || p.nick_name || '匿名';
+            const text = String(p.text || p.content || '').replace(/\s+/g, ' ').trim().slice(0, 200) || '(无文本内容)';
+            li.textContent = `${author}：${text}`;
+            ol.append(li);
+          }
+          det.append(ol);
+          card.append(det);
+        }
+
+        itemBox.append(card);
+      }
+    }
+
+    $('btn-browse').addEventListener('click', async () => {
+      $('btn-browse').disabled = true;
+      setFeedback('config-feedback', '正在按当前配置抓取贴吧主题与楼层（只读）…');
+      try {
+        const payload = {
+          profile: selectedProfileId,
+          count: Number($('count').value) || 5,
+          forums: collectWeightedForums(),
+          randomPool: collectRandomPool(),
+          randomWeight: Number($('random-weight').value) || 0,
+          includeComments: $('comments').checked,
+        };
+        const { data } = await apiJson('/api/p/tieba-soul/browse', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        renderBrowseResults(data);
+        if (data?.ok) {
+          setFeedback(
+            'config-feedback',
+            `刷贴完成：成功 ${data.items?.length || 0} 条，失败 ${data.failures?.length || 0} 条`,
+            (data.failures?.length || 0) ? '' : 'ok',
+          );
+        } else {
+          setFeedback('config-feedback', data?.error || '刷贴失败', 'error');
+        }
+      } catch (e) {
+        setFeedback('config-feedback', '刷贴异常：' + String(e), 'error');
+      } finally {
+        $('btn-browse').disabled = false;
+      }
+    });
+
+    // ---------- 语料学习、审批与撤销 ----------
+    let learningEnabled = false;
+    let memorySyncEnabled = false;
+
+    function renderLearningOverview(payload) {
+      if (!payload) return;
+      learningEnabled = Boolean(payload.learningEnabled);
+      memorySyncEnabled = Boolean(payload.memorySyncEnabled);
+      const ov = payload.overview || {};
+      const totals = ov.totals || { runs: 0, fullTokens: 0, digestTokens: 0, estimatedCostCny: 0 };
+
+      const badge = $('learn-badge');
+      badge.className = 'badge ' + (learningEnabled ? 'ok' : 'warn');
+      badge.textContent = learningEnabled ? '✓ 语料学习已开启' : '○ 语料学习已关闭';
+      $('btn-learn-toggle').textContent = learningEnabled ? '关闭语料学习' : '开启语料学习';
+      $('btn-learn-run').disabled = !learningEnabled;
+
+      const msBadge = $('mem-sync-badge');
+      msBadge.className = 'badge ' + (memorySyncEnabled ? 'ok' : 'info');
+      msBadge.textContent = memorySyncEnabled ? '✓ 记忆同步已开启（仅 normal）' : '○ 记忆同步已关闭';
+      $('btn-mem-sync-toggle').textContent = memorySyncEnabled ? '关闭记忆同步' : '开启记忆同步（仅 normal）';
+
+      $('learn-dir').textContent = ov.profileDir ? `独立目录：${ov.profileDir}` : '';
+      $('learn-runs').textContent = String(totals.runs || 0);
+      $('learn-digest-tok').textContent = String(totals.digestTokens || 0);
+      $('learn-full-tok').textContent = String(totals.fullTokens || 0);
+      $('learn-cost').textContent = '¥' + Number(totals.estimatedCostCny || 0).toFixed(4);
+
+      $('learn-style-preview').textContent = ov.stylePreview || '（当前档案尚未审批写入 style.md）';
+      $('learn-stats-preview').textContent = ov.latestStatsPreview || '（当前档案尚未生成特征统计）';
+
+      const pendingBox = $('learn-pending');
+      pendingBox.innerHTML = '';
+      const pending = Array.isArray(ov.pendingProposals) ? ov.pendingProposals : [];
+      if (!pending.length) {
+        const h = document.createElement('span');
+        h.className = 'hint';
+        h.textContent = '暂无待审批提案。';
+        pendingBox.append(h);
+      } else {
+        for (const prop of pending) {
+          const card = document.createElement('article');
+          card.className = 'thread-card';
+
+          const head = document.createElement('div');
+          head.className = 'thread-head';
+          const b = document.createElement('span');
+          b.className = 'badge warn';
+          b.textContent = '待审批';
+          const title = document.createElement('span');
+          title.className = 'thread-title';
+          title.textContent = `${prop.proposalId} · ${prop.stats?.threadCount || 0} 帖 / ${prop.stats?.floorCount || 0} 层`;
+          head.append(b, title);
+
+          const meta = document.createElement('div');
+          meta.className = 'thread-meta';
+          meta.textContent = `速读 ${prop.cost?.digestTokens || 0} tok（约 ¥${Number(prop.cost?.estimatedCostCny || 0).toFixed(4)}）· 来源：${(prop.sources || []).map((s) => `${s.forum}吧#${s.tid}`).join('、') || '—'}`;
+
+          const pre = document.createElement('pre');
+          pre.textContent = prop.previewMarkdown || '';
+
+          const act = document.createElement('div');
+          act.className = 'actions';
+          act.style.marginTop = '0.5rem';
+          act.style.marginBottom = '0';
+
+          const btnApprove = document.createElement('button');
+          btnApprove.type = 'button';
+          btnApprove.className = 'small primary';
+          btnApprove.textContent = '审批写入 style.md';
+          btnApprove.addEventListener('click', () => handleLearnDecision('approve', prop.proposalId));
+
+          const btnReject = document.createElement('button');
+          btnReject.type = 'button';
+          btnReject.className = 'small danger';
+          btnReject.textContent = '拒绝';
+          btnReject.addEventListener('click', () => handleLearnDecision('reject', prop.proposalId));
+
+          act.append(btnApprove, btnReject);
+          card.append(head, meta, pre, act);
+          pendingBox.append(card);
+        }
+      }
+
+      const ledgerBox = $('learn-ledger');
+      ledgerBox.innerHTML = '';
+      const entries = Array.isArray(ov.ledgerEntries) ? ov.ledgerEntries : [];
+      if (!entries.length) {
+        const h = document.createElement('span');
+        h.className = 'hint';
+        h.textContent = '暂无学习记录。';
+        ledgerBox.append(h);
+      } else {
+        for (const ent of entries.slice(0, 15)) {
+          const card = document.createElement('div');
+          card.className = 'thread-card';
+
+          const head = document.createElement('div');
+          head.className = 'thread-head';
+          const stBadge = document.createElement('span');
+          const stMap = {
+            approved: ['ok', '已写入'],
+            pending: ['warn', '待审批'],
+            rejected: ['info', '已拒绝'],
+            revoked: ['err', '已撤销'],
+          };
+          const [cls, txt] = stMap[ent.status] || ['info', ent.status || '—'];
+          stBadge.className = 'badge ' + cls;
+          stBadge.textContent = txt;
+
+          const idSpan = document.createElement('span');
+          idSpan.className = 'thread-title';
+          idSpan.textContent = ent.proposalId;
+
+          head.append(stBadge, idSpan);
+          if (ent.status === 'approved') {
+            const btnRevoke = document.createElement('button');
+            btnRevoke.type = 'button';
+            btnRevoke.className = 'small danger';
+            btnRevoke.textContent = '撤销写入';
+            btnRevoke.addEventListener('click', () => handleLearnDecision('revoke', ent.proposalId));
+            head.append(btnRevoke);
+          }
+
+          const meta = document.createElement('div');
+          meta.className = 'thread-meta';
+          const srcText = (ent.sources || []).map((s) => `[${s.forum}吧] ${s.title || s.tid}`).join(' | ') || '—';
+          meta.textContent = `${ent.createdAt ? new Date(ent.createdAt).toLocaleString() : ''} · 速读 ${ent.cost?.digestTokens || 0} tok · 来源：${srcText}`;
+
+          card.append(head, meta);
+          ledgerBox.append(card);
+        }
+      }
+    }
+
+    async function loadLearningOverview(profileId = selectedProfileId) {
+      try {
+        const { data } = await apiJson('/api/p/tieba-soul/learning?profile=' + encodeURIComponent(profileId || 'normal'));
+        if (data?.ok) renderLearningOverview(data);
+      } catch {}
+    }
+
+    async function handleLearnDecision(action, proposalId) {
+      setFeedback('learn-feedback', '正在处理…');
+      const { data } = await apiJson('/api/p/tieba-soul/learning/' + action, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ profile: selectedProfileId, proposalId }),
+      });
+      if (data?.ok) {
+        let label = action === 'approve' ? '已审批写入当前档案 style.md' : (action === 'revoke' ? '已从 style.md 精确撤销该批次' : '已拒绝该提案');
+        if (action === 'approve' && data.memorySync?.synced) {
+          label += '，并已同步进入 Soul / AuraBot 记忆';
+        } else if (action === 'approve' && data.memorySync?.reason === 'PROFILE_ISOLATED_FROM_MEMORY') {
+          label += '（当前为隔离档案，未写入 Soul/AuraBot 记忆）';
+        } else if (action === 'revoke' && (data.memoryRevoke?.removedFromAurabot || data.memoryRevoke?.removedFromPersona)) {
+          label += '，并已同步从 Soul / AuraBot 记忆撤回';
+        }
+        setFeedback('learn-feedback', label, 'ok');
+        await loadLearningOverview(selectedProfileId);
+      } else {
+        setFeedback('learn-feedback', data?.error || '操作失败', 'error');
+      }
+    }
+
+    $('btn-mem-sync-toggle').addEventListener('click', async () => {
+      const next = !memorySyncEnabled;
+      if (next && !window.confirm('确认开启「已审批风格同步到 Soul / AuraBot 记忆」吗？\n仅同步 normal 档案的已审批条目（孙吧等隔离档案永不混入），撤销时自动一并撤回。')) return;
+      const { data } = await apiJson('/api/p/tieba-soul/learning/memory-sync', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled: next, confirm: next }),
+      });
+      if (data?.ok) {
+        setFeedback('learn-feedback', next ? '已开启记忆同步（仅 normal 档案）' : '已关闭记忆同步', 'ok');
+        await loadLearningOverview(selectedProfileId);
+      } else {
+        setFeedback('learn-feedback', data?.error || '切换记忆同步失败', 'error');
+      }
+    });
+
+    $('btn-learn-toggle').addEventListener('click', async () => {
+      const next = !learningEnabled;
+      if (next && !window.confirm('确认开启贴吧语料学习吗？开启后仍需手动审批才会写入 style.md。')) return;
+      const { data } = await apiJson('/api/p/tieba-soul/learning/toggle', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled: next, confirm: next }),
+      });
+      if (data?.ok) {
+        setFeedback('learn-feedback', next ? '已开启语料学习' : '已关闭语料学习（不再写入语料）', 'ok');
+        await loadLearningOverview(selectedProfileId);
+      } else {
+        setFeedback('learn-feedback', data?.error || '切换失败', 'error');
+      }
+    });
+
+    $('btn-learn-run').addEventListener('click', async () => {
+      $('btn-learn-run').disabled = true;
+      setFeedback('learn-feedback', '正在抓取贴吧语料并生成摘要、统计与待审批提案…');
+      try {
+        const { data } = await apiJson('/api/p/tieba-soul/learning/run', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            profile: selectedProfileId,
+            count: Number($('count').value) || 5,
+            forums: collectWeightedForums(),
+            randomPool: collectRandomPool(),
+            randomWeight: Number($('random-weight').value) || 0,
+            includeComments: $('comments').checked,
+          }),
+        });
+        if (data?.ok) {
+          setFeedback(
+            'learn-feedback',
+            `学习归档完成：已生成待审批提案 ${data.proposal?.proposalId || ''}（速读 ${data.proposal?.cost?.digestTokens || 0} tok）`,
+            'ok',
+          );
+          await loadLearningOverview(selectedProfileId);
+        } else {
+          setFeedback('learn-feedback', data?.error || '学习执行失败', 'error');
+        }
+      } finally {
+        $('btn-learn-run').disabled = !learningEnabled;
+      }
+    });
+
+    $('btn-learn-refresh').addEventListener('click', async () => {
+      await loadLearningOverview(selectedProfileId);
+      setFeedback('learn-feedback', '学习视图已刷新', 'ok');
+    });
+
+    // ---------- 定时任务与日志 ----------
+    let schedState = null;
+
+    function renderSchedule(data) {
+      if (!data?.schedule) return;
+      schedState = data.schedule;
+      const sched = data.schedule;
+      const badge = $('sched-badge');
+      if (!sched.enabled) {
+        badge.className = 'badge warn';
+        badge.textContent = '○ 定时调度已关闭';
+      } else if (sched.paused) {
+        badge.className = 'badge warn';
+        badge.textContent = '⏸ 定时调度已暂停';
+      } else {
+        badge.className = 'badge ok';
+        badge.textContent = '✓ 定时调度运行中';
+      }
+      $('btn-sched-toggle').textContent = sched.enabled ? '关闭定时总开关' : '开启定时总开关';
+      $('btn-sched-pause').disabled = !sched.enabled || sched.paused;
+      $('btn-sched-resume').disabled = !sched.enabled || !sched.paused;
+      $('btn-sched-cancel').disabled = !data.running;
+      $('sched-running').textContent = data.running
+        ? `运行中：${data.running.taskKey} (${data.running.runId})`
+        : '当前空闲';
+      $('sched-missed').value = sched.missedPolicy || 'catchup_once';
+
+      const taskBox = $('sched-tasks');
+      taskBox.innerHTML = '';
+      const order = ['browse', 'learn', 'sign', 'post'];
+      for (const key of order) {
+        const t = sched.tasks?.[key];
+        if (!t) continue;
+        const card = document.createElement('div');
+        card.className = 'thread-card';
+        card.dataset.taskKey = key;
+
+        const head = document.createElement('div');
+        head.className = 'thread-head';
+
+        const chk = document.createElement('input');
+        chk.type = 'checkbox';
+        chk.id = 'sched-en-' + key;
+        chk.checked = Boolean(t.enabled);
+        chk.style.accentColor = 'var(--primary)';
+
+        const lbl = document.createElement('label');
+        lbl.htmlFor = chk.id;
+        lbl.style.fontWeight = '600';
+        lbl.textContent = t.name + (key === 'post' ? '（受发帖总开关锁定）' : '');
+
+        const runBtn = document.createElement('button');
+        runBtn.type = 'button';
+        runBtn.className = 'small';
+        runBtn.textContent = '立即运行一次';
+        runBtn.addEventListener('click', () => runScheduleNow(key));
+
+        head.append(chk, lbl, runBtn);
+
+        const row = document.createElement('div');
+        row.className = 'input-row';
+        row.style.marginTop = '0.45rem';
+
+        const modeSel = document.createElement('select');
+        modeSel.className = 'sched-mode';
+        modeSel.setAttribute('aria-label', t.name + ' 触发方式');
+        modeSel.add(new Option('按周期（分钟）', 'interval'));
+        modeSel.add(new Option('每日固定时间', 'daily'));
+        modeSel.value = t.mode || 'interval';
+
+        const intWrap = document.createElement('span');
+        intWrap.className = 'input-row';
+        intWrap.style.gap = '0.35rem';
+        const intPre = document.createElement('span');
+        intPre.className = 'hint';
+        intPre.textContent = '每';
+        const intIn = document.createElement('input');
+        intIn.type = 'number';
+        intIn.className = 'sched-int';
+        intIn.min = '5';
+        intIn.max = '10080';
+        intIn.value = String(t.intervalMinutes ?? 60);
+        intIn.style.width = '92px';
+        intIn.setAttribute('aria-label', t.name + ' 周期分钟');
+        const intPost = document.createElement('span');
+        intPost.className = 'hint';
+        intPost.textContent = '分钟';
+        intWrap.append(intPre, intIn, intPost);
+
+        const timeWrap = document.createElement('span');
+        timeWrap.className = 'input-row';
+        timeWrap.style.gap = '0.35rem';
+        const timePre = document.createElement('span');
+        timePre.className = 'hint';
+        timePre.textContent = '每天';
+        const timeIn = document.createElement('input');
+        timeIn.type = 'text';
+        timeIn.className = 'sched-time';
+        timeIn.value = t.dailyTime || '09:00';
+        timeIn.placeholder = 'HH:MM';
+        timeIn.style.width = '92px';
+        timeIn.setAttribute('aria-label', t.name + ' 每日执行时间');
+        timeWrap.append(timePre, timeIn);
+
+        const syncModeVisibility = () => {
+          const isDaily = modeSel.value === 'daily';
+          intWrap.style.display = isDaily ? 'none' : 'inline-flex';
+          timeWrap.style.display = isDaily ? 'inline-flex' : 'none';
+        };
+        modeSel.addEventListener('change', syncModeVisibility);
+        syncModeVisibility();
+
+        row.append(modeSel, intWrap, timeWrap);
+
+        if (key === 'browse') {
+          const cntWrap = document.createElement('span');
+          cntWrap.className = 'input-row';
+          cntWrap.style.gap = '0.35rem';
+          const cntPre = document.createElement('span');
+          cntPre.className = 'hint';
+          cntPre.textContent = '每次刷';
+          const cntIn = document.createElement('input');
+          cntIn.type = 'number';
+          cntIn.className = 'sched-count';
+          cntIn.min = '1';
+          cntIn.max = '100';
+          cntIn.value = String(t.count ?? 5);
+          cntIn.style.width = '82px';
+          cntIn.setAttribute('aria-label', '定时刷贴每次数量');
+          const cntPost = document.createElement('span');
+          cntPost.className = 'hint';
+          cntPost.textContent = '条';
+          cntWrap.append(cntPre, cntIn, cntPost);
+          row.append(cntWrap);
+        }
+
+        const meta = document.createElement('div');
+        meta.className = 'thread-meta';
+        meta.style.marginTop = '0.4rem';
+        const lastTxt = t.lastRunAt ? `${new Date(t.lastRunAt).toLocaleString()} (${t.lastStatus || '—'})` : '尚未执行';
+        const nextTxt = t.nextRunAt ? new Date(t.nextRunAt).toLocaleString() : '未排期';
+        meta.textContent = `上次：${lastTxt} · 下次：${nextTxt}${t.lastError ? ' · 错误：' + t.lastError : ''}`;
+
+        card.append(head, row, meta);
+        taskBox.append(card);
+      }
+
+      const logBox = $('sched-logs');
+      logBox.innerHTML = '';
+      const logs = Array.isArray(data.logs) ? data.logs : [];
+      if (!logs.length) {
+        const h = document.createElement('span');
+        h.className = 'hint';
+        h.textContent = '暂无定时任务执行日志。';
+        logBox.append(h);
+      } else {
+        for (const lg of logs.slice(0, 15)) {
+          const item = document.createElement('div');
+          item.className = 'thread-card';
+          const cls = lg.status === 'ok' ? 'ok' : (lg.status === 'skipped' ? 'warn' : 'err');
+          const head = document.createElement('div');
+          head.className = 'thread-head';
+          const sb = document.createElement('span');
+          sb.className = 'badge ' + cls;
+          sb.textContent = `${lg.status} · ${lg.trigger}`;
+          const title = document.createElement('span');
+          title.className = 'thread-title';
+          title.textContent = `${lg.taskName || lg.taskKey}：${lg.summary || ''}`;
+          head.append(sb, title);
+          const meta = document.createElement('div');
+          meta.className = 'thread-meta';
+          meta.textContent = `${lg.finishedAt ? new Date(lg.finishedAt).toLocaleString() : ''}${lg.error ? ' · ' + lg.error : ''}`;
+          item.append(head, meta);
+          logBox.append(item);
+        }
+      }
+    }
+
+    async function loadSchedule() {
+      try {
+        const { data } = await apiJson('/api/p/tieba-soul/schedule');
+        if (data?.ok) renderSchedule(data);
+      } catch {}
+    }
+
+    async function runScheduleNow(taskKey) {
+      setFeedback('sched-feedback', `正在手动触发 ${taskKey} 任务…`);
+      const { data } = await apiJson('/api/p/tieba-soul/schedule/run', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ task: taskKey }),
+      });
+      if (data?.schedule) renderSchedule(data);
+      setFeedback(
+        'sched-feedback',
+        data?.ok ? `任务完成：${data.entry?.summary || '成功'}` : (data?.error || '任务未执行'),
+        data?.ok ? 'ok' : 'error',
+      );
+    }
+
+    $('btn-sched-toggle').addEventListener('click', async () => {
+      const next = !(schedState?.enabled);
+      const { data } = await apiJson('/api/p/tieba-soul/schedule', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled: next }),
+      });
+      if (data?.ok) {
+        renderSchedule(data);
+        setFeedback('sched-feedback', next ? '已开启定时任务总开关' : '已关闭定时任务总开关', 'ok');
+      }
+    });
+
+    $('btn-sched-pause').addEventListener('click', async () => {
+      const { data } = await apiJson('/api/p/tieba-soul/schedule/pause', { method: 'POST' });
+      if (data?.ok) { renderSchedule(data); setFeedback('sched-feedback', '定时调度已暂停', 'ok'); }
+    });
+
+    $('btn-sched-resume').addEventListener('click', async () => {
+      const { data } = await apiJson('/api/p/tieba-soul/schedule/resume', { method: 'POST' });
+      if (data?.ok) { renderSchedule(data); setFeedback('sched-feedback', '定时调度已恢复', 'ok'); }
+    });
+
+    $('btn-sched-cancel').addEventListener('click', async () => {
+      const { data } = await apiJson('/api/p/tieba-soul/schedule/cancel', { method: 'POST' });
+      if (data?.schedule) renderSchedule(data);
+      setFeedback('sched-feedback', data?.ok ? '已发送取消信号' : (data?.error || '取消失败'), data?.ok ? 'ok' : 'error');
+    });
+
+    $('btn-sched-refresh').addEventListener('click', async () => {
+      await loadSchedule();
+      setFeedback('sched-feedback', '定时任务状态已刷新', 'ok');
+    });
+
+    $('sched-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const tasks = {};
+      for (const card of $('sched-tasks').querySelectorAll('[data-task-key]')) {
+        const key = card.dataset.taskKey;
+        const item = {
+          enabled: Boolean($('sched-en-' + key)?.checked),
+          mode: card.querySelector('.sched-mode')?.value || 'interval',
+          intervalMinutes: Number(card.querySelector('.sched-int')?.value) || 60,
+          dailyTime: card.querySelector('.sched-time')?.value.trim() || '09:00',
+        };
+        if (key === 'browse') {
+          item.count = Number(card.querySelector('.sched-count')?.value) || 5;
+        }
+        tasks[key] = item;
+      }
+      const { data } = await apiJson('/api/p/tieba-soul/schedule', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ missedPolicy: $('sched-missed').value, tasks }),
+      });
+      if (data?.ok) {
+        renderSchedule(data);
+        setFeedback('sched-feedback', '定时任务配置已保存', 'ok');
+      } else {
+        setFeedback('sched-feedback', data?.error || '保存失败', 'error');
+      }
+    });
+
+    loadConfig();
+    loadSchedule();
+  </script>
+</body>
+</html>
