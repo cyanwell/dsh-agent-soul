@@ -668,6 +668,52 @@ pub fn clean_outbound_text(raw: &str) -> String {
     collapse_excess_blank_lines(&s).trim().to_string()
 }
 
+fn normalize_for_repeat_check(text: &str) -> Vec<char> {
+    text.chars()
+        .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation() && !"。，、？！…~～·—「」『』（）()【】《》：；“”‘’".contains(*c))
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// 判定候选出站气泡是否与近期聊天（自己刚发或群友起哄复读）高度重复：
+/// - 归一化去标点后完全一致（>=2 字），或
+/// - 字符多重集 Dice 相似度 >= 0.78（>=4 字，覆盖如“诶...戳人家干嘛呀” vs “诶...干嘛戳人家呀”）。
+pub fn is_repetitive_reply(candidate: &str, recent_texts: &[String]) -> bool {
+    let cand = normalize_for_repeat_check(candidate);
+    if cand.len() < 2 {
+        return false;
+    }
+    for prev in recent_texts {
+        let p = normalize_for_repeat_check(prev);
+        if p.len() < 2 {
+            continue;
+        }
+        if cand == p {
+            return true;
+        }
+        if cand.len() >= 4 && p.len() >= 4 {
+            let mut freq: std::collections::HashMap<char, usize> = std::collections::HashMap::new();
+            for &ch in &p {
+                *freq.entry(ch).or_insert(0) += 1;
+            }
+            let mut common = 0usize;
+            for &ch in &cand {
+                if let Some(cnt) = freq.get_mut(&ch) {
+                    if *cnt > 0 {
+                        *cnt -= 1;
+                        common += 1;
+                    }
+                }
+            }
+            let dice = (2.0 * common as f64) / ((cand.len() + p.len()) as f64);
+            if dice >= 0.78 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn collapse_excess_blank_lines(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut nl_run = 0usize;

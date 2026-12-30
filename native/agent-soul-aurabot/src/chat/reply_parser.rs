@@ -437,11 +437,17 @@ fn parse_bubble_tokens(
         let rest = &part[i..];
         let lower = rest.to_ascii_lowercase();
 
-        // 1) <poke> / <poke/>
-        if lower.starts_with("<poke") {
+        // 1) <poke> / <poke/> / 兼容模型偶发幻觉 <a poke> / <a_poke> / </poke>
+        if lower.starts_with("<poke") || lower.starts_with("<a poke") || lower.starts_with("<a_poke")
+        {
             if let Some(gt) = rest.find('>') {
-                let inner = rest[5..gt].trim();
-                if inner.is_empty() || inner == "/" {
+                let prefix_len = if lower.starts_with("<poke") { 5 } else { 7 };
+                let inner = rest[prefix_len..gt].trim();
+                if inner.is_empty()
+                    || inner == "/"
+                    || inner.starts_with(':')
+                    || inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '/' || c.is_whitespace())
+                {
                     push_text_chunk(&part[text_start..i], opts, actions);
                     if !*has_poke {
                         actions.push(ReplyAction::Poke);
@@ -451,6 +457,14 @@ fn parse_bubble_tokens(
                     text_start = i;
                     continue;
                 }
+            }
+        }
+        if lower.starts_with("</poke>") || lower.starts_with("</a poke>") {
+            if let Some(gt) = rest.find('>') {
+                push_text_chunk(&part[text_start..i], opts, actions);
+                i += gt + 1;
+                text_start = i;
+                continue;
             }
         }
 
