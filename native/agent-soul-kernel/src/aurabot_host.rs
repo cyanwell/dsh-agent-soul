@@ -26,6 +26,7 @@ use agent_soul_aurabot::chat::commands::{
 };
 use agent_soul_aurabot::chat::group_policy::{
     decide_group_reply, policy_for, topic_relevance, GroupReplyInput, GroupReplyMode,
+    WakeTriggerDecision, WakeTriggerGate, WakeTriggerKind,
 };
 use agent_soul_aurabot::chat::hub::{BufferedMessage, ChatHub, ChatKind, ChatTarget};
 use agent_soul_aurabot::chat::inbound::{
@@ -310,6 +311,7 @@ pub struct AurabotRuntimeState {
     pub draw_cooldown: Arc<GroupDrawCooldownGuard>,
     pub image_gen: Arc<ImageGenClient>,
     pub dedup: Arc<SyncMutex<MessageDeduplicator>>,
+    pub wake_gate: Arc<WakeTriggerGate>,
     pub group_activity: Arc<GroupActivityTracker>,
     pub group_members_cache: Arc<SyncMutex<HashMap<String, (u64, Vec<GroupMemberInfo>)>>>,
     pub recent_turn_refs: Arc<SyncMutex<HashMap<String, VecDeque<RecentTurnRefEntry>>>>,
@@ -499,6 +501,7 @@ impl AurabotRuntimeState {
             draw_cooldown: Arc::new(GroupDrawCooldownGuard::new()),
             image_gen: Arc::new(ImageGenClient::new()),
             dedup: Arc::new(SyncMutex::new(MessageDeduplicator::default())),
+            wake_gate: Arc::new(WakeTriggerGate::new()),
             group_activity: Arc::new(GroupActivityTracker::default()),
             group_members_cache: Arc::new(SyncMutex::new(HashMap::new())),
             recent_turn_refs: Arc::new(SyncMutex::new(HashMap::new())),
@@ -2293,20 +2296,57 @@ impl AurabotRuntimeState {
             }
         }
 
+        // 戳一戳唤醒策略门禁（开关 + 冷却 + 概率）
+        let wake_decision = self.wake_gate.check_and_record(
+            &poke.chat_id,
+            WakeTriggerKind::Poke,
+            &cfg.wake_triggers.poke,
+            now,
+            self.next_unit_rand(now),
+        );
+        if wake_decision != WakeTriggerDecision::Allow {
+            self.api_state.log_event(
+                "info",
+                "inbound",
+                "WAKE_TRIGGER_BLOCKED",
+                &format!(
+                    "戳一戳唤醒被策略拦截（{wake_decision:?}，冷却={}s，概率={:.0}%）",
+                    cfg.wake_triggers.poke.cooldown_sec,
+                    cfg.wake_triggers.poke.chance * 100.0
+                ),
+                Some(&poke.chat_id),
+            );
+            return;
+        }
+
+        // 解析戳人者真实昵称（优先主人昵称 -> 群成员缓存群名片/昵称 -> 近期聊天历史昵称 -> 兜底 QQ 号）
+        let sender_name = self.resolve_poke_sender_name(cfg, &poke, owner);
+        let poke_text = format!("[{sender_name} 戳了戳你]");
+
+        let _ = self.api_state.storage.append_chat_log(
+            &poke.chat_id,
+            &poke.user_id,
+            &sender_name,
+            "user",
+            &poke_text,
+            None,
+            Some(now),
+        );
+
         let target = match poke.kind {
             ChatKind::Group => {
                 let gid = poke.group_id.clone().unwrap_or_default();
                 ChatTarget::group(gid.clone(), gid)
             }
             ChatKind::Private | ChatKind::System => {
-                ChatTarget::private(poke.user_id.clone(), poke.user_id.clone())
+                ChatTarget::private(poke.user_id.clone(), sender_name.clone())
             }
         };
         let buffered = BufferedMessage {
             message_id: None,
             sender_id: poke.user_id.clone(),
-            sender_name: poke.user_id.clone(),
-            text: "[戳了戳你]".to_string(),
+            sender_name,
+            text: poke_text,
             timestamp_ms: poke.timestamp_ms,
             is_self: false,
             from_owner: owner,
@@ -2317,6 +2357,41 @@ impl AurabotRuntimeState {
         if self.api_state.hub.ingest_message(cfg, target, buffered) {
             self.touch_active_session(&poke.chat_id);
         }
+    }
+
+    fn resolve_poke_sender_name(
+        &self,
+        cfg: &AurabotConfig,
+        poke: &PokeEvent,
+        is_owner_sender: bool,
+    ) -> String {
+        if is_owner_sender && !cfg.owner_name.trim().is_empty() {
+            return cfg.owner_name.trim().to_string();
+        }
+        let uid = poke.user_id.trim();
+        if let Some(ref gid) = poke.group_id {
+            if let Some((_, members)) = self.group_members_cache.lock().get(gid) {
+                if let Some(m) = members.iter().find(|m| m.user_id.to_string() == uid) {
+                    if !m.card.trim().is_empty() {
+                        return m.card.trim().to_string();
+                    }
+                    if !m.nickname.trim().is_empty() {
+                        return m.nickname.trim().to_string();
+                    }
+                }
+            }
+        }
+        if let Some(found) = self
+            .api_state
+            .hub
+            .recent_history(&poke.chat_id)
+            .into_iter()
+            .rev()
+            .find(|m| m.sender_id.trim() == uid && !m.sender_name.trim().is_empty() && m.sender_name.trim() != uid)
+        {
+            return found.sender_name;
+        }
+        uid.to_string()
     }
 
     async fn handle_inbound_message(
@@ -2453,6 +2528,37 @@ impl AurabotRuntimeState {
 
             if !decision.reply {
                 return;
+            }
+            if decision.mode == GroupReplyMode::Must {
+                let (kind, rule) = if msg.at_self {
+                    (WakeTriggerKind::At, &cfg.wake_triggers.at)
+                } else if replied_to_bot {
+                    (WakeTriggerKind::Reply, &cfg.wake_triggers.reply)
+                } else {
+                    (WakeTriggerKind::WakeWord, &cfg.wake_triggers.wake_word)
+                };
+                let gate_res = self.wake_gate.check_and_record(
+                    &msg.chat_id,
+                    kind,
+                    rule,
+                    now,
+                    self.next_unit_rand(now),
+                );
+                if gate_res != WakeTriggerDecision::Allow {
+                    self.api_state.log_event(
+                        "info",
+                        "inbound",
+                        "WAKE_TRIGGER_BLOCKED",
+                        &format!(
+                            "群聊{}唤醒被策略拦截（{gate_res:?}，冷却={}s，概率={:.0}%）",
+                            kind.label(),
+                            rule.cooldown_sec,
+                            rule.chance * 100.0
+                        ),
+                        Some(&msg.chat_id),
+                    );
+                    return;
+                }
             }
             if decision.mode == GroupReplyMode::Interject {
                 self.group_activity.record_interject(&msg.group_id, now);
