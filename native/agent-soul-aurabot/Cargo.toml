@@ -8,6 +8,7 @@ description = "Pure Rust AuraBot core library for AgentSoul v2.5: RFC6455 WS cli
 axum = "0.8.9"
 base64 = "0.22.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std", "serde"] }
+image = { version = "0.25.10", default-features = false, features = ["gif", "png"] }
 parking_lot = "0.12.5"
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 ring = "0.17.14"

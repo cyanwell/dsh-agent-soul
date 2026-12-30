@@ -817,6 +817,14 @@ pub struct BiliConfig {
     pub danmaku_enabled: bool,
     pub auto_danmaku: bool,
     pub share_to_owner: bool,
+    pub share_groups: Vec<String>,
+    pub share_at_owner: bool,
+    pub max_shares_per_day: u32,
+    pub share_avoid_days: u32,
+    pub share_interval_min_minutes: u32,
+    pub share_interval_max_minutes: u32,
+    pub share_weight_group: u32,
+    pub share_weight_private: u32,
     pub like: bool,
     pub vision: bool,
     pub vision_frames: u32,
@@ -845,6 +853,14 @@ impl Default for BiliConfig {
             danmaku_enabled: false,
             auto_danmaku: false,
             share_to_owner: true,
+            share_groups: Vec::new(),
+            share_at_owner: true,
+            max_shares_per_day: 6,
+            share_avoid_days: 7,
+            share_interval_min_minutes: 90,
+            share_interval_max_minutes: 180,
+            share_weight_group: 1,
+            share_weight_private: 3,
             like: false,
             vision: false,
             vision_frames: 6,
@@ -1371,6 +1387,25 @@ impl AurabotConfig {
         self.bili.interval_hours = self.bili.interval_hours.clamp(1, 48);
         self.bili.max_runs_per_day = self.bili.max_runs_per_day.clamp(0, 24);
         self.bili.per_run = self.bili.per_run.clamp(1, 8);
+        {
+            let mut seen = std::collections::HashSet::new();
+            self.bili.share_groups = self
+                .bili
+                .share_groups
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+                .collect();
+        }
+        self.bili.max_shares_per_day = self.bili.max_shares_per_day.clamp(0, 50);
+        self.bili.share_avoid_days = self.bili.share_avoid_days.clamp(0, 90);
+        self.bili.share_interval_min_minutes = self.bili.share_interval_min_minutes.clamp(5, 1440);
+        self.bili.share_interval_max_minutes = self
+            .bili
+            .share_interval_max_minutes
+            .clamp(self.bili.share_interval_min_minutes, 2880);
+        self.bili.share_weight_group = self.bili.share_weight_group.clamp(0, 100);
+        self.bili.share_weight_private = self.bili.share_weight_private.clamp(0, 100);
         self.bili.vision_frames = self.bili.vision_frames.clamp(2, 12);
         self.bili.shot_chance = clamp_f64(self.bili.shot_chance, 0.35, 0.0, 1.0);
         self.douyin.interval_hours = self.douyin.interval_hours.clamp(1, 48);
@@ -1565,6 +1600,14 @@ impl AurabotConfig {
                 danmaku_enabled: self.bili.danmaku_enabled,
                 auto_danmaku: self.bili.auto_danmaku,
                 share_to_owner: self.bili.share_to_owner,
+                share_groups: self.bili.share_groups.clone(),
+                share_at_owner: self.bili.share_at_owner,
+                max_shares_per_day: self.bili.max_shares_per_day,
+                share_avoid_days: self.bili.share_avoid_days,
+                share_interval_min_minutes: self.bili.share_interval_min_minutes,
+                share_interval_max_minutes: self.bili.share_interval_max_minutes,
+                share_weight_group: self.bili.share_weight_group,
+                share_weight_private: self.bili.share_weight_private,
                 like: self.bili.like,
                 vision: self.bili.vision,
                 vision_frames: self.bili.vision_frames,
@@ -1915,6 +1958,14 @@ pub struct PublicBiliConfig {
     pub danmaku_enabled: bool,
     pub auto_danmaku: bool,
     pub share_to_owner: bool,
+    pub share_groups: Vec<String>,
+    pub share_at_owner: bool,
+    pub max_shares_per_day: u32,
+    pub share_avoid_days: u32,
+    pub share_interval_min_minutes: u32,
+    pub share_interval_max_minutes: u32,
+    pub share_weight_group: u32,
+    pub share_weight_private: u32,
     pub like: bool,
     pub vision: bool,
     pub vision_frames: u32,

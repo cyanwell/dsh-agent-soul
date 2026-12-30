@@ -1290,3 +1290,357 @@ impl ImageGenClient {
         Ok(saved_path)
     }
 }
+
+// ────────────────────────── 7. BiliShareScheduler ──────────────────────────
+
+/// 返回当前本机时区的 `YYYY-MM-DD` 日期键。
+pub fn current_local_day_key() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// 生成 `[0.0, 1.0)` 区间内的伪随机均匀浮点数（零外部 crate 依赖）。
+pub fn random_unit_f64() -> f64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(now_millis());
+    let v = hasher.finish();
+    ((v >> 11) as f64) / ((1u64 << 53) as f64)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BiliVideoItem {
+    pub bvid: String,
+    pub title: String,
+    pub author: String,
+    pub views: u64,
+    pub pubdate_sec: u64,
+    pub desc: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BiliShareHistoryFile {
+    pub items: BTreeMap<String, u64>,
+}
+
+/// 已分享 B 站视频去重账本（落盘 `<aurabotDir>/bili-share-history.json`）。
+pub struct BiliShareHistory {
+    path: PathBuf,
+    data: BiliShareHistoryFile,
+}
+
+impl BiliShareHistory {
+    pub fn load(aurabot_dir: &Path) -> Self {
+        let path = aurabot_dir.join("bili-share-history.json");
+        let data = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| {
+                serde_json::from_str::<BiliShareHistoryFile>(raw.trim_start_matches('\u{FEFF}'))
+                    .ok()
+            })
+            .unwrap_or_default();
+        Self { path, data }
+    }
+
+    pub fn is_recently_shared(&self, bvid: &str, avoid_days: u32, now_ms: u64) -> bool {
+        if avoid_days == 0 {
+            return false;
+        }
+        let Some(&shared_at) = self.data.items.get(bvid.trim()) else {
+            return false;
+        };
+        let window_ms = (avoid_days as u64).saturating_mul(86_400_000);
+        now_ms.saturating_sub(shared_at) < window_ms
+    }
+
+    pub fn record_shared(&mut self, bvid: &str, avoid_days: u32, now_ms: u64) {
+        let key = bvid.trim();
+        if !key.is_empty() {
+            self.data.items.insert(key.to_string(), now_ms);
+        }
+        let keep_days = avoid_days.max(7) as u64;
+        let cutoff = now_ms.saturating_sub(keep_days.saturating_mul(86_400_000));
+        self.data.items.retain(|_, ts| *ts >= cutoff);
+    }
+
+    pub fn save(&self) -> Result<(), std::io::Error> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let body = serde_json::to_string_pretty(&self.data)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let tmp = self.path.with_extension("json.tmp");
+        fs::write(&tmp, format!("{body}\n"))?;
+        fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BiliShareTarget {
+    OwnerPrivate,
+    Group(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BiliShareDecision {
+    Skip(&'static str),
+    Trigger(BiliShareTarget),
+}
+
+/// B 站热门刷视频与按权重分享调度器内存态。
+#[derive(Debug, Clone, Default)]
+pub struct BiliShareSchedulerState {
+    pub day_key: String,
+    pub today_shares: u32,
+    pub next_check_at_ms: u64,
+}
+
+impl BiliShareSchedulerState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn sync_day(&mut self, day_key: &str) {
+        if self.day_key != day_key {
+            self.day_key = day_key.to_string();
+            self.today_shares = 0;
+        }
+    }
+
+    fn sample_interval_ms(min_minutes: u32, max_minutes: u32, roll_interval: f64) -> u64 {
+        let min_m = min_minutes.max(5) as u64;
+        let max_m = (max_minutes as u64).max(min_m);
+        let span = max_m.saturating_sub(min_m);
+        let r = if roll_interval.is_finite() {
+            roll_interval.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let picked_m = min_m + ((span as f64) * r).round() as u64;
+        picked_m.saturating_mul(60_000)
+    }
+
+    /// 按 `share_weight_group : share_weight_private` 权重从可用目标（主人私聊 / 指定群）中抽取本次分享目标。
+    pub fn pick_share_target(
+        cfg: &AurabotConfig,
+        roll_target: f64,
+        roll_group: f64,
+    ) -> Option<BiliShareTarget> {
+        let can_private = cfg.bili.share_to_owner && !cfg.owner_qq.trim().is_empty();
+        let valid_groups: Vec<String> = cfg
+            .bili
+            .share_groups
+            .iter()
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty())
+            .collect();
+        let can_group = !valid_groups.is_empty();
+
+        if !can_private && !can_group {
+            return None;
+        }
+        if can_private && !can_group {
+            return Some(BiliShareTarget::OwnerPrivate);
+        }
+        if !can_private && can_group {
+            let idx = ((roll_group.clamp(0.0, 0.999999) * valid_groups.len() as f64) as usize)
+                .min(valid_groups.len() - 1);
+            return Some(BiliShareTarget::Group(valid_groups[idx].clone()));
+        }
+
+        let w_priv = cfg.bili.share_weight_private as u64;
+        let w_grp = cfg.bili.share_weight_group as u64;
+        let total = w_priv + w_grp;
+        if total == 0 {
+            return Some(BiliShareTarget::OwnerPrivate);
+        }
+        let r = roll_target.clamp(0.0, 0.999999) * (total as f64);
+        if r < (w_priv as f64) {
+            Some(BiliShareTarget::OwnerPrivate)
+        } else {
+            let idx = ((roll_group.clamp(0.0, 0.999999) * valid_groups.len() as f64) as usize)
+                .min(valid_groups.len() - 1);
+            Some(BiliShareTarget::Group(valid_groups[idx].clone()))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_tick(
+        &mut self,
+        cfg: &AurabotConfig,
+        now_ms: u64,
+        day_key: &str,
+        roll_interval: f64,
+        roll_target: f64,
+        roll_group: f64,
+    ) -> BiliShareDecision {
+        self.sync_day(day_key);
+
+        if !cfg.enabled || !cfg.bili.enabled || !cfg.bili.auto_browse {
+            return BiliShareDecision::Skip("disabled");
+        }
+        if cfg.bili.max_shares_per_day == 0 {
+            return BiliShareDecision::Skip("share_disabled_by_zero_limit");
+        }
+
+        // 首启先等一个最短间隔，避免每次重启立即发视频刷屏
+        if self.next_check_at_ms == 0 {
+            let init_wait =
+                (cfg.bili.share_interval_min_minutes.max(5) as u64).saturating_mul(60_000);
+            self.next_check_at_ms = now_ms.saturating_add(init_wait);
+            return BiliShareDecision::Skip("initialized_window");
+        }
+
+        if now_ms < self.next_check_at_ms {
+            return BiliShareDecision::Skip("interval_not_elapsed");
+        }
+
+        if self.today_shares >= cfg.bili.max_shares_per_day {
+            return BiliShareDecision::Skip("daily_share_limit_reached");
+        }
+
+        let Some(target) = Self::pick_share_target(cfg, roll_target, roll_group) else {
+            return BiliShareDecision::Skip("no_share_target");
+        };
+
+        let next_gap = Self::sample_interval_ms(
+            cfg.bili.share_interval_min_minutes,
+            cfg.bili.share_interval_max_minutes,
+            roll_interval,
+        );
+        self.next_check_at_ms = now_ms.saturating_add(next_gap);
+        BiliShareDecision::Trigger(target)
+    }
+
+    pub fn record_shared(&mut self, day_key: &str) {
+        self.sync_day(day_key);
+        self.today_shares = self.today_shares.saturating_add(1);
+    }
+
+    pub fn build_share_prompt(
+        video: &BiliVideoItem,
+        target: &BiliShareTarget,
+        cfg: &AurabotConfig,
+    ) -> String {
+        let title: String = video.title.chars().take(60).collect();
+        let desc: String = video.desc.chars().take(120).collect();
+        let views_str = if video.views >= 10_000 {
+            format!("{:.1}万", video.views as f64 / 10_000.0)
+        } else {
+            video.views.to_string()
+        };
+        let at_hint = match target {
+            BiliShareTarget::Group(_)
+                if cfg.bili.share_at_owner && !cfg.owner_qq.trim().is_empty() =>
+            {
+                format!(
+                    "这是发到群里的分享，请在开头带上 <at:{}> 顺手叫一下主人一起看。",
+                    cfg.owner_qq.trim()
+                )
+            }
+            BiliShareTarget::Group(_) => "这是发到群里的日常安利分享。".to_string(),
+            BiliShareTarget::OwnerPrivate => "这是私聊分享给主人的视频。".to_string(),
+        };
+        format!(
+            "[系统 B 站刷视频分享提示] 你刚刚刷 B 站时看到一个挺有意思的热门视频：\n标题：{title}\nUP主：{}\n播放量：{views_str}\n简介：{desc}\n链接：{}\n{at_hint}请用符合你人设的自然口吻安利给对方（简短 1~2 句并务必附上上面的完整链接，不要提及本条系统提示）。",
+            video.author, video.url
+        )
+    }
+}
+
+/// 从 B 站公开热门榜拉取并筛选一条未在去重窗口内分享过的高播放视频。
+pub async fn fetch_bilibili_popular_video(
+    min_views: u64,
+    max_age_days: u32,
+    avoid_days: u32,
+    history: &BiliShareHistory,
+    now_ms: u64,
+) -> Result<Option<BiliVideoItem>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+        .build()
+        .map_err(|e| format!("构造 B 站 HTTP 客户端失败: {e}"))?;
+
+    let resp = client
+        .get("https://api.bilibili.com/x/web-interface/popular?ps=20&pn=1")
+        .header("Referer", "https://www.bilibili.com/")
+        .send()
+        .await
+        .map_err(|e| format!("请求 B 站热门接口失败: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("B 站热门接口返回 HTTP {}", resp.status()));
+    }
+
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析 B 站热门响应失败: {e}"))?;
+    let list = body
+        .pointer("/data/list")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "B 站热门响应缺少 data.list".to_string())?;
+
+    let now_sec = now_ms / 1000;
+    let max_age_sec = (max_age_days as u64).saturating_mul(86_400);
+
+    for item in list {
+        let bvid = item
+            .get("bvid")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if bvid.is_empty() || history.is_recently_shared(&bvid, avoid_days, now_ms) {
+            continue;
+        }
+        let views = item
+            .pointer("/stat/view")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if views < min_views {
+            continue;
+        }
+        let pubdate_sec = item.get("pubdate").and_then(Value::as_u64).unwrap_or(0);
+        if max_age_sec > 0 && pubdate_sec > 0 && now_sec.saturating_sub(pubdate_sec) > max_age_sec {
+            continue;
+        }
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let author = item
+            .pointer("/owner/name")
+            .and_then(Value::as_str)
+            .unwrap_or("未知UP主")
+            .trim()
+            .to_string();
+        let desc = item
+            .get("desc")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        return Ok(Some(BiliVideoItem {
+            url: format!("https://www.bilibili.com/video/{bvid}"),
+            bvid,
+            title,
+            author,
+            views,
+            pubdate_sec,
+            desc,
+        }));
+    }
+    Ok(None)
+}

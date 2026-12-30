@@ -26,13 +26,15 @@ use agent_soul_aurabot::chat::outbound_guard::{
 };
 use agent_soul_aurabot::chat::reply_parser::{parse_reply, ReplyAction, ReplyParseOptions};
 use agent_soul_aurabot::companion::{
-    default_character_ref_prompt, load_character_ref_images, load_turn_ref_image_by_token,
-    persist_turn_ref_images, ImageGenRequest, MemoryFileStore, MoodStore, ReferenceImageInput,
-    StickerLibrary, TurnRefImageInfo,
+    current_local_day_key, default_character_ref_prompt, fetch_bilibili_popular_video,
+    load_character_ref_images, load_turn_ref_image_by_token, persist_turn_ref_images,
+    random_unit_f64, BiliShareDecision, BiliShareHistory, BiliShareSchedulerState, BiliShareTarget,
+    ImageGenRequest, MemoryFileStore, MoodStore, ReferenceImageInput, StickerLibrary,
+    TurnRefImageInfo,
 };
 use agent_soul_aurabot::config::{redact_secrets, AurabotConfig};
 use agent_soul_aurabot::media::{
-    fetch_image_bytes_guarded, path_to_file_url, read_local_image_strict,
+    fetch_image_bytes_guarded, path_to_file_url, prepare_vision_images, read_local_image_strict,
     resolve_allowed_media_roots, resolve_inbound_segment_bytes_with_options, send_image_buffer,
     validate_safe_local_image_source, EncodedTurnImage, PaintingStore, SsrfMode,
     IMAGE_FETCH_TIMEOUT_SECS, MAX_SINGLE_IMAGE_BYTES, MAX_TURN_IMAGES, MAX_TURN_TOTAL_IMAGE_BYTES,
@@ -59,6 +61,7 @@ use crate::peer_probe::{connect_loopback, parse_loopback_http_url};
 
 const TURN_FLUSH_INTERVAL_MS: u64 = 400;
 const OUTBOX_FLUSH_INTERVAL_SECS: u64 = 10;
+const BILI_SHARE_CHECK_INTERVAL_SECS: u64 = 60;
 const CORE_TURN_TIMEOUT_SECS: u64 = 180;
 const TURN_IMAGES_TOTAL_TIMEOUT_SECS: u64 = 25;
 const VOICE_PAUSE_MS: u64 = 1200;
@@ -1442,18 +1445,143 @@ pub fn spawn_background_loops(
     });
 
     // 2. 10s Outbox 补发 + SnowLuma WebUI 状态轻探活循环
-    let rt_outbox = runtime;
+    let rt_outbox = runtime.clone();
+    let mut sd_outbox = shutdown_rx.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(OUTBOX_FLUSH_INTERVAL_SECS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    if *shutdown_rx.borrow() {
+                    if *sd_outbox.borrow() {
                         break;
                     }
                     let _ = flush_outbox(&rt_outbox).await;
                     rt_outbox.refresh_snowluma_probe_bg().await;
+                }
+                changed = sd_outbox.changed() => {
+                    if changed.is_err() || *sd_outbox.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    // 3. 60s B 站热门刷视频与按权重分享调度循环（支持私聊/指定群权重、@主人、7天去重与每日上限）
+    let rt_bili = runtime;
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(BILI_SHARE_CHECK_INTERVAL_SECS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut sched = BiliShareSchedulerState::new();
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    let cfg = rt_bili.api_state.config.read().clone();
+                    if !cfg.enabled || !cfg.bili.enabled || !cfg.bili.auto_browse {
+                        continue;
+                    }
+                    let now = now_millis();
+                    let day_key = current_local_day_key();
+                    let decision = sched.evaluate_tick(
+                        &cfg,
+                        now,
+                        &day_key,
+                        random_unit_f64(),
+                        random_unit_f64(),
+                        random_unit_f64(),
+                    );
+                    if let BiliShareDecision::Trigger(target) = decision {
+                        let mut history = BiliShareHistory::load(&rt_bili.aurabot_dir);
+                        match fetch_bilibili_popular_video(
+                            cfg.bili.min_views,
+                            cfg.bili.max_age_days,
+                            cfg.bili.share_avoid_days,
+                            &history,
+                            now,
+                        )
+                        .await
+                        {
+                            Ok(Some(video)) => {
+                                let prompt_text =
+                                    BiliShareSchedulerState::build_share_prompt(&video, &target, &cfg);
+                                let owner_qq = cfg.owner_qq.trim().to_string();
+                                let owner_name = if cfg.owner_name.trim().is_empty() {
+                                    "主人".to_string()
+                                } else {
+                                    cfg.owner_name.trim().to_string()
+                                };
+                                let (chat, turn_has_owner) = match &target {
+                                    BiliShareTarget::OwnerPrivate => {
+                                        (ChatTarget::private(&owner_qq, &owner_name), true)
+                                    }
+                                    BiliShareTarget::Group(gid) => (
+                                        ChatTarget::group(gid, format!("群{gid}")),
+                                        cfg.bili.share_at_owner,
+                                    ),
+                                };
+                                let mut senders = HashSet::new();
+                                if !owner_qq.is_empty() {
+                                    senders.insert(owner_qq);
+                                }
+                                let chat_id = chat.chat_id.clone();
+                                let turn = TurnSnapshot {
+                                    session_id: format!("aurabot:{chat_id}"),
+                                    chat,
+                                    senders,
+                                    turn_has_owner,
+                                    from_filtered_title: None,
+                                    filtered_senders: HashSet::new(),
+                                    filtered_message_ids: HashSet::new(),
+                                    started_at_ms: now,
+                                    prompt_text,
+                                    media_segments: Vec::new(),
+                                };
+                                let delivered =
+                                    process_background_turn_serialized(rt_bili.clone(), turn).await;
+                                if delivered {
+                                    sched.record_shared(&day_key);
+                                    history.record_shared(
+                                        &video.bvid,
+                                        cfg.bili.share_avoid_days,
+                                        now,
+                                    );
+                                    let _ = history.save();
+                                    rt_bili.api_state.log_event(
+                                        "info",
+                                        "bili",
+                                        "BILI_SHARE_SENT",
+                                        &format!(
+                                            "B 站视频已分享（{} / {}，今日第 {} 次）",
+                                            video.bvid, video.title, sched.today_shares
+                                        ),
+                                        Some(&chat_id),
+                                    );
+                                }
+                            }
+                            Ok(None) => {
+                                rt_bili.api_state.log_event(
+                                    "info",
+                                    "bili",
+                                    "BILI_SHARE_NO_CANDIDATE",
+                                    "B 站热门列表暂无符合条件的新视频，等待下一轮",
+                                    None,
+                                );
+                            }
+                            Err(err) => {
+                                rt_bili.api_state.log_event(
+                                    "warn",
+                                    "bili",
+                                    "BILI_SHARE_FETCH_ERR",
+                                    &err,
+                                    None,
+                                );
+                            }
+                        }
+                    }
                 }
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
@@ -1463,6 +1591,19 @@ pub fn spawn_background_loops(
             }
         }
     });
+}
+
+/// 后台主动回合处理器（如 B 站视频分享）：按 `chat_id` 串行执行，出站归因使用 `OutboundCause::Background`。
+pub async fn process_background_turn_serialized(
+    runtime: AurabotRuntimeState,
+    turn: TurnSnapshot,
+) -> bool {
+    let chat_lock = runtime.chat_lock_for(&turn.chat.chat_id);
+    let _chat_guard = chat_lock.lock().await;
+    let Ok(_permit) = runtime.turn_semaphore.clone().acquire_owned().await else {
+        return false;
+    };
+    execute_turn_with_cause(&runtime, &turn, OutboundCause::Background).await
 }
 
 /// 对同一 `chat_id` 串行执行、跨聊天受信号量有界并发执行的回合处理器。
@@ -2235,15 +2376,21 @@ async fn collect_turn_images(
     .await
 }
 
-fn format_user_message_with_animation_hint(base_text: &str, has_animated: bool) -> String {
+fn format_user_message_with_animation_hint(
+    base_text: &str,
+    has_animated: bool,
+    has_keyframe_grid: bool,
+) -> String {
     if has_animated {
-        if base_text.trim().is_empty() {
-            "（注：对方发来的是动图/GIF 表情，你看到的可能是静态帧，请结合画面自然回应）"
-                .to_string()
+        let hint = if has_keyframe_grid {
+            "（注：对方发来的包含动图/GIF 表情，系统已按时间顺序均匀抽取关键帧拼成网格图，从左到右、从上到下观看即可理解动作变化，请自然回应）"
         } else {
-            format!(
-                "{base_text}\n（注：对方发来的包含动图/GIF 表情，你看到的可能是静态帧，请结合画面自然回应）"
-            )
+            "（注：对方发来的包含动图/GIF 表情，你看到的可能是静态帧，请结合画面自然回应）"
+        };
+        if base_text.trim().is_empty() {
+            hint.to_string()
+        } else {
+            format!("{base_text}\n{hint}")
         }
     } else {
         base_text.to_string()
@@ -2322,6 +2469,15 @@ async fn fetch_group_members_cached(
 
 /// 执行单个 `TurnSnapshot`：组装 prompt → 调 Core `/api/internal/aurabot/turn` → 解析回复 → 顺序投递 → 落库。
 pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapshot) -> bool {
+    execute_turn_with_cause(runtime, turn, OutboundCause::Reply).await
+}
+
+/// 带显式出站归因（`Reply` 或 `Background`）的回合执行核心。
+pub async fn execute_turn_with_cause(
+    runtime: &AurabotRuntimeState,
+    turn: &TurnSnapshot,
+    cause: OutboundCause,
+) -> bool {
     let cfg = runtime.api_state.config.read().clone();
     if !cfg.enabled {
         return false;
@@ -2375,14 +2531,17 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
 
     // 视觉模型传图与图生图参考拉取解耦：visionMode == "off" 时不向多模态 `images` 传图，
     // 但只要 img2img 开启仍可落盘并传递给 `turnRefImages`。
-    let vision_images: &[EncodedTurnImage] = if vision_enabled {
-        &collected.images
+    // 对多帧 GIF 自动抽帧拼成关键帧网格 PNG，确保视觉模型能按时间顺序看懂动图。
+    let (prepared_vision_images, keyframe_grid_count) = if vision_enabled {
+        prepare_vision_images(&collected.images)
     } else {
-        &[]
+        (Vec::new(), 0)
     };
+    let vision_images: &[EncodedTurnImage] = &prepared_vision_images;
     let user_message = format_user_message_with_animation_hint(
         &turn.prompt_text,
         vision_enabled && collected.has_animated,
+        keyframe_grid_count > 0,
     );
 
     let has_character_ref =
@@ -2491,7 +2650,7 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
         return false;
     }
 
-    let gateway = OneBotOutboxGateway::new(runtime.clone(), OutboundCause::Reply);
+    let gateway = OneBotOutboxGateway::new(runtime.clone(), cause);
     let voice_dir = runtime.aurabot_dir.join("voice-cache");
     let stickers_dir = runtime.aurabot_dir.join("stickers");
     let bot_qq = runtime.effective_bot_qq(&cfg);
@@ -3625,7 +3784,7 @@ mod tests {
             "你看这两张图",
             segments,
         );
-        let user_msg = format_user_message_with_animation_hint(&turn.prompt_text, has_anim);
+        let user_msg = format_user_message_with_animation_hint(&turn.prompt_text, has_anim, false);
         assert!(user_msg.contains("动图/GIF"));
         let payload = build_core_turn_payload(
             &turn,

@@ -195,6 +195,124 @@ impl EncodedTurnImage {
     }
 }
 
+/// 将多帧 GIF 均匀抽取最多 `max_frames`（默认 4）个关键帧并按时间顺序（从左到右、从上到下）
+/// 拼成一张高兼容性 `image/png` 网格图，便于各类视觉模型真正看懂动图变化过程。
+/// 返回 `(png_bytes, sampled_frames, total_frames)`；若非多帧 GIF 或解码失败则返回 `None`。
+pub fn extract_gif_keyframe_grid_png(
+    buf: &[u8],
+    max_frames: usize,
+) -> Option<(Vec<u8>, usize, usize)> {
+    use image::codecs::gif::GifDecoder;
+    use image::codecs::png::PngEncoder;
+    use image::imageops::{overlay, resize, FilterType};
+    use image::{AnimationDecoder, ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
+    use std::io::Cursor;
+
+    const MAX_DECODE_GIF_FRAMES: usize = 240;
+    const MAX_TILE_DIM: u32 = 320;
+    const GAP: u32 = 4;
+
+    if buf.len() < 13 || (&buf[..6] != b"GIF87a" && &buf[..6] != b"GIF89a") {
+        return None;
+    }
+
+    let decoder = GifDecoder::new(Cursor::new(buf)).ok()?;
+    let mut frames: Vec<RgbaImage> = Vec::new();
+    for frame_res in decoder.into_frames() {
+        let Ok(frame) = frame_res else {
+            break;
+        };
+        frames.push(frame.into_buffer());
+        if frames.len() >= MAX_DECODE_GIF_FRAMES {
+            break;
+        }
+    }
+
+    let total = frames.len();
+    if total <= 1 {
+        return None;
+    }
+
+    let target_n = total.min(max_frames.clamp(2, 6));
+    let mut sampled: Vec<&RgbaImage> = Vec::with_capacity(target_n);
+    for i in 0..target_n {
+        let idx = (i * (total - 1)) / (target_n - 1);
+        sampled.push(&frames[idx]);
+    }
+
+    let src_w = sampled[0].width().max(1);
+    let src_h = sampled[0].height().max(1);
+    let scale = (MAX_TILE_DIM as f32 / src_w.max(src_h) as f32).min(1.0);
+    let tile_w = ((src_w as f32 * scale).round() as u32).max(1);
+    let tile_h = ((src_h as f32 * scale).round() as u32).max(1);
+
+    let cols = if target_n <= 2 { target_n as u32 } else { 2 };
+    let rows = ((target_n as u32) + cols - 1) / cols;
+    let canvas_w = cols * tile_w + (cols + 1) * GAP;
+    let canvas_h = rows * tile_h + (rows + 1) * GAP;
+
+    let mut canvas = RgbaImage::from_pixel(canvas_w, canvas_h, Rgba([235, 238, 242, 255]));
+    for (idx, frame_img) in sampled.iter().enumerate() {
+        let r = (idx as u32) / cols;
+        let c = (idx as u32) % cols;
+        let x = (GAP + c * (tile_w + GAP)) as i64;
+        let y = (GAP + r * (tile_h + GAP)) as i64;
+        let tile = if frame_img.width() == tile_w && frame_img.height() == tile_h {
+            (*frame_img).clone()
+        } else {
+            resize(*frame_img, tile_w, tile_h, FilterType::Triangle)
+        };
+        overlay(&mut canvas, &tile, x, y);
+    }
+
+    let mut png_bytes = Vec::new();
+    let encoder = PngEncoder::new(&mut png_bytes);
+    encoder
+        .write_image(
+            canvas.as_raw(),
+            canvas.width(),
+            canvas.height(),
+            ExtendedColorType::Rgba8,
+        )
+        .ok()?;
+
+    Some((png_bytes, target_n, total))
+}
+
+/// 为视觉模型预处理入站图片列表：将多帧 `image/gif` 自动转为均匀抽帧的关键帧网格 `image/png`，
+/// 若解码失败则优雅保留原图；同时返回成功抽帧转换的动图数量。
+pub fn prepare_vision_images(images: &[EncodedTurnImage]) -> (Vec<EncodedTurnImage>, usize) {
+    let mut out = Vec::with_capacity(images.len());
+    let mut converted_count = 0usize;
+    for img in images {
+        if img.is_animated && img.media_type.eq_ignore_ascii_case("image/gif") {
+            if let Ok(raw) = B64.decode(img.data.as_bytes()) {
+                if let Some((png_bytes, sampled, total)) = extract_gif_keyframe_grid_png(&raw, 4) {
+                    let base_name = img
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("gif");
+                    out.push(EncodedTurnImage {
+                        kind: img.kind.clone(),
+                        media_type: "image/png".to_string(),
+                        data: B64.encode(&png_bytes),
+                        name: Some(format!(
+                            "{base_name} [动图关键帧网格: 按时间顺序截取 {sampled}/{total} 帧]"
+                        )),
+                        is_animated: true,
+                    });
+                    converted_count += 1;
+                    continue;
+                }
+            }
+        }
+        out.push(img.clone());
+    }
+    (out, converted_count)
+}
+
 /// SSRF 防护策略模式（与 `cfg.security.ssrf_mode` 一一对应）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SsrfMode {

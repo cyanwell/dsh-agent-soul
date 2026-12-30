@@ -448,6 +448,14 @@ function normalizeConfigView(raw) {
       intervalHours: Number((c.bili && c.bili.intervalHours) ?? 4),
       maxRunsPerDay: Number((c.bili && c.bili.maxRunsPerDay) ?? 3),
       shareToOwner: c.bili ? c.bili.shareToOwner !== false : true,
+      shareGroups: Array.isArray(c.bili && c.bili.shareGroups) ? c.bili.shareGroups.map(String) : [],
+      shareAtOwner: c.bili ? c.bili.shareAtOwner !== false : true,
+      maxSharesPerDay: Number((c.bili && c.bili.maxSharesPerDay) ?? 6),
+      shareAvoidDays: Number((c.bili && c.bili.shareAvoidDays) ?? 7),
+      shareIntervalMinMinutes: Number((c.bili && c.bili.shareIntervalMinMinutes) ?? 90),
+      shareIntervalMaxMinutes: Number((c.bili && c.bili.shareIntervalMaxMinutes) ?? 180),
+      shareWeightGroup: Number((c.bili && c.bili.shareWeightGroup) ?? 1),
+      shareWeightPrivate: Number((c.bili && c.bili.shareWeightPrivate) ?? 3),
     },
     song: {
       enabled: Boolean(c.song && c.song.enabled),
@@ -1764,8 +1772,15 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
             <label class="ab-chk"><input type="checkbox" data-bind="bili.enabled" data-type="bool"${d.bili.enabled ? ' checked' : ''}> 启用 B 站值守</label>
             <label class="ab-chk"><input type="checkbox" data-bind="bili.autoBrowse" data-type="bool"${d.bili.autoBrowse ? ' checked' : ''}> 自动浏览推荐</label>
             <label class="ab-chk"><input type="checkbox" data-bind="bili.shareToOwner" data-type="bool"${d.bili.shareToOwner ? ' checked' : ''}> 发现好视频分享给主人</label>
+            <label class="ab-chk"><input type="checkbox" data-bind="bili.shareAtOwner" data-type="bool"${d.bili.shareAtOwner ? ' checked' : ''}> 群分享时 @主人</label>
             <label class="ab-chk"><input type="checkbox" data-bind="song.enabled" data-type="bool"${d.song.enabled ? ' checked' : ''}> 启用 AI 翻唱</label>
             <label class="ab-chk"><input type="checkbox" data-bind="song.ownerOnly" data-type="bool"${d.song.ownerOnly ? ' checked' : ''}> 翻唱仅主人可用</label>
+          </div>
+          <div class="ab-form-grid" style="margin-top:8px">
+            <div class="as-field"><label class="as-label">分享目标群 (逗号分隔)</label><input class="as-input as-mono" data-bind="bili.shareGroups" data-type="list" value="${escapeHtml((d.bili.shareGroups || []).join(', '))}"></div>
+            <div class="as-field"><label class="as-label">每日分享上限</label><input class="as-input" type="number" data-bind="bili.maxSharesPerDay" data-type="int" value="${d.bili.maxSharesPerDay}"></div>
+            <div class="as-field"><label class="as-label">已分享去重天数</label><input class="as-input" type="number" data-bind="bili.shareAvoidDays" data-type="int" value="${d.bili.shareAvoidDays}"></div>
+            <div class="as-field"><label class="as-label">群 / 私聊分享权重</label><div style="display:flex;gap:6px"><input class="as-input" type="number" data-bind="bili.shareWeightGroup" data-type="int" value="${d.bili.shareWeightGroup}" title="群权重"><input class="as-input" type="number" data-bind="bili.shareWeightPrivate" data-type="int" value="${d.bili.shareWeightPrivate}" title="私聊权重"></div></div>
           </div>
         </div>
       `;

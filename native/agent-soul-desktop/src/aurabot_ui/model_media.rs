@@ -2343,6 +2343,164 @@ pub fn render_bili_song(
                     }
                 });
                 ui.end_row();
+
+                ui.label(bold_text(
+                    "分享群 / @主人",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    let mut groups_txt = state.draft_config.bili.share_groups.join(", ");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut groups_txt)
+                                .desired_width(220.0)
+                                .hint_text("分享目标群号，逗号分隔"),
+                        )
+                        .changed()
+                    {
+                        state.draft_config.bili.share_groups = groups_txt
+                            .split(|c: char| c == ',' || c == '，' || c.is_whitespace())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        state.mark_dirty();
+                    }
+                    if toggle_pill_switch(
+                        ui,
+                        &mut state.draft_config.bili.share_at_owner,
+                        "群分享时 @主人",
+                        tp.accent_warm,
+                    )
+                    .changed()
+                    {
+                        state.mark_dirty();
+                    }
+                });
+                ui.end_row();
+
+                ui.label(bold_text(
+                    "每日分享 / 去重天数",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    let mut mspd = state.draft_config.bili.max_shares_per_day as f32;
+                    let mspd_txt = format!("{:.0} 条/天", mspd);
+                    if themed_range_slider(
+                        ui,
+                        &tp,
+                        &mut mspd,
+                        0.0,
+                        30.0,
+                        1.0,
+                        &mspd_txt,
+                        tp.accent_warm,
+                    ) {
+                        state.draft_config.bili.max_shares_per_day = mspd.round() as u32;
+                        state.mark_dirty();
+                    }
+                    let mut avoid = state.draft_config.bili.share_avoid_days as f32;
+                    let avoid_txt = format!("{:.0} 天去重", avoid);
+                    if themed_range_slider(
+                        ui,
+                        &tp,
+                        &mut avoid,
+                        0.0,
+                        30.0,
+                        1.0,
+                        &avoid_txt,
+                        tp.accent_primary,
+                    ) {
+                        state.draft_config.bili.share_avoid_days = avoid.round() as u32;
+                        state.mark_dirty();
+                    }
+                });
+                ui.end_row();
+
+                ui.label(bold_text(
+                    "分享间隔 (最短 / 最长)",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    let mut smin = state.draft_config.bili.share_interval_min_minutes as f32;
+                    let smin_txt = format!("最短 {:.0} 分", smin);
+                    if themed_range_slider(
+                        ui,
+                        &tp,
+                        &mut smin,
+                        15.0,
+                        480.0,
+                        15.0,
+                        &smin_txt,
+                        tp.accent_primary,
+                    ) {
+                        state.draft_config.bili.share_interval_min_minutes = smin.round() as u32;
+                        state.draft_config.bili.share_interval_max_minutes = state
+                            .draft_config
+                            .bili
+                            .share_interval_max_minutes
+                            .max(state.draft_config.bili.share_interval_min_minutes);
+                        state.mark_dirty();
+                    }
+                    let mut smax = state.draft_config.bili.share_interval_max_minutes as f32;
+                    let smax_txt = format!("最长 {:.0} 分", smax);
+                    if themed_range_slider(
+                        ui,
+                        &tp,
+                        &mut smax,
+                        30.0,
+                        720.0,
+                        15.0,
+                        &smax_txt,
+                        tp.accent_secondary,
+                    ) {
+                        state.draft_config.bili.share_interval_max_minutes = (smax.round() as u32)
+                            .max(state.draft_config.bili.share_interval_min_minutes);
+                        state.mark_dirty();
+                    }
+                });
+                ui.end_row();
+
+                ui.label(bold_text(
+                    "分享权重 (群 / 私聊)",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    let mut wg = state.draft_config.bili.share_weight_group as f32;
+                    let wg_txt = format!("群权重 {:.0}", wg);
+                    if themed_range_slider(
+                        ui,
+                        &tp,
+                        &mut wg,
+                        0.0,
+                        10.0,
+                        1.0,
+                        &wg_txt,
+                        tp.accent_secondary,
+                    ) {
+                        state.draft_config.bili.share_weight_group = wg.round() as u32;
+                        state.mark_dirty();
+                    }
+                    let mut wp = state.draft_config.bili.share_weight_private as f32;
+                    let wp_txt = format!("私聊权重 {:.0}", wp);
+                    if themed_range_slider(
+                        ui,
+                        &tp,
+                        &mut wp,
+                        0.0,
+                        10.0,
+                        1.0,
+                        &wp_txt,
+                        tp.accent_warm,
+                    ) {
+                        state.draft_config.bili.share_weight_private = wp.round() as u32;
+                        state.mark_dirty();
+                    }
+                });
+                ui.end_row();
             });
 
         ui.add_space(8.0);
