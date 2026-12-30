@@ -1997,21 +1997,34 @@ pub fn render_proactive_mood(
                     tp.text_secondary,
                 ));
                 ui.horizontal_wrapped(|ui| {
+                    let is_unlimited = state.draft_config.speak_up.unlimited;
                     let mut mpd = state.draft_config.speak_up.max_per_day as f32;
-                    let mpd_txt = format!("{:.0} 次/天", mpd);
-                    if themed_range_slider(
-                        ui,
-                        &tp,
-                        &mut mpd,
-                        0.0,
-                        20.0,
-                        1.0,
-                        &mpd_txt,
-                        tp.accent_warm,
-                    ) {
-                        state.draft_config.speak_up.max_per_day = mpd.round() as u32;
-                        state.draft_config.outbound_policy.speak_up_max_per_day =
-                            state.draft_config.speak_up.max_per_day;
+                    let mpd_txt = if is_unlimited {
+                        "无上限".to_string()
+                    } else {
+                        format!("{:.0} 次/天", mpd)
+                    };
+                    ui.add_enabled_ui(!is_unlimited, |ui| {
+                        if themed_range_slider(
+                            ui,
+                            &tp,
+                            &mut mpd,
+                            0.0,
+                            20.0,
+                            1.0,
+                            &mpd_txt,
+                            tp.accent_warm,
+                        ) {
+                            state.draft_config.speak_up.max_per_day = mpd.round() as u32;
+                            state.draft_config.outbound_policy.speak_up_max_per_day =
+                                state.draft_config.speak_up.max_per_day;
+                            state.mark_dirty();
+                        }
+                    });
+                    if ui
+                        .checkbox(&mut state.draft_config.speak_up.unlimited, "无上限")
+                        .changed()
+                    {
                         state.mark_dirty();
                     }
                     let mut idle = state.draft_config.speak_up.idle_minutes as f32;
@@ -2072,6 +2085,32 @@ pub fn render_proactive_mood(
                     ) {
                         state.draft_config.speak_up.max_interval_minutes = (max_i.round() as u32)
                             .max(state.draft_config.speak_up.min_interval_minutes);
+                        state.mark_dirty();
+                    }
+                });
+                ui.end_row();
+
+                ui.label(bold_text(
+                    "搭话概率",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    let mut prob_pct = (state.draft_config.speak_up.probability.clamp(0.0, 1.0)
+                        * 100.0) as f32;
+                    let prob_txt = format!("{:.0}%", prob_pct);
+                    if themed_range_slider(
+                        ui,
+                        &tp,
+                        &mut prob_pct,
+                        0.0,
+                        100.0,
+                        5.0,
+                        &prob_txt,
+                        tp.accent_warm,
+                    ) {
+                        state.draft_config.speak_up.probability =
+                            ((prob_pct / 100.0).clamp(0.0, 1.0) as f64 * 100.0).round() / 100.0;
                         state.mark_dirty();
                     }
                 });

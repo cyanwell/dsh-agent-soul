@@ -656,6 +656,8 @@ pub struct SpeakUpConfig {
     pub min_interval_minutes: u32,
     pub max_interval_minutes: u32,
     pub max_per_day: u32,
+    pub unlimited: bool,
+    pub probability: f64,
     pub nudge: bool,
     pub awake_from: u8,
     pub awake_to: u8,
@@ -669,6 +671,8 @@ impl Default for SpeakUpConfig {
             min_interval_minutes: 90,
             max_interval_minutes: 240,
             max_per_day: 4,
+            unlimited: false,
+            probability: 0.3,
             nudge: true,
             awake_from: 8,
             awake_to: 23,
@@ -1364,6 +1368,7 @@ impl AurabotConfig {
             .max_interval_minutes
             .clamp(self.speak_up.min_interval_minutes, 2880);
         self.speak_up.max_per_day = self.speak_up.max_per_day.clamp(0, 20);
+        self.speak_up.probability = clamp_f64(self.speak_up.probability, 0.3, 0.0, 1.0);
         self.speak_up.awake_from = self.speak_up.awake_from.min(23);
         self.speak_up.awake_to = self.speak_up.awake_to.min(23);
         self.mood.half_life_hours = clamp_f64(self.mood.half_life_hours, 3.0, 0.25, 72.0);

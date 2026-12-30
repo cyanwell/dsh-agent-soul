@@ -26,8 +26,9 @@ use agent_soul_aurabot::chat::outbound_guard::{
 };
 use agent_soul_aurabot::chat::reply_parser::{parse_reply, ReplyAction, ReplyParseOptions};
 use agent_soul_aurabot::companion::{
-    default_character_ref_prompt, load_character_ref_images, load_turn_ref_image_by_token,
-    persist_turn_ref_images, ImageGenRequest, MemoryFileStore, MoodStore, ReferenceImageInput,
+    current_local_day_and_hour, default_character_ref_prompt, load_character_ref_images,
+    load_turn_ref_image_by_token, persist_turn_ref_images, random_unit_f64, ImageGenRequest,
+    MemoryFileStore, MoodStore, ReferenceImageInput, SpeakUpDecision, SpeakUpSchedulerState,
     StickerLibrary, TurnRefImageInfo,
 };
 use agent_soul_aurabot::config::{redact_secrets, AurabotConfig};
@@ -59,6 +60,7 @@ use crate::peer_probe::{connect_loopback, parse_loopback_http_url};
 
 const TURN_FLUSH_INTERVAL_MS: u64 = 400;
 const OUTBOX_FLUSH_INTERVAL_SECS: u64 = 10;
+const SPEAK_UP_CHECK_INTERVAL_SECS: u64 = 60;
 const CORE_TURN_TIMEOUT_SECS: u64 = 180;
 const TURN_IMAGES_TOTAL_TIMEOUT_SECS: u64 = 25;
 const VOICE_PAUSE_MS: u64 = 1200;
@@ -1442,18 +1444,120 @@ pub fn spawn_background_loops(
     });
 
     // 2. 10s Outbox 补发 + SnowLuma WebUI 状态轻探活循环
-    let rt_outbox = runtime;
+    let rt_outbox = runtime.clone();
+    let mut sd_outbox = shutdown_rx.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(OUTBOX_FLUSH_INTERVAL_SECS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    if *shutdown_rx.borrow() {
+                    if *sd_outbox.borrow() {
                         break;
                     }
                     let _ = flush_outbox(&rt_outbox).await;
                     rt_outbox.refresh_snowluma_probe_bg().await;
+                }
+                changed = sd_outbox.changed() => {
+                    if changed.is_err() || *sd_outbox.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    // 3. 60s 主动私聊搭话调度循环（消费 speakUp：空闲门槛、间隔窗口、清醒时段、每日上限/无上限与搭话概率）
+    let rt_speak = runtime;
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(SPEAK_UP_CHECK_INTERVAL_SECS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut sched = SpeakUpSchedulerState::new();
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    let cfg = rt_speak.api_state.config.read().clone();
+                    if !cfg.enabled || !cfg.speak_up.enabled {
+                        continue;
+                    }
+                    let owner_qq = cfg.owner_qq.trim().to_string();
+                    if owner_qq.is_empty() {
+                        continue;
+                    }
+                    let chat_id = format!("private:{owner_qq}");
+                    let last_entry = rt_speak
+                        .api_state
+                        .storage
+                        .list_chat_logs(Some(&chat_id), 1)
+                        .ok()
+                        .and_then(|mut rows| rows.pop());
+                    let last_chat_at_ms = last_entry.as_ref().map(|e| e.created_at_ms);
+                    let last_role = last_entry.as_ref().map(|e| e.role.as_str());
+                    let now = now_millis();
+                    let (day_key, local_hour) = current_local_day_and_hour();
+                    let decision = sched.evaluate_tick(
+                        &cfg,
+                        now,
+                        &day_key,
+                        local_hour,
+                        last_chat_at_ms,
+                        last_role,
+                        random_unit_f64(),
+                        random_unit_f64(),
+                    );
+                    if let SpeakUpDecision::Trigger {
+                        idle_minutes,
+                        is_nudge,
+                    } = decision
+                    {
+                        let owner_name = if cfg.owner_name.trim().is_empty() {
+                            "主人".to_string()
+                        } else {
+                            cfg.owner_name.trim().to_string()
+                        };
+                        let prompt_text = SpeakUpSchedulerState::build_prompt_text(
+                            idle_minutes,
+                            is_nudge,
+                            &owner_name,
+                        );
+                        let mut senders = HashSet::new();
+                        senders.insert(owner_qq.clone());
+                        let turn = TurnSnapshot {
+                            session_id: format!("aurabot:{chat_id}"),
+                            chat: ChatTarget::private(&owner_qq, &owner_name),
+                            senders,
+                            turn_has_owner: true,
+                            from_filtered_title: None,
+                            filtered_senders: HashSet::new(),
+                            filtered_message_ids: HashSet::new(),
+                            started_at_ms: now,
+                            prompt_text,
+                            media_segments: Vec::new(),
+                        };
+                        let delivered =
+                            process_proactive_speak_up_turn(rt_speak.clone(), turn).await;
+                        if delivered {
+                            sched.record_sent(&day_key);
+                            rt_speak.api_state.log_event(
+                                "info",
+                                "speak_up",
+                                "SPEAK_UP_SENT",
+                                &format!(
+                                    "主动私聊搭话已触发（空闲 {idle_minutes} 分，今日第 {} 次{}）",
+                                    sched.today_count,
+                                    if cfg.speak_up.unlimited {
+                                        " / 无上限"
+                                    } else {
+                                        ""
+                                    }
+                                ),
+                                Some(&chat_id),
+                            );
+                        }
+                    }
                 }
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
@@ -1463,6 +1567,20 @@ pub fn spawn_background_loops(
             }
         }
     });
+}
+
+/// 主动私聊搭话回合处理器：按 `chat_id` 串行执行，出站归因使用 `OutboundCause::Background`
+/// 以便完整接受 `OutboundPolicyGovernor`（Pass/Gate/Broker）与 Core Outbox 单租约门禁治理。
+pub async fn process_proactive_speak_up_turn(
+    runtime: AurabotRuntimeState,
+    turn: TurnSnapshot,
+) -> bool {
+    let chat_lock = runtime.chat_lock_for(&turn.chat.chat_id);
+    let _chat_guard = chat_lock.lock().await;
+    let Ok(_permit) = runtime.turn_semaphore.clone().acquire_owned().await else {
+        return false;
+    };
+    execute_turn_with_cause(&runtime, &turn, OutboundCause::Background).await
 }
 
 /// 对同一 `chat_id` 串行执行、跨聊天受信号量有界并发执行的回合处理器。
@@ -2331,6 +2449,15 @@ async fn fetch_group_members_cached(
 
 /// 执行单个 `TurnSnapshot`：组装 prompt → 调 Core `/api/internal/aurabot/turn` → 解析回复 → 顺序投递 → 落库。
 pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapshot) -> bool {
+    execute_turn_with_cause(runtime, turn, OutboundCause::Reply).await
+}
+
+/// 带显式出站归因（`Reply` 或 `Background`）的回合执行核心。
+pub async fn execute_turn_with_cause(
+    runtime: &AurabotRuntimeState,
+    turn: &TurnSnapshot,
+    cause: OutboundCause,
+) -> bool {
     let cfg = runtime.api_state.config.read().clone();
     if !cfg.enabled {
         return false;
@@ -2500,7 +2627,7 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
         return false;
     }
 
-    let gateway = OneBotOutboxGateway::new(runtime.clone(), OutboundCause::Reply);
+    let gateway = OneBotOutboxGateway::new(runtime.clone(), cause);
     let voice_dir = runtime.aurabot_dir.join("voice-cache");
     let stickers_dir = runtime.aurabot_dir.join("stickers");
     let bot_qq = runtime.effective_bot_qq(&cfg);
