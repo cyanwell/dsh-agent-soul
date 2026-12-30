@@ -229,6 +229,21 @@
       "entry": "mobile/MEMSYNC-PROTOCOL.md"
     },
     {
+      "id": "CTX-03",
+      "priority": "P1",
+      "phase": "设备联测",
+      "owner": "记忆系统",
+      "title": "跨会话接续与独立验证",
+      "depends": [
+        "APP-01"
+      ],
+      "current": "直接接续可核实唯一编号、同名条件和明确别称。BGE 对照中 D09 证据找齐从 486 到 703，改进 232 题，回退 15 题。",
+      "next": "重点复核三字段接续、英语省略和数字更正的保真度。分别保留本机句窗复验、检索与外部答卷。",
+      "accept": "相同预算逐题记录收益与损失。来源不能跨越授权，撤回不得复活，普通单题与首条结果保持一致。",
+      "rollback": "关闭 AGENT_SOUL_ECHO_CONTINUATION 后重启检索进程，使用已有顺序。",
+      "entry": "src/memory/echo-continuation.mjs"
+    },
+    {
       "id": "SHIP-01",
       "priority": "P0",
       "phase": "稳定晋级",
@@ -242,7 +257,8 @@
         "UI-02",
         "UI-03",
         "CTX-02",
-        "LAB-01"
+        "LAB-01",
+        "CTX-03"
       ],
       "current": "后续开发以 v4main 预览线为准，ASstable 保留为稳定线。",
       "next": "收齐对应客户端的预览实测、问题记录、独立评审、回滚和制品摘要。",

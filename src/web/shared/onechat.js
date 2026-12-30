@@ -403,7 +403,14 @@ function pickSources(){
     if(result.ok&&!suggestion)quotes.append(el('small','已查 '+result.scanned+' 帧。'+
       (result.truncated?'仅检查了最近一段历史。':'')+(searching?'按关键词与证据覆盖排列。':'列出最近的原话。')));
     if(!result.ok||!rows?.length){quotes.append(el('p',result.ok?'没有匹配的可用原话，可换个关键词或话题。':fail(result)));return;}
-    if(suggestion)quotes.append(el('p','按线索覆盖和篇幅排列。相关不代表足以作答，默认不勾选。'));
+    if(suggestion){
+          if(result.grantsPermission!==false||result.requiresSelection!==true){
+            quotes.append(el('p','当前服务未返回可核验的候选原话。'));return;
+          }
+          quotes.append(el('p',Number.isSafeInteger(result.scanned)
+            ?'接续查证已检查 '+result.scanned+' 条记录。'+(result.partial?'部分材料不完整。':'')+'请核对原话后手动选择。'
+            :'按线索覆盖和篇幅排列。请核对原话后手动选择。'));
+        }
     for(const ref of rows){
       const line=el('label',null,'oc-option'),box=el('input');box.type='checkbox';
       box.checked=refs.some(x=>x.stamp===ref.stamp);box.disabled=!!ref.tooLong;

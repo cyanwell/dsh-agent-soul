@@ -440,6 +440,25 @@ export function createUpdateChecker(opts = {}) {
     }
     // stable 轨优先匹配 target_commitish === 'ASstable' 的正式版；若列表中无 ASstable 命中，
     // 回退匹配 draft===false && prerelease===false 的最高 SemVer 正式版，不因单条或分支标签漏版本。
+    // GitHub returns the default branch in target_commitish for some existing
+    // tags. A newer *formal* desktop tag is still eligible when both the
+    // signed bundle and its checksum live under that exact first-party tag.
+    // Custom feeds retain the explicit branch policy.
+    if (channel === 'stable' && /^https:\/\/api\.github\.com\/repos\/cyanwell\/dsh-agent-soul\/releases(?:\?[^#]*)?$/i.test(releaseUrl)) {
+      const official = payload.filter(r => {
+        if (!isStableFormalRelease(r) || r.prerelease !== false || r.draft !== false ||
+            !/^v\d+\.\d+\.\d+$/.test(r.tag_name || '')) return false;
+        const version = r.tag_name.slice(1);
+        const base = `https://github.com/cyanwell/dsh-agent-soul/releases/download/${r.tag_name}/`;
+        const names = new Set((Array.isArray(r.assets) ? r.assets : []).filter(a =>
+          a && a.state === 'uploaded' && a.browser_download_url === base + a.name &&
+          Number.isSafeInteger(a.size) && a.size > 0 && /^sha256:[\da-f]{64}$/i.test(a.digest || '')
+        ).map(a => a.name));
+        return (names.has(`AgentSoul-Setup-${version}.exe`) || names.has(`AgentSoul-${version}-portable.zip`)) &&
+          (names.has(`SHA256SUMS-${version}.txt`) || names.has('SHA256SUMS.txt'));
+      });
+      if (official.length) return sortReleasesBySemverDesc(official)[0];
+    }
     const strictHits = payload.filter(strictMatches);
     if (strictHits.length > 0) {
       return sortReleasesBySemverDesc(strictHits)[0] || null;

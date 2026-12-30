@@ -11,6 +11,7 @@
 import { embeddingIdentity, matchesRegisteredSpace, getFallbackProvider } from './echo-vector-space.mjs';
 import { buildSearchText, isCjkChar } from './search.mjs';
 import { stripPromptWrappers } from './echo-injection-guard.mjs';
+import { continueFromStore } from '../memory/echo-continuation.mjs';
 import { computeZScore } from './echo-isotropy.mjs';
 import {
   EXTENDED_EN_STOP_WORDS,
@@ -9122,6 +9123,7 @@ async function searchHybridOnConnection(db, q, options) {
     ...(item.evidenceScore !== undefined ? { evidenceScore: item.evidenceScore } : {}),
     ...(item.rankScore !== undefined ? { rankScore: item.rankScore } : {}),
     ...(item.retrievalRole ? { retrievalRole: item.retrievalRole } : {}),
+    ...(item.continuationAnchor ? { continuationAnchor: item.continuationAnchor } : {}),
     ...(item.relationalProvenance ? { relationalProvenance: item.relationalProvenance } : {}),
     ...(item.residualSecondHopScore !== undefined ? { residualSecondHopScore: item.residualSecondHopScore } : {}),
     ...(item.residualCosine !== undefined ? { residualCosine: item.residualCosine } : {}),
@@ -9194,6 +9196,57 @@ async function searchHybridOnConnection(db, q, options) {
   // (strictly NEVER mutates crag.verdict / confidence / abstained / cragState / locks!)
   const epistemicHint = crag?.epistemicHint ?? computeEpistemicHint(q, crag, preSignedCandidates);
 
+  // Post-gate only. Keep scope, authority, temporal cuts and top-1 intact.
+  const continuation = continueFromStore(db, q, rankedCandidates, {
+    limit: Number.isSafeInteger(opts.continuationLimit)
+      ? Math.max(1, Math.min(limit, opts.continuationLimit)) : limit,
+    protectedPtr: deonticGuard?.evidencePtr,
+    trusted: hasExplicitViewer && !nonOwner && opts.viewer?.role === 'owner' &&
+      viewer?.role === 'owner' && viewer.scene === 'direct',
+    disabled: crag.abstained || crag.conflicts?.length > 0 || opts.continuation === false ||
+      opts.includeQuarantined === true || opts.includeTranscripts === true ||
+      !!opts.bitemporalCut || !!opts.bitemporalResolution || !!opts.unresolvedConflicts?.length ||
+      process.env.AGENT_SOUL_ECHO_CONTINUATION === '0' || !!temporalSpec.ordinalAnchor ||
+      opts.includeNonDialogue === true || !!opts.rerankerFn || opts.includeInjected === true,
+    // Reuse the authorised local FTS path, never the embedder, the LLM or
+    // the external reranker. A child query may only narrow the parent.
+    lookup: opts.enableBridgeTwoHop === false || opts.continuationLookup === false ||
+      opts.signal?.aborted || !!opts.bitemporalEdges?.length || intent.hasNegation ||
+      deonticGuard?.triggered || opts.includeAttempts === true ? null : (label, anchor, _scope, accepts) => {
+      const probe = { ...opts, echoSourceId: anchor.echoSourceId, ftsCandidateLimit: 30, limit: 8 };
+      const child = classifyQueryIntent(label);
+      const parts = extractQueryUnits(label, child);
+      overlapState.set(parts, { score: compileSingleDocumentBm25f(label), memo: new Map() });
+      const hygiene = { ...hygieneCtx, quarantinedSet: loadActiveQuarantinedSet(db),
+        filtered: { total: 0, injection: 0, secondhand_transcript: 0, quarantined: 0 } };
+      const found = searchFtsChannel(db, label, child, parts, probe, viewerCtx, hygiene);
+      if (!found.status.available || found.status.degraded || found.items.length >= probe.limit) return [];
+      const filtered = found.items.filter(item => withinRetrievalScope(item, probe) &&
+        accepts(item) && !checkNegativeConditionForCandidate(item.ptr, null, item.text, q, conditionCtx));
+      if (filtered.length < 2 || filtered.length > 6) return [];
+      const collisions = new Map();
+      if (filtered.some(r => isPointerAmbiguousInDb(db, r.ptr, collisions))) return [];
+      const pool = fuseHybridCandidates({
+        ftsItems: filtered, weights: { fts: 1, vector: 0, ledger: 0 }, query: label, intent: child,
+        selectionLimit: probe.limit, k: effRrfK, supersededMap: ledgerRes.supersededMap,
+        supersededPenalty: opts.supersededPenalty, batchTemplateSignatures,
+      });
+      refreshLedgerEvidence(db, [], [], pool, probe, viewerCtx, hygiene);
+      if (pool.length !== filtered.length || pool.some(row => row.superseded || row.suppressedBy)) return [];
+      const gate = evaluateCragGate({ query: label, intent: child, candidates: pool,
+        geometry: effectiveCragGeometry(pool), thresholds: cragContext.thresholds, k: effRrfK });
+      if (gate.abstained || gate.conflicts?.length) return [];
+      // Do not export rank, confidence or matched lexical spans from the
+      // implicit label as if the caller had explicitly asked about it.
+      return filtered.map(item => ({
+        key: item.key, kind: item.kind, surface: item.surface, ptr: item.ptr, session: item.session,
+        seq: item.seq, t: item.t, role: item.role, wordOrd: item.wordOrd, echoSourceId: item.echoSourceId,
+        text: item.text, snippet: item.snippet, channels: ['fts'], ranks: {}, authority: 'echo_word',
+        score: 0, rrfScore: 0, overlap: evaluateTextOverlap(item.text, intent, units),
+      }));
+    },
+  });
+  rankedCandidates = continuation.items;
   const finalResults = crag.abstained
     ? []
     : rankedCandidates.slice(0, limit).map((item) => cleanResultItem({
@@ -9293,6 +9346,7 @@ async function searchHybridOnConnection(db, q, options) {
     ...(derivedClueLayerDiag ? { derivedClueLayer: derivedClueLayerDiag } : {}),
     ...(bitemporalDiagnostics ? { bitemporalDiagnostics } : {}),
     ...(structuralAnchors ? { structuralAnchors } : {}),
+    ...(continuation.summary.active ? { continuation: continuation.summary } : {}),
     mathKernelProvenance: mathKernelOut.summary,
     crag,
     ...(deonticGuard ? { deonticGuard } : {}),

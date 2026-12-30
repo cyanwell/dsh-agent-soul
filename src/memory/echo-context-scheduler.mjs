@@ -5,6 +5,7 @@ import {compileQueryCoverage, compileAnswerInheritance, extractContentTerms, est
 import {minimumProof} from './echo-proof.mjs';
 import {usableAnchors} from './echo-context-evidence.mjs';
 export {eligibleAnchor,isDialogueFrame,usableAnchors} from './echo-context-evidence.mjs';
+import {isContinuationQuery} from './echo-continuation.mjs';
 import {topicAction,titleUse} from './onechat-intent.mjs';
 
 const authored = s=>String(s??'').split(/\r?\n\r?\n(?:【万我建议】|\[Wanwo suggestions\])\r?\n/u,1)[0];
@@ -137,7 +138,7 @@ export function scheduleContext(links,{topicId,lookup,readFrames,budget=900}={})
 // Suggestions are evaluated only on request. The shortlist comes from the same
 // bounded reverse index used for routing. Text remains local until a user
 // selects a quote and the live source is validated again at dispatch time.
-export function proposeContext(query,{index,topicId,lookup,readFrames,budget=900}={}) {
+export function proposeContext(query,{index,topicId,lookup,readFrames,readWindow,budget=900}={}) {
   const q=String(query||'').trim().slice(0,768);
   if(!q)return {items:[],visits:0,consumed:0,reason:'no-query'};
   const route=index.route(q);
@@ -145,11 +146,38 @@ export function proposeContext(query,{index,topicId,lookup,readFrames,budget=900
   const score=compileQueryCoverage(q,{skipReverse:true,maxTextChars:1600});
   const check=compileAnswerInheritance(q);
   const candidates=[];
+  const deeper=typeof readWindow==='function'&&isContinuationQuery(q)&&process.env.AGENT_SOUL_ECHO_CONTINUATION!=='0';
+  let scanned=0,partial=false;
   for(const hit of route.options.slice(0,4)){
     if(hit.id===topicId)continue;
     const src=lookup(hit.id);
     if(!src||src.archived)continue;
-    for(const row of usableAnchors(readFrames(src)).slice(-8)){
+    // Reopen only explicitly enrolled and authorized topics. Do not fall
+    // back to a shorter (potentially stale) suffix after a failed live read.
+    let window;
+    if(deeper){
+      try{window=readWindow(src)}catch{partial=true;continue}
+      if(!window||!Array.isArray(window.frames)||window.frames.length>1024){partial=true;continue}
+      partial ||= !!window.truncated;
+    }
+    const frames=deeper?window.frames:readFrames(src);
+    scanned+=frames.length;
+    const eligible=usableAnchors(frames);
+    let pool=eligible.slice(-8);
+    if(deeper&&eligible.length>8){
+      const termsQ=terms.slice(0,32);
+      const older=[];
+      for(const frame of eligible.slice(0,-8)){
+        if(frame.text.length>3600)continue;
+        const body=clean(authored(frame.text));
+        let matches=0;
+        for(const cue of termsQ)if(body.includes(cue))matches++;
+        if(matches)older.push({frame,matches});
+      }
+      older.sort((a,b)=>b.matches-a.matches||b.frame.seq-a.frame.seq);
+      pool=pool.concat(older.slice(0,16).map(x=>x.frame));
+    }
+    for(const row of pool){
       const text=row.text;
       if(text.length>3600)continue;
       const cues=new Set(topicTerms(text));
@@ -176,6 +204,7 @@ export function proposeContext(query,{index,topicId,lookup,readFrames,budget=900
   const prefer=new Set(pack.complete?pack.selected:[]);
   const items=ordered.slice(0,8).map((r,i)=>({...r,suggested:prefer.has(String(i))}));
   return {items,visits:route.visits||0,exhausted:!!route.exhausted,
+    ...(deeper?{scanned,partial,windowLimit:1024}:{}),
     consumed:0,requiresSelection:true,grantsPermission:false,
     reason:!items.length?'no-evidence':pack.complete?'covered-cues':'partial-cues'};
 }

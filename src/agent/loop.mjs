@@ -36,6 +36,7 @@ import { TIME_AWARENESS_MANUAL_NOTE, formatCheckpointTailAge } from './checkpoin
 import { syncSessionThreads, loadThreadSidecar } from './session-threads.mjs';
 import { indexDbPath } from '../db/meta-path.mjs';
 import { syncNativeSessionToEcho } from '../memory/v4-self-echo-sync.mjs';
+import { continuationViewer } from '../memory/echo-local-turn.mjs';
 import { classifyHuanqiTargetSession } from '../organs/huanqi-native-compact.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
 import { createProcessGuard } from './process-guard.mjs';
@@ -3137,6 +3138,7 @@ export class AgentLoop {
           const rawEchoPromise = Promise.resolve().then(() => this.__echoKernel.recall({
             sessionId,
             query: latestUserText,
+            ...continuationViewer(turnOpts, turnSecurityContext, sessionId, latestUserText),
             stage: 'auto',
             limit: 4,
             channel: turnOpts?.channel || null,

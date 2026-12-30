@@ -151,7 +151,8 @@ export async function runMemoryEternal({ documents, queries, scopeMode = 'global
           },
           { dedup: false },
         );
-        if (res?.ok && res.path) {
+        if (process.env.AGENTSOUL_BENCH_STRICT === '1' && (!res?.ok || !res.path)) throw new Error('vault write rejected at '+d.id);
+      if (res?.ok && res.path) {
           pathToDocId.set(res.path, d.id);
           writtenPaths.push(res.path);
         }
@@ -207,7 +208,7 @@ export async function runMemoryEternal({ documents, queries, scopeMode = 'global
               hits.push({ id: origId, score: Number(Number(h.score || 0).toFixed(6)) });
             }
           }
-        } catch { /* empty */ }
+        } catch (err) { if (process.env.AGENTSOUL_BENCH_STRICT === '1') throw err; }
       }
       results.push({
         queryId: q.id,
@@ -240,7 +241,7 @@ export async function runDshMneme({ documents, queries, scopeMode = 'global_corp
   const { storeMod, svcMod, viMod } = await loadMneme();
   const runDir = ensureCleanDir('dsh-mneme');
   const scoped = scopeMode === 'scoped_to_target_doc';
-  const modelHash = bgeHub ? `${bgeHub.meta.modelId}#bge512` : 'none';
+  const modelHash = bgeHub ? `${bgeHub.meta.modelId}#${bgeHub.dim===512?"bge512":"dim"+bgeHub.dim}` : 'none';
 
   const t0 = performance.now();
   const openedStores = [];
@@ -340,7 +341,7 @@ export async function runDshMneme({ documents, queries, scopeMode = 'global_corp
               hits.push({ id: origId, score: Number(Number(h.score ?? h.similarity ?? 0).toFixed(6)) });
             }
           }
-        } catch { /* empty */ }
+        } catch (err) { if (process.env.AGENTSOUL_BENCH_STRICT === '1') throw err; }
       }
       results.push({
         queryId: q.id,
@@ -475,7 +476,7 @@ export async function runStrataGate({ documents, queries, scopeMode = 'global_co
           if (eid && !evtIdToDocId.has(eid)) {
             evtIdToDocId.set(eid, d.id);
           }
-        } catch { /* skip malformed */ }
+        } catch (err) { if (process.env.AGENTSOUL_BENCH_STRICT === '1') throw err; }
       }
       scopeStores.set(sc, { sg, evtIdToDocId });
     }
@@ -499,7 +500,7 @@ export async function runStrataGate({ documents, queries, scopeMode = 'global_co
               hits.push({ id: origId, score: Number(Number(h.score || 0).toFixed(6)) });
             }
           }
-        } catch { /* empty */ }
+        } catch (err) { if (process.env.AGENTSOUL_BENCH_STRICT === '1') throw err; }
       }
       results.push({
         queryId: q.id,
@@ -614,6 +615,7 @@ export async function runDshMnemon({ documents, queries, scopeMode = 'global_cor
             ['--data-dir', runDir, '--store', entry.storeName, 'recall', qStr, '--limit', String(topK), '--verbose'],
             { encoding: 'utf8', windowsHide: true, timeout: 20_000 },
           );
+          if (process.env.AGENTSOUL_BENCH_STRICT === '1' && (recRes.status !== 0 || !recRes.stdout)) throw new Error('mnemon recall failed at '+q.id);
           if (recRes.status === 0 && recRes.stdout) {
             try {
               const parsed = JSON.parse(recRes.stdout);
@@ -639,7 +641,7 @@ export async function runDshMnemon({ documents, queries, scopeMode = 'global_cor
                   });
                 }
               }
-            } catch { /* ignore non-JSON */ }
+            } catch (err) { if (process.env.AGENTSOUL_BENCH_STRICT === '1') throw err; }
           }
         }
       }
@@ -745,7 +747,7 @@ export async function runMemoryLanceDbPro({ documents, queries, scopeMode = 'glo
             hits.push({ id: origId, score: Number(Number(h.score || 0).toFixed(6)) });
           }
         }
-      } catch { /* empty */ }
+      } catch (err) { if (process.env.AGENTSOUL_BENCH_STRICT === '1') throw err; }
       results.push({
         queryId: q.id,
         abstained: hits.length === 0,

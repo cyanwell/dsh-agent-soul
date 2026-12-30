@@ -86,6 +86,8 @@ import { isHuanqiRoutePath, handleHuanqiRoutes } from './routes/huanqi-routes.mj
 import { isSystemV3RoutePath, handleSystemV3Routes } from './routes/system-v3-routes.mjs';
 import { createEchoWorkspaceRoute } from './routes/echo-workspace.mjs';
 import { makeOneChatRoutes } from './routes/onechat-routes.mjs';
+import { localRecallRequest } from '../memory/echo-local-turn.mjs';
+import { OWNER_VIEWER } from '../security/audience-policy.mjs';
 import { isComposerAssistRoutePath, handleComposerAssistRoutes } from './routes/composer-assist-routes.mjs';
 import { handleRerankerHttp } from './reranker-http.mjs';
 import { isArtifactsPath, handleArtifactsHttp, redactArtifactText } from './artifacts-http.mjs';
@@ -2811,6 +2813,17 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
         }
       }
 
+      // Native clients omit Origin. An explicit browser Origin must match
+      // the exact loopback host and port. URL tokens never qualify.
+      const verifiedEchoCaller = () => {
+        if (!isLoopbackReq(req) || !auth.okHeaderOnly(req) || readonlyEnabled() ||
+            !isStrictWave7Origin(req, actualPort, { requireOrigin: false }) ||
+            req.headers?.['x-host-instance-id'] || url.searchParams.has('requesterInstanceId')) return false;
+        try {
+          return typeof resolveWave7HostContext !== 'function' ||
+            !resolveWave7HostContext(req, url)?.authenticatedHostInstanceId;
+        } catch { return false; }
+      };
       const isWave7CoordRoute = isWave7HarnessPath(p) || isWave7FederationPath(p);
       if (isWave7CoordRoute || isFederationPath(p)) {
         // Wave 7 敏感读/写路由全量强制本机 loopback；传统联邦写路由同步强制 loopback
@@ -3708,6 +3721,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           }, { 'Cache-Control': 'no-store' });
         }
         const handled = await handleEchoQueryHttp(req, res, {
+          ...(p === '/api/echo/hybrid-search' && verifiedEchoCaller() ? { viewer: OWNER_VIEWER } : {}),
           config,
           hmmTracker,
           hmmDispatcher: pulseDispatcher,
@@ -6717,13 +6731,17 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           ? 1
           : undefined;
 
+        const directRecall = !isCompanionProfile && !continueTurn && verifiedEchoCaller()
+          ? localRecallRequest(sessionId, text) : {};
         const nestedTurnOpts = {
+          ...directRecall,
           ...(onDelegateToBackend ? { onDelegateToBackend } : {}),
           ...(turnImages.length ? { latestImages: turnImages } : {}),
         };
-        const hasNestedTurnOpts = Object.keys(nestedTurnOpts).length > 0;
+        const hasNestedTurnOpts = Reflect.ownKeys(nestedTurnOpts).length > 0;
 
         const sharedExtraTurnOpts = {
+          ...directRecall,
           ...(reqProfile ? { profile: reqProfile } : {}),
           ...(parsedMaxOutputTokens !== undefined ? { maxOutputTokens: parsedMaxOutputTokens } : {}),
           ...(reqToolPolicy ? { toolPolicy: reqToolPolicy } : {}),

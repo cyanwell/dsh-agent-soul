@@ -243,7 +243,8 @@ export function createOneChat({store,harnessRuntime,workspace,dataDir,readonly=(
   function recommend({text,topic}){
     if(typeof text!=='string'||!text.trim()||text.length>24000)failure('INVALID_MESSAGE',400);
     if(topic)requireTopic(topic);
-    return contextScope.propose(text,{index,topicId:topic,lookup,readFrames:t=>readRecent(store,t.sessionId)});
+    return contextScope.propose(text,{index,topicId:topic,lookup,readFrames:t=>readRecent(store,t.sessionId),
+      readWindow:t=>sourceWindow(t)});
   }
   function previewContext({topic,refs}){
     const plan=context(topic?requireTopic(topic):{id:''},refs);

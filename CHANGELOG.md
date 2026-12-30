@@ -1,3 +1,11 @@
+## [4.6.5-preview.2] — 跨会话接续与记忆十项全能 S2
+
+- ECHO 支持同源、同工作区的跨会话原件补查。本机直接对话按当前问题核实唯一标识与明确别称，保留首条原话和原有弃答。
+- OneChat 的「找依据」支持从当前草稿查找较早的原话。用户选择后，发送和工具执行前仍要重验来源。
+- 统一官方历史稳定标签的下载选包，保留自定义源的分支检查。修正旧记忆治理报告的单路向量标签。
+- [记忆十项全能 S2](https://agentsoul.ink/benchmarks) 提供均衡题库、可复核原话与两种配置的对照。二进制反射弧仍在独立试验。
+- [预览说明](docs/releases/release-notes-4.6.5-preview.2.md)
+
 ## [4.6.5-preview.1] — 三级外观与 OneChat 本地预览
 
 - 分离界面预设、主题与壁纸，统一经典工作台、Tide R2 和 ION 的适配规范。
@@ -203,7 +211,7 @@ AgentSoul v4.3.0（正式稳定版，同步发布至 `ASstable` 与 `v4main`，�
   - **三大极限数理模块**：新建 `src/db/echo-residual-hop.mjs`（MGS2 正交残差二跳 + 6 维证据校准 + 单调子模覆盖）、`src/db/echo-structural-anchors.mjs`（100% 领域无关的双通道公式 `rawCanonical + ASTSkeleton` + 表格行列结构键 + 同文档引文共指屏障 + 6 域 BM25F + 无隐藏顺序 Kahn/Beam/2-opt 局部路径重建）、`src/memory/echo-offline-rsi.mjs`（簇级三分零泄漏 + 封闭白名单防安全参数绕过 + Maurer-Pontil 经验 Bernstein / PAC-Bayes 晋级门 + `lockedHoldout` 防重解封 + 原子落盘回滚），并在 `working-set.mjs` 落地工作集新颖度 $\nu(q \mid H)$ 与 Schmitt 双阈值滞回防振荡；
   - **六臂预注册消融**：`benchmarks/v3/echo-ablation-runner.mjs` 新增 `runEchoSixArmAblation`（`A0` 真 pre-SCC 基线 + `A1..A5`，锁死 `H=6` 与强制预注册 SHA-256 校验，保留旧 `runEchoAblation` 零破坏）。
 - **Unified Benchmark v4.0（3,000 题国际六赛道 + 整篇真实 arXiv 论文无文件纯记忆重拼）与同尺开源竞品框架**：
-  - `benchmarks/v4/` 完整落地 3,000 题六赛道编译器、冻结语料校验器（`T1 LongMemEval 500 + T2 LoCoMo 1,986 + T3 CN-CausalChain 300 + T4 Golden 80 + T5 BEAM 100K 80 + T6 Paper-Reconstruct 54`）、真闭包防作弊沙箱 + 全文接地评测器（RFC §4 完整五维指标）与同尺开源竞品框架（`rank-bm25 0.2.2` / `qdrant-client 1.20.1` / `mem0ai 2.2.1` 共享真实 `BAAI/bge-small-zh-v1.5` 512d 本地向量）；
+  - `benchmarks/v4/` 完整落地 3,000 题六赛道编译器、冻结语料校验器（`T1 LongMemEval 500 + T2 LoCoMo 1,986 + T3 CN-CausalChain 300 + T4 Golden 80 + T5 BEAM 100K 80 + T6 Paper-Reconstruct 54`）、真闭包防作弊沙箱 + 全文接地评测器（RFC `4 完整五维指标）与同尺开源竞品框架（`rank-bm25 0.2.2` / `qdrant-client 1.20.1` / `mem0ai 2.2.1` 共享真实 `BAAI/bge-small-zh-v1.5` 512d 本地向量）；
   - 100% 通用学术骨架同尺实测（`v4-competitors-final-430.json`）：T6 整篇论文无文件重拼 **5 维综合 `98.06%`**（覆盖 / `C_micro` / `FullRec` `100%`、顺序 $\tau$ `98.41%`、ROUGE-L `91.91%`、公式+数字 `100%`、三模态 `F_joint` `97.23%`、溯源 `100%`、跨论文串味 `0%`，对照竞品 `bm25 48.44%` / `hybrid_rrf 40.76%` / `mem0_local 35.34%`）；T6-54Q **`87.04%`**（D6 拒答 100% 召回 / 100% 精确）；T4 Golden 80 **`MRR@10 98.44% / StaleSup 93.75% / NegTop1 100% / AbsRec 100% / 真 AbsPrec 94.12%`**；同步更新 `benchmarks/v3` 35 批审定数据与 ZIP 内外一致性门禁。
 - **桌面端终末纪元 · Endfield 工业战术美学与 144Hz 零空转微动效**：
   - 新增第 13 旗舰主题 `ThemeId::EndfieldIndustrial`（`16 终末`）、第 8 通用表面工艺 `SurfaceStyleOverride::TacticalHud`（非对称微切角 `[2, 14, 2, 14]`、1.15px 锐利边线、0 Kawase 模糊、HiDPI 24pt 纯算术 SDF 微点阵与单次 45° 扫光，修复 GLSL 330 Core `pow` UB）及 `StageWidgetStyle::EndfieldTelemetry`；新增 `INSTRUMENT_SNAP` / `SCANLINE_SWEEP` 闭式弹簧与 240ms 栅格切页转场，严格收敛回落 **0Hz 静止守恒**（桌面端单测 473/473 PASS，0 warnings，独立红队 0 P0 / 0 P1 放行）。

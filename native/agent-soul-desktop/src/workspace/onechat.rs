@@ -82,6 +82,8 @@ struct Anchor {
     too_long: bool,
     #[serde(default)]
     parents: Vec<u64>,
+    #[serde(default)]
+    issue: Option<String>,
 }
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -166,6 +168,7 @@ enum Op {
     Send,
     Modify(bool),
     Advice(String),
+    Recommend(Option<String>, String),
     Forget,
 }
 struct Pending {
@@ -186,6 +189,7 @@ pub(super) struct OneChatState {
     message: String,
     quotes: Vec<Anchor>,
     quote_source: Option<String>,
+    proposed_for: Option<String>,
     quote_filter: String,
     choice: Vec<String>,
     choose: bool,
@@ -208,6 +212,7 @@ impl Default for OneChatState {
             message: String::new(),
             quotes: vec![],
             quote_source: None,
+            proposed_for: None,
             quote_filter: String::new(),
             choice: vec![],
             choose: false,
@@ -264,6 +269,7 @@ impl OneChatState {
         self.snapshot.messages.clear();
         self.quotes.clear();
         self.quote_source = None;
+        self.proposed_for = None;
         self.quote_filter.clear();
         self.message.clear();
         self.fresh = false;
@@ -323,6 +329,44 @@ impl OneChatState {
                     self.message = "响应格式不匹配，请核对内核版本。".to_owned();
                     self.fresh = false;
                     self.refresh = Some(Instant::now() + Duration::from_secs(18));
+                }
+            }
+            Op::Recommend(target, draft) => {
+                if target != self.topic || draft != self.draft.text || !self.fresh {
+                    self.message = "草稿或话题已变化，请重新找依据。".into();
+                    return;
+                }
+                self.quotes.clear();
+                self.quote_source = None;
+                self.proposed_for = None;
+                if reply["requiresSelection"] != true || reply["grantsPermission"] != false {
+                    self.message = "未获得可核对的候选原话。".into();
+                    return;
+                }
+                self.quotes = serde_json::from_value::<Vec<Anchor>>(reply["items"].clone())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|row| {
+                        self.topic.as_ref() != Some(&row.topic)
+                            && self.snapshot.topics.iter().any(|t| t.id == row.topic)
+                            && !row.too_long
+                            && row.text.as_ref().is_some_and(|s| !s.trim().is_empty())
+                            && !row.stamp.is_empty()
+                    })
+                    .take(8)
+                    .collect();
+                self.quotes.reverse();
+                if self.quotes.is_empty() {
+                    self.message = "没有找到可用的原话，可以在来源话题里按关键词核查。".into();
+                } else {
+                    self.show_topics = false;
+                    self.proposed_for = Some(draft);
+                    self.message = if reply["partial"] == true {
+                        "仅检查了部分历史。请核对来源，再选择本轮引文。"
+                    } else {
+                        "候选原话只在本机显示。点「加入」才会引用，发送前重新核验。"
+                    }
+                    .into();
                 }
             }
             Op::Quotes => {
@@ -529,6 +573,7 @@ impl OneChatState {
         }
         if let Some(id) = quote {
             self.quote_filter.clear();
+            self.proposed_for = None;
             self.quote_source = Some(id);
             self.search_quotes(api);
         }
@@ -650,7 +695,23 @@ impl OneChatState {
             self.controls(ui, api, r);
         }
         let answering = run.as_ref().is_some_and(Run::needs_reply);
-        if let Some(source) = self.quote_source.clone() {
+        if self
+            .proposed_for
+            .as_ref()
+            .is_some_and(|d| d != &self.draft.text)
+            || !self.fresh
+        {
+            self.proposed_for = None;
+            if self.quote_source.is_none() {
+                self.quotes.clear();
+            }
+        }
+        let proposing = self.proposed_for.is_some();
+        if let Some(source) = self
+            .quote_source
+            .clone()
+            .or_else(|| proposing.then(String::new))
+        {
             let name = self
                 .snapshot
                 .topics
@@ -663,22 +724,28 @@ impl OneChatState {
             ui.horizontal_wrapped(|ui| {
                 ui.label(scoped_bold(
                     ui,
-                    &format!("原话 · {name}"),
+                    if proposing {
+                        "ECHO · 跨话题依据".to_owned()
+                    } else {
+                        format!("原话 · {name}")
+                    },
                     13.0,
                     tp.text_secondary,
                 ));
-                let field = ui.add(
-                    TextEdit::singleline(&mut self.quote_filter)
-                        .hint_text("关键词或 #序号")
-                        .char_limit(360)
-                        .desired_width(152.0),
-                );
-                if field.changed() {
-                    self.quotes.clear();
+                if !proposing {
+                    let field = ui.add(
+                        TextEdit::singleline(&mut self.quote_filter)
+                            .hint_text("关键词或 #序号")
+                            .char_limit(360)
+                            .desired_width(152.0),
+                    );
+                    if field.changed() {
+                        self.quotes.clear();
+                    }
+                    search = micro_pill_button(ui, "查找", tp.accent_primary, false).clicked()
+                        || (field.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter)));
                 }
-                search = micro_pill_button(ui, "查找", tp.accent_primary, false).clicked()
-                    || (field.lost_focus()
-                        && ui.input(|input| input.key_pressed(egui::Key::Enter)));
                 done = micro_pill_button(ui, "收起", tp.accent_secondary, false).clicked();
             });
             if search {
@@ -690,6 +757,23 @@ impl OneChatState {
                 .show(ui, |ui| {
                     for item in self.quotes.iter().rev() {
                         ui.push_id((&item.topic, item.seq), |ui| {
+                            if proposing {
+                                let Some(topic) =
+                                    self.snapshot.topics.iter().find(|t| t.id == item.topic)
+                                else {
+                                    return;
+                                };
+                                let note = match item.issue.as_deref() {
+                                    Some("conflict") => " · 存在冲突",
+                                    Some("needs-source") => " · 需要补证",
+                                    _ => "",
+                                };
+                                ui.label(
+                                    RichText::new(format!("{}{}", brief(&topic.title, 16), note))
+                                        .size(12.0)
+                                        .color(tp.text_secondary),
+                                );
+                            }
                             let existing = self.draft.refs.iter().any(|r| r.stamp == item.stamp);
                             let allowed = !item.too_long && !existing && self.draft.refs.len() < 6;
                             ui.horizontal_wrapped(|ui| {
@@ -737,6 +821,7 @@ impl OneChatState {
             if done {
                 self.quotes.clear();
                 self.quote_source = None;
+                self.proposed_for = None;
                 self.quote_filter.clear();
             }
         }
@@ -837,6 +922,33 @@ impl OneChatState {
             }
             let empty = self.draft.text.trim().is_empty();
             let source = self.active().map(|topic| topic.session_id.clone());
+            if !answering
+                && !empty
+                && self.fresh
+                && self.waiting.is_none()
+                && self.draft.refs.len() < 6
+                && self
+                    .snapshot
+                    .topics
+                    .iter()
+                    .any(|t| Some(&t.id) != self.topic.as_ref())
+                && micro_pill_button(ui, "找依据", tp.accent_secondary, false)
+                    .on_hover_text("按草稿在已接入的话题里查原话。仅本机检索，默认不选中。")
+                    .clicked()
+            {
+                let original = self.draft.text.clone();
+                let payload =
+                    json!({"action":"recommend","text":original.trim(),"topic":self.topic});
+                self.quotes.clear();
+                self.quote_source = None;
+                self.proposed_for = None;
+                self.send_request(
+                    api,
+                    Op::Recommend(self.topic.clone(), original),
+                    None,
+                    Some(payload),
+                );
+            }
             let can_advise = !empty || source.is_some();
             let advice = ui
                 .add_enabled_ui(can_advise, |ui| {
@@ -975,7 +1087,7 @@ impl OneChatState {
             }
         });
         let extra = if self.draft.continuing { 68.0 } else { 0.0 }
-            + if self.quote_source.is_none() {
+            + if self.quote_source.is_none() && self.proposed_for.is_none() {
                 0.0
             } else {
                 158.0
@@ -1140,6 +1252,42 @@ mod tests {
         crate::theme::set_active_ui_preset(old);
     }
 
+    #[test]
+    fn handoff_quotes_are_opt_in_bound_to_current_draft_and_visible_sources() {
+        let mut p = OneChatState::default();
+        p.receive(
+            Op::View,
+            Ok(json!({"ok":true,"topics":[
+           {"id":"a","sessionId":"s_a","title":"设备维护"},
+           {"id":"b","sessionId":"s_b","title":"预约交接"}]})),
+        );
+        let draft = "接着办设备维护的交接".to_owned();
+        p.draft.text = draft.clone();
+        let candidate =
+            |s: &str| json!({"topic":s,"seq":9,"text":"原件","preview":"摘要","stamp":"abc"});
+        let response = json!({"ok":true,"requiresSelection":true,"grantsPermission":false,
+            "items":[candidate("a"),candidate("offscope")]});
+        p.receive(Op::Recommend(None, draft.clone()), Ok(response.clone()));
+        assert_eq!(p.quotes.len(), 1);
+        assert!(p.draft.refs.is_empty());
+        assert_eq!(p.proposed_for.as_ref(), Some(&draft));
+        p.select(Some("b".to_owned()));
+        assert!(p.proposed_for.is_none() && p.quotes.is_empty());
+        p.fresh = true;
+        p.draft.text = "新的草稿".into();
+        p.receive(
+            Op::Recommend(Some("b".into()), draft.clone()),
+            Ok(response.clone()),
+        );
+        assert!(p.quotes.is_empty());
+        p.draft.text = draft.clone();
+        p.receive(Op::Recommend(None, draft.clone()), Ok(response.clone()));
+        assert!(p.quotes.is_empty());
+        let mut unsafe_response = response;
+        unsafe_response["grantsPermission"] = json!(true);
+        p.receive(Op::Recommend(Some("b".into()), draft), Ok(unsafe_response));
+        assert!(p.quotes.is_empty() && p.draft.refs.is_empty());
+    }
     #[test]
     fn local_predictions_are_draft_only_reversible_and_discarded_when_late() {
         let mut state = OneChatState::default();
