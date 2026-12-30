@@ -130,7 +130,7 @@ import { renderContext, usedTokens } from './organs/context.mjs';
 import { DegradationTracker } from './organs/degradation.mjs';
 // ★ 2026-11-10：Aurabot 只读事件 → core 的唯一事件账（宿主半没有搬，见 src/events/index.mjs 头注释）。
 import { createEventsIngress } from './events/index.mjs';
-import { migrateLegacyAurabotConfig } from './presence/config.mjs';
+import { migrateLegacyAurabotConfig, syncPresenceConfigFromAurabot } from './presence/config.mjs';
 import { createChannelLeaseManager } from './presence/lease.mjs';
 // ★ 2026-11-12：会话调度器**只在这里建一次** —— web 的 /api/session 与事件层的投递器
 //   必须共用同一个实例，否则 counts / noHost 各算各的，面板上两个数对不上。
@@ -269,6 +269,15 @@ if (config.dataDir && !readonlyEnabled()) {
     });
     if (mig && mig.migrated && !config.quiet) {
       console.log('  [presence] 已幂等无损迁移旧 AuraBot 配置至灵犀规范配置（旧原件已完整保留）');
+    } else if (mig && mig.alreadyExists) {
+      const synced = syncPresenceConfigFromAurabot({
+        dataDir: config.dataDir,
+        legacyConfigPath: path.join(canonicalAurabotDir, 'config.json'),
+        onlyIfNewer: true,
+      });
+      if (synced && synced.synced && !config.quiet) {
+        console.log('  [presence] 检测到 AuraBot 配置更新，已同步至灵犀规范配置');
+      }
     }
   } catch (error) {
     if (!config.quiet) console.warn('  [presence] 启动迁移检查异常（不影响运行）：' + String((error && error.message) || error));
@@ -1689,6 +1698,14 @@ function reloadNodeAurabotConfigFromDisk(cleanRoute = '') {
         onReloadIngress: reloadEventsIngressForQqConnect,
       });
     } catch { /* 热同步异常绝不炸配置写路由 */ }
+    if (!isSafeReadonlyOrManaged && config.dataDir) {
+      try {
+        syncPresenceConfigFromAurabot({
+          dataDir: config.dataDir,
+          legacyConfigPath: path.join(canonicalAurabotDir, 'config.json'),
+        });
+      } catch { /* 规范配置热同步异常绝不炸配置写路由 */ }
+    }
   }
 }
 
