@@ -450,7 +450,11 @@ pub fn render_rules_text(
     }
 
     lines.push(
-        "- 有人戳你（拍一拍）时会写「[戳了戳你]」，可以撒娇、吐槽或者问对方干嘛；想戳回去就在回复里写 <poke>（别每次都戳）。"
+        "- 有人戳你（拍一拍）时会写「[<昵称> 戳了戳你]」，可以撒娇、吐槽或者问对方干嘛；想戳回去就在回复里写 <poke>（别每次都戳，也不要写错标签格式）。"
+            .to_string(),
+    );
+    lines.push(
+        "- 严禁复读：不要重复自己刚说过的话，也不要跟着群友刷屏复读同一句话（换几个字顺序也算复读）；遇到群友起哄复读你刚才的话时，换个角度吐槽、换话题或者直接不接茬。"
             .to_string(),
     );
 
@@ -552,4 +556,164 @@ pub fn render_rules_text(
     }
 
     lines.join("\n")
+}
+
+/// 一句话切换隔离人设模式的匹配结果。
+#[derive(Debug, Clone, PartialEq)]
+pub enum PersonaModeSwitch {
+    Enter(crate::config::PersonaModeConfig),
+    Exit(crate::config::PersonaModeConfig),
+}
+
+fn normalize_switch_phrase(s: &str) -> String {
+    s.trim()
+        .trim_start_matches('/')
+        .trim_end_matches(|c: char| "。！!？?~～ ".contains(c))
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// 匹配 QQ 群/私聊中的一句话模式切换口令（如「开启孙吧模式」「退出孙吧模式」）。
+pub fn match_persona_mode_switch(
+    modes: &[crate::config::PersonaModeConfig],
+    text: &str,
+    group_id: &str,
+    is_owner: bool,
+    current_mode_id: Option<&str>,
+) -> Option<PersonaModeSwitch> {
+    let norm = normalize_switch_phrase(text);
+    if norm.is_empty() || norm.chars().count() > 32 {
+        return None;
+    }
+    let gid = group_id.trim();
+
+    // 1) 若当前处于某个隔离模式，优先匹配退出该模式的口令
+    if let Some(cur_id) = current_mode_id {
+        if let Some(cur_mode) = modes.iter().find(|m| m.id.trim() == cur_id) {
+            if cur_mode.owner_only && !is_owner {
+                return None;
+            }
+            if cur_mode
+                .exit_phrases
+                .iter()
+                .any(|p| !p.trim().is_empty() && normalize_switch_phrase(p) == norm)
+            {
+                return Some(PersonaModeSwitch::Exit(cur_mode.clone()));
+            }
+        }
+    }
+
+    // 2) 匹配进入某个隔离模式的口令
+    for mode in modes {
+        if mode.id.trim().is_empty() {
+            continue;
+        }
+        if mode.owner_only && !is_owner {
+            continue;
+        }
+        if !gid.is_empty()
+            && !mode.allowed_groups.is_empty()
+            && !mode.allowed_groups.iter().any(|g| g.trim() == gid)
+        {
+            continue;
+        }
+        if mode
+            .enter_phrases
+            .iter()
+            .any(|p| !p.trim().is_empty() && normalize_switch_phrase(p) == norm)
+        {
+            return Some(PersonaModeSwitch::Enter(mode.clone()));
+        }
+    }
+    None
+}
+
+/// 加载指定隔离模式绑定的专属语料库（支持 `.md`/`.txt` 或 DSH 风格的 `.json` 词库/对线语料），
+/// 与普通模式完全物理隔离。
+pub fn load_mode_corpus_prompt(
+    mode: &crate::config::PersonaModeConfig,
+    aurabot_dir: &Path,
+) -> String {
+    let mut blocks: Vec<String> = Vec::new();
+    for raw_path in &mode.corpus_paths {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = {
+            let p = PathBuf::from(trimmed);
+            if p.is_absolute() {
+                p
+            } else {
+                aurabot_dir.join(p)
+            }
+        };
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let clean = content.trim_start_matches('\u{FEFF}').trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let is_json = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("json"))
+            .unwrap_or(false);
+        if is_json {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(clean) {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(words) = val.get("words").and_then(|w| w.as_array()) {
+                    let list: Vec<&str> = words
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(40)
+                        .collect();
+                    if !list.is_empty() {
+                        parts.push(format!("常用黑话/高频词：{}", list.join("、")));
+                    }
+                }
+                if let Some(pairs) = val.get("pairs").and_then(|p| p.as_array()) {
+                    let mut lines = Vec::new();
+                    for pair in pairs.iter().take(12) {
+                        let said = pair.get("said").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let reply = pair
+                            .get("reply")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        if !said.is_empty() && !reply.is_empty() {
+                            lines.push(format!("- 对方：「{said}」→ 回怼：「{reply}」"));
+                        }
+                    }
+                    if !lines.is_empty() {
+                        parts.push(format!("风格参考例句：\n{}", lines.join("\n")));
+                    }
+                }
+                if !parts.is_empty() {
+                    blocks.push(parts.join("\n"));
+                }
+            }
+        } else {
+            let truncated: String = clean.chars().take(1200).collect();
+            blocks.push(truncated);
+        }
+    }
+
+    let mode_label = if mode.name.trim().is_empty() {
+        mode.id.trim()
+    } else {
+        mode.name.trim()
+    };
+    let mut out = format!(
+        "【当前处于隔离模式：{mode_label}】\n- 你当前完全处于「{mode_label}」独立人设与语料上下文中，严禁串味或泄露普通模式的记忆与人设。"
+    );
+    if !blocks.is_empty() {
+        let combined: String = blocks.join("\n\n").chars().take(2000).collect();
+        out.push_str("\n\n【本模式专属语料库（与普通模式完全隔离）】\n");
+        out.push_str(&combined);
+    }
+    out
 }

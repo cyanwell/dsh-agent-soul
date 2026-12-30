@@ -21,8 +21,8 @@ use agent_soul_aurabot::chat::hub::{
 };
 use agent_soul_aurabot::chat::inbound::InboundMediaSegment;
 use agent_soul_aurabot::chat::outbound_guard::{
-    clean_outbound_text, sanitize_outbound_segments_for_filtered_title, DeliveryOutcome,
-    OutboundAction, OutboundCause, OutboundTier,
+    clean_outbound_text, is_repetitive_reply, sanitize_outbound_segments_for_filtered_title,
+    DeliveryOutcome, OutboundAction, OutboundCause, OutboundTier,
 };
 use agent_soul_aurabot::chat::reply_parser::{parse_reply, ReplyAction, ReplyParseOptions};
 use agent_soul_aurabot::companion::{
@@ -38,7 +38,7 @@ use agent_soul_aurabot::media::{
     IMAGE_FETCH_TIMEOUT_SECS, MAX_SINGLE_IMAGE_BYTES, MAX_TURN_IMAGES, MAX_TURN_TOTAL_IMAGE_BYTES,
 };
 use agent_soul_aurabot::onebot::{now_millis, GroupMemberInfo, OneBotClient, OneBotSegment};
-use agent_soul_aurabot::persona::{render_rules_text, RulesKind};
+use agent_soul_aurabot::persona::{load_mode_corpus_prompt, render_rules_text, RulesKind};
 use agent_soul_aurabot::presence_bridge::{
     derive_presence_channel_id, is_allowed_outbox_action, CoreOutboxEnvelope, PresenceLeaseState,
     PRESENCE_OWNER_RUST_CONNECTOR,
@@ -2345,9 +2345,40 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
         .map(|m| m.sender_name)
         .unwrap_or_else(|| turn.chat.title.clone());
 
-    let system_prompt = build_system_prompt(runtime, &cfg, turn);
-    let mut dynamic_context = build_dynamic_context(runtime, &cfg, turn);
-    let history = build_history_json(runtime, &turn.chat.chat_id);
+    let active_mode = runtime.active_persona_mode(&cfg, &turn.chat.chat_id);
+    let mut cfg_effective = cfg.clone();
+    if let Some(ref mode) = active_mode {
+        if !mode.persona_id.trim().is_empty() {
+            cfg_effective.persona.current = mode.persona_id.trim().to_string();
+        }
+    }
+    let system_prompt = build_system_prompt(runtime, &cfg_effective, turn);
+    let mut dynamic_context = if let Some(ref mode) = active_mode {
+        if mode.isolate_memory {
+            load_mode_corpus_prompt(mode, &runtime.aurabot_dir)
+        } else {
+            let base = build_dynamic_context(runtime, &cfg_effective, turn);
+            let corpus = load_mode_corpus_prompt(mode, &runtime.aurabot_dir);
+            if base.trim().is_empty() {
+                corpus
+            } else {
+                format!("{base}\n\n{corpus}")
+            }
+        }
+    } else {
+        build_dynamic_context(runtime, &cfg_effective, turn)
+    };
+    let history = if active_mode.as_ref().is_some_and(|m| m.isolate_memory) {
+        Vec::new()
+    } else {
+        build_history_json(runtime, &turn.chat.chat_id)
+    };
+    let mut turn_for_payload = turn.clone();
+    if let Some(ref mode) = active_mode {
+        if mode.isolate_memory {
+            turn_for_payload.chat.chat_id = format!("{}:mode:{}", turn.chat.chat_id, mode.id.trim());
+        }
+    }
     let model_override = resolve_model_override(&cfg, &turn.chat);
     let vision_mode = normalize_vision_mode(&cfg.model.vision);
     let vision_enabled = vision_mode != "off";
@@ -2400,8 +2431,8 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
     };
 
     let payload = build_core_turn_payload(
-        turn,
-        &cfg,
+        &turn_for_payload,
+        &cfg_effective,
         &primary_user_id,
         &primary_sender_name,
         &system_prompt,
@@ -2501,6 +2532,15 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
     let mut delivered_any = false;
     let mut last_mid: Option<i64> = None;
     let mut sent_images: HashSet<String> = HashSet::new();
+    let mut recent_for_repeat: Vec<String> = runtime
+        .api_state
+        .hub
+        .recent_history(&turn.chat.chat_id)
+        .into_iter()
+        .rev()
+        .take(6)
+        .map(|m| m.text)
+        .collect();
 
     for (idx, action) in parsed.actions.into_iter().enumerate() {
         match action {
@@ -2513,6 +2553,19 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
                 }
             }
             ReplyAction::Text { text, segments } => {
+                if is_repetitive_reply(&text, &recent_for_repeat) {
+                    runtime.api_state.log_event(
+                        "info",
+                        "outbound",
+                        "ANTI_REPEAT_DROPPED",
+                        &format!(
+                            "拦截高度重复的复读气泡：{}",
+                            text.chars().take(40).collect::<String>()
+                        ),
+                        Some(&turn.chat.chat_id),
+                    );
+                    continue;
+                }
                 let mut segs = Vec::with_capacity(segments.len() + 1);
                 if let Some(rid) = pending_reply_id.take() {
                     segs.push(OneBotSegment::reply(rid));
@@ -2538,6 +2591,7 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
                     } => {
                         delivered_any = true;
                         last_mid = mid.or(last_mid);
+                        recent_for_repeat.push(text.clone());
                         delivered_parts.push(text.clone());
                         runtime.api_state.hub.record_self_message(
                             &turn.chat,

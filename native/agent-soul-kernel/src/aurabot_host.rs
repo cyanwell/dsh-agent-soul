@@ -39,14 +39,14 @@ use agent_soul_aurabot::chat::title_filter::{TitleFilter, TitleLookup};
 use agent_soul_aurabot::companion::{
     turn_ref_image_exists, ImageGenClient, MemoryFileEntry, MoodStore, TurnRefImageInfo,
 };
-use agent_soul_aurabot::config::AurabotConfig;
+use agent_soul_aurabot::config::{AurabotConfig, PersonaModeConfig};
 use agent_soul_aurabot::http_api::AurabotApiState;
 use agent_soul_aurabot::media::{GroupDrawCooldownGuard, MAX_TURN_IMAGES};
 use agent_soul_aurabot::onebot::{
     now_millis, GroupMemberInfo, LocalOutboxQueue, OneBotClient, OneBotSegment,
     DEFAULT_OUTBOX_MAX_BYTES, DEFAULT_OUTBOX_MAX_ITEMS,
 };
-use agent_soul_aurabot::persona::PersonaStore;
+use agent_soul_aurabot::persona::{match_persona_mode_switch, PersonaModeSwitch, PersonaStore};
 use agent_soul_aurabot::presence_bridge::{
     derive_presence_channel_id, project_public_endpoint_url, PresenceLeaseState,
     PublicPresenceConfig, PRESENCE_OWNER_RUST_CONNECTOR,
@@ -280,6 +280,7 @@ pub struct AurabotRuntimeState {
     pub chat_locks: Arc<SyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     pub turn_semaphore: Arc<Semaphore>,
     pub active_sessions: Arc<SyncMutex<HashSet<String>>>,
+    pub chat_modes: Arc<SyncMutex<HashMap<String, String>>>,
     pub presence_lease: Arc<RwLock<PresenceLeaseState>>,
     pub lease_op_lock: Arc<AsyncMutex<()>>,
     pub ws_online: Arc<AtomicBool>,
@@ -469,6 +470,7 @@ impl AurabotRuntimeState {
             chat_locks: Arc::new(SyncMutex::new(HashMap::new())),
             turn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
             active_sessions: Arc::new(SyncMutex::new(HashSet::new())),
+            chat_modes: Arc::new(SyncMutex::new(HashMap::new())),
             presence_lease: Arc::new(RwLock::new(initial_lease)),
             lease_op_lock: Arc::new(AsyncMutex::new(())),
             ws_online: Arc::new(AtomicBool::new(false)),
@@ -2169,6 +2171,69 @@ impl AurabotRuntimeState {
             return;
         }
 
+        // 5.5 隔离人设模式一句话切换（支持 Q 群/私聊按会话独立切换，零串味）
+        if !cfg.persona_modes.is_empty() {
+            let cur_mode_id = self.chat_modes.lock().get(&msg.chat_id).cloned();
+            if let Some(sw) = match_persona_mode_switch(
+                &cfg.persona_modes,
+                &msg.text,
+                &msg.group_id,
+                access.is_owner,
+                cur_mode_id.as_deref(),
+            ) {
+                let reply_txt = match sw {
+                    PersonaModeSwitch::Enter(mode) => {
+                        let label = if mode.name.trim().is_empty() {
+                            mode.id.clone()
+                        } else {
+                            mode.name.clone()
+                        };
+                        let exit_hint = mode
+                            .exit_phrases
+                            .first()
+                            .map(|s| format!("，发「{s}」可随时切回普通模式"))
+                            .unwrap_or_default();
+                        self.chat_modes
+                            .lock()
+                            .insert(msg.chat_id.clone(), mode.id.clone());
+                        self.api_state.log_event(
+                            "info",
+                            "persona_mode",
+                            "PERSONA_MODE_ENTER",
+                            &format!("会话已切换到隔离模式【{label}】({})", mode.id),
+                            Some(&msg.chat_id),
+                        );
+                        format!("已切换到【{label}】（独立人设与语料已隔离生效{exit_hint}）")
+                    }
+                    PersonaModeSwitch::Exit(mode) => {
+                        let label = if mode.name.trim().is_empty() {
+                            mode.id.clone()
+                        } else {
+                            mode.name.clone()
+                        };
+                        self.chat_modes.lock().remove(&msg.chat_id);
+                        self.api_state.log_event(
+                            "info",
+                            "persona_mode",
+                            "PERSONA_MODE_EXIT",
+                            &format!("会话已退出隔离模式【{label}】，切回普通模式"),
+                            Some(&msg.chat_id),
+                        );
+                        format!("已退出【{label}】，切回普通模式啦~")
+                    }
+                };
+                let gw = OneBotOutboxGateway::new(self.clone(), OutboundCause::Reply);
+                let _ = gw
+                    .dispatch_segments_honest(
+                        &msg.chat_id,
+                        &[OneBotSegment::text(reply_txt.clone())],
+                        &reply_txt,
+                    )
+                    .await;
+                return;
+            }
+        }
+
         // 6. 群聊前置门禁：头衔过滤 + 群聊策略状态机
         let mut filtered_title: Option<String> = None;
         if msg.kind == ChatKind::Group {
@@ -2490,6 +2555,18 @@ impl AurabotRuntimeState {
                 let _ = fs::rename(&tmp, &mem_path);
             }
         }
+    }
+
+    pub fn active_persona_mode(
+        &self,
+        cfg: &AurabotConfig,
+        chat_id: &str,
+    ) -> Option<PersonaModeConfig> {
+        let id = self.chat_modes.lock().get(chat_id)?.clone();
+        cfg.persona_modes
+            .iter()
+            .find(|m| m.id.trim() == id.trim())
+            .cloned()
     }
 
     fn next_unit_rand(&self, now_ms: u64) -> f64 {

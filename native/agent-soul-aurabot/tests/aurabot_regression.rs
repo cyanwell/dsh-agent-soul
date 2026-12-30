@@ -3489,3 +3489,78 @@ async fn test_26_test_send_image_owner_private_only_and_magic_validation() {
     assert_eq!(gw.calls.lock().unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_poke_tag_anti_repeat_and_isolated_persona_modes() {
+    use agent_soul_aurabot::chat::outbound_guard::{clean_outbound_text, is_repetitive_reply};
+    use agent_soul_aurabot::chat::reply_parser::{parse_reply, ReplyAction, ReplyParseOptions};
+    use agent_soul_aurabot::persona::{
+        load_mode_corpus_prompt, match_persona_mode_switch, PersonaModeSwitch,
+    };
+
+    // 1) <a poke> 畸形标签被正确识别为 Poke 动作而非文本泄露
+    let parsed = parse_reply("<a poke>\n干嘛呀，戳人家干嘛...", &ReplyParseOptions::default());
+    assert!(parsed.actions.iter().any(|a| matches!(a, ReplyAction::Poke)));
+    for a in &parsed.actions {
+        if let ReplyAction::Text { text, .. } = a {
+            assert!(!text.contains("<a poke>"));
+        }
+    }
+    let _ = clean_outbound_text("哼");
+
+    // 2) 硬核防复读：完全复读与换词序复读均命中，正常新回复放行
+    let recent = vec![
+        "诶...戳人家干嘛呀".to_string(),
+        "明天是政治".to_string(),
+    ];
+    assert!(is_repetitive_reply("诶...干嘛戳人家呀", &recent));
+    assert!(is_repetitive_reply("诶，戳人家干嘛呀！", &recent));
+    assert!(!is_repetitive_reply("哼，再复读我就要生气啦", &recent));
+
+    // 3) 隔离人设模式：一句话切换、ownerOnly 权限与独立语料库加载
+    let dir = std::env::temp_dir().join(format!("as_persona_mode_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("corpora/sunba")).unwrap();
+    std::fs::write(
+        dir.join("corpora/sunba/lexicon.json"),
+        json!({ "words": ["绷不住了", "入典", "闹麻了"] }).to_string(),
+    )
+    .unwrap();
+
+    let cfg = AurabotConfig::from_json_str(
+        &json!({
+            "enabled": true,
+            "personaModes": [
+                {
+                    "id": "sunba",
+                    "name": "孙吧模式",
+                    "personaId": "sunba",
+                    "corpusPaths": ["corpora/sunba/lexicon.json"],
+                    "enterPhrases": ["开启孙吧模式", "切换孙吧模式"],
+                    "exitPhrases": ["退出孙吧模式", "切回普通模式"],
+                    "ownerOnly": true,
+                    "isolateMemory": true
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 非主人不能切换 ownerOnly 模式
+    assert!(match_persona_mode_switch(&cfg.persona_modes, "开启孙吧模式", "693713892", false, None).is_none());
+    // 主人一句话进入与退出
+    assert!(matches!(
+        match_persona_mode_switch(&cfg.persona_modes, "开启孙吧模式！", "693713892", true, None),
+        Some(PersonaModeSwitch::Enter(m)) if m.id == "sunba"
+    ));
+    assert!(matches!(
+        match_persona_mode_switch(&cfg.persona_modes, "切回普通模式", "693713892", true, Some("sunba")),
+        Some(PersonaModeSwitch::Exit(m)) if m.id == "sunba"
+    ));
+
+    let corpus_prompt = load_mode_corpus_prompt(&cfg.persona_modes[0], &dir);
+    assert!(corpus_prompt.contains("孙吧模式"));
+    assert!(corpus_prompt.contains("绷不住了"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -546,6 +546,36 @@ impl Default for StickersConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PersonaModeConfig {
+    pub id: String,
+    pub name: String,
+    pub persona_id: String,
+    pub corpus_paths: Vec<String>,
+    pub enter_phrases: Vec<String>,
+    pub exit_phrases: Vec<String>,
+    pub owner_only: bool,
+    pub isolate_memory: bool,
+    pub allowed_groups: Vec<String>,
+}
+
+impl Default for PersonaModeConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            persona_id: String::new(),
+            corpus_paths: Vec::new(),
+            enter_phrases: Vec::new(),
+            exit_phrases: Vec::new(),
+            owner_only: true,
+            isolate_memory: true,
+            allowed_groups: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PersonaConfig {
@@ -980,6 +1010,7 @@ pub struct AurabotConfig {
     pub voice: VoiceConfig,
     pub stickers: StickersConfig,
     pub persona: PersonaConfig,
+    pub persona_modes: Vec<PersonaModeConfig>,
     pub local: LocalSlotConfig,
     pub outbound_policy: OutboundPolicyConfig,
     pub qzone_social: QzoneSocialConfig,
@@ -1035,6 +1066,7 @@ impl Default for AurabotConfig {
             voice: VoiceConfig::default(),
             stickers: StickersConfig::default(),
             persona: PersonaConfig::default(),
+            persona_modes: Vec::new(),
             local: LocalSlotConfig::default(),
             outbound_policy: OutboundPolicyConfig::default(),
             qzone_social: QzoneSocialConfig::default(),
@@ -1537,6 +1569,7 @@ impl AurabotConfig {
             },
             stickers: self.stickers.clone(),
             persona: self.persona.clone(),
+            persona_modes: self.persona_modes.clone(),
             local: self.local.clone(),
             outbound_policy: self.outbound_policy.clone(),
             qzone_social: self.qzone_social.clone(),
@@ -2017,6 +2050,7 @@ pub struct PublicAurabotConfig {
     pub voice: PublicVoiceConfig,
     pub stickers: StickersConfig,
     pub persona: PersonaConfig,
+    pub persona_modes: Vec<PersonaModeConfig>,
     pub local: LocalSlotConfig,
     pub outbound_policy: OutboundPolicyConfig,
     pub qzone_social: QzoneSocialConfig,
