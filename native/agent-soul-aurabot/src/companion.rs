@@ -1567,21 +1567,37 @@ pub async fn fetch_bilibili_popular_video(
         .build()
         .map_err(|e| format!("构造 B 站 HTTP 客户端失败: {e}"))?;
 
-    let resp = client
-        .get("https://api.bilibili.com/x/web-interface/popular?ps=20&pn=1")
-        .header("Referer", "https://www.bilibili.com/")
-        .send()
-        .await
-        .map_err(|e| format!("请求 B 站热门接口失败: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("B 站热门接口返回 HTTP {}", resp.status()));
+    let mut last_err = String::new();
+    let mut body_opt: Option<Value> = None;
+    const MAX_ATTEMPTS: usize = 3;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let res = client
+            .get("https://api.bilibili.com/x/web-interface/popular?ps=20&pn=1")
+            .header("Referer", "https://www.bilibili.com/")
+            .send()
+            .await;
+        match res {
+            Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                Ok(parsed) => {
+                    body_opt = Some(parsed);
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("解析 B 站热门响应失败: {e}");
+                }
+            },
+            Ok(resp) => {
+                last_err = format!("B 站热门接口返回 HTTP {}", resp.status());
+            }
+            Err(e) => {
+                last_err = format!("请求 B 站热门接口失败: {e}");
+            }
+        }
+        if attempt < MAX_ATTEMPTS {
+            tokio::time::sleep(std::time::Duration::from_secs((attempt as u64) * 2)).await;
+        }
     }
-
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析 B 站热门响应失败: {e}"))?;
+    let body = body_opt.ok_or(last_err)?;
     let list = body
         .pointer("/data/list")
         .and_then(Value::as_array)
