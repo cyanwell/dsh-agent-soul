@@ -2740,6 +2740,22 @@ impl ChatPanelState {
                             if let Some(meta) = self.sessions.iter().find(|s| s.id == sel) {
                                 self.selected_session_title =
                                     Some(self.left_rail_ui.effective_title(meta));
+                            } else if !has_err
+                                && !self.create_session_busy
+                                && !self.archived_sessions.iter().any(|s| s.id == sel)
+                            {
+                                // 刷新后服务端列表已无该会话，自动清空幽灵选中态避免发消息报 HTTP 404
+                                self.selected_session_id = None;
+                                self.selected_session_title = None;
+                                self.clear_messages();
+                                self.tool_trace.clear();
+                                self.clear_session_image_cache();
+                                if self.project_index.resume.last_session_id.as_deref()
+                                    == Some(sel.as_str())
+                                {
+                                    self.project_index.resume.last_session_id = None;
+                                    self.persist_project_index();
+                                }
                             }
                         }
                     }
@@ -2817,18 +2833,40 @@ impl ChatPanelState {
                 Err(e) => Some((format!("恢复失败: {e}"), false)),
             },
 
-            ApiExtEvent::SessionDeleted { session_id, result } => match result {
-                Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
+            ApiExtEvent::SessionDeleted { session_id, result } => {
+                let is_ok_deleted = matches!(
+                    result,
+                    Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true)
+                );
+                let is_already_gone_404 = match result {
+                    Ok(v) => v
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.contains("不存在") || s.contains("404")),
+                    Err(e) => e.contains("404") || e.contains("不存在"),
+                };
+                if is_ok_deleted || is_already_gone_404 {
                     self.sessions.retain(|s| s.id != *session_id);
                     self.archived_sessions.retain(|s| s.id != *session_id);
                     self.session_streams.remove(session_id);
                     self.turn_queues.remove(session_id);
+                    let removed_ws = self.left_rail_ui.session_workspace.remove(session_id).is_some();
+                    let removed_tmp = self.left_rail_ui.temp_confirmed_sessions.remove(session_id);
+                    if removed_ws || removed_tmp {
+                        self.left_rail_ui.save_workspaces();
+                    }
                     if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
                         self.selected_session_id = None;
                         self.selected_session_title = None;
                         self.clear_messages();
                         self.tool_trace.clear();
                         self.clear_session_image_cache();
+                    }
+                    if self.project_index.resume.last_session_id.as_deref()
+                        == Some(session_id.as_str())
+                    {
+                        self.project_index.resume.last_session_id = None;
+                        self.persist_project_index();
                     }
                     if self
                         .viewing_archived_session
@@ -2838,21 +2876,28 @@ impl ChatPanelState {
                         self.viewing_archived_session = None;
                     }
                     Some((
-                        format!("已彻底删除会话 {}", short_session_id(session_id)),
+                        if is_ok_deleted {
+                            format!("已彻底删除会话 {}", short_session_id(session_id))
+                        } else {
+                            format!("已清理失效会话 {}", short_session_id(session_id))
+                        },
                         true,
                     ))
+                } else {
+                    match result {
+                        Ok(v) => {
+                            let err = v
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("服务端未确认删除成功");
+                            Some((format!("删除失败: {err}"), false))
+                        }
+                        Err(e) => Some((format!("删除失败: {e}"), false)),
+                    }
                 }
-                Ok(v) => {
-                    let err = v
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("服务端未确认删除成功");
-                    Some((format!("删除失败: {err}"), false))
-                }
-                Err(e) => Some((format!("删除失败: {e}"), false)),
-            },
+            }
 
             ApiExtEvent::SessionUpdated { session_id, result } => match result {
                 Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
@@ -7293,6 +7338,62 @@ fn render_center_column(
     }
 
     speak_req
+}
+
+#[cfg(test)]
+mod ghost_session_tests {
+    use super::*;
+    use crate::models::SessionsListResponse;
+
+    #[test]
+    fn delete_session_cleans_workspace_binding_and_handles_404_idempotently() {
+        let mut st = ChatPanelState::default();
+        let sid = "s_ghost_12345".to_string();
+        st.sessions.push(SessionMeta {
+            id: sid.clone(),
+            title: Some("新对话".to_string()),
+            ..Default::default()
+        });
+        st.selected_session_id = Some(sid.clone());
+        st.selected_session_title = Some("新对话".to_string());
+        st.left_rail_ui
+            .session_workspace
+            .insert(sid.clone(), "ws_test".to_string());
+        st.project_index.resume.last_session_id = Some(sid.clone());
+
+        // 模拟后端返回 404（会话已不存在）
+        let notice = st.apply_ext_event(&ApiExtEvent::SessionDeleted {
+            session_id: sid.clone(),
+            result: Err("HTTP 404: 会话不存在".to_string()),
+        });
+        assert!(notice.as_ref().is_some_and(|(_, ok)| *ok));
+        assert!(st.sessions.is_empty());
+        assert!(st.selected_session_id.is_none());
+        assert!(!st.left_rail_ui.session_workspace.contains_key(&sid));
+        assert!(st.project_index.resume.last_session_id.is_none());
+    }
+
+    #[test]
+    fn refresh_sessions_clears_stale_selected_session_id() {
+        let mut st = ChatPanelState::default();
+        st.selected_session_id = Some("s_deleted_earlier".to_string());
+        st.selected_session_title = Some("已删除会话".to_string());
+        st.project_index.resume.last_session_id = Some("s_deleted_earlier".to_string());
+
+        let _ = st.apply_ext_event(&ApiExtEvent::Sessions(Ok(SessionsListResponse {
+            sessions: vec![SessionMeta {
+                id: "s_other_alive".to_string(),
+                title: Some("存活会话".to_string()),
+                ..Default::default()
+            }],
+            error: None,
+            ..Default::default()
+        })));
+
+        assert!(st.selected_session_id.is_none());
+        assert!(st.selected_session_title.is_none());
+        assert!(st.project_index.resume.last_session_id.is_none());
+    }
 }
 
 
