@@ -2168,6 +2168,39 @@ export class PluginHost {
     return { ok: true, id, status: 'disabled' };
   }
 
+  /** 安全卸载并删除本地用户插件目录（禁止删除内置核心插件） */
+  async uninstall(id) {
+    const cleanId = String(id || '').trim();
+    if (!PLUGIN_ID_RE.test(cleanId)) {
+      return { ok: false, code: 'INVALID_ID', id: cleanId, error: '非法插件 id' };
+    }
+    const record = this._plugins.get(cleanId);
+    if (!record) return { ok: false, code: 'NOT_FOUND', id: cleanId, error: '插件不存在: ' + cleanId };
+    if (record.source === 'builtin') {
+      return { ok: false, code: 'BUILTIN_PROTECTED', id: cleanId, error: '内置核心插件不可删除，仅支持停用' };
+    }
+    await this.deactivate(cleanId);
+    this._plugins.delete(cleanId);
+    this.#saveState();
+
+    if (this.userPluginsDir) {
+      const rootAbs = path.resolve(this.userPluginsDir);
+      const targetDir = path.resolve(rootAbs, cleanId);
+      if (targetDir.startsWith(rootAbs + path.sep) && fs.existsSync(targetDir)) {
+        fs.rmSync(targetDir, { recursive: true, force: true });
+      }
+      const cacheDir = path.join(rootAbs, RELOAD_CACHE_DIR_NAME);
+      if (fs.existsSync(cacheDir)) {
+        for (const ent of fs.readdirSync(cacheDir)) {
+          if (ent === cleanId || ent.startsWith(cleanId + '-')) {
+            try { fs.rmSync(path.join(cacheDir, ent), { recursive: true, force: true }); } catch {}
+          }
+        }
+      }
+    }
+    return { ok: true, id: cleanId, deleted: true };
+  }
+
   /**
    * 真·热重载：
    * 1) 先验证加载新模块（磁盘 ESM 缓存穿透）

@@ -20,12 +20,35 @@ use egui::{
 // ③ 微内核插件工坊 (`Plugins`)
 // ════════════════════════════════════════════════════════════════════════════
 
+fn is_known_native_panel(target: &str) -> bool {
+    matches!(
+        target.trim().to_ascii_lowercase().as_str(),
+        "dejavu"
+            | "cognitive"
+            | "always-on-intent"
+            | "always_on_intent"
+            | "committee"
+            | "agent-committee"
+            | "team"
+            | "swarm"
+            | "soul-swarm"
+            | "aurabot"
+            | "events"
+            | "echo"
+            | "dualcore"
+            | "federation"
+            | "vital"
+            | "vm"
+            | "soul-vm-bridge"
+    )
+}
+
 fn resolve_plugin_native_panel(p: &PluginItem) -> Option<&str> {
     if let Some(np) =
         p.ui.as_ref()
             .and_then(|u| u.native_panel.as_deref())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && is_known_native_panel(s))
     {
         return Some(np);
     }
@@ -107,17 +130,34 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
         tp.accent_primary,
         elapsed,
         |ui| {
+            #[cfg(target_os = "windows")]
+            if action_pill_button(
+                ui,
+                Some(IconKind::PluginCube),
+                "导入本地插件 (.zip)",
+                tp.accent_primary,
+                !state.plugin_busy,
+                elapsed,
+            )
+            .clicked()
+                && !state.plugin_busy
+            {
+                state.plugin_busy = true;
+                api.pick_and_import_plugin_zip();
+            }
             if action_pill_button(
                 ui,
                 Some(IconKind::RefreshSync),
-                "刷新插件",
+                "扫描用户插件目录",
                 tp.accent_secondary,
                 false,
                 elapsed,
             )
             .clicked()
+                && !state.plugin_busy
             {
-                api.fetch_plugins();
+                state.plugin_busy = true;
+                api.discover_plugins();
                 api.fetch_plugin_snapshots();
             }
             if action_pill_button(
@@ -826,6 +866,22 @@ fn render_plugins_card_grid(
                             state.plugin_busy = true;
                             api.plugin_action(p.id.clone(), "enable".to_string());
                         }
+                        if p.source != "builtin" {
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::Close),
+                                "删除",
+                                crate::theme::active_palette().semantic_err,
+                                false,
+                                elapsed,
+                            )
+                            .clicked()
+                                && !state.plugin_busy
+                            {
+                                state.pending_delete_plugin =
+                                    Some((p.id.clone(), p.name.clone()));
+                            }
+                        }
                     });
 
                     if toggle_details {
@@ -914,6 +970,69 @@ fn render_plugins_card_grid(
             }
         });
         ui.add_space(8.0);
+    }
+
+    // 删除本地插件二次确认弹窗
+    if let Some((del_id, del_name)) = state.pending_delete_plugin.clone() {
+        let mut close_dialog = false;
+        let mut confirm_delete = false;
+        egui::Window::new("确认删除本地插件")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.set_min_width(340.0);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("确定要删除本地插件「{del_name}」({del_id}) 吗？"))
+                        .size(13.5)
+                        .strong()
+                        .color(tp.text_primary),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("删除后会立即停用该插件并永久移除其本地插件目录（包含其状态文件），操作不可撤销。")
+                        .size(12.0)
+                        .color(tp.text_secondary),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::Close),
+                            "确认删除",
+                            tp.semantic_err,
+                            true,
+                            elapsed,
+                        )
+                        .clicked()
+                        {
+                            confirm_delete = true;
+                            close_dialog = true;
+                        }
+                        if action_pill_button(
+                            ui,
+                            None,
+                            "取消",
+                            tp.text_muted,
+                            false,
+                            elapsed,
+                        )
+                        .clicked()
+                        {
+                            close_dialog = true;
+                        }
+                    });
+                });
+            });
+        if confirm_delete && !state.plugin_busy {
+            state.plugin_busy = true;
+            api.plugin_action(del_id, "uninstall".to_string());
+        }
+        if close_dialog {
+            state.pending_delete_plugin = None;
+        }
     }
 }
 

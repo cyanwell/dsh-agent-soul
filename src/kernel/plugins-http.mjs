@@ -3,6 +3,7 @@
 // 路由清单：
 //   GET  /api/plugins                核心观测视图（只读，脱敏）
 //   POST /api/plugins/discover       重新扫描用户插件目录（需 token）
+//   POST /api/plugins/import-zip     从本地 ZIP 包导入用户插件并可选立即启用（需 token）
 //   POST /api/plugins/scaffold       一键生成可热加载插件并可选立即激活（需 token）
 //   GET  /api/plugins/snapshots      查看灵魂时光机快照列表（只读）
 //   POST /api/plugins/snapshots      手动拍摄一次时光机快照（需 token）
@@ -13,9 +14,124 @@
 //   GET  /api/plugins/:id/logs       查看单个插件的隔离环形日志（只读，脱敏）
 //   *    /api/p/* 及插件注册路由     由 dispatchPluginRoute 分发至已激活插件
 
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { PLUGIN_ID_RE, sanitizePluginText } from './plugin-host.mjs';
 
 const MAX_ADMIN_BODY_BYTES = 1 * 1024 * 1024;
+const MAX_IMPORT_ZIP_BODY_BYTES = 20 * 1024 * 1024;
+const PRESERVE_DATA_NAMES = new Set(['state.json', 'secrets', 'profiles', 'data']);
+
+const SAFE_UNZIP_PS = [
+  "$ErrorActionPreference = 'Stop'",
+  "$ProgressPreference = 'SilentlyContinue'",
+  'try {',
+  '  $stdin = [Console]::OpenStandardInput()',
+  '  $ms = New-Object System.IO.MemoryStream',
+  '  $stdin.CopyTo($ms)',
+  '  $req = [System.Text.Encoding]::UTF8.GetString($ms.ToArray()) | ConvertFrom-Json',
+  '  Add-Type -AssemblyName System.IO.Compression.FileSystem',
+  '  $destRoot = [System.IO.Path]::GetFullPath([string]$req.dest)',
+  '  if (-not $destRoot.EndsWith([System.IO.Path]::DirectorySeparatorChar)) { $destRoot += [System.IO.Path]::DirectorySeparatorChar }',
+  '  [void][System.IO.Directory]::CreateDirectory($destRoot)',
+  '  $zip = [System.IO.Compression.ZipFile]::OpenRead([string]$req.zip)',
+  '  try {',
+  '    $count = 0',
+  '    $totalBytes = [int64]0',
+  '    foreach ($entry in $zip.Entries) {',
+  '      $count++',
+  '      if ($count -gt 500) { throw "ZIP 文件条目超过 500 上限" }',
+  '      $totalBytes += [int64]$entry.Length',
+  '      if ($totalBytes -gt 52428800) { throw "ZIP 解压总大小超过 50MB 上限" }',
+  '      $rel = ($entry.FullName -replace "/", [System.IO.Path]::DirectorySeparatorChar).TrimStart([System.IO.Path]::DirectorySeparatorChar)',
+  '      if (-not $rel) { continue }',
+  '      if ($rel.Contains("..") -or [System.IO.Path]::IsPathRooted($rel)) { throw "ZIP 包含非法路径（Zip-Slip 拦截）" }',
+  '      $target = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($destRoot, $rel))',
+  '      if (-not $target.StartsWith($destRoot, [System.StringComparison]::OrdinalIgnoreCase)) { throw "ZIP 目标路径越界" }',
+  '      if ($entry.FullName.EndsWith("/") -or $entry.FullName.EndsWith("\\")) {',
+  '        [void][System.IO.Directory]::CreateDirectory($target)',
+  '      } else {',
+  '        $parent = [System.IO.Path]::GetDirectoryName($target)',
+  '        if ($parent) { [void][System.IO.Directory]::CreateDirectory($parent) }',
+  '        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)',
+  '      }',
+  '    }',
+  '  } finally { $zip.Dispose() }',
+  '  [Console]::Out.Write("OK")',
+  '} catch {',
+  '  [Console]::Out.Write("ERR:" + [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes([string]$_.Exception.Message)))',
+  '  exit 1',
+  '}',
+].join('\n');
+
+const SAFE_UNZIP_ENCODED = Buffer.from(SAFE_UNZIP_PS, 'utf16le').toString('base64');
+
+function extractZipSafely(zipPath, destDir) {
+  return new Promise((resolve) => {
+    let out = '';
+    let err = '';
+    let done = false;
+    const finish = (r) => { if (!done) { done = true; clearTimeout(timer); resolve(r); } };
+    let cp;
+    try {
+      cp = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', SAFE_UNZIP_ENCODED],
+        { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] },
+      );
+    } catch (e) {
+      return resolve({ ok: false, error: String(e?.message || e) });
+    }
+    const timer = setTimeout(() => {
+      try { cp.kill(); } catch {}
+      finish({ ok: false, error: '解压 ZIP 超时' });
+    }, 25000);
+    cp.stdout.on('data', (d) => { out += d; });
+    cp.stderr.on('data', (d) => { if (err.length < 4000) err += d; });
+    cp.on('error', (e) => finish({ ok: false, error: String(e?.message || e) }));
+    cp.on('close', (code) => {
+      const t = out.trim();
+      if (t === 'OK') return finish({ ok: true });
+      if (t.startsWith('ERR:')) {
+        let msg = '解压失败';
+        try { msg = Buffer.from(t.slice(4), 'base64').toString('utf8'); } catch {}
+        return finish({ ok: false, error: msg.slice(0, 240) });
+      }
+      return finish({ ok: false, error: (err || `解压退出码 ${code}`).trim().slice(0, 240) });
+    });
+    try {
+      cp.stdin.on('error', () => {});
+      cp.stdin.end(JSON.stringify({ zip: zipPath, dest: destDir }));
+    } catch (e) {
+      finish({ ok: false, error: String(e?.message || e) });
+    }
+  });
+}
+
+function locateExtractedPluginRoot(extractDir) {
+  if (fs.existsSync(path.join(extractDir, 'plugin.json'))) return extractDir;
+  const entries = fs.readdirSync(extractDir, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && d.name !== '__MACOSX');
+  if (entries.length === 1) {
+    const sub = path.join(extractDir, entries[0].name);
+    if (fs.existsSync(path.join(sub, 'plugin.json'))) return sub;
+  }
+  return null;
+}
+
+function copyPluginFilesPreservingUserData(srcRoot, dstRoot) {
+  fs.mkdirSync(dstRoot, { recursive: true });
+  for (const ent of fs.readdirSync(dstRoot, { withFileTypes: true })) {
+    if (PRESERVE_DATA_NAMES.has(ent.name)) continue;
+    fs.rmSync(path.join(dstRoot, ent.name), { recursive: true, force: true });
+  }
+  for (const ent of fs.readdirSync(srcRoot, { withFileTypes: true })) {
+    if (PRESERVE_DATA_NAMES.has(ent.name)) continue;
+    fs.cpSync(path.join(srcRoot, ent.name), path.join(dstRoot, ent.name), { recursive: true });
+  }
+}
 let _defaultPluginHost = null;
 
 function extractPathname(input) {
@@ -155,6 +271,113 @@ export async function handlePluginsApi(req, res, pathnameArg, { pluginHost } = {
       const scan = host.discover();
       sendJson(res, 200, { ok: scan.ok, ...scan, view: host.view() });
       return true;
+    }
+
+    // POST /api/plugins/import-zip —— 从本地 ZIP 包安全导入用户插件并可选立即启用
+    if (pathname === '/api/plugins/import-zip') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: '只支持 POST' });
+        return true;
+      }
+      const userDir = host.userPluginsDir;
+      if (!userDir) {
+        sendJson(res, 400, { ok: false, code: 'NO_USER_PLUGINS_DIR', error: '当前实例未配置用户插件目录' });
+        return true;
+      }
+      let body;
+      try { body = await readJsonBody(req, MAX_IMPORT_ZIP_BODY_BYTES); }
+      catch (e) {
+        sendJson(res, 400, { ok: false, error: sanitizePluginText((e && e.message) || e) });
+        return true;
+      }
+      const rawB64 = String(body.zipBase64 || '').replace(/^data:[^;]+;base64,/i, '').trim();
+      if (!rawB64) {
+        sendJson(res, 400, { ok: false, code: 'EMPTY_ZIP', error: '缺少有效的 ZIP 文件内容' });
+        return true;
+      }
+      const zipBuf = Buffer.from(rawB64, 'base64');
+      if (zipBuf.length < 22 || zipBuf[0] !== 0x50 || zipBuf[1] !== 0x4b) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_ZIP', error: '上传文件不是有效的 ZIP 压缩包' });
+        return true;
+      }
+
+      const overwrite = body.overwrite !== false;
+      const shouldActivate = body.activate !== false;
+      const tmpRoot = path.join(userDir, `.import-tmp-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`);
+      const zipFile = path.join(tmpRoot, 'upload.zip');
+      const extractDir = path.join(tmpRoot, 'extracted');
+
+      try {
+        fs.mkdirSync(extractDir, { recursive: true });
+        fs.writeFileSync(zipFile, zipBuf);
+        const uz = await extractZipSafely(zipFile, extractDir);
+        if (!uz.ok) {
+          sendJson(res, 400, { ok: false, code: 'UNZIP_FAILED', error: sanitizePluginText(uz.error) });
+          return true;
+        }
+        const pluginSrc = locateExtractedPluginRoot(extractDir);
+        if (!pluginSrc) {
+          sendJson(res, 400, { ok: false, code: 'MANIFEST_NOT_FOUND', error: 'ZIP 根目录或单层子目录中未找到 plugin.json' });
+          return true;
+        }
+        let manifest;
+        try {
+          manifest = JSON.parse(fs.readFileSync(path.join(pluginSrc, 'plugin.json'), 'utf8'));
+        } catch {
+          sendJson(res, 400, { ok: false, code: 'INVALID_MANIFEST', error: 'plugin.json 格式无效' });
+          return true;
+        }
+        const pluginId = String(manifest?.id || '').trim();
+        if (!PLUGIN_ID_RE.test(pluginId)) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_ID', error: `插件 ID 不合法：${pluginId || '(空)'}` });
+          return true;
+        }
+        const mainEntry = String(manifest?.main || 'index.mjs').trim();
+        const mainFull = path.resolve(pluginSrc, mainEntry);
+        if (!mainFull.startsWith(path.resolve(pluginSrc) + path.sep) || !fs.existsSync(mainFull)) {
+          sendJson(res, 400, { ok: false, code: 'MAIN_NOT_FOUND', error: `未找到插件入口文件：${mainEntry}` });
+          return true;
+        }
+
+        const dstDir = path.join(userDir, pluginId);
+        const existed = fs.existsSync(dstDir);
+        if (existed && !overwrite) {
+          sendJson(res, 409, { ok: false, code: 'ALREADY_EXISTS', error: `插件 ${pluginId} 已存在` });
+          return true;
+        }
+
+        copyPluginFilesPreservingUserData(pluginSrc, dstDir);
+        host.discover();
+
+        let activated = false;
+        let activateError = '';
+        if (shouldActivate) {
+          const prev = host.view().plugins.find((p) => p.id === pluginId);
+          const actRes = prev && prev.status === 'active'
+            ? await host.reload(pluginId)
+            : await host.enable(pluginId);
+          activated = Boolean(actRes && actRes.ok);
+          if (!activated) activateError = sanitizePluginText(actRes?.error || '启用失败');
+        }
+
+        sendJson(res, 200, {
+          ok: true,
+          id: pluginId,
+          name: String(manifest.name || pluginId),
+          version: String(manifest.version || '0.0.0'),
+          overwritten: existed,
+          activated,
+          activateError: activateError || undefined,
+          installedDir: dstDir,
+          view: host.view(),
+        });
+        return true;
+      } catch (e) {
+        sendJson(res, 500, { ok: false, code: 'IMPORT_FAILED', error: sanitizePluginText((e && e.message) || e) });
+        return true;
+      } finally {
+        try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
+      }
     }
 
     // POST /api/plugins/scaffold —— 一键生成可热加载插件并可选立即激活
@@ -309,6 +532,21 @@ export async function handlePluginsApi(req, res, pathnameArg, { pluginHost } = {
           return true;
         }
         sendJson(res, 200, { ...r, plugin: host.getPluginView(id) });
+        return true;
+      }
+
+      if (action === 'uninstall') {
+        if (method !== 'POST' && method !== 'DELETE') {
+          sendJson(res, 405, { ok: false, error: '只支持 POST / DELETE' });
+          return true;
+        }
+        const r = await host.uninstall(id);
+        if (!r.ok) {
+          const code = r.code === 'BUILTIN_PROTECTED' ? 403 : (r.code === 'NOT_FOUND' ? 404 : 400);
+          sendJson(res, code, r);
+          return true;
+        }
+        sendJson(res, 200, { ...r, view: host.view() });
         return true;
       }
     }

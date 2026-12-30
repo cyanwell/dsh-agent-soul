@@ -472,6 +472,8 @@
                 <div class="as-muted" style="font-size:11.5px;margin-top:2px" id="plugins-dir-hint">正在读取插件宿主目录…</div>
               </div>
               <div class="as-row" style="gap:6px;flex-wrap:wrap">
+                <input type="file" id="input-import-plugin-zip" accept=".zip,application/zip" hidden>
+                <button type="button" class="as-btn as-btn-sm" id="btn-import-plugin-zip">📦 导入本地插件 (.zip)</button>
                 <button type="button" class="as-btn as-btn-sm" id="btn-discover-plugins">🔍 扫描用户插件目录</button>
                 <button type="button" class="as-btn as-btn-primary as-btn-sm" id="btn-take-snapshot">📸 拍摄时光机快照</button>
               </div>
@@ -1162,6 +1164,9 @@
               ${p.enabled
                 ? `<button type="button" class="as-btn as-btn-sm" data-act="disable" data-id="${escapeHtml(p.id)}">⏸ 停用</button>`
                 : `<button type="button" class="as-btn as-btn-sm" data-act="enable" data-id="${escapeHtml(p.id)}">▶ 启用</button>`}
+              ${p.source !== 'builtin'
+                ? `<button type="button" class="as-btn as-btn-sm" style="color:var(--err,#dc2626);border-color:rgba(220,38,38,.35)" data-act="uninstall" data-id="${escapeHtml(p.id)}" data-name="${escapeHtml(p.name || p.id)}">🗑️ 删除</button>`
+                : ''}
               ${inspectToggleHtml}
               <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-act="logs" data-id="${escapeHtml(p.id)}">${isOpenLogs ? '▾ 收起日志' : '▸ 隔离日志'}</button>
             </div>
@@ -1603,11 +1608,17 @@
         renderPlugins();
         return;
       }
+      if (act === 'uninstall') {
+        const pname = btn.dataset.name || id;
+        if (!window.confirm(`确定要删除本地插件「${pname}」(${id}) 吗？\n删除后会停用该插件并永久移除其本地目录，操作不可撤销。`)) {
+          return;
+        }
+      }
       btn.disabled = true;
       const r = await apiPost('/api/plugins/' + encodeURIComponent(id) + '/' + act, {});
       btn.disabled = false;
       if (r && r.ok) {
-        toast(`插件 ${id} ${act} 成功`, 'ok');
+        toast(act === 'uninstall' ? `本地插件 ${id} 已删除` : `插件 ${id} ${act} 成功`, 'ok');
         if (state.openLogs.has(id)) {
           const lr = await apiGet('/api/plugins/' + encodeURIComponent(id) + '/logs');
           state.pluginLogsMap.set(id, (lr && Array.isArray(lr.logs)) ? lr.logs : []);
@@ -1615,6 +1626,53 @@
         await refreshAll();
       } else {
         toast(`插件 ${id} ${act} 失败：${r?.error || '未知错误'}`, 'bad');
+      }
+    });
+
+    document.getElementById('btn-import-plugin-zip').addEventListener('click', () => {
+      const inp = document.getElementById('input-import-plugin-zip');
+      if (inp) { inp.value = ''; inp.click(); }
+    });
+
+    document.getElementById('input-import-plugin-zip').addEventListener('change', async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      if (!/\.zip$/i.test(file.name)) {
+        toast('请选择 .zip 格式的插件压缩包', 'warn');
+        return;
+      }
+      const btn = document.getElementById('btn-import-plugin-zip');
+      btn.disabled = true;
+      btn.textContent = '⏳ 正在导入…';
+      try {
+        const zipBase64 = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const res = String(reader.result || '');
+            const idx = res.indexOf(',');
+            resolve(idx >= 0 ? res.slice(idx + 1) : res);
+          };
+          reader.onerror = () => reject(new Error('读取本地 ZIP 失败'));
+          reader.readAsDataURL(file);
+        });
+        const r = await apiPost('/api/plugins/import-zip', {
+          fileName: file.name,
+          zipBase64,
+          overwrite: true,
+          activate: true,
+        });
+        if (r && r.ok) {
+          toast(`插件导入成功：${r.name || r.id} (${r.id})${r.activated ? ' 并已启用' : ''}`, 'ok');
+          await refreshAll();
+        } else {
+          toast(`导入失败：${r?.error || '未知错误'}`, 'bad');
+        }
+      } catch (err) {
+        toast(`导入异常：${err?.message || err}`, 'bad');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '📦 导入本地插件 (.zip)';
+        e.target.value = '';
       }
     });
 

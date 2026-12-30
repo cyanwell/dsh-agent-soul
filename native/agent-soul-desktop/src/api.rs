@@ -1977,6 +1977,58 @@ impl ApiHub {
         });
     }
 
+    pub fn discover_plugins(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            match post_json_value(
+                &cfg,
+                "/api/plugins/discover",
+                b"{}".to_vec(),
+                Duration::from_secs(8),
+            )
+            .await
+            {
+                Ok(v) => {
+                    let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
+                    let cnt = v
+                        .get("discovered")
+                        .and_then(|x| x.as_array().map(|a| a.len()).or_else(|| x.as_u64().map(|n| n as usize)))
+                        .unwrap_or(0);
+                    let added = v
+                        .get("added")
+                        .and_then(|x| x.as_array().map(|a| a.len()))
+                        .unwrap_or(0);
+                    let message = if ok {
+                        if added > 0 {
+                            format!("扫描完成：发现 {cnt} 个用户插件（新增 {added} 个）")
+                        } else {
+                            format!("扫描完成：共 {cnt} 个用户插件，列表已刷新")
+                        }
+                    } else {
+                        v.get("error")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("扫描用户插件目录失败")
+                            .to_string()
+                    };
+                    let _ = tx.send(ApiEvent::PluginAction { ok, message });
+                }
+                Err(e) => {
+                    let _ = tx.send(ApiEvent::PluginAction {
+                        ok: false,
+                        message: format!("扫描用户插件目录失败: {e}"),
+                    });
+                }
+            }
+            if let Ok(g) = repaint.context.lock() {
+                if let Some(c) = g.as_ref() {
+                    c.request_repaint();
+                }
+            }
+        });
+    }
+
     pub fn create_plugin_snapshot(&self, reason: String) {
         let cfg = Arc::clone(&self.cfg);
         let tx = self.tx.clone();
@@ -2015,6 +2067,118 @@ impl ApiHub {
                     });
                 }
             }
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn pick_and_import_plugin_zip(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let handle = self.rt.handle().clone();
+        std::thread::spawn(move || {
+            let ps = r#"Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '选择要导入的插件 ZIP 压缩包'; $d.Filter = '插件压缩包 (*.zip)|*.zip|所有文件 (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $d.FileName }"#;
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let chosen = match std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-STA", "-Command", ps])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                Ok(out) => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                Err(e) => {
+                    let _ = tx.send(ApiEvent::PluginAction {
+                        ok: false,
+                        message: format!("打开文件选择框失败: {e}"),
+                    });
+                    if let Ok(g) = repaint.context.lock() {
+                        if let Some(c) = g.as_ref() {
+                            c.request_repaint();
+                        }
+                    }
+                    return;
+                }
+            };
+            if chosen.is_empty() {
+                let _ = tx.send(ApiEvent::PluginAction {
+                    ok: true,
+                    message: "已取消导入插件".to_string(),
+                });
+                if let Ok(g) = repaint.context.lock() {
+                    if let Some(c) = g.as_ref() {
+                        c.request_repaint();
+                    }
+                }
+                return;
+            }
+            let file_name = std::path::Path::new(&chosen)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("plugin.zip")
+                .to_string();
+            let bytes = match std::fs::read(&chosen) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = tx.send(ApiEvent::PluginAction {
+                        ok: false,
+                        message: format!("读取本地 ZIP 失败: {e}"),
+                    });
+                    if let Ok(g) = repaint.context.lock() {
+                        if let Some(c) = g.as_ref() {
+                            c.request_repaint();
+                        }
+                    }
+                    return;
+                }
+            };
+            let zip_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
+            let payload = serde_json::to_vec(&json!({
+                "fileName": file_name,
+                "zipBase64": zip_b64,
+                "overwrite": true,
+                "activate": true
+            }))
+            .unwrap_or_default();
+            handle.spawn(async move {
+                match post_json_value(
+                    &cfg,
+                    "/api/plugins/import-zip",
+                    payload,
+                    Duration::from_secs(25),
+                )
+                .await
+                {
+                    Ok(v) => {
+                        let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                        let name = v.get("name").and_then(|x| x.as_str()).unwrap_or(id);
+                        let activated = v.get("activated").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let message = if ok {
+                            format!(
+                                "插件导入成功：{name} ({id}){}",
+                                if activated { "，已自动启用" } else { "" }
+                            )
+                        } else {
+                            v.get("error")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("导入插件失败")
+                                .to_string()
+                        };
+                        let _ = tx.send(ApiEvent::PluginAction { ok, message });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(ApiEvent::PluginAction {
+                            ok: false,
+                            message: format!("导入插件请求失败: {e}"),
+                        });
+                    }
+                }
+                if let Ok(g) = repaint.context.lock() {
+                    if let Some(c) = g.as_ref() {
+                        c.request_repaint();
+                    }
+                }
+            });
         });
     }
 
