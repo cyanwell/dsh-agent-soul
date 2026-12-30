@@ -74,7 +74,7 @@ pub fn theme_has_refactored_ui(theme_id: &str, runtime_shell_profile: Option<&st
     }
     matches!(
         runtime_shell_profile.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("tide-arc" | "astral-island")
+        Some("tide-arc" | "astral-island" | "ion-star-tide")
     )
 }
 
@@ -95,11 +95,11 @@ pub fn normalize_ui_preset(raw: &Value, shell_profile: Option<&str>) -> Option<R
     let normalized_profile = match declared_profile.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("classic") => "classic",
         Some("tide-arc") => "tide-arc",
-        Some("astral-island") => "tide-arc",
+        Some("astral-island" | "ion-star-tide") => "tide-arc",
         Some(_) => return None,
         None => match id.as_str() {
             "classic" => "classic",
-            "tide-arc" | "astral-island" => "tide-arc",
+            "tide-arc" | "astral-island" | "ion-star-tide" => "tide-arc",
             _ => return None,
         },
     };
@@ -121,23 +121,28 @@ pub fn normalize_ui_preset(raw: &Value, shell_profile: Option<&str>) -> Option<R
     let sidebar_style = layout_object
         .and_then(|map| map.get("sidebarStyle").or_else(|| map.get("sidebar_style")))
         .and_then(Value::as_str)
-        .unwrap_or(if normalized_profile == "tide-arc" { "coastal" } else { "classic" })
+        .unwrap_or(match id.as_str() {
+            "ion-star-tide" => "ion",
+            _ if normalized_profile == "tide-arc" => "coastal",
+            _ => "classic",
+        })
         .trim()
         .to_ascii_lowercase();
-    if !matches!(sidebar_style.as_str(), "coastal" | "classic" | "island") {
+    if !matches!(sidebar_style.as_str(), "coastal" | "classic" | "island" | "ion") {
         return None;
     }
     let welcome_layout = layout_object
         .and_then(|map| map.get("welcomeLayout").or_else(|| map.get("welcome_layout")))
         .and_then(Value::as_str)
         .unwrap_or(match id.as_str() {
+            "ion-star-tide" => "ion",
             "astral-island" => "island",
             _ if normalized_profile == "tide-arc" => "arc",
             _ => "classic",
         })
         .trim()
         .to_ascii_lowercase();
-    if !matches!(welcome_layout.as_str(), "classic" | "arc" | "island") {
+    if !matches!(welcome_layout.as_str(), "classic" | "arc" | "island" | "ion") {
         return None;
     }
     let layout = serde_json::json!({
@@ -1239,7 +1244,7 @@ fn resolve_manifest_core(
         .as_deref()
         .map(str::trim)
         .map(str::to_ascii_lowercase)
-        .filter(|profile| matches!(profile.as_str(), "tide-arc" | "classic" | "astral-island"));
+        .filter(|profile| matches!(profile.as_str(), "tide-arc" | "classic" | "astral-island" | "ion-star-tide"));
     let preset_raw = metadata.ui_preset.clone().unwrap_or(Value::Null);
     let ui_preset = normalize_ui_preset(&preset_raw, declared_shell.as_deref());
     let shell_profile = declared_shell.or_else(|| ui_preset.as_ref().map(|preset| preset.shell_profile.clone()));

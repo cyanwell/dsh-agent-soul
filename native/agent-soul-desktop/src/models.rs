@@ -126,6 +126,47 @@ pub struct ComposerPredictResponse {
     pub error: Option<String>,
 }
 
+/// The process-wide and workspace-local counters have different lifetimes.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all="camelCase",default)]
+pub struct EchoWorkspaceCounts {
+    pub topics: Option<u64>,
+    pub active: Option<u64>,
+    pub pending_review: Option<u64>,
+    pub context_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all="camelCase",default)]
+pub struct EchoProcessCounts {
+    pub total_recalls: Option<u64>,
+    pub committed_cold_page_ins: Option<u64>,
+    pub revoked_cold_page_ins: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all="camelCase",default)]
+pub struct EchoWorkspaceResponse {
+    pub ok: bool,
+    pub schema: String,
+    pub telemetry_only: bool,
+    pub workspace: EchoWorkspaceCounts,
+    pub process: EchoProcessCounts,
+}
+
+#[test]
+fn echo_workspace_unknowns_do_not_turn_into_zeros() {
+    let v:EchoWorkspaceResponse=serde_json::from_str(
+        r#"{"ok":true,"schema":"agentsoul.echo-hub/1","workspace":{"topics":0,"active":null,"pendingReview":5},"process":{"committedColdPageIns":1}}"#,
+    ).unwrap();
+    assert_eq!(v.workspace.topics,Some(0));
+    assert_eq!(v.workspace.active,None);
+    assert_eq!(v.workspace.pending_review,Some(5));
+    assert_eq!(v.process.committed_cold_page_ins,Some(1));
+    assert_eq!(v.process.total_recalls,None);
+    assert!(serde_json::from_str::<EchoWorkspaceResponse>(r#"{"workspace":{"topics":"7"}}"#).is_err());
+}
+
 /// Wave 9：输入框提示词增强响应 (`POST /api/composer/enhance`)。
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]

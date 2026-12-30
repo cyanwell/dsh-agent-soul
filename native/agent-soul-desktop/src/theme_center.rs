@@ -36,6 +36,8 @@ use egui::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+mod layers;
+pub use layers::AppearanceLayer;
 
 /// 供 `--self-check` 零豆腐块审计的原生主题中心静态中文标签清单（严禁箭头/星形/Emoji 易乱码符号）。
 #[allow(dead_code)]
@@ -142,7 +144,7 @@ pub(crate) const THEME_CENTER_UI_LABELS: &[&str] = &[
     "深色战术",
     "浅色高调",
     "生效中",
-    "选人 · Tab 切风 · Enter 应用",
+    "选人 · 左右切换构图 · Enter 应用",
     "免重编译动态主题",
     "本地字体提示",
     "拖拽 .soultheme v1.1 即可免重编译导入",
@@ -454,6 +456,8 @@ fn parse_hex_color(raw: &str) -> Option<Color32> {
 #[derive(Debug, Clone)]
 pub struct ThemeCenterState {
     pub active_tab: ThemeCenterTab,
+    pub appearance_layer: AppearanceLayer,
+    pub wallpapers: crate::app_background::Selections,
     pub filter: ThemeFilterTab,
     pub search_query: String,
     pub persisted_theme: ThemeId,
@@ -542,9 +546,8 @@ impl Default for ThemeCenterState {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ThemeCenterAction {
     SetUiPreset(String),
+    SetBackground(crate::app_background::Wallpaper),
     ExportUiPreset(Value),
-    EnableTideLetter,
-    RestoreOriginalInterface,
     /// 实时热试穿：即时全局刷新主题与 5 轴覆写，不写入磁盘。
     Preview {
         theme: ThemeId,
@@ -643,6 +646,8 @@ struct ExportedThemeCenterConfig {
 
 fn normalize_ui_preset_id(raw: &str) -> String {
     let normalized = raw.trim().to_ascii_lowercase();
+    // Preserve authored IDs (including astral-island) in portable theme files.
+    // UiPreset::parse resolves aliases only at the rendering boundary.
     if normalized.is_empty()
         || normalized.len() > 64
         || !normalized.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
@@ -682,6 +687,8 @@ pub fn build_ui_preset_theme_manifest(
     let color = |value: Color32| format!("#{:02X}{:02X}{:02X}", value.r(), value.g(), value.b());
     let profile = match mode {
         DesktopShellMode::Classic if preset_id == "astral-island" => "astral-island",
+        DesktopShellMode::Classic if preset_id == "ion-star-tide" => "ion-star-tide",
+        DesktopShellMode::TideArc if preset_id == "ion-star-tide" => "ion-star-tide",
         DesktopShellMode::Classic => "classic",
         DesktopShellMode::TideArc => "tide-arc",
     };
@@ -710,21 +717,24 @@ impl ThemeCenterState {
     pub fn new(theme: ThemeId, overrides: ThemeOverrides) -> Self {
         let clean = overrides.sanitized();
         let initial_p3r_idx = p3r_cast_index_from_overrides(&clean).unwrap_or(0);
+        let initial_profile = crate::ui_preset::UiPreset::resolve(None, None, None, theme).profile();
         let initial_p3r_style =
             p3r_style_from_overrides(&clean).unwrap_or(P3rWallpaperStyle::AllOut);
         Self {
             active_tab: ThemeCenterTab::Flagship11,
+            appearance_layer: AppearanceLayer::Theme,
+            wallpapers: Default::default(),
             filter: ThemeFilterTab::All,
             search_query: String::new(),
             persisted_theme: theme,
             persisted_overrides: clean.clone(),
-            persisted_shell_mode: DesktopShellMode::Classic,
-            draft_shell_mode: DesktopShellMode::Classic,
-            persisted_ui_preset: if theme == ThemeId::TideLetterR2 { "tide-arc" } else { "classic" }.to_string(),
-            draft_ui_preset: if theme == ThemeId::TideLetterR2 { "tide-arc" } else { "classic" }.to_string(),
+            persisted_shell_mode: initial_profile.host,
+            draft_shell_mode: initial_profile.host,
+            persisted_ui_preset: initial_profile.id.into(),
+            draft_ui_preset: initial_profile.id.into(),
             preview_ui_preset_snapshot: None,
-            persisted_ui_preset_layout: default_ui_preset_layout(if theme == ThemeId::TideLetterR2 { "tide-arc" } else { "classic" }),
-            draft_ui_preset_layout: default_ui_preset_layout(if theme == ThemeId::TideLetterR2 { "tide-arc" } else { "classic" }),
+            persisted_ui_preset_layout: default_ui_preset_layout(initial_profile.id),
+            draft_ui_preset_layout: default_ui_preset_layout(initial_profile.id),
             preview_ui_preset_layout_snapshot: None,
             preview_shell_snapshot: None,
             low_power_lite_mode: false,
@@ -986,7 +996,11 @@ impl ThemeCenterState {
         self.preview_snapshot = None;
         self.preview_key_snapshot = None;
         self.draft_shell_mode = self.persisted_shell_mode;
+        self.draft_ui_preset = self.persisted_ui_preset.clone();
+        self.draft_ui_preset_layout = self.persisted_ui_preset_layout.clone();
         self.preview_shell_snapshot = None;
+        self.preview_ui_preset_snapshot = None;
+        self.preview_ui_preset_layout_snapshot = None;
         self.store_preview_until = None;
         self.sync_p3r_stage_from_overrides(true);
     }
@@ -1001,6 +1015,8 @@ impl ThemeCenterState {
         self.preview_snapshot.is_some()
             || self.preview_key_snapshot.is_some()
             || self.draft_shell_mode != self.persisted_shell_mode
+            || self.draft_ui_preset != self.persisted_ui_preset
+            || self.draft_ui_preset_layout != self.persisted_ui_preset_layout
             || self.draft_theme_key != self.persisted_theme_key
             || self.draft_theme != self.persisted_theme
             || self.draft_overrides != self.persisted_overrides
@@ -1157,6 +1173,7 @@ impl ThemeCenterState {
         Some((orig_key, orig_theme, clean))
     }
 
+    #[allow(dead_code)] // public legacy two-host adapter
     pub fn commit_shell_mode(&mut self, mode: DesktopShellMode) {
         self.persisted_shell_mode = mode;
         self.draft_shell_mode = mode;
@@ -1201,6 +1218,9 @@ impl ThemeCenterState {
         mode: DesktopShellMode,
         layout: Value,
     ) {
+        self.persisted_shell_mode = mode;
+        self.draft_shell_mode = mode;
+        self.preview_shell_snapshot = None;
         self.commit_ui_preset(preset);
         if let Some(normalized) = crate::theme_runtime_v11::normalize_ui_preset(
             &serde_json::json!({
@@ -1378,7 +1398,7 @@ impl ThemeCenterState {
             {
                 match raw_mode.trim().to_ascii_lowercase().as_str() {
                     "classic" => ("classic".to_string(), DesktopShellMode::Classic),
-                    "tide-arc" | "astral-island" => {
+                    "tide-arc" | "astral-island" | "ion-star-tide" => {
                         (raw_mode.trim().to_ascii_lowercase(), DesktopShellMode::TideArc)
                     }
                     _ => return Err("UI preset shell mode is invalid".to_string()),
@@ -2061,25 +2081,33 @@ fn render_shell_architecture_card(
         crate::tide_r2::UiPresetShowcaseCard {
             code: "02",
             en_label: "TIDAL LETTERS / ARC",
-            zh_title: "潮汐来信 · 蓝图重构",
-            subtitle: "无框自定义顶栏、248px 蓝图侧栏与一镜到底全十六主题适配",
+            zh_title: "潮汐来信 · Tide R2",
+            subtitle: "蓝图侧栏、阅读留白与分栏导航",
             active: state.draft_ui_preset == "tide-arc",
         },
         crate::tide_r2::UiPresetShowcaseCard {
             code: "03",
-            en_label: "ASTRAL / ISLAND",
-            zh_title: "星穹灵动岛",
-            subtitle: "悬浮液璃光刃顶栏 + 全景角色舞台，适配 P3R 与高刷屏",
-            active: state.draft_ui_preset == "astral-island",
+            en_label: "ION // STAR-TIDE",
+            zh_title: "ION · 星潮光学协议",
+            subtitle: "五层纵向导航、切角控件与实时光学参数台",
+            active: state.draft_ui_preset == "ion-star-tide"
+                || state.draft_ui_preset == "astral-island",
         },
     ];
     if let Some(clicked_idx) = crate::tide_r2::render_ui_preset_showcase_cards(ui, &preset_cards) {
         let preset_id = match clicked_idx {
             0 => "classic",
             1 => "tide-arc",
-            _ => "astral-island",
+            _ => "ion-star-tide",
         };
         action = Some(ThemeCenterAction::SetUiPreset(preset_id.to_string()));
+    }
+
+    if state.draft_ui_preset == "ion-star-tide"
+        || state.draft_ui_preset == "astral-island"
+    {
+        ui.add_space(6.0);
+        let _ = crate::ion::render_ion_optics_control_panel(ui, &tp, false);
     }
 
     ui.add_space(6.0);
@@ -2091,7 +2119,7 @@ fn render_shell_architecture_card(
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new("UI 预设与外壳快切（快捷键 F8 随时在重构界面与经典工作台间往返）")
+                    RichText::new("界面预设 · F8 在经典和上次使用的潮汐或 ION 间切换，主题保持不变")
                         .size(12.0)
                         .color(tp.text_secondary),
                 );
@@ -2116,27 +2144,6 @@ fn render_shell_architecture_card(
                         &tp,
                     );
                     action = Some(ThemeCenterAction::ExportUiPreset(manifest));
-                }
-                let quick_label = if current_theme == ThemeId::TideLetterR2 {
-                    "切回原界面"
-                } else {
-                    "一键启用潮汐来信"
-                };
-                if action_pill_button(
-                    ui,
-                    Some(IconKind::Sparkles),
-                    quick_label,
-                    tp.accent_primary,
-                    true,
-                    0.0,
-                )
-                .clicked()
-                {
-                    action = Some(if current_theme == ThemeId::TideLetterR2 {
-                        ThemeCenterAction::RestoreOriginalInterface
-                    } else {
-                        ThemeCenterAction::EnableTideLetter
-                    });
                 }
             });
         });
@@ -2191,9 +2198,32 @@ pub fn render_theme_center(
         }
     }
 
-    // 0c. P3R 黄金双栏舞台键盘极速交互（在顶栏按钮响应 egui Tab 焦点遍历之前优先拦截：↑↓ 选人 / Tab 切风 / Enter 应用）
+    // Keep unrelated panels out of the frame. Hidden theme controls must
+    // never receive input while changing layouts or wallpaper.
+    layers::navigation(ui,state);
+    if state.appearance_layer != AppearanceLayer::Theme && state.is_previewing() {
+        state.store_preview_until=None;
+        if let Some((theme,overrides))=state.revert_preview(){
+            out.action=Some(ThemeCenterAction::RevertPreview{theme,overrides});
+        }
+    }
+    if out.action.is_some(){return out;}
+    match state.appearance_layer {
+        AppearanceLayer::Preset=>{
+            out.action=render_shell_architecture_card(ui,state);
+            return out;
+        }
+        AppearanceLayer::Wallpaper=>{
+            out.action=layers::gallery(ui,state,&mut assets);
+            return out;
+        }
+        AppearanceLayer::Theme=>{}
+    }
+    let p3r_open=ui.ctx().data(|d|d.get_temp::<bool>(egui::Id::new("theme_center_p3r_expanded"))
+        .unwrap_or(cur_theme == ThemeId::P3rReload));
+    // Tab always moves focus. Only an open stage may handle its shortcuts.
     let mut p3r_consumed_nav_key = false;
-    if state.active_tab == ThemeCenterTab::Flagship11 && !ui.ctx().wants_keyboard_input() {
+    if p3r_open && state.active_tab == ThemeCenterTab::Flagship11 && !ui.ctx().wants_keyboard_input() {
         let mut kb_up = false;
         let mut kb_down = false;
         let mut kb_tab = false;
@@ -2203,7 +2233,8 @@ pub fn render_theme_center(
                 kb_up = true;
             } else if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
                 kb_down = true;
-            } else if i.consume_key(Modifiers::NONE, Key::Tab) {
+            } else if i.consume_key(Modifiers::NONE, Key::ArrowRight)
+                || i.consume_key(Modifiers::NONE, Key::ArrowLeft) {
                 kb_tab = true;
             } else if i.consume_key(Modifiers::NONE, Key::Enter) {
                 kb_enter = true;
@@ -2257,10 +2288,6 @@ pub fn render_theme_center(
     }
 
     // 1. 顶部清晰 4 分页导航栏
-    if let Some(action) = render_shell_architecture_card(ui, state) {
-        out.action = Some(action);
-        return out;
-    }
     render_top_four_tab_nav(ui, state, &tp, &eff_pal, elapsed, &mut out);
     ui.add_space(4.0);
 
@@ -3807,7 +3834,7 @@ fn render_five_axis_workshop_tab(
             semantic_badge(ui, tp, "黄金双栏舞台 · 9 角色 x 双画风", p3r_accent);
             ui.label(
                 RichText::new(
-                    "已在「旗舰十六曜」顶部就位，支持上下键选人、Tab 切风与实时高清大舞台。",
+                    "已在「旗舰十六曜」顶部就位，支持上下键选人、左右键切换构图。",
                 )
                 .size(scaled_px(type_scale::CAPTION))
                 .color(tp.text_secondary),
@@ -6123,7 +6150,7 @@ fn render_p3r_live_stage_preview(
                             ui.add_space(5.0);
                             ui.label(
                                 RichText::new(if catalog_owned_has_any {
-                                    "可按 Tab 切换另一画风预览，或前往在线商店补齐 18 张角色壁纸。"
+                                    "可按左右键切换构图，只有已安装的图片可用。"
                                 } else {
                                     "9 位角色各含两种画风，分辨率为 3200×1800 与 1600×2400，安装后即可全屏切换。"
                                 })
@@ -6219,7 +6246,7 @@ fn render_p3r_live_stage_preview(
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
 
-                            // 快捷键提示胶囊（矢量上下箭头 + 选人 · Tab 切风 · Enter 应用）
+                            // 键盘提示只在舞台展开后出现。
                             Frame::NONE
                                 .fill(palette::with_alpha(cast_pal.surface_0, 215))
                                 .stroke(Stroke::new(
@@ -6239,7 +6266,7 @@ fn render_p3r_live_stage_preview(
                                             spec.accent_primary,
                                         );
                                         ui.label(mono_meta(
-                                            "选人 · Tab 切风 · Enter 应用",
+                                            "选人 · 左右切换构图 · Enter 应用",
                                             type_scale::CAPTION,
                                             cast_pal.text_secondary,
                                         ));
@@ -8839,7 +8866,7 @@ mod tests {
     }
 
     #[test]
-    fn p3r_stage_keyboard_arrows_tab_enter_headless() {
+    fn p3r_stage_keyboard_arrows_enter_preserve_tab_navigation_headless() {
         let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -8890,9 +8917,9 @@ mod tests {
         assert_eq!(st.p3r_selected_idx, 8);
         assert_eq!(st.draft_overrides.p3r_cast_id.as_deref(), Some("glm"));
 
-        // Tab: AllOut -> Portrait 并触发斜切转场与 Preview
+        // ArrowRight: AllOut -> Portrait。Tab 留给正常焦点遍历。
         assert_eq!(st.p3r_style_filter, P3rWallpaperStyle::AllOut);
-        let a_tab = send_key(&mut st, Key::Tab, 1.8);
+        let a_tab = send_key(&mut st, Key::ArrowRight, 1.8);
         assert_eq!(st.p3r_style_filter, P3rWallpaperStyle::Portrait);
         assert!(matches!(a_tab, Some(ThemeCenterAction::Preview { .. })));
 
@@ -8908,6 +8935,11 @@ mod tests {
         assert!(!st.is_previewing());
         assert_eq!(st.persisted_theme, ThemeId::P3rReload);
         assert_eq!(st.persisted_overrides.p3r_cast_id.as_deref(), Some("glm"));
+        assert!(send_key(&mut st,Key::Tab,2.3).is_none());
+        assert_eq!(st.p3r_style_filter,P3rWallpaperStyle::Portrait);
+        st.appearance_layer=AppearanceLayer::Wallpaper;
+        assert!(send_key(&mut st,Key::ArrowDown,2.4).is_none());
+        assert_eq!(st.p3r_selected_idx,8);
 
         set_active_theme(prev_theme);
         set_active_theme_overrides(prev_ov);

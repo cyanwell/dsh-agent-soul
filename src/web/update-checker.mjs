@@ -14,6 +14,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { appRoot } from '../config.mjs';
+import { releaseMatchesTrack } from '../update/dual-channel-updater.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PKG_JSON_PATH = path.resolve(HERE, '..', '..', 'package.json');
@@ -258,169 +259,21 @@ export function parseSha256Sums(content, targetFileName) {
 }
 
 export function buildPortableUpdateScript({
-  zipPath,
-  installRoot,
-  version,
-  corePid,
-  logPath,
+  zipPath, installRoot, version, corePid, logPath, expectedHash = '',
 }) {
-  const esc = (s) => String(s || '').replace(/'/g, "''");
-  return [
+  if (!isSafeVersionDirName(version) || !parseSemver(version)) throw new RangeError('Invalid update version');
+  const esc = s => String(s || '').replace(/'/g, "''");
+  const header = [
     '# AgentSoul Portable In-Place Updater (auto-generated)',
-    '$ErrorActionPreference = "Stop"',
-    `$zipPath = '${esc(zipPath)}'`,
-    `$installRoot = '${esc(installRoot)}'`,
-    `$version = '${esc(version)}'`,
-    `$corePid = ${Number.isFinite(Number(corePid)) ? Math.floor(Number(corePid)) : 0}`,
-    `$logPath = '${esc(logPath)}'`,
-    '',
-    'function Write-Log([string]$msg) {',
-    '  $ts = (Get-Date).ToString("o")',
-    '  try { Add-Content -LiteralPath $logPath -Value "[$ts] $msg" -Encoding UTF8 } catch {}',
-    '}',
-    '',
-    'Write-Log "Starting portable update to $version from $zipPath"',
-    'Start-Sleep -Milliseconds 600',
-    '',
-    '# 0. Snapshot existing user config.json / config.local.json before touching any files (never overwrites user config)',
-    'try {',
-    '  $cfgMain = Join-Path $installRoot "config.json"',
-    '  $cfgLocal = Join-Path $installRoot "config.local.json"',
-    '  if ((Test-Path -LiteralPath $cfgMain) -or (Test-Path -LiteralPath $cfgLocal)) {',
-    '    $bakRoot = Join-Path (Join-Path (Join-Path $installRoot "data") "backups") ("pre-update-" + $version + "-" + (Get-Date).ToString("yyyyMMdd-HHmmss"))',
-    '    New-Item -ItemType Directory -Path $bakRoot -Force | Out-Null',
-    '    if (Test-Path -LiteralPath $cfgMain) { Copy-Item -LiteralPath $cfgMain -Destination (Join-Path $bakRoot "config.json") -Force }',
-    '    if (Test-Path -LiteralPath $cfgLocal) { Copy-Item -LiteralPath $cfgLocal -Destination (Join-Path $bakRoot "config.local.json") -Force }',
-    '    Write-Log "Backed up user config to $bakRoot"',
-    '  }',
-    '} catch {',
-    '  Write-Log ("Config backup skipped: " + $_.Exception.Message)',
-    '}',
-    '',
-    '# 1. Wait up to 30s for AgentSoulNative.exe / AgentSoul.exe / Core / kernel / always-on-engine under $installRoot to exit cleanly',
-    '$normRoot = [System.IO.Path]::GetFullPath($installRoot).TrimEnd("\\") + "\\"',
-    '$deadline = (Get-Date).AddSeconds(30)',
-    'while ((Get-Date) -lt $deadline) {',
-    '  $alive = $false',
-    '  foreach ($pname in @("AgentSoulNative", "AgentSoul", "agent-soul-kernel", "always-on-engine")) {',
-    '    $procs = Get-Process -Name $pname -ErrorAction SilentlyContinue',
-    '    foreach ($pr in $procs) {',
-    '      try {',
-    '        $pPath = $pr.Path',
-    '        if (-not $pPath -or $pPath.StartsWith($normRoot, [System.StringComparison]::OrdinalIgnoreCase)) { $alive = $true; break }',
-    '      } catch { $alive = $true; break }',
-    '    }',
-    '    if ($alive) { break }',
-    '  }',
-    '  if (-not $alive -and $corePid -gt 0) {',
-    '    try { $null = Get-Process -Id $corePid -ErrorAction Stop; $alive = $true } catch { $alive = $false }',
-    '  }',
-    '  if (-not $alive) { break }',
-    '  Start-Sleep -Milliseconds 400',
-    '}',
-    '',
-    '$stageDir = Join-Path ([System.IO.Path]::GetDirectoryName($zipPath)) ("stage-" + $version)',
-    'if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }',
-    'New-Item -ItemType Directory -Path $stageDir -Force | Out-Null',
-    '',
-    'Write-Log "Extracting archive to $stageDir"',
-    'Expand-Archive -LiteralPath $zipPath -DestinationPath $stageDir -Force',
-    '',
-    '# Unwrap single top-level folder if archive contains one wrapper directory',
-    '$entries = Get-ChildItem -LiteralPath $stageDir',
-    '$payloadRoot = $stageDir',
-    'if ($entries.Count -eq 1 -and $entries[0].PSIsContainer -and ($entries[0].Name -ne "app")) {',
-    '  $payloadRoot = $entries[0].FullName',
-    '}',
-    '',
-    '# 2. Stage new version into <installRoot>\\app\\<version>.new, verify critical entry files, then swap (never touch data/ or config.json)',
-    '$appRootDir = Join-Path $installRoot "app"',
-    '$targetAppVerDir = Join-Path $appRootDir $version',
-    '$stagingAppVerDir = Join-Path $appRootDir ($version + ".new")',
-    'New-Item -ItemType Directory -Path $appRootDir -Force | Out-Null',
-    'if (Test-Path -LiteralPath $stagingAppVerDir) { Remove-Item -LiteralPath $stagingAppVerDir -Recurse -Force }',
-    '',
-    '$bundledAppVer = Join-Path (Join-Path $payloadRoot "app") $version',
-    '$bundledAppDir = Join-Path $payloadRoot "app"',
-    'if (Test-Path -LiteralPath $bundledAppVer) {',
-    '  Copy-Item -LiteralPath $bundledAppVer -Destination $stagingAppVerDir -Recurse -Force',
-    '} elseif (Test-Path -LiteralPath $bundledAppDir) {',
-    '  $subVers = Get-ChildItem -LiteralPath $bundledAppDir -Directory',
-    '  if ($subVers.Count -eq 1) {',
-    '    Copy-Item -LiteralPath $subVers[0].FullName -Destination $stagingAppVerDir -Recurse -Force',
-    '  } else {',
-    '    Copy-Item -LiteralPath $bundledAppDir -Destination $stagingAppVerDir -Recurse -Force',
-    '  }',
-    '} else {',
-    '  New-Item -ItemType Directory -Path $stagingAppVerDir -Force | Out-Null',
-    '  Get-ChildItem -LiteralPath $payloadRoot | ForEach-Object {',
-    '    if ($_.Name -ieq "data" -or $_.Name -ieq "workspace" -or $_.Name -ieq "config.json" -or $_.Name -ieq "config.local.json" -or $_.Name -ieq "SELF.md" -or $_.Name -ieq "token.txt" -or $_.Name -like "*.sqlite*" -or $_.Name -like "*.db*" -or $_.Name -like "*.key" -or $_.Name -like "*.dpapi") {',
-    '      return',
-    '    }',
-    '    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stagingAppVerDir $_.Name) -Recurse -Force',
-    '  }',
-    '}',
-    '$entryCore = Join-Path (Join-Path $stagingAppVerDir "src") "core-entry.mjs"',
-    '$entryIdx = Join-Path (Join-Path $stagingAppVerDir "src") "index.mjs"',
-    'if ((-not (Test-Path -LiteralPath $entryCore)) -or (-not (Test-Path -LiteralPath $entryIdx))) {',
-    '  try { Remove-Item -LiteralPath $stagingAppVerDir -Recurse -Force } catch {}',
-    '  throw "Update verification failed: missing src/core-entry.mjs or src/index.mjs; aborted without touching current.txt or config.json"',
-    '}',
-    'if (Test-Path -LiteralPath $targetAppVerDir) { Remove-Item -LiteralPath $targetAppVerDir -Recurse -Force }',
-    'Move-Item -LiteralPath $stagingAppVerDir -Destination $targetAppVerDir -Force',
-    '',
-    '# 3. Update root AgentSoulNative.exe / AgentSoul.exe if provided in archive (never overwrite config.json / config.local.json / data/ / workspace/ / secrets)',
-    'foreach ($exeName in @("AgentSoulNative.exe", "AgentSoul.exe", "AgentSoul.exe.config")) {',
-    '  $cand = Join-Path $payloadRoot $exeName',
-    '  if (Test-Path -LiteralPath $cand) {',
-    '    Copy-Item -LiteralPath $cand -Destination (Join-Path $installRoot $exeName) -Force',
-    '    Write-Log "Updated root binary: $exeName"',
-    '  }',
-    '}',
-    '',
-    '# 3b. Sync plugins/, assets/, and gsv.cpp/ if provided (never overwrite user data/, workspace/, or config.json)',
-    'foreach ($syncDir in @("plugins", "assets", "gsv.cpp")) {',
-    '  $bundledSub = Join-Path $payloadRoot $syncDir',
-    '  if (Test-Path -LiteralPath $bundledSub) {',
-    '    $dstSub = Join-Path $installRoot $syncDir',
-    '    New-Item -ItemType Directory -Path $dstSub -Force | Out-Null',
-    '    Copy-Item -Path (Join-Path $bundledSub "*") -Destination $dstSub -Recurse -Force',
-    '    Write-Log "Synced $syncDir/ directory"',
-    '  }',
-    '}',
-    '',
-    '# 4. Atomically write app\\current.txt (UTF-8 no-BOM) and self-verify before declaring complete',
-    '$curTmp = Join-Path $appRootDir "current.txt.tmp"',
-    '$curFile = Join-Path $appRootDir "current.txt"',
-    '[System.IO.File]::WriteAllText($curTmp, ($version + "`n"), [System.Text.UTF8Encoding]::new($false))',
-    'Move-Item -LiteralPath $curTmp -Destination $curFile -Force',
-    '$rootCur = Join-Path $installRoot "current.txt"',
-    'if (Test-Path -LiteralPath $rootCur) {',
-    '  $rootTmp = Join-Path $installRoot "current.txt.tmp"',
-    '  [System.IO.File]::WriteAllText($rootTmp, ($version + "`n"), [System.Text.UTF8Encoding]::new($false))',
-    '  Move-Item -LiteralPath $rootTmp -Destination $rootCur -Force',
-    '}',
-    '$readBack = (Get-Content -LiteralPath $curFile -Raw -Encoding UTF8).Trim()',
-    '$verifyEntry = Join-Path (Join-Path $targetAppVerDir "src") "index.mjs"',
-    'if (($readBack -ne $version) -or (-not (Test-Path -LiteralPath $verifyEntry))) {',
-    '  Write-Log "ERROR: app\\current.txt self-verify failed (readBack=$readBack, expected=$version)"',
-    '  throw "Update pointer self-verification failed: app\\current.txt=$readBack != $version"',
-    '}',
-    'Write-Log "Updated & verified app\\current.txt -> $version (config.json & data/ untouched)"',
-    '',
-    '# Cleanup staging directory',
-    'try { Remove-Item -LiteralPath $stageDir -Recurse -Force } catch {}',
-    '',
-    '# 5. Relaunch AgentSoulNative.exe',
-    '$desktopExe = Join-Path $installRoot "AgentSoulNative.exe"',
-    'if (Test-Path -LiteralPath $desktopExe) {',
-    '  Write-Log "Relaunching $desktopExe"',
-    '  Start-Process -FilePath $desktopExe -WorkingDirectory $installRoot',
-    '} else {',
-    '  Write-Log "AgentSoulNative.exe not found at $desktopExe; skipping relaunch"',
-    '}',
-    'Write-Log "Portable update complete"',
-  ].join('\r\n') + '\r\n';
+    "$zipPath = '" + esc(zipPath) + "'",
+    "$installRoot = '" + esc(installRoot) + "'",
+    "$version = '" + esc(version) + "'",
+    '$corePid = ' + (Number.isSafeInteger(Number(corePid)) ? Number(corePid) : 0),
+    "$logPath = '" + esc(logPath) + "'",
+    "$expectedHash = '" + esc(expectedHash) + "'",
+  ];
+  const implementation = fs.readFileSync(new URL('../update/portable-apply.ps1', import.meta.url),'utf8');
+  return header.join('\r\n') + '\r\n' + implementation.replace(/\r?\n/g,'\r\n');
 }
 
 // ── 4 · 带白名单校验的重定向安全 Fetch ─────────────────────────────────
@@ -466,26 +319,6 @@ async function safeWhitelistedFetch(url, { fetchImpl = globalThis.fetch, headers
 }
 
 // ── 5 · 更新检查与下载器实例 ───────────────────────────────────────────
-
-function computeFileSha256Sync(filePath) {
-  let fd = null;
-  try {
-    fd = fs.openSync(filePath, 'r');
-    const hash = crypto.createHash('sha256');
-    const buf = Buffer.allocUnsafe(1024 * 1024);
-    let bytesRead = 0;
-    while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
-      hash.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
-    }
-    return hash.digest('hex').toLowerCase();
-  } catch {
-    return null;
-  } finally {
-    if (fd !== null) {
-      try { fs.closeSync(fd); } catch { /* ignore */ }
-    }
-  }
-}
 
 export function createUpdateChecker(opts = {}) {
   const dataDir = path.resolve(opts.dataDir || path.join(appRoot(), 'data'));
@@ -558,8 +391,7 @@ export function createUpdateChecker(opts = {}) {
   }
 
   function isStableFormalRelease(release) {
-    if (!release || release.draft === true) return false;
-    if (release.prerelease === true) return false;
+    if (!releaseMatchesTrack(release, 'stable')) return false;
     return release.prerelease === false || typeof release.prerelease !== 'boolean';
   }
 
@@ -568,7 +400,7 @@ export function createUpdateChecker(opts = {}) {
   }
 
   function releaseMatchesChannel(release, channel, { strictTarget = true } = {}) {
-    if (!release || release.draft === true) return false;
+    if (!releaseMatchesTrack(release, channel)) return false;
     const target = String(release.target_commitish || '').trim().toLowerCase();
     if (opts.allowLocalhostForTest && channel === 'stable'
       && typeof release.prerelease !== 'boolean' && !target) return true;
@@ -597,7 +429,7 @@ export function createUpdateChecker(opts = {}) {
     const isOfficialStableLatest = channel === 'stable'
       && /\/repos\/cyanwell\/dsh-agent-soul\/releases\/latest(?:\?.*)?$/i.test(releaseUrl);
     const strictMatches = (release) => releaseMatchesChannel(release, channel, { strictTarget: true })
-      || (isOfficialStableLatest && release && release.draft !== true
+      || (isOfficialStableLatest && releaseMatchesTrack(release, 'stable')
         && typeof release.prerelease !== 'boolean' && !String(release.target_commitish || '').trim());
     if (!Array.isArray(payload)) {
       if (strictMatches(payload)) return payload;
@@ -1016,6 +848,7 @@ export function createUpdateChecker(opts = {}) {
               totalBytes: finalTotal,
               progress: 1,
               sha256Verified: true,
+              sha256: actualSha256,
               filePath: finalFilePath,
               dirPath: targetDir,
               error: null,
@@ -1042,53 +875,35 @@ export function createUpdateChecker(opts = {}) {
     }
   }
 
-  function resolveVerifiedArtifact(requestedVersion) {
-    const reqVer = requestedVersion ? stripVersionPrefix(requestedVersion) : null;
-    if (
-      downloadState.state === 'ready' &&
-      downloadState.sha256Verified === true &&
-      downloadState.filePath &&
-      fs.existsSync(downloadState.filePath) &&
-      (!reqVer || reqVer === downloadState.version)
-    ) {
-      return {
-        version: downloadState.version,
-        assetName: downloadState.assetName,
-        filePath: downloadState.filePath,
-        dirPath: downloadState.dirPath,
-        sha256Verified: true,
-      };
-    }
-
-    // 兼容进程重启后从磁盘 .verified.json 恢复（仍严格校验路径边界、文件存在，并重算 SHA-256 断言匹配）
-    const ver = reqVer || downloadState.version;
-    if (ver && isSafeVersionDirName(ver)) {
-      const dir = path.resolve(updatesRoot, ver);
-      if (isPathInsideDir(dir, updatesRoot)) {
-        const metaFile = path.join(dir, '.verified.json');
-        try {
-          if (fs.existsSync(metaFile)) {
-            const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
-            const assetName = path.basename(String(meta && meta.assetName || ''));
-            const expectedHash = String(meta && meta.sha256 || '').trim().toLowerCase();
-            const fp = assetName ? path.resolve(dir, assetName) : null;
-            if (fp && isPathInsideDir(fp, dir) && fs.existsSync(fp) && /^[0-9a-f]{64}$/.test(expectedHash)) {
-              const actualHash = computeFileSha256Sync(fp);
-              if (actualHash && actualHash === expectedHash) {
-                return {
-                  version: ver,
-                  assetName,
-                  filePath: fp,
-                  dirPath: dir,
-                  sha256Verified: true,
-                };
-              }
-            }
-          }
-        } catch { /* ignore */ }
+  // A "ready" flag does not bind the current bytes. Reopen the same receipt
+  // both in-process and after restart; never block the event loop on a large ZIP.
+  async function resolveVerifiedArtifact(requestedVersion) {
+    const ver = requestedVersion ? stripVersionPrefix(requestedVersion) : downloadState.version;
+    if (!ver || !isSafeVersionDirName(ver) || !parseSemver(ver)) return null;
+    const dir = path.resolve(updatesRoot, ver);
+    if (!isPathInsideDir(dir, updatesRoot)) return null;
+    try {
+      const manifest = path.join(dir, '.verified.json');
+      for (const folder of [updatesRoot, dir]) {
+        const current = await fsPromises.lstat(folder);
+        if (!current.isDirectory() || current.isSymbolicLink()) return null;
       }
-    }
-    return null;
+      if (!(await fsPromises.lstat(manifest)).isFile()) return null;
+      const meta = JSON.parse(await fsPromises.readFile(manifest, 'utf8'));
+      const assetName = path.basename(String(meta?.assetName || ''));
+      const expectedHash = String(meta?.sha256 || '').trim().toLowerCase();
+      if (meta?.version !== ver || !assetName || assetName !== meta.assetName || !/^[0-9a-f]{64}$/.test(expectedHash)) return null;
+      if (downloadState.state === 'ready' && downloadState.version === ver &&
+          (downloadState.assetName !== assetName || downloadState.sha256 !== expectedHash)) return null;
+      const fp = path.resolve(dir, assetName);
+      if (!isPathInsideDir(fp, dir)) return null;
+      const stat = await fsPromises.lstat(fp);
+      if (!stat.isFile() || (meta.size != null && stat.size !== meta.size)) return null;
+      const hash = crypto.createHash('sha256');
+      for await (const part of fs.createReadStream(fp,{highWaterMark:1024*1024})) hash.update(part);
+      if (hash.digest('hex') !== expectedHash) return null;
+      return {version:ver, assetName, filePath:fp, dirPath:dir, sha256Verified:true, sha256:expectedHash};
+    } catch { return null; }
   }
 
   async function applyUpdate({ mode, version } = {}) {
@@ -1097,7 +912,7 @@ export function createUpdateChecker(opts = {}) {
       return { httpStatus: 400, body: { ok: false, error: '无效的 mode，只能是 in_place / open_folder / launch_setup' } };
     }
 
-    const verified = resolveVerifiedArtifact(version);
+    const verified = await resolveVerifiedArtifact(version);
 
     if (m === 'open_folder') {
       let dirPath = verified ? verified.dirPath : null;
@@ -1178,12 +993,19 @@ export function createUpdateChecker(opts = {}) {
     }
 
     const installRoot = resolveInstallRoot({ installRoot: opts.installRoot });
+    if (!installRoot || fs.existsSync(path.join(installRoot, 'app', verified.version))) {
+      return {
+        httpStatus: 409, body: {ok:false, shouldExitDesktop:false,
+          error:'安装目录不可用或该版本已存在，已保留原安装。请先核对版本目录。'},
+      };
+    }
     const scriptPath = path.join(verified.dirPath, 'apply-portable-update.ps1');
     const logPath = path.join(verified.dirPath, 'apply-portable-update.log');
     const scriptBody = buildPortableUpdateScript({
       zipPath: verified.filePath,
       installRoot,
       version: verified.version,
+      expectedHash: verified.sha256,
       corePid: process.pid,
       logPath,
     });

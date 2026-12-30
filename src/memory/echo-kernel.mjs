@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import { reviewDelivery, explainDeliveryGap, describeAnswerCaution } from './echo-answer-chain.mjs';
 import { createPulseReview } from './echo-pulse-review.mjs';
 import { createTurnRecheck } from './echo-recheck.mjs';
+import {createContextScope} from './echo-context-scheduler.mjs';
 import { proofKey, evaluateAsideSurfaceValue } from './echo-proof.mjs';
 import { eventDiagnosticsForRecall } from './echo-event-sidecar.mjs';
 import { buildReadOnlyEvolutionTimeline } from './echo-event-worlds.mjs';
@@ -4069,7 +4070,21 @@ export function createEchoMemoryKernel(options = {}) {
     };
   }
 
+  // Fast health path: constant space, no fitness scan, SQL, raw query or pointers.
+  function getStatus(){
+    const row=recentTraces[0];
+    return {version:'echo-kernel/3.0',queryCount:counters.totalRecalls,
+      recentTracesCount:recentTraces.length,counters:{...counters},
+      latestTrace:row?{
+        returnedCount:row.returnedCount??null,
+        elapsedMs:Number.isFinite(row.ms)?row.ms:null,
+        verdict:row.verdict??null, stage:row.stage??null,
+      }:null};
+  }
+
   return {
+    getStatus,
+    createContextScope,
     recall,
     clearRecallCache,
     observeOutcome,

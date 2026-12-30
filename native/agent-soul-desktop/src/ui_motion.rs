@@ -467,6 +467,13 @@ impl SpringConfig {
         damping_ratio: 0.96,
     };
 
+    /// 次世代 ION 星潮激进液态弹性（适度欠阻尼水滴回弹过冲，~240ms 收束，严格回归 0Hz）
+    #[allow(dead_code)]
+    pub const LIQUID_SNAP: Self = Self {
+        stiffness: 390.0,
+        damping_ratio: 0.68,
+    };
+
     // ── 向后兼容旧常量别名 ──
     pub const SNAPPY: Self = Self::SNAPPY_TAB;
     pub const SMOOTH: Self = Self::DRAWER_SLIDE;

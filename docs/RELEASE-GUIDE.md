@@ -58,13 +58,18 @@ Invoke-WebRequest http://127.0.0.1:7310/api/health -UseBasicParsing
 
 ## 二、本机生产部署与产出分发包
 
+开发默认走 `v4main` 预览线。稳定发行只从 `ASstable` 提供。预览与稳定的标签、制品名、GitHub 的 prerelease 字段、下载页和更新器都要对应。官网没有可用的新预览时，应显示源码入口。Android 用独立的正式 APK 版本和摘要。
+
+日常调试先用 `npm run preview:check`。需要核对打包清单时用 `npm run preview:payload`。正式打包仅收 Git 跟踪的业务文件与受控构建产物。未跟踪的导入依赖会导致干净环境缺件。详见[预览开发手册](preview-development.md)。
+
 ### 1. 部署到本机生产目录
 
 ```bash
-node tools/release.mjs --to=<ver> --changes="<本次变更摘要>"
+node tools/release.mjs --dry
+node tools/release.mjs --to=X.Y.Z-preview.N
 ```
 
-执行流程：将 `src/`、`tools/`、`sql/`、`seed/`、`plugins/` 等白名单载荷复制到 `app/<ver>/` → 写入 `VERSION.txt` → 逐文件一致性校验 → 切换 `app/current.txt`。若校验失败，脚本会自动将 `current.txt` 回滚至上一版本。
+将示例版本替换为已核对的实际预览号。第一条只预演，第二条会写入本机安装目录和源码版本。打包工具先将 `src/`、`tools/`、`sql/`、`seed/`、`plugins/` 等白名单载荷复制到 `app/<ver>/` → 写入 `VERSION.txt` → 逐文件一致性校验 → 切换 `app/current.txt`。若校验失败，脚本会自动将 `current.txt` 回滚至上一版本。
 
 ### 2. 构建分发包（`dist/`）
 
@@ -85,10 +90,13 @@ node tools/make-dist.mjs --verify   # 构建 + 安装 → 运行 → 卸载端�
 
 ### 3. 发布到 GitHub Releases
 
+下列命令仅在本机检查发布计划。预览采用 `-Channel preview` 和预发布标签。通过晋级验收后才使用 `-Channel stable` 和无后缀的正式版本。准备好目标分支、标签、制品和独立验收记录，并取得发行授权后，才可以移除 `-PlanOnly`。只需核对计划时不需要任何凭据。
+
 ```powershell
 .\tools\publish-release.ps1 `
+  -Channel preview -PlanOnly `
   -Tag v<ver> `
-  -NotesFile .\release-notes-<ver>.md `
+  -NotesFile .\docs\releases\release-notes-<ver>.md `
   -Title "AgentSoul v<ver>" `
   -Files @(
     "dist\AgentSoul-Setup-<ver>.exe",

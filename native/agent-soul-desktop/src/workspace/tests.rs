@@ -1265,6 +1265,24 @@ mod composer_beta_state_machine_tests {
     }
 
     #[test]
+    fn wanwo_local_is_explicit_and_edits_or_switches_always_win() {
+        let mut st = ComposerUiState::default();
+        let mut input = "核查界面".to_owned();
+        let req = st.begin_local_advice(&input).unwrap();
+        input.push_str("和记忆");
+        assert!(!st.apply_enhance_response(req,"核查界面".into(),"延迟的结果".into(),&mut input));
+        assert_eq!(input,"核查界面和记忆");
+        let req=st.begin_local_advice(&input).unwrap();
+        st.on_session_or_stream_change();
+        assert!(!st.apply_enhance_response(req,input.clone(),"旧会话".into(),&mut input));
+        let req=st.begin_local_advice(&input).unwrap();
+        assert!(st.apply_enhance_response(req,input.clone(),"建议".into(),&mut input));
+        input.push_str("已修改");
+        assert!(!st.revert_enhanced_draft(&mut input));
+        assert_eq!(input,"建议已修改");
+    }
+
+    #[test]
     fn beta_config_sync_and_kernel_last_ping_ms_parse() {
         let mut st = ComposerUiState::default();
         let view = ConfigViewResponse {

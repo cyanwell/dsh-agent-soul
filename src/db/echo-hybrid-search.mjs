@@ -24,8 +24,7 @@ import {
 } from './echo-adaptive-fusion.mjs';
 import {
   extractInformationUnits,
-  computeDirectedInheritance,
-  compileQueryCoverage,
+  compileShortlistScorers,
   deduplicateContextByInheritance,
   computeInformationDensity,
   estimateTokensLite,
@@ -808,122 +807,97 @@ function splitIdentifierStems(sym) {
  * 评估单条文本与查询的精确符号覆盖率、词面覆盖率、去泛词加权覆盖率及否定词对齐情况。
  */
 // Bound the temporary index to a single search and its already filtered text.
+// Compile the lexical side once per immutable query, never per document.
+// This projection contains no database rows. It remains request-scoped.
+function compileLexicalPlan(intent, units) {
+  const exact=(intent.strongSymbols||intent.exactSymbols||[]).map(value=>({
+    value,lower:value.toLowerCase(),stems:splitIdentifierStems(value)
+  }));
+  const weak=(intent.weakSymbols||[]).map(value=>({value,lower:value.toLowerCase()}));
+  const ascii=[];
+  let total=0,weight=0,hasSpecificWord=false,hasAlpha=false;
+  for(let i=0;i<exact.length;i++){total+=2;weight+=2.2;}
+  for(const word of units.asciiWords) {
+    const port=weak.some(s=>s.lower===word);
+    const generic=GENERIC_EN_TECH_TERMS.has(word);
+    if(!/^\d+$/.test(word)&&!generic&&!port)hasSpecificWord=true;
+    if(exact.some(s=>s.lower.includes(word)))continue;
+    const alpha=/^[a-z]+$/.test(word);
+    if(alpha)hasAlpha=true;
+    const n=port ? 0.6:1.5;
+    const w=port ? 0.55:generic ? 0.35:1.6;
+    total+=n;weight+=w;
+    ascii.push({word,n,w,alpha,stem:alpha?normalizeEnglishStemLite(word):null});
+  }
+  const zh=units.zhBigrams.map(bg=>{
+    const generic=GENERIC_ZH_BIGRAMS.has(bg);
+    const w=generic ? 0.30:1.15;
+    total+=1;weight+=w;
+    return {bg,generic,w};
+  });
+  return {exact,weak,ascii,zh,total,weight,hasSpecificWord,hasAlpha,lowerQuery:intent.query?.toLowerCase()||''};
+}
+
 const overlapState = new WeakMap();
 export function evaluateTextOverlap(text, intent = null, units = null) {
+  return overlapForRetrieval(text,intent,units,null);
+}
+
+// Cheap admission precedes document BM25F. These are the original channel
+// predicates, evaluated on the same lexical values. No candidate cap or score
+// changes. A miss in one channel cannot become a negative cache for a second.
+const ftsAdmits=o=>o.lexicalCoverage>0||o.exactSymbolCoverage>0;
+const ledgerAdmits=o=>o.exactSymbolCoverage>0||
+  (o.lexicalCoverage>=.20&&(!o.onlyGenericHits||o.weightedLexicalCoverage>=.22));
+const retirementAdmits=o=>o.exactSymbolCoverage>0||o.lexicalCoverage>=.25;
+function overlapForRetrieval(text,intent,units,accept) {
   const raw = String(text || '');
-  const low = raw.toLowerCase();
   intent = intent || classifyQueryIntent('');
   units = units || extractQueryUnits(intent.query || '', intent);
   const state = overlapState.get(units);
   const hit = state?.memo.get(raw);
-  if (hit) return hit;
-  const dualScore = state ? state.score(raw) : (scoreDualFieldBm25f(intent.query || '', [raw])[0]?.score ?? 0);
-  const asciiTokenSet = new Set(low.match(/[a-z]+/g) || []);
-  const asciiStemSet = new Set(Array.from(asciiTokenSet, normalizeEnglishStemLite));
-
-  // 1. 精确符号覆盖（支持完全字面命中 1.0 + 跨命名规范词根全命中 0.78）
-  const exactSymbols = intent.strongSymbols || intent.exactSymbols || [];
-  const weakSymbols = intent.weakSymbols || [];
-  const matchedSymbols = [];
-  let symbolScoreSum = 0;
-  for (const sym of exactSymbols) {
-    const symLow = sym.toLowerCase();
-    if (low.includes(symLow)) {
-      matchedSymbols.push(sym);
-      symbolScoreSum += 1.0;
-    } else {
-      const stems = splitIdentifierStems(sym);
-      if (stems.length >= 2 && stems.every((st) => low.includes(st))) {
-        matchedSymbols.push(sym + '~');
-        symbolScoreSum += 0.78;
-      }
+  if (hit) return !accept||accept(hit)?hit:null;
+  const low=raw.toLowerCase();
+  const plan=state ? (state.plan??=compileLexicalPlan(intent,units)) : compileLexicalPlan(intent,units);
+  const matchedSymbols=[],matchedWeakSymbols=[];
+  let symbolScoreSum=0,matchedUnits=0,weightedMatched=0,exactAsciiMatched=0,stemAsciiMatched=0;
+  let matchedSpecificZh=false;
+  for(const {value,lower,stems} of plan.exact){
+    if(low.includes(lower)){
+      matchedSymbols.push(value);symbolScoreSum+=1;matchedUnits+=2;weightedMatched+=2.2;
+    }else if(stems.length>=2&&stems.every(s=>low.includes(s))){
+      matchedSymbols.push(value+'~');symbolScoreSum+=.78;matchedUnits+=1.5;weightedMatched+=1.7;
     }
   }
-  const exactSymbolCoverage = exactSymbols.length > 0 ? Math.min(1, symbolScoreSum / exactSymbols.length) : 0;
-
-  // 弱符号（如孤立端口号）仅用于区分同错误码下的不同实例，绝不计入 strong exactSymbolCoverage
-  const matchedWeakSymbols = [];
-  for (const ws of weakSymbols) {
-    if (low.includes(ws.toLowerCase())) matchedWeakSymbols.push(ws);
-  }
-  const weakSymbolCoverage = weakSymbols.length > 0 ? matchedWeakSymbols.length / weakSymbols.length : 0;
-
-  // 2. 词面覆盖率 + 去泛词加权覆盖率（通用高频开发泛词权重 0.30，专有实词权重 1.0–2.0）
-  let totalUnits = 0;
-  let matchedUnits = 0;
-  let weightedTotal = 0;
-  let weightedMatched = 0;
-  let nonGenericZhTotal = 0;
-  let nonGenericZhMatched = 0;
-  let exactAsciiMatched = 0;
-  let stemAsciiMatched = 0;
-
-  for (const sym of exactSymbols) {
-    totalUnits += 2;
-    weightedTotal += 2.2;
-    const symLow = sym.toLowerCase();
-    if (low.includes(symLow)) {
-      matchedUnits += 2;
-      weightedMatched += 2.2;
-    } else {
-      const stems = splitIdentifierStems(sym);
-      if (stems.length >= 2 && stems.every((st) => low.includes(st))) {
-        matchedUnits += 1.5;
-        weightedMatched += 1.7;
-      }
+  for(const {value,lower} of plan.weak)if(low.includes(lower))matchedWeakSymbols.push(value);
+  const exactSymbolCoverage=plan.exact.length?Math.min(1,symbolScoreSum/plan.exact.length):0;
+  const weakSymbolCoverage=plan.weak.length?matchedWeakSymbols.length/plan.weak.length:0;
+  // On Chinese-only inputs neither an ASCII token index nor a stem set is needed.
+  const english=plan.hasAlpha?new Set(low.match(/[a-z]+/g)||[]):null;
+  let stems;
+  for(const entry of plan.ascii){
+    const exact=entry.alpha?english.has(entry.word):low.includes(entry.word);
+    if(!exact&&!entry.alpha)continue;
+    if(!exact){
+      stems??=new Set(Array.from(english,normalizeEnglishStemLite));
+      if(!stems.has(entry.stem))continue;
     }
+    const mass=exact?1:.40;
+    matchedUnits+=entry.n*mass;weightedMatched+=entry.w*mass;
+    if(exact)exactAsciiMatched++;else stemAsciiMatched++;
   }
-
-  for (const w of units.asciiWords) {
-    if (exactSymbols.some((s) => s.toLowerCase().includes(w))) continue;
-    const isWeakPort = weakSymbols.some((ws) => ws.toLowerCase() === w);
-    const isGenericEn = GENERIC_EN_TECH_TERMS.has(w);
-    const uWeight = isWeakPort ? 0.55 : (isGenericEn ? 0.35 : 1.6);
-    totalUnits += isWeakPort ? 0.6 : 1.5;
-    weightedTotal += uWeight;
-    const exactMatch = /^[a-z]+$/.test(w)
-      ? asciiTokenSet.has(w)
-      : low.includes(w);
-    const stem = /^[a-z]+$/.test(w) ? normalizeEnglishStemLite(w) : null;
-    const stemMatch = !exactMatch && stem !== null && asciiStemSet.has(stem);
-    const matchWeight = exactMatch ? 1 : stemMatch ? 0.40 : 0;
-    if (matchWeight > 0) {
-      matchedUnits += (isWeakPort ? 0.6 : 1.5) * matchWeight;
-      weightedMatched += uWeight * matchWeight;
-      if (exactMatch) exactAsciiMatched += 1;
-      else stemAsciiMatched += 1;
-    }
+  for(const {bg,generic,w} of plan.zh){
+    if(!raw.includes(bg))continue;
+    matchedUnits+=1;weightedMatched+=w;
+    if(!generic)matchedSpecificZh=true;
   }
-
-  for (const bg of units.zhBigrams) {
-    const isGeneric = GENERIC_ZH_BIGRAMS.has(bg);
-    const w = isGeneric ? 0.30 : 1.15;
-    totalUnits += 1;
-    weightedTotal += w;
-    if (!isGeneric) nonGenericZhTotal += 1;
-    if (raw.includes(bg)) {
-      matchedUnits += 1;
-      weightedMatched += w;
-      if (!isGeneric) nonGenericZhMatched += 1;
-    }
+  let lexicalCoverage=plan.total>0?Math.min(1,matchedUnits/plan.total):0;
+  let weightedLexicalCoverage=plan.weight>0?Math.min(1,weightedMatched/plan.weight):0;
+  if(plan.lowerQuery&&low.includes(plan.lowerQuery)){
+    lexicalCoverage=1;weightedLexicalCoverage=1;
   }
-
-  let lexicalCoverage = totalUnits > 0 ? Math.min(1, matchedUnits / totalUnits) : 0;
-  let weightedLexicalCoverage = weightedTotal > 0 ? Math.min(1, weightedMatched / weightedTotal) : 0;
-  if (intent.query && low.includes(intent.query.toLowerCase())) {
-    lexicalCoverage = 1;
-    weightedLexicalCoverage = 1;
-  }
-  // 全泛词问句（无强符号、无非泛英文专词、非泛中文词全为 0 或未命中任何非泛词）降低加权覆盖上限
-  const nonGenericAsciiWords = (units.asciiWords || []).filter(
-    (w) => !/^\d+$/.test(w) && !GENERIC_EN_TECH_TERMS.has(w) && !weakSymbols.some((ws) => ws.toLowerCase() === w),
-  );
-  const onlyGenericHits = exactSymbols.length === 0
-    && nonGenericAsciiWords.length === 0
-    && (nonGenericZhTotal === 0 || nonGenericZhMatched === 0);
-  if (onlyGenericHits) {
-    weightedLexicalCoverage = Math.min(weightedLexicalCoverage, 0.25);
-  }
+  const onlyGenericHits=!plan.exact.length&&!plan.hasSpecificWord&&!matchedSpecificZh;
+  if(onlyGenericHits)weightedLexicalCoverage=Math.min(weightedLexicalCoverage,.25);
 
   // 3. 否定/约束词对齐
   let negationMatched = false;
@@ -946,10 +920,12 @@ export function evaluateTextOverlap(text, intent = null, units = null) {
     weightedLexicalCoverage,
     exactAsciiMatched,
     stemAsciiMatched,
-    dualFieldBm25fScore: dualScore,
+    dualFieldBm25fScore: 0,
     onlyGenericHits,
     negationMatched,
   };
+  if (accept&&!accept(result))return null;
+  result.dualFieldBm25fScore = state ? state.score(raw) : (scoreDualFieldBm25f(intent.query || '', [raw])[0]?.score ?? 0);
   if (state && state.memo.size < 256 && raw.length <= 8192) state.memo.set(raw, result);
   return result;
 }
@@ -1449,9 +1425,8 @@ function searchFtsChannel(db, query, intent, units, opts, viewerCtx, hygieneCtx)
         const rawText = String(row.text || '');
         const ptr = makePtr(src.namespace, row.session, Number(row.seq));
         if (!shouldKeepByHygiene(ptr, rawText, hygieneCtx)) continue;
-        const overlap = evaluateTextOverlap(rawText, intent, units);
-        // 避免 FTS OR 误拉进零重叠噪音
-        if (overlap.lexicalCoverage <= 0 && overlap.exactSymbolCoverage <= 0) continue;
+        const overlap = overlapForRetrieval(rawText,intent,units,ftsAdmits);
+        if (!overlap) continue;
 
         const key = 'w:' + row.echo_source_id + ':' + Number(row.word_ord);
         if (seenKeys.has(key)) continue;
@@ -1524,8 +1499,8 @@ function searchFtsChannel(db, query, intent, units, opts, viewerCtx, hygieneCtx)
           const rawText = String(row.summary || '');
           const sumPtr = 'idx:' + String(row.cmp_id);
           if (!shouldKeepByHygiene(sumPtr, rawText, hygieneCtx)) continue;
-          const overlap = evaluateTextOverlap(rawText, intent, units);
-          if (overlap.lexicalCoverage <= 0 && overlap.exactSymbolCoverage <= 0) continue;
+          const overlap = overlapForRetrieval(rawText,intent,units,ftsAdmits);
+          if (!overlap) continue;
 
           const key = 's:' + row.echo_source_id + ':' + String(row.cmp_id);
           if (seenKeys.has(key)) continue;
@@ -3564,9 +3539,14 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
       + (where.length ? ' WHERE ' + where.join(' AND ') : '')
       + ' ORDER BY m.row_id DESC';
 
-  const rows = db.prepare(sql).all(...params);
+  const select = db.prepare(sql);
+  // Only replacement chains need random access. Keep the common path
+  // sequential and do not allocate a second full per-row lookup table.
+  const needsReplacement = supersededMap.size > 0;
+  const rows = !needsReplacement && typeof select.iterate === 'function'
+    ? select.iterate(...params) : select.all(...params);
   const rowById = new Map();
-  for (const r of rows) rowById.set(Number(r.row_id), r);
+  if (needsReplacement) for (const r of rows) rowById.set(Number(r.row_id), r);
 
   const matchedById = new Map();
   const makeLedgerItem = (row, overlap, rawScore, supRec, promotedFrom = null) => {
@@ -3615,7 +3595,14 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
     };
   };
 
+  const activeMoRefs = new Set();
   for (const row of rows) {
+    // Preserve all live shared anchors in the same order as the SELECT,
+    // including ones that do not match the current request.
+    if (row.ref && (!supersededMap.has(Number(row.row_id)) || isAppendOnlyLedgerRow(row))) {
+      const norm = normalizeAnchorPtr(row.ref);
+      if (norm) activeMoRefs.add(norm);
+    }
     if (viewerCtx.hasExplicitViewer) {
       const policy = {
         audience: row.audience || 'self',
@@ -3640,8 +3627,8 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
     if (supRec && opts.excludeSuperseded === true) {
       // 即使排除旧条，仍探测它是否命中以便把它的新替代条目拉上来
       const probeText = String(row.text || '') + (row.feel ? ' ' + String(row.feel) : '');
-      const probeOverlap = evaluateTextOverlap(probeText, intent, units);
-      if (probeOverlap.exactSymbolCoverage > 0 || probeOverlap.lexicalCoverage >= 0.25) {
+      const probeOverlap = overlapForRetrieval(probeText,intent,units,retirementAdmits);
+      if (probeOverlap) {
         const finalTargetId = resolveSupersedeTarget(supersededMap, rowId);
         if (finalTargetId && rowById.has(finalTargetId) && !matchedById.has(finalTargetId)) {
           const targetRow = rowById.get(finalTargetId);
@@ -3661,9 +3648,8 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
     }
 
     const combinedText = String(row.text || '') + (row.feel ? ' ' + String(row.feel) : '') + (row.ref ? ' ' + String(row.ref) : '');
-    const overlap = evaluateTextOverlap(combinedText, intent, units);
-    // 门限：至少命中一个精确符号，或词面覆盖 >= 0.20（同时屏蔽仅靠通用泛词擦边的无关《墨》误召回与误晋升）
-    if (overlap.exactSymbolCoverage <= 0 && (overlap.lexicalCoverage < 0.20 || (overlap.onlyGenericHits && overlap.weightedLexicalCoverage < 0.22))) continue;
+    const overlap = overlapForRetrieval(combinedText,intent,units,ledgerAdmits);
+    if (!overlap) continue;
 
     const rawScore = (overlap.exactSymbolCoverage * 4.0) + (overlap.lexicalCoverage * 2.2);
     matchedById.set(rowId, makeLedgerItem(row, overlap, rawScore, supRec, null));
@@ -3699,16 +3685,6 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
     if (a.superseded !== b.superseded) return a.superseded ? 1 : -1;
     return b.rowId - a.rowId;
   });
-
-  // 收集全部现行有效（未废止或 append_only 永久活跃）《墨》的归一化 ref 锚点集合，供级联废止防株连共享原话
-  const activeMoRefs = new Set();
-  for (const r of rows) {
-    const rid = Number(r.row_id);
-    if ((!supersededMap.has(rid) || isAppendOnlyLedgerRow(r)) && r.ref) {
-      const normRef = normalizeAnchorPtr(r.ref);
-      if (normRef) activeMoRefs.add(normRef);
-    }
-  }
 
   // 供跨表级联废止传播使用：返回每一条废止关系的旧/新《墨》行文本、锚点 ref 与时间边界（跳过 append_only）
   const supersedeChains = [];
@@ -4305,6 +4281,10 @@ function isExcludedExternalAttempt(item, includeAttempts = false) {
  * 不同 echoSourceId 的独立来源记录原样保留，绝不跨源合并。
  */
 export function dedupeSameOriginCandidates(candidates, { includeAttempts = false } = {}) {
+  return dedupeBySource(candidates,includeAttempts,originContentFingerprint);
+}
+
+function dedupeBySource(candidates,includeAttempts,fingerprint) {
   const list = Array.isArray(candidates) ? candidates : [];
   if (list.length === 0) return [];
   const out = [];
@@ -4320,7 +4300,7 @@ export function dedupeSameOriginCandidates(candidates, { includeAttempts = false
       continue;
     }
     const ptrK = originPtrKey(item);
-    const bodyK = originContentFingerprint(item);
+    const bodyK = fingerprint(item);
     const fullPtrKey = ptrK ? src + '\u0000p:' + ptrK : '';
     const fullBodyKey = bodyK ? src + '\u0000b:' + bodyK : '';
     if (fullPtrKey && seenPtrBySource.has(fullPtrKey)) continue;
@@ -4365,11 +4345,28 @@ export function fuseHybridCandidates({
   includeAttempts = false,
 }) {
   // P0-B / P1-B: 同源副本按源去重不增票，并默认排除外部未确认 attempt 与自动旁注。
-  ftsItems = dedupeSameOriginCandidates(ftsItems, { includeAttempts });
-  vectorItems = dedupeSameOriginCandidates(vectorItems, { includeAttempts });
-  ledgerItems = dedupeSameOriginCandidates(ledgerItems, { includeAttempts });
-  bridgeItems = dedupeSameOriginCandidates(bridgeItems, { includeAttempts });
-  hopfieldItems = dedupeSameOriginCandidates(hopfieldItems, { includeAttempts });
+  // Each candidate object is immutable for the duration of this synchronous
+  // fusion pass. Reuse only its normalization; the source namespace remains
+  // part of every comparison and no preference or score escapes this call.
+  const keys=new WeakMap();
+  const fingerprint=item=>{
+    let key=keys.get(item);
+    if(key===undefined){key=originContentFingerprint(item);keys.set(item,key);}
+    return key;
+  };
+  ftsItems=dedupeBySource(ftsItems,includeAttempts,fingerprint);
+  vectorItems=dedupeBySource(vectorItems,includeAttempts,fingerprint);
+  ledgerItems=dedupeBySource(ledgerItems,includeAttempts,fingerprint);
+  bridgeItems=dedupeBySource(bridgeItems,includeAttempts,fingerprint);
+  hopfieldItems=dedupeBySource(hopfieldItems,includeAttempts,fingerprint);
+  let missingUnits;
+  const fallbackOverlap=text=>{
+    if(!missingUnits){
+      missingUnits=extractQueryUnits(query,intent||{});
+      overlapState.set(missingUnits,{score:compileSingleDocumentBm25f(intent?.query||''),memo:new Map()});
+    }
+    return evaluateTextOverlap(text,intent,missingUnits);
+  };
   evidencePlan = guardVectorContrast(evidencePlan, vectorItems);
   // In proposal mode geometry can open a door to a missing document but
   // cannot vote for its truth, supply a margin or count twice as a channel.
@@ -4431,7 +4428,7 @@ export function fuseHybridCandidates({
       const pk = src + '\u0000p:' + ptrK;
       if (originKeyMap.has(pk)) return originKeyMap.get(pk);
     }
-    const bodyK = originContentFingerprint(item);
+    const bodyK = fingerprint(item);
     if (bodyK) {
       const bk = src + '\u0000b:' + bodyK;
       if (originKeyMap.has(bk)) return originKeyMap.get(bk);
@@ -4444,7 +4441,7 @@ export function fuseHybridCandidates({
     if (!src) return;
     const ptrK = originPtrKey(item);
     if (ptrK) originKeyMap.set(src + '\u0000p:' + ptrK, canonicalKey);
-    const bodyK = originContentFingerprint(item);
+    const bodyK = fingerprint(item);
     if (bodyK) originKeyMap.set(src + '\u0000b:' + bodyK, canonicalKey);
   };
 
@@ -4567,7 +4564,7 @@ export function fuseHybridCandidates({
     }
     const text = proposal.text || proposal.hitWindowText || proposal.snippet || '';
     if (!text.trim()) continue;
-    const overlap = proposal.overlap || evaluateTextOverlap(text, intent, extractQueryUnits(query, intent));
+    const overlap = proposal.overlap || fallbackOverlap(text);
     map.set(proposal.key, {
       ...proposal, overlap, semanticProposal: true, channels: [],
       ranks: { fts: null, vector: null, ledger: null, bridge: null, hopfield: null },
@@ -4624,7 +4621,7 @@ export function fuseHybridCandidates({
   const fused = [];
   for (const entry of map.values()) {
     if (!entry.overlap && (entry.text || entry.snippet || entry.hitWindowText)) {
-      entry.overlap = evaluateTextOverlap(entry.text || entry.snippet || entry.hitWindowText, intent, extractQueryUnits(query, intent));
+      entry.overlap = fallbackOverlap(entry.text || entry.snippet || entry.hitWindowText);
     }
     const lexCov = entry.overlap ? Number(entry.overlap.lexicalCoverage || 0) : 0;
     const weightedLex = entry.overlap && entry.overlap.weightedLexicalCoverage !== undefined
@@ -5104,7 +5101,7 @@ function parseCandidateTimestampMs(item) {
   return NaN;
 }
 
-function detectShortlistPairwiseSuperseded(head, temporalBias = 'none', temporalExtreme = 'none') {
+function detectShortlistPairwiseSuperseded(head, revision, temporalBias = 'none', temporalExtreme = 'none') {
   const supersededIndices = new Set();
   const scanCount = Math.min(DIRECTED_PAIRWISE_MAX_SCAN, head.length);
   if (scanCount < 2) return supersededIndices;
@@ -5126,16 +5123,8 @@ function detectShortlistPairwiseSuperseded(head, temporalBias = 'none', temporal
       ts,
       text,
       hasEvoCue: EVOLUTION_OVERRIDE_CUE_RE.test(text),
-      extracted: null,
     });
   }
-
-  const getExtracted = (m) => {
-    if (!m.extracted) {
-      m.extracted = extractInformationUnits(m.text, { maxTextChars: 1200 });
-    }
-    return m.extracted;
-  };
 
   for (let i = 0; i < scanCount; i += 1) {
     const a = meta[i];
@@ -5167,10 +5156,7 @@ function detectShortlistPairwiseSuperseded(head, temporalBias = 'none', temporal
       const checkPair = temporalBias === 'latest' || (temporalBias !== 'transition' && newer.hasEvoCue && older.item.kind === 'mo_ledger');
       if (!checkPair) continue;
 
-      const pair = computeDirectedInheritance(getExtracted(older), getExtracted(newer), {
-        skipReverse: true,
-        maxTextChars: 1200,
-      });
+      const pair = revision(older, newer);
       const cVec = pair?.C || {};
       const hasExplicitCorrectionOrSupersede = (cVec.corrected || 0) > 0 || (cVec.superseded || 0) > 0;
       const hasLatestOverride = temporalBias === 'latest'
@@ -5234,10 +5220,8 @@ export function applyDirectedInheritanceShortlistRerank(candidates, query, inten
   const selectors = opts.evidencePlan && opts.evidencePlan.route !== 'hybrid' ? compileSelectors(query) : [];
   const actors = opts.evidencePlan && opts.evidencePlan.route !== 'hybrid'
     ? speakerEvidence(query, head) : [];
-  const scoreCoverage = compileQueryCoverage(extractedQ, {
-    skipReverse: true, maxTextChars: 12_000, neutralQueryPropositions,
-  });
-  const pairwiseSupersededSet = detectShortlistPairwiseSuperseded(head, temporalBias, temporalExtreme);
+  const { coverage: scoreCoverage, revision } = compileShortlistScorers(extractedQ, neutralQueryPropositions);
+  const pairwiseSupersededSet = detectShortlistPairwiseSuperseded(head, revision, temporalBias, temporalExtreme);
   summary.pairwiseSupersededCount = pairwiseSupersededSet.size;
 
   // Anchor score = highest base score among active non-stale shortlist candidates

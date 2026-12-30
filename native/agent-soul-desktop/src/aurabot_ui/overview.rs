@@ -74,7 +74,7 @@ pub(crate) fn semantic_chip(
         .corner_radius(r)
         .inner_margin(Margin::symmetric(9, 3))
         .show(ui, |ui| {
-            ui.label(bold_text(label, type_scale::MICRO, text_col));
+            ui.add(egui::Label::new(bold_text(label, type_scale::MICRO, text_col)).extend());
         });
 }
 

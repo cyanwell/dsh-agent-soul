@@ -97,7 +97,7 @@ impl crate::AgentSoulApp {
                 (ov.effective_backdrop_opacity(false), ov.backdrop_mode)
             });
         let top_bg_opacity = (top_backdrop_opacity_raw * ion_backdrop_scale).clamp(0.0, 1.0);
-        let is_ion = cur_theme == ThemeId::IonTide;
+        let is_ion = crate::ion::is_ion_preset_active();
         let (astral_bg_src, top_p3r_visual) = if is_astral_island
             && !ion_focus_solid
             && !is_horizon
@@ -186,6 +186,33 @@ impl crate::AgentSoulApp {
                             &p,
                             screen_rect,
                             tp.is_light,
+                        );
+                    } else if is_ion {
+                        p.rect_filled(
+                            bar_rect,
+                            CornerRadius::ZERO,
+                            palette::with_alpha(tp.bg_void, 206),
+                        );
+                        // 连续星潮冰青↔星蓝柔和分界光丝 + 左右极细 10px 工业黄光学对准刻度（严守 60/30/10）
+                        let y_bot = bar_rect.bottom() - 0.5;
+                        let mid_x = bar_rect.left() + bar_rect.width() * 0.52;
+                        let end_x = bar_rect.right();
+                        let tick_col = palette::with_alpha(Color32::from_rgb(0xFF, 0xE1, 0x00), 140);
+                        p.line_segment(
+                            [pos2(bar_rect.left(), y_bot), pos2(mid_x, y_bot)],
+                            Stroke::new(0.85_f32, palette::with_alpha(tp.accent_primary, 96)),
+                        );
+                        p.line_segment(
+                            [pos2(mid_x, y_bot), pos2(end_x, y_bot)],
+                            Stroke::new(0.85_f32, palette::with_alpha(tp.accent_secondary, 72)),
+                        );
+                        p.line_segment(
+                            [pos2(bar_rect.left() + 10.0, y_bot), pos2(bar_rect.left() + 20.0, y_bot)],
+                            Stroke::new(1.1_f32, tick_col),
+                        );
+                        p.line_segment(
+                            [pos2(end_x - 20.0, y_bot), pos2(end_x - 10.0, y_bot)],
+                            Stroke::new(1.1_f32, tick_col),
                         );
                     } else {
                         p.rect_filled(bar_rect, CornerRadius::ZERO, tp.bg_void);
@@ -1099,6 +1126,71 @@ impl crate::AgentSoulApp {
                             switch_theme_to = Some(cur_theme.next());
                         } else if theme_resp.clicked() {
                             open_theme_center = true;
+                        }
+
+                        // ION v3.0 顶栏实时「ION 光学」控制台开关（Classic 与 TideArc 双壳同步）
+                        if crate::ion::active(&tp) {
+                            let opt_id = egui::Id::new("ion_v3_classic_optics_open");
+                            let mut opt_open = ctx.data(|d| d.get_temp::<bool>(opt_id).unwrap_or(false));
+                            let (opt_r, opt_resp) =
+                                ui.allocate_exact_size(vec2(76.0, 26.0), Sense::click());
+                            if opt_resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let opt_fg = crate::ui_kit::paint_ion_liquid_pill(
+                                ui.painter(),
+                                opt_r,
+                                &tp,
+                                tp.accent_primary,
+                                opt_open,
+                                opt_resp.hovered(),
+                                opt_resp.is_pointer_button_down_on(),
+                                None,
+                            );
+                            ui.painter().text(
+                                opt_r.center(),
+                                Align2::CENTER_CENTER,
+                                "ION 光学",
+                                FontId::new(11.6, crate::theme::font_family_bold()),
+                                opt_fg,
+                            );
+                            if opt_resp.clicked() {
+                                opt_open = !opt_open;
+                                ctx.data_mut(|d| d.insert_temp(opt_id, opt_open));
+                                let screen = ctx.screen_rect();
+                                crate::ion::emit_ion_ui_fission_burst([
+                                    ((opt_r.center().x - screen.left()) / screen.width().max(1.0)).clamp(0.0, 1.0),
+                                    ((opt_r.center().y - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0),
+                                ], 1.05);
+                            }
+                            if opt_open && ion::is_focus_solid_canvas(effective_ion_mode) {
+                                opt_open = false;
+                                ctx.data_mut(|d| d.insert_temp(opt_id, false));
+                            }
+                            if opt_open {
+                                let pop_pos = pos2((opt_r.right() - 316.0).max(12.0), opt_r.bottom() + 8.0);
+                                let area_resp = egui::Area::new(egui::Id::new("ion_v3_classic_optics_area"))
+                                    .order(egui::Order::Foreground)
+                                    .fixed_pos(pop_pos)
+                                    .show(ctx, |pui| {
+                                        pui.set_width(316.0);
+                                        let _ = crate::ion::render_ion_optics_control_panel(pui, &tp, true);
+                                    });
+                                let pop_rect = area_resp.response.rect;
+                                let (esc_pressed, click_pos) = ctx.input(|i| {
+                                    let click = if i.pointer.primary_clicked() {
+                                        i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
+                                    } else {
+                                        None
+                                    };
+                                    (i.key_pressed(egui::Key::Escape), click)
+                                });
+                                if esc_pressed
+                                    || click_pos.is_some_and(|p| !pop_rect.contains(p) && !opt_r.contains(p))
+                                {
+                                    ctx.data_mut(|d| d.insert_temp(opt_id, false));
+                                }
+                            }
                         }
 
                         // 锚 1：ION 三态一键胶囊（回家 / 陪伴 / 专注，单击循环 / 右键直选 / Alt+F 秒切专注）
@@ -2205,6 +2297,249 @@ impl crate::AgentSoulApp {
             self.switch_p3r_soul_cast(ctx, cid, None);
         } else if toggle_style {
             self.toggle_p3r_wallpaper_style(ctx);
+        } else if enter_pure {
+            self.pure_wallpaper_mode = true;
+            ctx.request_repaint();
+        }
+    }
+
+    /// 渲染 ION v3.0 仿 P3R 星潮连换画廊悬浮竖岛（`01..08` 光学色点 + `↻` 轮换 + `✦` 纯赏壁纸）。
+    /// 仅在 ION 主题激活且非低功耗/非纯赏/非 Focus 态显示，并遵守 LG-003 避开 TideArc 左侧栏。
+    pub(crate) fn render_ion_gallery_dock(&mut self, ctx: &egui::Context) {
+        if self.low_power_lite_mode
+            || self.pure_wallpaper_mode
+            || self.role_quick_popover_open
+            || self.wallpaper_mount.is_some()
+            || self.settings.wizard_open
+            || ion::is_focus_solid_canvas(self.effective_ion_window_mode())
+            || !crate::ion::is_ion_preset_active()
+        {
+            return;
+        }
+        // LG-003 zero-overlap: show floating gallery dock only on open showcase surfaces,
+        // anchored along the unobstructed right edge (Settings/Memory/Inspector already have room or inline gallery).
+        let on_showcase = (self.shell_mode == DesktopShellMode::TideArc
+            && self.tide_r2.view == tide_r2::TideR2View::Home)
+            || self.tab == WorkspaceTab::Stage
+            || (self.tab == WorkspaceTab::Chat && !self.chat.inspector_is_visible());
+        if !on_showcase {
+            return;
+        }
+        let tp = active_palette();
+        let active_idx = ion::active_ion_optics_config()
+            .wallpaper_index
+            .min(ion::ION_WALLPAPER_GALLERY.len().saturating_sub(1));
+        let screen = ctx.screen_rect();
+        let dock_h = 376.0_f32;
+        let dock_y = ((screen.height() - dock_h) * 0.52)
+            .clamp(62.0, (screen.height() - dock_h - 36.0).max(62.0));
+        let dock_x = (screen.right() - 48.0).max(screen.left() + 8.0);
+
+        let mut pick_idx: Option<(usize, [f32; 2])> = None;
+        let mut step_next_uv: Option<[f32; 2]> = None;
+        let mut enter_pure = false;
+
+        let uv_of = |r: Rect| {
+            [
+                ((r.center().x - screen.left()) / screen.width().max(1.0)).clamp(0.0, 1.0),
+                ((r.center().y - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0),
+            ]
+        };
+
+        egui::Area::new(Id::new("ion_v3_gallery_dock"))
+            .order(Order::Foreground)
+            .fixed_pos(pos2(dock_x, dock_y))
+            .show(ctx, |ui| {
+                let bg_slot = ui.painter().add(Shape::Noop);
+                let inner = Frame::NONE
+                    .inner_margin(Margin::symmetric(5, 9))
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+
+                            // 顶部 #FFE100 精密标尺微条
+                            let (bar_r, _) = ui.allocate_exact_size(vec2(18.0, 3.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                bar_r,
+                                CornerRadius::same(1),
+                                ion::ION_TACTICAL_YELLOW,
+                            );
+
+                            for (idx, entry) in ion::ION_WALLPAPER_GALLERY.iter().enumerate() {
+                                let is_active = idx == active_idx;
+                                let col = Color32::from_rgb(
+                                    entry.accent_rgb[0],
+                                    entry.accent_rgb[1],
+                                    entry.accent_rgb[2],
+                                );
+                                let (r, resp) =
+                                    ui.allocate_exact_size(vec2(32.0, 30.0), Sense::click());
+                                if resp.hovered() {
+                                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                let c = r.center();
+                                if is_active {
+                                    let pulse = if theme::active_motion_mode() == theme::MotionMode::Off {
+                                        0.0
+                                    } else {
+                                        0.5 + 0.5 * (self.elapsed * 2.8).sin()
+                                    };
+                                    paint_radial_glow(ui.painter(), c, 10.5 + pulse * 2.0, col, 96);
+                                    ui.painter().circle_stroke(
+                                        c,
+                                        8.6,
+                                        Stroke::new(1.5_f32, ion::ION_TACTICAL_YELLOW),
+                                    );
+                                    ui.painter().circle_filled(c, 4.9, col);
+                                    ui.painter().circle_filled(
+                                        c,
+                                        2.0,
+                                        Color32::from_rgba_unmultiplied(248, 253, 255, 232),
+                                    );
+                                } else {
+                                    let rad = if resp.hovered() { 6.0 } else { 4.6 };
+                                    if resp.hovered() {
+                                        ui.painter().circle_stroke(
+                                            c,
+                                            7.8,
+                                            Stroke::new(1.2_f32, palette::with_alpha(col, 215)),
+                                        );
+                                    }
+                                    ui.painter().circle_filled(
+                                        c,
+                                        rad,
+                                        palette::with_alpha(
+                                            col,
+                                            if resp.hovered() { 248 } else { 188 },
+                                        ),
+                                    );
+                                }
+                                let tip = format!(
+                                    "{} {} · {}",
+                                    entry.code, entry.title_zh, entry.mood_zh
+                                );
+                                if resp.on_hover_text(tip).clicked() {
+                                    pick_idx = Some((idx, uv_of(r)));
+                                }
+                            }
+
+                            // 细分隔线
+                            let (sep_r, _) =
+                                ui.allocate_exact_size(vec2(18.0, 4.0), Sense::hover());
+                            ui.painter().line_segment(
+                                [
+                                    pos2(sep_r.left(), sep_r.center().y),
+                                    pos2(sep_r.right(), sep_r.center().y),
+                                ],
+                                Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 130)),
+                            );
+
+                            // ↻ 下一张壁纸（水珠融裂转场）
+                            let (nr, nresp) =
+                                ui.allocate_exact_size(vec2(32.0, 30.0), Sense::click());
+                            if nresp.hovered() {
+                                ctx.set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if nresp.hovered() {
+                                ui.painter().rect_filled(
+                                    nr,
+                                    CornerRadius::same(6),
+                                    palette::with_alpha(ion::ION_TACTICAL_YELLOW, 38),
+                                );
+                            }
+                            crate::ui_kit::paint_icon(
+                                ui.painter(), nr.center(), 16.0, crate::ui_kit::IconKind::RefreshSync,
+                                if nresp.hovered() { ion::ION_TACTICAL_YELLOW } else { tp.text_primary },
+                                0.0,
+                            );
+                            if nresp
+                                .on_hover_text("切换下一张星潮壁纸（水珠融裂转场）")
+                                .clicked()
+                            {
+                                step_next_uv = Some(uv_of(nr));
+                            }
+
+                            // ✦ 一键纯赏壁纸
+                            let (pr, presp) =
+                                ui.allocate_exact_size(vec2(32.0, 30.0), Sense::click());
+                            if presp.hovered() {
+                                ctx.set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            let star_col = tp.accent_highlight;
+                            if presp.hovered() {
+                                ui.painter().rect_filled(
+                                    pr,
+                                    CornerRadius::same(6),
+                                    palette::with_alpha(star_col, 48),
+                                );
+                            }
+                            paint_four_star_vec(
+                                ui.painter(),
+                                pr.center(),
+                                5.6,
+                                if presp.hovered() {
+                                    tp.text_primary
+                                } else {
+                                    star_col
+                                },
+                            );
+                            if presp
+                                .on_hover_text(
+                                    "一键纯赏高清壁纸（隐藏前景面板，按 Esc 或点击右下角恢复）",
+                                )
+                                .clicked()
+                            {
+                                enter_pure = true;
+                            }
+                        });
+                    });
+
+                let dock_rect = inner.response.rect;
+                let mut dst = soul_gfx::SdfSurfaceStyle::from_theme(
+                    &tp,
+                    None,
+                    Some(Color32::from_rgba_unmultiplied(0x07, 0x14, 0x29, 208)),
+                    Some(tp.accent_primary),
+                    None,
+                    true,
+                    ctx.input(|i| i.pointer.hover_pos())
+                        .filter(|&m| dock_rect.expand(24.0).contains(m)),
+                );
+                dst.shape = soul_gfx::ClipShape::Chamfer45 {
+                    corners: [10.0, 2.0, 10.0, 2.0],
+                };
+                enforce_sdf_archetype_optical_budget(
+                    &mut dst,
+                    &tp,
+                    soul_gfx::BlurSourceLayer::L1StageBackdrop,
+                    false,
+                );
+                dst.shimmer_strength = dst.shimmer_strength.max(0.45);
+                dst.border_width = 0.9;
+                dst.border_color = palette::with_alpha(tp.accent_primary, 150);
+                dst.border_color_alt = palette::with_alpha(tp.accent_secondary, 130);
+                dst.shadow_blur = 14.0;
+                soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, dock_rect, &dst);
+            });
+
+        if let Some((idx, uv)) = pick_idx {
+            ion::select_ion_gallery(idx, uv);
+            if let Err(err) = lifecycle::save_desktop_ion_optics_in_dir(
+                &self.prefs_dir,
+                &ion::active_ion_optics_config(),
+            ) {
+                eprintln!("[ion-optics] save failed: {err}");
+            }
+            ctx.request_repaint();
+        } else if let Some(uv) = step_next_uv {
+            ion::step_ion_gallery(1, uv);
+            if let Err(err) = lifecycle::save_desktop_ion_optics_in_dir(
+                &self.prefs_dir,
+                &ion::active_ion_optics_config(),
+            ) {
+                eprintln!("[ion-optics] save failed: {err}");
+            }
+            ctx.request_repaint();
         } else if enter_pure {
             self.pure_wallpaper_mode = true;
             ctx.request_repaint();

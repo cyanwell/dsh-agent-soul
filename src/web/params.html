@@ -238,9 +238,9 @@ function rowEl(f){
 
   var td5=el('td');
   if(f.changed)td5.appendChild(el('span','badge hot','已改'));
-  if(f.wired===false)td5.appendChild(el('span','badge off','未接线'));
+  if(f.wired===false)td5.appendChild(el('span','badge off','只读'));
   if(f.source==='env')td5.appendChild(el('span','badge env','env'));
-  if(f.changed&&f.restart)td5.appendChild(el('span','badge','重启'));
+  if(f.changed&&f.restart&&!f.readOnly&&f.wired!==false)td5.appendChild(el('span','badge','重启'));
   if(!f.changed&&f.source==='file')td5.appendChild(el('span','badge ok','已写'));
   tr.appendChild(td5);
 

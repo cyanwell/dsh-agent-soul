@@ -6,57 +6,56 @@ impl crate::AgentSoulApp {
         self.switch_to_tab(WorkspaceTab::Settings);
     }
 
-    pub(crate) fn set_desktop_shell_mode(&mut self, mode: DesktopShellMode) {
-        if mode == DesktopShellMode::TideArc && self.shell_mode != DesktopShellMode::TideArc {
-            self.chat.left_rail_open = false;
-            self.chat.inspector.open = false;
+    // A theme changes paint. Only an explicit layout action can change
+    // navigation. A preview uses the very same resolver, without a disk write.
+    fn apply_layout(&mut self, preset: UiPreset, layout: Option<serde_json::Value>, save: bool) -> bool {
+        let p = preset.profile();
+        let candidate = layout.or_else(|| {
+            if self.theme_center.draft_ui_preset == p.id {
+                Some(self.theme_center.draft_ui_preset_layout.clone())
+            } else {
+                lifecycle::saved_preset_layout(&self.prefs_dir, preset)
+            }
+        });
+        let resolved = theme_runtime_v11::normalize_ui_preset(&serde_json::json!({
+            "id":p.id, "layout":candidate
+        }),None).or_else(|| theme_runtime_v11::normalize_ui_preset(&serde_json::json!(p.id),None));
+        let Some(item) = resolved else {
+            self.show_toast("预设布局不可用，保留当前视图", false);
+            return false;
+        };
+        if save {
+            if let Err(err) = lifecycle::save_layout_prefs(
+                &self.prefs_dir, preset, &item.layout, self.last_workspace_preset,
+            ) {
+                self.show_toast(format!("无法保存预设，保留原设置 · {err}"), false);
+                return false;
+            }
+            if preset != UiPreset::Classic { self.last_workspace_preset = preset; }
+            self.theme_center.commit_ui_preset_with_layout(p.id, p.host, item.layout);
+        } else {
+            self.theme_center.preview_ui_preset_with_layout(p.id, p.host, item.layout);
         }
-        self.shell_mode = mode;
-        set_active_desktop_shell_mode(mode);
-        self.theme_center.commit_shell_mode(mode);
-        let _ = save_desktop_shell_mode_pref(&self.prefs_dir, mode);
-        let _ = save_desktop_ui_preset_pref(&self.prefs_dir, &self.theme_center.persisted_ui_preset);
-        let _ = save_desktop_ui_preset_layout_pref(&self.prefs_dir, &self.theme_center.persisted_ui_preset_layout);
+        self.set_desktop_shell_mode_preview(p.host);
+        true
     }
 
-    pub(crate) fn set_desktop_ui_preset(&mut self, preset: &str) {
-        let normalized = preset.trim().to_ascii_lowercase();
-        let mode = ui_preset_shell_mode(&normalized);
-        self.set_desktop_shell_mode(mode);
-        self.theme_center.commit_ui_preset(&normalized);
-        let _ = save_desktop_ui_preset_pref(&self.prefs_dir, &normalized);
-        let _ = save_desktop_ui_preset_layout_pref(
-            &self.prefs_dir,
-            &self.theme_center.persisted_ui_preset_layout,
-        );
+    pub(crate) fn set_desktop_shell_mode(&mut self, mode: DesktopShellMode) {
+        self.apply_layout(UiPreset::from_host(mode), None, !self.theme_center.is_previewing());
+    }
+
+    pub(crate) fn set_desktop_ui_preset(&mut self, raw: &str) -> bool {
+        let Some(preset) = UiPreset::parse(raw) else {
+            self.show_toast("不支持的界面预设", false);
+            return false;
+        };
+        self.apply_layout(preset, None, !self.theme_center.is_previewing())
     }
 
     pub(crate) fn restore_low_power_shell_preset(&mut self, mode: DesktopShellMode) {
-        self.set_desktop_shell_mode(mode);
-        if let Some(preset) = self.low_power_prefs.restore_ui_preset.clone() {
-            let layout = self
-                .low_power_prefs
-                .restore_ui_preset_layout
-                .clone()
-                .unwrap_or_else(|| {
-                    theme_runtime_v11::normalize_ui_preset(
-                        &serde_json::Value::String(preset.clone()),
-                        Some(match mode {
-                            DesktopShellMode::Classic => "classic",
-                            DesktopShellMode::TideArc => "tide-arc",
-                        }),
-                    )
-                    .map(|normalized| normalized.layout)
-                    .unwrap_or(serde_json::Value::Null)
-                });
-            self.theme_center
-                .commit_ui_preset_with_layout(&preset, mode, layout);
-            let _ = save_desktop_ui_preset_pref(&self.prefs_dir, &preset);
-            let _ = save_desktop_ui_preset_layout_pref(
-                &self.prefs_dir,
-                &self.theme_center.persisted_ui_preset_layout,
-            );
-        }
+        let preset = self.low_power_prefs.restore_ui_preset.as_deref()
+            .and_then(UiPreset::parse).unwrap_or_else(|| UiPreset::from_host(mode));
+        self.apply_layout(preset, self.low_power_prefs.restore_ui_preset_layout.clone(), true);
     }
 
     pub(crate) fn set_desktop_shell_mode_preview(&mut self, mode: DesktopShellMode) {
@@ -64,8 +63,16 @@ impl crate::AgentSoulApp {
             self.chat.left_rail_open = false;
             self.chat.inspector.open = false;
         }
+        let next = UiPreset::compatible(&self.theme_center.draft_ui_preset, mode);
+        let changed = theme::active_ui_preset() != next;
         self.shell_mode = mode;
-        set_active_desktop_shell_mode(mode);
+        theme::set_active_ui_preset(next);
+        if changed && next == UiPreset::IonStarTide {
+            self.sync_ion_oneshot_from_tab(self.tab);
+        }
+        if changed {
+            self.tide_r2.set_view(tide_r2::TideR2View::Workspace);
+        }
     }
 
     pub(crate) fn font_defs_for_theme(&self, target: ThemeId) -> &egui::FontDefinitions {
@@ -74,35 +81,6 @@ impl crate::AgentSoulApp {
         } else {
             &self.base_font_defs
         }
-    }
-
-    pub(crate) fn prepare_shell_for_theme_preview(&mut self, target: ThemeId) {
-        if target == ThemeId::TideLetterR2 {
-            self.theme_center
-                .preview_shell_mode(DesktopShellMode::TideArc);
-            self.set_desktop_shell_mode_preview(DesktopShellMode::TideArc);
-            self.tide_r2.set_view(tide_r2::TideR2View::Workspace);
-        }
-    }
-
-    pub(crate) fn prepare_shell_for_theme(&mut self, target: ThemeId) {
-        if target != ThemeId::TideLetterR2 {
-            return;
-        }
-        if active_theme() != ThemeId::TideLetterR2 && self.pre_tide_restore.is_none() {
-            self.pre_tide_restore = Some((active_theme(), self.shell_mode));
-            let _ = save_tide_arc_restore_pref(&self.prefs_dir, self.pre_tide_restore);
-        }
-        self.set_desktop_shell_mode(DesktopShellMode::TideArc);
-        self.tide_r2.set_view(
-            if self.tab == WorkspaceTab::Settings
-                && self.settings.sub_tab == SettingsSubTab::ThemeCenter
-            {
-                tide_r2::TideR2View::Workspace
-            } else {
-                tide_r2::TideR2View::Home
-            },
-        );
     }
 
     pub(crate) fn restore_original_interface(&mut self, ctx: &egui::Context) {
@@ -599,36 +577,7 @@ impl crate::AgentSoulApp {
             return false;
         };
         self.theme_center.draft_theme = resolved.base_theme;
-        if resolved.base_theme == ThemeId::TideLetterR2
-            && resolved.shell_profile.as_deref() != Some("classic")
-        {
-            self.prepare_shell_for_theme_preview(ThemeId::TideLetterR2);
-        } else if let Some(profile) = resolved.shell_profile.as_deref() {
-            let mode = match profile {
-                "tide-arc" => Some(DesktopShellMode::TideArc),
-                "astral-island" => Some(DesktopShellMode::TideArc),
-                "classic" => Some(DesktopShellMode::Classic),
-                _ => None,
-            };
-            if let Some(mode) = mode {
-                let preset_id = resolved
-                    .ui_preset
-                    .as_ref()
-                    .map(|preset| preset.id.as_str())
-                    .unwrap_or(profile);
-                let layout = resolved
-                    .ui_preset
-                    .as_ref()
-                    .map(|preset| preset.layout.clone())
-                    .unwrap_or(serde_json::Value::Null);
-                self.theme_center.preview_ui_preset_with_layout(
-                    preset_id,
-                    mode,
-                    layout,
-                );
-                self.set_desktop_shell_mode_preview(mode);
-            }
-        }
+        // A remote palette is not a request to replace the current layout.
         ctx.set_fonts(self.font_defs_for_theme(resolved.base_theme).clone());
         let clean = preview_overrides.clone().sanitized();
         self.theme_xfade.active = false;
@@ -656,67 +605,10 @@ impl crate::AgentSoulApp {
         explicit_override_for_call: Option<&models::ExplicitUserThemeOverrides>,
         persist_local: bool,
     ) -> bool {
-        let previous_key = self.theme_runtime_v11.active().key.clone();
-        let previous_shell_profile = self.theme_runtime_v11.active().shell_profile.clone();
-        let previous_ui_preset = self.theme_runtime_v11.active().ui_preset.clone();
         match self.theme_runtime_v11.apply_remote_snapshot(dto) {
             Ok(resolved) => {
-                let runtime_profile_changed = previous_key != resolved.key
-                    || previous_shell_profile != resolved.shell_profile
-                    || previous_ui_preset != resolved.ui_preset;
-                if runtime_profile_changed {
-                    let declared_profile = resolved.shell_profile.as_deref();
-                    let mode = match declared_profile {
-                        Some("classic") => Some(DesktopShellMode::Classic),
-                        Some("tide-arc" | "astral-island") => Some(DesktopShellMode::TideArc),
-                        Some(_) => None,
-                        None if theme_runtime_v11::theme_has_refactored_ui(
-                            resolved.key.as_str(),
-                            resolved.ui_preset.as_ref().map(|preset| preset.shell_profile.as_str()),
-                        ) => Some(DesktopShellMode::TideArc),
-                        None => None,
-                    };
-                    if let Some(mode) = mode {
-                        let preset_id = resolved.ui_preset.as_ref().map(|preset| preset.id.as_str())
-                            .or(declared_profile)
-                            .unwrap_or("tide-arc");
-                        if persist_local {
-                            self.set_desktop_shell_mode(mode);
-                            if let Some(preset) = resolved.ui_preset.as_ref() {
-                                self.theme_center.commit_ui_preset_with_layout(
-                                    preset_id,
-                                    mode,
-                                    preset.layout.clone(),
-                                );
-                            } else {
-                                self.theme_center.commit_ui_preset(preset_id);
-                            }
-                            let _ = save_desktop_ui_preset_pref(&self.prefs_dir, preset_id);
-                            let _ = save_desktop_ui_preset_layout_pref(
-                                &self.prefs_dir,
-                                &self.theme_center.persisted_ui_preset_layout,
-                            );
-                        } else {
-                            if let Some(preset) = resolved.ui_preset.as_ref() {
-                                self.theme_center.preview_ui_preset_with_layout(
-                                    preset_id,
-                                    mode,
-                                    preset.layout.clone(),
-                                );
-                            } else {
-                                self.theme_center.preview_ui_preset(preset_id, mode);
-                            }
-                            self.set_desktop_shell_mode_preview(mode);
-                        }
-                        self.tide_r2.set_view(if self.tab == WorkspaceTab::Settings
-                            && self.settings.sub_tab == SettingsSubTab::ThemeCenter
-                        {
-                            tide_r2::TideR2View::Workspace
-                        } else {
-                            tide_r2::TideR2View::Home
-                        });
-                    }
-                }
+                // Only an explicit ImportUiPreset action applies a remote layout.
+                // Ordinary Core sync must not silently overwrite the local shell.
                 let explicit = explicit_override_for_call
                     .cloned()
                     .unwrap_or_else(|| self.explicit_theme_overrides.clone());
@@ -967,9 +859,15 @@ impl crate::AgentSoulApp {
 
     pub(crate) fn handle_theme_center_action(&mut self, ctx: &egui::Context, action: ThemeCenterAction) {
         match action {
+            ThemeCenterAction::SetBackground(choice) => {
+                if self.commit_wallpaper(choice) {
+                    self.show_toast("背景已更新，配色与布局保持不变", true);
+                    ctx.request_repaint();
+                }
+            }
             ThemeCenterAction::SetUiPreset(preset) => {
                 let was_classic = self.shell_mode == DesktopShellMode::Classic;
-                self.set_desktop_ui_preset(&preset);
+                if !self.set_desktop_ui_preset(&preset) { return; }
                 self.tide_r2.set_view(if self.shell_mode == DesktopShellMode::Classic
                     || (self.tab == WorkspaceTab::Settings
                         && self.settings.sub_tab == SettingsSubTab::ThemeCenter)
@@ -997,12 +895,6 @@ impl crate::AgentSoulApp {
                     self.elapsed,
                 );
             }
-            ThemeCenterAction::EnableTideLetter => {
-                self.apply_and_persist_theme(ctx, ThemeId::TideLetterR2);
-            }
-            ThemeCenterAction::RestoreOriginalInterface => {
-                self.restore_original_interface(ctx);
-            }
             ThemeCenterAction::Preview {
                 theme,
                 mut overrides,
@@ -1013,35 +905,7 @@ impl crate::AgentSoulApp {
                     self.show_toast("请先退出纯白极简模式再试穿", false);
                     return;
                 }
-                let preview_shell = if theme == ThemeId::TideLetterR2 {
-                    DesktopShellMode::TideArc
-                } else {
-                    self.theme_center.draft_shell_mode
-                };
-                let preset_id = if theme == ThemeId::TideLetterR2 {
-                    "tide-arc".to_string()
-                } else {
-                    self.theme_center.draft_ui_preset.clone()
-                };
-                let preset_layout = if theme == ThemeId::TideLetterR2 {
-                    theme_runtime_v11::normalize_ui_preset(
-                        &serde_json::Value::String("tide-arc".to_string()),
-                        None,
-                    )
-                    .map(|preset| preset.layout)
-                    .unwrap_or(serde_json::Value::Null)
-                } else {
-                    self.theme_center.draft_ui_preset_layout.clone()
-                };
-                self.theme_center.preview_ui_preset_with_layout(
-                    &preset_id,
-                    preview_shell,
-                    preset_layout,
-                );
-                self.set_desktop_shell_mode_preview(preview_shell);
-                if theme == ThemeId::TideLetterR2 {
-                    self.tide_r2.set_view(tide_r2::TideR2View::Workspace);
-                }
+                // Keep the layout and its draft when trying a different palette.
                 // Wave 9 P1-19：首次进入预览时保存显式覆盖快照，撤销时完整还原，杜绝未保存编辑污染下次切换
                 if self.preview_explicit_overrides_snapshot.is_none() {
                     self.preview_explicit_overrides_snapshot =
@@ -1239,7 +1103,11 @@ impl crate::AgentSoulApp {
                     self.pre_tide_restore = None;
                     let _ = save_tide_arc_restore_pref(&self.prefs_dir, None);
                 }
-                self.prepare_shell_for_theme(theme);
+                let current_preset = UiPreset::compatible(
+                    &self.theme_center.draft_ui_preset, self.theme_center.draft_shell_mode,
+                );
+                let chosen_layout = self.theme_center.draft_ui_preset_layout.clone();
+                if !self.apply_layout(current_preset, Some(chosen_layout), true) { return; }
                 let prev_eff = active_theme_overrides();
                 let clean = overrides.sanitized();
                 self.explicit_theme_overrides
@@ -1301,9 +1169,6 @@ impl crate::AgentSoulApp {
                         clean.motion_mode,
                         self.low_power_lite_mode,
                     );
-                }
-                if theme == ThemeId::TideLetterR2 {
-                    self.tide_r2.set_view(tide_r2::TideR2View::Home);
                 }
                 let _ = save_desktop_theme_key_pref(
                     &self.prefs_dir,
@@ -1512,32 +1377,15 @@ impl crate::AgentSoulApp {
                     if let Some(profile) = profile {
                         let mode = match profile {
                             "classic" => DesktopShellMode::Classic,
-                            "tide-arc" | "astral-island" => DesktopShellMode::TideArc,
+                            "tide-arc" | "astral-island" | "ion-star-tide" => DesktopShellMode::TideArc,
                             _ => {
                                 self.show_toast("UI 预设 shellProfile 不受支持，未导入", false);
                                 return;
                             }
                         };
-                        self.set_desktop_shell_mode(mode);
-                        if let (Some(preset), Some(ui_preset)) = (preset_id, resolved.ui_preset.as_ref()) {
-                            self.theme_center.commit_ui_preset_with_layout(
-                                preset,
-                                mode,
-                                ui_preset.layout.clone(),
-                            );
-                            let _ = save_desktop_ui_preset_pref(&self.prefs_dir, preset);
-                            let _ = save_desktop_ui_preset_layout_pref(
-                                &self.prefs_dir,
-                                &self.theme_center.persisted_ui_preset_layout,
-                            );
-                        } else if let Some(preset) = preset_id {
-                            self.theme_center.commit_ui_preset(preset);
-                            let _ = save_desktop_ui_preset_pref(&self.prefs_dir, preset);
-                            let _ = save_desktop_ui_preset_layout_pref(
-                                &self.prefs_dir,
-                                &self.theme_center.persisted_ui_preset_layout,
-                            );
-                        }
+                        let imported = UiPreset::compatible(preset_id.unwrap_or(profile), mode);
+                        let layout = resolved.ui_preset.as_ref().map(|p| p.layout.clone());
+                        if !self.apply_layout(imported, layout, true) { return; }
                         self.tide_r2.set_view(if self.tab == WorkspaceTab::Settings
                             && self.settings.sub_tab == SettingsSubTab::ThemeCenter
                         {
@@ -1892,18 +1740,12 @@ impl crate::AgentSoulApp {
             self.pre_tide_restore = None;
             let _ = save_tide_arc_restore_pref(&self.prefs_dir, None);
         }
-        self.prepare_shell_for_theme(target);
         let overrides = active_theme_overrides();
         let sync_avatar = overrides.sync_avatar_on_theme_change;
         if sync_avatar {
             self.avatar_custom_active = false;
         }
         self.begin_theme_crossfade(ctx, target, &overrides);
-        self.tide_r2.set_view(if target == ThemeId::TideLetterR2 {
-            tide_r2::TideR2View::Home
-        } else {
-            tide_r2::TideR2View::Workspace
-        });
         if sync_avatar {
             self.live2d_state.sync_theme(target);
             self.live2d_bank.sync_theme(ctx, target);
@@ -1922,7 +1764,6 @@ impl crate::AgentSoulApp {
             &self.prefs_dir,
             &self.explicit_theme_overrides,
         );
-        let _ = save_desktop_shell_mode_pref(&self.prefs_dir, self.shell_mode);
         let remote_ov = self
             .explicit_theme_overrides
             .to_remote_dto(sync_avatar);

@@ -6,6 +6,12 @@ import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.material3.NavigationBarDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import dev.agentsoul.mobile.ui.theme.UiPreset
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -168,6 +174,7 @@ fun AppRoot(vm: RootVm = viewModel()) {
             dev.agentsoul.mobile.ui.theme.Soul.palette.id == dev.agentsoul.mobile.ui.theme.SoulThemeId.IonTide
         dev.agentsoul.mobile.ui.theme.ThemeBackdrop(
             enabled = !ionActor && dev.agentsoul.mobile.ui.theme.ThemePrefs.effectiveBackdrop(appearance),
+            wallpaper = appearance.wallpaper,
             imageAlpha = dev.agentsoul.mobile.ui.theme.ThemePrefs.effectiveBackdropAlpha(appearance, readingSurface),
         )
         Column(Modifier.fillMaxSize()) {
@@ -200,129 +207,149 @@ private fun MainScaffold(vm: RootVm, onSurface: (String?) -> Unit = {}) {
     val remoteMode by remote.prefs.remoteMode.collectAsStateWithLifecycle()
     val openRemote: () -> Unit = remember(nav) { { nav.open(Routes.REMOTE) } }
     val motion = Soul.motion
-    Scaffold(
-        containerColor = androidx.compose.ui.graphics.Color.Transparent,
-        topBar = {
-            SUB_TITLES[route]?.let { title ->
-                TopAppBar(
-                    title = { Text(title, style = Soul.type.subtitle) },
-                    navigationIcon = {
-                        IconButton(onClick = {
-                            nav.popBackStack()
-                            vm.refresh()
-                        }, modifier = Modifier.testTag("sub_back")) { Icon(SoulIcons.Back, contentDescription = "返回") }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Soul.palette.surface1),
+    val timing = Soul.components.motionMs
+    val classic = Soul.preset == UiPreset.Classic
+    val rail = Soul.preset == UiPreset.TideArc && androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 720
+    val navigate: (Tab) -> Unit = { t ->
+        vm.refresh()
+        nav.navigate(t.route) {
+            popUpTo(nav.graph.findStartDestination().id) { saveState = true }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
+    val tabIcon: @Composable (Tab) -> Unit = { t ->
+        if (t.route == Routes.EVENTS && unread > 0) {
+            BadgedBox(badge = { Badge(modifier = Modifier.testTag("events_unread")) { Text(if (unread > 99) "99+" else unread.toString()) } }) {
+                Icon(t.icon, contentDescription = null)
+            }
+        } else {
+            Icon(t.icon, contentDescription = null)
+        }
+    }
+    val bar: @Composable () -> Unit = {
+        val p = Soul.palette
+        val insets = if (classic) WindowInsets.statusBars else NavigationBarDefaults.windowInsets
+        NavigationBar(containerColor = p.surface1, windowInsets = insets) {
+            TABS.forEach { t ->
+                NavigationBarItem(
+                    selected = route == t.route || (route == null && t.route == Routes.CHAT),
+                    onClick = { navigate(t) },
+                    icon = { tabIcon(t) },
+                    label = { Text(t.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = p.accentPrimary,
+                        selectedTextColor = p.accentPrimary,
+                        indicatorColor = p.surface3,
+                        unselectedIconColor = p.textMuted,
+                        unselectedTextColor = p.textMuted,
+                    ),
+                    modifier = Modifier.testTag(t.tag),
                 )
             }
-        },
-        bottomBar = {
-            if (isTop) {
-                val p = Soul.palette
-                NavigationBar(containerColor = p.surface1) {
-                    TABS.forEach { t ->
-                        NavigationBarItem(
-                            selected = route == t.route || (route == null && t.route == Routes.CHAT),
-                            onClick = {
+        }
+    }
+    androidx.compose.foundation.layout.Row(Modifier.fillMaxSize()) {
+        if (rail && isTop) {
+            NavigationRail(containerColor = Soul.palette.surface1) {
+                TABS.forEach { t ->
+                    NavigationRailItem(
+                        selected = route == t.route || (route == null && t.route == Routes.CHAT),
+                        onClick = { navigate(t) }, icon = { tabIcon(t) },
+                        label = { Text(t.label) }, modifier = Modifier.testTag(t.tag),
+                    )
+                }
+            }
+        }
+        Scaffold(
+            modifier = Modifier.weight(1f),
+            containerColor = androidx.compose.ui.graphics.Color.Transparent,
+            topBar = {
+                if (isTop && classic) bar()
+                SUB_TITLES[route]?.let { title ->
+                    TopAppBar(
+                        title = { Text(title, style = Soul.type.subtitle) },
+                        navigationIcon = {
+                            IconButton(onClick = {
+                                nav.popBackStack()
                                 vm.refresh()
-                                nav.navigate(t.route) {
-                                    popUpTo(nav.graph.findStartDestination().id) { saveState = true }
-                                    launchSingleTop = true
-                                    restoreState = true
-                                }
-                            },
-                            icon = {
-                                if (t.route == Routes.EVENTS && unread > 0) {
-                                    BadgedBox(badge = { Badge(modifier = Modifier.testTag("events_unread")) { Text(if (unread > 99) "99+" else "$unread") } }) {
-                                        Icon(t.icon, contentDescription = null)
-                                    }
-                                } else {
-                                    Icon(t.icon, contentDescription = null)
-                                }
-                            },
-                            label = { Text(t.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = p.accentPrimary,
-                                selectedTextColor = p.accentPrimary,
-                                indicatorColor = p.surface3,
-                                unselectedIconColor = p.textMuted,
-                                unselectedTextColor = p.textMuted,
-                            ),
-                            modifier = Modifier.testTag(t.tag),
-                        )
-                    }
+                            }, modifier = Modifier.testTag("sub_back")) { Icon(SoulIcons.Back, contentDescription = "返回") }
+                        },
+                        colors = TopAppBarDefaults.topAppBarColors(containerColor = Soul.palette.surface1),
+                    )
                 }
-            }
-        },
-    ) { pad ->
-        NavHost(
-            navController = nav,
-            startDestination = Routes.CHAT,
-            modifier = Modifier.padding(pad),
-            enterTransition = { if (motion == dev.agentsoul.mobile.ui.theme.MotionMode.Off) EnterTransition.None else fadeIn(motionTween(motion, 160)) },
-            exitTransition = { if (motion == dev.agentsoul.mobile.ui.theme.MotionMode.Off) ExitTransition.None else fadeOut(motionTween(motion, 120)) },
-        ) {
-            composable(Routes.CHAT) {
-                // 对话页顶上的 SoulModeSwitch 切到远程、还没配地址时，经它去远程灵魂页
-                CompositionLocalProvider(LocalOpenRemoteConnect provides openRemote) {
-                    if (remoteMode) {
-                        // 远程模式：电脑离线也不落回本机灵魂（§1.18 H），要用本机由用户自己点切换
-                        var sessionsOpen by rememberSaveable { mutableStateOf(false) }
-                        RemoteChatScreen(onOpenConnect = openRemote, onOpenSessions = { sessionsOpen = true })
-                        if (sessionsOpen) {
-                            RemoteSessionsSheet(
-                                onOpen = { id ->
-                                    sessionsOpen = false
-                                    remote.openFromSheet(id)
-                                },
-                                onDismiss = { sessionsOpen = false },
-                            )
+            },
+            bottomBar = { if (isTop && !classic && !rail) bar() },
+        ) { pad ->
+            NavHost(
+                navController = nav,
+                startDestination = Routes.CHAT,
+                modifier = Modifier.padding(pad),
+                enterTransition = { if (motion == dev.agentsoul.mobile.ui.theme.MotionMode.Off) EnterTransition.None else fadeIn(motionTween(motion, timing)) },
+                exitTransition = { if (motion == dev.agentsoul.mobile.ui.theme.MotionMode.Off) ExitTransition.None else fadeOut(motionTween(motion, timing * 3 / 4)) },
+            ) {
+                composable(Routes.CHAT) {
+                    // 对话页顶上的 SoulModeSwitch 切到远程、还没配地址时，经它去远程灵魂页
+                    CompositionLocalProvider(LocalOpenRemoteConnect provides openRemote) {
+                        if (remoteMode) {
+                            // 远程模式：电脑离线也不落回本机灵魂（§1.18 H），要用本机由用户自己点切换
+                            var sessionsOpen by rememberSaveable { mutableStateOf(false) }
+                            RemoteChatScreen(onOpenConnect = openRemote, onOpenSessions = { sessionsOpen = true })
+                            if (sessionsOpen) {
+                                RemoteSessionsSheet(
+                                    onOpen = { id ->
+                                        sessionsOpen = false
+                                        remote.openFromSheet(id)
+                                    },
+                                    onDismiss = { sessionsOpen = false },
+                                )
+                            }
+                        } else {
+                            ChatScreen(onOpenModels = { nav.open(Routes.PROVIDERS) }, onOpenDesktop = { nav.open(Routes.DESKTOP_CHAT) })
                         }
-                    } else {
-                        ChatScreen(onOpenModels = { nav.open(Routes.PROVIDERS) }, onOpenDesktop = { nav.open(Routes.DESKTOP_CHAT) })
                     }
                 }
-            }
-            composable(Routes.STAGE) { StageScreen() }
-            composable(Routes.MEMORY) { MemoryScreen(ledgerName = ledgerName) }
-            composable(Routes.EVENTS) { InboxScreen() }
-            composable(Routes.SETTINGS) {
-                SettingsScreen(
-                    onOpenProviders = { nav.open(Routes.PROVIDERS) },
-                    onOpenAppearance = { nav.open(Routes.APPEARANCE) },
-                    onOpenSoul = { nav.open(Routes.SOUL) },
-                    onOpenNotify = { nav.open(Routes.NOTIFY) },
-                    onOpenDesktop = { nav.open(Routes.DESKTOP_LINK) },
-                    onOpenFeedback = { nav.open(Routes.FEEDBACK) },
-                    onOpenMemSync = { nav.open(Routes.MEMSYNC) },
-                    onOpenArk = { nav.open(Routes.ARK) },
-                    onOpenAbout = { nav.open(Routes.ABOUT) },
-                    onOpenDevTools = if (BuildConfig.DEBUG) ({ nav.open(Routes.DEVTOOLS) }) else null,
-                    onLedgerRenamed = { vm.refresh() },
-                    onOpenUsage = { nav.open(Routes.USAGE) },
-                    onOpenPricing = { nav.open(Routes.PRICING) },
-                    onOpenRemote = openRemote,
-                )
-            }
-            composable(Routes.PROVIDERS) { ProvidersScreen() }
-            composable(Routes.APPEARANCE) { AppearanceScreen() }
-            composable(Routes.DEVTOOLS) { ProbeScreen() }
-            composable(Routes.SOUL) { SoulMechanismsScreen() }
-            composable(Routes.ARK) { ArkScreen() }
-            composable(Routes.ABOUT) { AboutScreen() }
-            composable(Routes.NOTIFY) { dev.agentsoul.mobile.ui.settings.NotifyScreen() }
-            composable(Routes.DESKTOP_LINK) { dev.agentsoul.mobile.ui.desktop.DesktopLinkScreen() }
-            composable(Routes.DESKTOP_CHAT) { dev.agentsoul.mobile.ui.desktop.DesktopChatScreen() }
-            composable(Routes.FEEDBACK) { dev.agentsoul.mobile.ui.feedback.FeedbackScreen() }
-            composable(Routes.MEMSYNC) { dev.agentsoul.mobile.ui.memsync.MemorySyncScreen(onOpenLink = { nav.open(Routes.DESKTOP_LINK) }) }
-            composable(Routes.USAGE) { dev.agentsoul.mobile.ui.usage.UsageScreen(onOpenPricing = { nav.open(Routes.PRICING) }) }
-            composable(Routes.PRICING) { dev.agentsoul.mobile.ui.usage.PricingScreen() }
-            composable(Routes.REMOTE) {
-                RemoteConnectScreen(
-                    // 从对话页过来的（切换开关、远程对话页的「去连接」），连上就回对话页；从设置进来的留在这页看状态和能力
-                    onConnected = { if (nav.previousBackStackEntry?.destination?.route == Routes.CHAT) nav.popBackStack() },
-                    onOpenPairing = { nav.open(Routes.DESKTOP_LINK) },
-                )
+                composable(Routes.STAGE) { StageScreen() }
+                composable(Routes.MEMORY) { MemoryScreen(ledgerName = ledgerName) }
+                composable(Routes.EVENTS) { InboxScreen() }
+                composable(Routes.SETTINGS) {
+                    SettingsScreen(
+                        onOpenProviders = { nav.open(Routes.PROVIDERS) },
+                        onOpenAppearance = { nav.open(Routes.APPEARANCE) },
+                        onOpenSoul = { nav.open(Routes.SOUL) },
+                        onOpenNotify = { nav.open(Routes.NOTIFY) },
+                        onOpenDesktop = { nav.open(Routes.DESKTOP_LINK) },
+                        onOpenFeedback = { nav.open(Routes.FEEDBACK) },
+                        onOpenMemSync = { nav.open(Routes.MEMSYNC) },
+                        onOpenArk = { nav.open(Routes.ARK) },
+                        onOpenAbout = { nav.open(Routes.ABOUT) },
+                        onOpenDevTools = if (BuildConfig.DEBUG) ({ nav.open(Routes.DEVTOOLS) }) else null,
+                        onLedgerRenamed = { vm.refresh() },
+                        onOpenUsage = { nav.open(Routes.USAGE) },
+                        onOpenPricing = { nav.open(Routes.PRICING) },
+                        onOpenRemote = openRemote,
+                    )
+                }
+                composable(Routes.PROVIDERS) { ProvidersScreen() }
+                composable(Routes.APPEARANCE) { AppearanceScreen() }
+                composable(Routes.DEVTOOLS) { ProbeScreen() }
+                composable(Routes.SOUL) { SoulMechanismsScreen() }
+                composable(Routes.ARK) { ArkScreen() }
+                composable(Routes.ABOUT) { AboutScreen() }
+                composable(Routes.NOTIFY) { dev.agentsoul.mobile.ui.settings.NotifyScreen() }
+                composable(Routes.DESKTOP_LINK) { dev.agentsoul.mobile.ui.desktop.DesktopLinkScreen() }
+                composable(Routes.DESKTOP_CHAT) { dev.agentsoul.mobile.ui.desktop.DesktopChatScreen() }
+                composable(Routes.FEEDBACK) { dev.agentsoul.mobile.ui.feedback.FeedbackScreen() }
+                composable(Routes.MEMSYNC) { dev.agentsoul.mobile.ui.memsync.MemorySyncScreen(onOpenLink = { nav.open(Routes.DESKTOP_LINK) }) }
+                composable(Routes.USAGE) { dev.agentsoul.mobile.ui.usage.UsageScreen(onOpenPricing = { nav.open(Routes.PRICING) }) }
+                composable(Routes.PRICING) { dev.agentsoul.mobile.ui.usage.PricingScreen() }
+                composable(Routes.REMOTE) {
+                    RemoteConnectScreen(
+                        // 从对话页过来的（切换开关、远程对话页的「去连接」），连上就回对话页；从设置进来的留在这页看状态和能力
+                        onConnected = { if (nav.previousBackStackEntry?.destination?.route == Routes.CHAT) nav.popBackStack() },
+                        onOpenPairing = { nav.open(Routes.DESKTOP_LINK) },
+                    )
+                }
             }
         }
     }

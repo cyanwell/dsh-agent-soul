@@ -132,6 +132,131 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     /** 本机偏好：本轮步数上限（A32）从这里读。 */
     private val prefs = SessionPrefs.get(app)
 
+    /** Only IDs, creation stamps and operator-chosen labels enter these local preferences. */
+    private val localTopics = app.getSharedPreferences("onechat_v1", android.content.Context.MODE_PRIVATE)
+    private val _topics = MutableStateFlow(readTopicLabels())
+    internal val topics: StateFlow<Map<String, String>> = _topics.asStateFlow()
+    private val _oneLease = MutableStateFlow<TopicLease?>(null)
+    internal val oneLease: StateFlow<TopicLease?> = _oneLease.asStateFlow()
+    private val _oneSending = MutableStateFlow(false)
+    internal val oneSending: StateFlow<Boolean> = _oneSending.asStateFlow()
+    private fun readTopicLabels() = localTopics.all.mapNotNull { (k, v) ->
+        (v as? String)?.takeIf { it.isNotBlank() && it.length <= 48 }?.let { k to it }
+    }.toMap()
+    private val oneEpoch = java.util.concurrent.atomic.AtomicLong(0)
+    internal fun disarm() { oneEpoch.incrementAndGet(); _oneLease.value = null }
+    internal fun enroll(ref: TopicRef) {
+        if (ref.label.isBlank() || ref.label.length > 48) return
+        val current = _ui.value.sessions.firstOrNull { it.sessionId == ref.sid && !it.archived } ?: return
+        if (current.topicRef(ref.label).key != ref.key) return
+        localTopics.edit().putString(ref.key, ref.label).apply()
+        _topics.value = readTopicLabels()
+    }
+
+    internal fun unlink(ref: TopicRef) {
+        if (_oneLease.value?.key == ref.key) disarm()
+        localTopics.edit().remove(ref.key).apply()
+        _topics.value = readTopicLabels()
+    }
+
+    internal fun submitOne(ref: TopicRef?, newName: String, draft: String, persistent: Boolean, sent: (TopicRef) -> Unit) {
+        if (draft.isBlank() || draft.length > 24000 || !_oneSending.compareAndSet(false,true)) return
+        val epoch = oneEpoch.get()
+        val startGeneration = holder.generation.value
+        val startSid = _ui.value.current
+        viewModelScope.launch {
+            try {
+                val result = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    val engine = holder.engine()
+                    check(oneEpoch.get()==epoch && holder.generation.value == startGeneration && _ui.value.current == startSid && !_ui.value.compacting)
+                    check(following.get() == null && _ui.value.images.isEmpty() && _ui.value.queue.isEmpty())
+                    val target = if (ref == null) {
+                        require(newName.isNotBlank() && newName.length <= 48)
+                        val created = engine.createSession(newName)
+                        val topic = created.topicRef(newName)
+                        localTopics.edit().putString(topic.key, topic.label).apply()
+                        _topics.value = readTopicLabels()
+                        topic
+                    } else ref
+                    check(isCurrentTopic(engine, target) && holder.generation.value == startGeneration)
+                    val sid = target.sid
+                    check(engine.activeTurns().none { it.sessionId == sid } &&
+                        engine.pendingResolutions().none { it.sessionId == sid })
+                    open(engine,sid)
+                    check(_ui.value.current == sid && following.get() == null && holder.generation.value == startGeneration)
+                    check(oneEpoch.get()==epoch)
+                    start(engine,sid,draft.trim(),emptyList(),if (persistent) target.key else null,epoch)
+                    target
+                }
+                sent(result)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                disarm()
+                throw e
+            } catch (e: Exception) {
+                disarm()
+                _ui.update { it.copy(error = if (e is SoulException) describe(e)
+                    else "会话或执行状态已变化。已保留草稿，请先核对记录。") }
+            } finally {
+                _oneSending.value = false
+            }
+        }
+    }
+
+    private fun isCurrentTopic(engine: SoulEngine, target: TopicRef): Boolean =
+        _topics.value[target.key] == target.label && engine.listSessions(SessionFilter(archived = false))
+            .any { !it.archived && it.topicRef(target.label).key == target.key }
+
+    /** Never recover a lost response by sending the previous user message again. */
+    private fun continueOne(engine: SoulEngine, sid: String, last: TurnUiState): Boolean {
+        val lease = _oneLease.value ?: return false
+        val finished = last.finished ?: return false
+        if (lease.turn != finished.turnId) return false
+        val target = _ui.value.sessions.firstOrNull { it.sessionId == sid }?.topicRef("")
+        val output = (last.text.trim().takeLast(256) + "|" + last.tools.takeLast(4).joinToString { it.name + it.phase }).trim()
+        val managed = target?.takeIf { t -> _topics.value.containsKey(t.key) }
+        val guarded = _ui.value.current != sid || _ui.value.compacting || _ui.value.queue.isNotEmpty() ||
+            last.pendingApproval != null || last.pendingAsk != null || last.outOfOrder || last.callbacksAfterFinish != 0 ||
+            last.tools.any { it.phase != dev.agentsoul.mobile.core.ToolPhase.SUCCEEDED } ||
+            _ui.value.pending?.let { it.kind == dev.agentsoul.mobile.core.InterruptKind.UNCONFIRMED || it.turnId != finished.turnId } == true
+        val next = lease.next(managed?.key, finished.turnId, android.os.SystemClock.elapsedRealtime(),
+            finished.outcome == TurnOutcome.STEP_LIMIT, guarded, output)
+        if (next == null || managed == null) {
+            _oneLease.compareAndSet(lease,null)
+            return false
+        }
+        val expect = managed.copy(label = _topics.value[managed.key].orEmpty())
+        if (!isCurrentTopic(engine,expect) || engine.activeTurns().any { it.sessionId == sid } ||
+            _ui.value.current != sid || !_oneLease.compareAndSet(lease,next)) {
+            _oneLease.compareAndSet(lease,null)
+            return false
+        }
+        try {
+            val pending = engine.pendingResolutions().firstOrNull { it.sessionId == sid }
+            if (pending != null && (pending.turnId != finished.turnId ||
+                pending.kind == dev.agentsoul.mobile.core.InterruptKind.UNCONFIRMED)) {
+                _oneLease.compareAndSet(next,null)
+                return false
+            }
+            if (_oneLease.value != next) return false
+            val h = engine.continueTurn(sid,24u)
+            val resumed = next.copy(turn = h.turnId())
+            if (_ui.value.current != sid || !_oneLease.compareAndSet(next,resumed)) {
+                runCatching { h.cancel() }
+                h.close()
+                _oneLease.compareAndSet(next,null)
+                return false
+            }
+            _ui.update { if (it.current == sid) it.copy(stepLimit = null, pending = null) else it }
+            adopt(engine,sid,h)
+            if (followFor(sid) == null) _oneLease.compareAndSet(resumed,null)
+            return true
+        } catch (e: Exception) {
+            disarm()
+            _ui.update { it.copy(error = "续跑未确认，已停止。请先检查本轮回执。") }
+            return false
+        }
+    }
+
     private val _ui = MutableStateFlow(ChatUi())
     val ui: StateFlow<ChatUi> = _ui.asStateFlow()
 
@@ -155,6 +280,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 放掉当前跟着的回合：取消收集、close 句柄，回合本身照常跑（ForegroundService 保活）。 */
     private fun detach() {
+        disarm()
         following.getAndSet(null)?.let { old ->
             old.job.cancel()
             runCatching { old.handle?.close() }
@@ -297,6 +423,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     recallsSeen = st.recalls.size
                 }
                 if (following.get() === me) {
+                    if (st.pendingApproval != null || st.pendingAsk != null) disarm()
                     _turn.value = st
                     dev.agentsoul.mobile.ui.stage.StageMood.feed(st)
                     val u = st.usage
@@ -317,7 +444,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 fin.emotion?.let { e -> dev.agentsoul.mobile.ui.stage.StageMood.setEmotion(dev.agentsoul.mobile.ui.stage.EmotionTint(e.valence.toFloat(), e.arousal.toFloat(), e.dominant)) }
                 io { engine ->
                     open(engine, _ui.value.current ?: return@io)
-                    drainQueue(engine, sid, fin.outcome)
+                    if (!continueOne(engine, sid, last)) drainQueue(engine, sid, fin.outcome)
                 }
             }
         }
@@ -435,10 +562,18 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 开一个新回合，并把刚落盘的用户消息刷出来。 */
-    private fun start(engine: SoulEngine, sid: String, text: String, imgs: List<ImageInput>) {
+    private fun start(engine: SoulEngine, sid: String, text: String, imgs: List<ImageInput>, armedTopic: String? = null, epoch: Long? = null) {
         val s = TurnSession()
         // 本轮步数上限（A32）：输入区选的；「跟随设置」不填，用设置里的 maxSteps
-        val h = engine.startTurn(sid, UserInput(text = text, images = imgs, maxSteps = prefs.stepCap.value.steps), s)
+        if (epoch == null) disarm() else check(oneEpoch.get()==epoch)
+        val h = engine.startTurn(sid, UserInput(text = text, images = imgs, maxSteps = if (armedTopic == null) prefs.stepCap.value.steps else 24u), s)
+        if (armedTopic != null) {
+            runCatching { h.turnId() }.getOrNull()?.let { id ->
+                val ticket = TopicLease(armedTopic, id, 1, android.os.SystemClock.elapsedRealtime() + 30 * 60 * 1000L)
+                _oneLease.value = ticket
+                if (epoch != oneEpoch.get()) _oneLease.compareAndSet(ticket,null)
+            }
+        }
         // 发了新消息：到顶横幅、回溯的「撤销」条不再显示（撤销仍可以在时间轴里对保护点再回溯）
         _ui.update { it.copy(pending = null, error = null, stepLimit = null, rewound = null, images = if (imgs.isEmpty()) it.images else emptyList()) }
         // 记下回合 id：随后的 refresh/open 看到同一个回合就不会再挂一次 observer
@@ -468,7 +603,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun select(sid: String) = io { engine -> open(engine, sid) }
+    fun select(sid: String) {
+        if (_ui.value.current != sid) disarm()
+        io { engine -> open(engine, sid) }
+    }
 
     fun newSession() = io { engine -> open(engine, engine.createSession(null).sessionId) }
 
@@ -527,10 +665,16 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 停止：只停当前会话的回合。 */
-    fun stop() = io { engine ->
-        val sid = _ui.value.current ?: return@io
-        if (!withHandle(sid) { it.cancel() }) {
-            engine.activeTurns().filter { it.sessionId == sid }.forEach { engine.cancelTurn(it.turnId) }
+    fun stop() {
+        val sid = _ui.value.current ?: return
+        val turnId = followFor(sid)?.turnId ?: _turn.value?.turnId
+        disarm()
+        io { engine ->
+            if (turnId == null || _ui.value.current != sid) return@io
+            val observed = followFor(sid)
+            val activeHandle = observed?.takeIf { it.turnId == turnId }?.handle
+            if (activeHandle != null && runCatching { activeHandle.cancel() }.isSuccess) return@io
+            engine.activeTurns().filter { it.sessionId == sid && it.turnId == turnId }.forEach { engine.cancelTurn(it.turnId) }
         }
     }
 
@@ -919,6 +1063,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
 
     override fun onCleared() {
+        disarm()
         // 回合不随页面取消（ForegroundService 负责保活）；只放掉句柄
         following.getAndSet(null)?.let { runCatching { it.handle?.close() } }
         super.onCleared()

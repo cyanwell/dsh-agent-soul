@@ -275,7 +275,7 @@ pub(super) fn render_compact_theme_summary_bar(ui: &mut Ui, state: &mut Settings
         if tp.is_light { 0.03 } else { 0.05 },
         if tp.is_light { 244 } else { 226 },
     );
-    let st = crate::ui_kit::apply_embedded_relief(
+    let mut st = crate::ui_kit::apply_embedded_relief(
         SdfSurfaceStyle::from_theme(
             &tp,
             None,
@@ -287,5 +287,11 @@ pub(super) fn render_compact_theme_summary_bar(ui: &mut Ui, state: &mut Settings
         ),
         &tp,
     );
+    if crate::ion::active(&tp) {
+        st.shape = crate::soul_gfx::ClipShape::Chamfer45 {
+            corners: [9.0, 2.0, 9.0, 2.0],
+        };
+        st.ion_tactical_ticks = 0.80;
+    }
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, rect, &st);
 }

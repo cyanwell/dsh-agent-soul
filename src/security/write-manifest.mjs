@@ -378,6 +378,7 @@ export function classifyMcpCall(name, args) {
 export const HTTP_WRITE_ROUTES = {
   'POST /api/config': '写 config.json（含 llm.apiKey 明文）；写后读回比对',
   'POST /api/sessions': '建会话目录 + frames.jsonl + index.jsonl',
+  'POST /api/onechat': '本机授权会话的话题编排、持续任务控制与显式引用',
   'POST /api/turn': '先 append 一帧，再跑整轮工具链（含 write_file）—— 写面在这条路上会再扩散一层',
   'POST /api/guard': '宪章审核的 POST 入口；配了 key 时会发一次 LLM 请求（外呼 + 无鉴权）',
   // ★ 2026-12-02：新增写口（主服务外层与手机通道共用同一份写面判据）
@@ -903,7 +904,7 @@ export const HTTP_MCP_PATH = '/mcp';
  *   以后新加一条 GET 路由，如果它写盘，就必须改这里 —— 上面的清单是判据，不是装饰。
  */
 export const HTTP_GET_READ_ROUTES = [
-  '/', '/index.html', '/chat', '/params', '/settings', '/organs', '/diary', '/yantai', '/status',
+  '/', '/index.html', '/chat', '/onechat', '/onechat/', '/params', '/settings', '/organs', '/diary', '/yantai', '/status',
   '/aurora.css', '/aurora.js',
   '/api/live', '/api/overview', '/api/yantai', '/api/status',
   '/api/diary/list', '/api/diary/doc', '/api/organs',
@@ -949,7 +950,7 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/echo/embedder/status',
   // ★ v3.2.0：补全全部 ECHO v3 混合检索 / 神经总线 / Darwin / ONNX Reranker 只读视图（100% 对齐 echo-query-http & reranker-http）
   '/api/echo/hybrid-search',
-  '/api/echo/kernel/status', '/api/echo/pulse-review', '/api/memory/pulse', '/api/echo/cold-review',
+  '/api/echo/workspace', '/api/onechat', '/api/echo/kernel/status', '/api/echo/pulse-review', '/api/memory/pulse', '/api/echo/cold-review',
   '/api/echo/kernel/traces',
   '/api/echo/kernel/fitness',
   '/api/echo/darwin/status',
@@ -1051,6 +1052,7 @@ export const HTTP_GET_READ_ROUTES = [
  * 返回 verdict：'read' | 'write' | 'control' | 'delegate' | 'unknown'
  */
 export const HTTP_POST_READ_ROUTES = Object.freeze({
+  'POST /api/echo/workspace': 'Authenticated read-only comparison and evidence inspection. No storage or tuning.',
   'POST /api/echo/evidence-review': 'Authenticated read-only review. Body protects the query from URL logs.',
 });
 

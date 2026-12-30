@@ -112,3 +112,13 @@ advertising or publicity pertaining to distribution of the software
 and/or database.  Title to copyright in this software, database and
 any associated documentation shall at all times remain with
 Princeton University and LICENSEE agrees to preserve same.
+AgentSoul preview workflow and local advisor
+-------------------------------------------
+Engineering template 0.4.5 and V9.1 workflow architecture design: Synapse_Ikaros.
+The portable reference kernel and workflow specification were supplied by the project owner.
+Attribution and protocol scope are preserved in tools/wanwo/architecture/CREDITS.md and
+tools/wanwo/kernel/THIRD-PARTY-NOTICES.md. The original specification retains its
+historical schema version. This adapter does not confer release approval.
+The project-specific integration, client views and local verification examples
+are maintained in AgentSoul. No third-party template binaries or personal knowledge
+archives are installed by these components.

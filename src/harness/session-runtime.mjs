@@ -1410,6 +1410,13 @@ export function createHarnessRuntime({
       ? opts.reasoningEffort
       : ((opts && opts.llmCall && opts.llmCall.reasoningEffort !== undefined) ? opts.llmCall.reasoningEffort : undefined);
     const rawTurnPerm = opts && opts.permissionMode !== undefined ? opts.permissionMode : undefined;
+    // A custom whole-turn backend does not consume the Core's runtime tail or
+    // call its local context check. Recheck the binding after the queue wait.
+    if (typeof opts?.llmCall?.isContextCurrent === 'function'
+      && findTurnBackend(rawTurnProvider ?? sessionModelConfigs.get(sid)?.provider)) {
+      releaseEarlyReservation();
+      return { ok: false, code: 'UNSUPPORTED_CONTEXT_BACKEND', sessionId: sid };
+    }
 
     if (
       opts?.persistModelConfig !== false

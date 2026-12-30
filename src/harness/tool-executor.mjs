@@ -666,7 +666,12 @@ export class ToolExecutor {
       }
 
       Promise.resolve()
-        .then(() => def.handler(safeArgs, execCtx))
+        .then(() => {
+          if (typeof ctx.isContextCurrent === 'function' && !ctx.isContextCurrent()) {
+            return { ok: false, denied: true, errorCode: 'CONTEXT_CHANGED', error: 'context changed' };
+          }
+          return def.handler(safeArgs, execCtx);
+        })
         .then(
           (value) => settleOnce({ kind: 'resolved', value }),
           (err) => settleOnce({ kind: 'rejected', err }),

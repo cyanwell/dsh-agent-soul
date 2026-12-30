@@ -436,3 +436,27 @@ test('server.mjs 集成：config.composer 热重载 + 换气诊断降级路径�
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+test('万我智库 respects original scope, local data boundaries and never dispatches a model call',async()=>{
+  let calls=0;
+  const base={isLoopbackReq:()=>true,auth:{ok:()=>true},config:{},
+    loop:{llm:{chat(){calls++;throw Error('must not be called');}}},
+    store:{tailFrames:()=>({frames:[{type:'user',text:'检查 ECHO 记忆证据'},
+      {type:'user',synthetic:true,text:'制作一段壁纸视频'},
+      {type:'user',revoked:true,text:'制作一段壁纸视频'},
+      {type:'user',private:true,text:'制作一段壁纸视频'}]})}};
+  async function call(path,body){
+    const res=makeMockRes(),req=makeMockReq({body:{...body,localOnly:true}});
+    await handleComposerAssistRoutes(req,res,new URL('http://127.0.0.1/api/composer/'+path),base);
+    assert.equal(res.statusCode,200);
+    return res.json();
+  }
+  const raw='  只分析界面布局和性能，不要改代码。   ';
+  const a=await call('enhance',{text:raw});
+  assert.equal(a.source,'wanwo-local');assert.equal(a.grantsPermission,false);
+  assert.equal(a.original,raw);assert.ok(a.enhanced.startsWith(raw));assert.equal(a.planOnly,true);
+  assert.deepEqual(a.domains.map(d=>d.id),['ui_design','ops_perf']);
+  assert.equal((await call('enhance',{text:a.enhanced})).enhanced,a.enhanced);
+  assert.equal((await call('enhance',{text:'晚安喵'})).enhanced,'晚安喵');
+  const pred=await call('predict',{sessionId:'s_123'});
+  assert.match(pred.suggestion,/原话/);assert.equal(calls,0);
+});

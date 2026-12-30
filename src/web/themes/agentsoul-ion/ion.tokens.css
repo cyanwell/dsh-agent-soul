@@ -8,6 +8,7 @@
   --ion-surface-code: #06132A;
   --ion-surface-glass: rgba(10, 28, 54, 0.88);
   --ion-surface-glass-strong: rgba(16, 41, 73, 0.95);
+  --ion-surface-caustic: rgba(85, 244, 241, 0.14);
   --ion-text-primary: #EFF8FF;
   --ion-text-secondary: #B5CCE5;
   --ion-text-muted: #A8BACB;
@@ -16,6 +17,7 @@
   --ion-accent-secondary: #8FAEFF;
   --ion-accent-highlight: #ADFFFC;
   --ion-accent-warm: #FFCC80;
+  --ion-accent-tactical: #FFE100;
   --ion-accent-gradient: linear-gradient(112deg, #55F4F1 0%, #82D9FF 52%, #8FAEFF 100%);
   --ion-accent-glow: rgba(85, 244, 241, 0.20);
   --ion-semantic-ok: #66E6BB;
@@ -26,4 +28,5 @@
   --ion-border-default: #385D7C;
   --ion-border-glow: #55C9D6;
   --ion-border-specular: #B3F5FF;
+  --ion-border-prism: rgba(179, 245, 255, 0.52);
 }

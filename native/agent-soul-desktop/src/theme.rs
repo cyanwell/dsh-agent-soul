@@ -669,28 +669,43 @@ pub enum DesktopShellMode {
     TideArc,
 }
 
-static ACTIVE_DESKTOP_SHELL_MODE: AtomicU8 = AtomicU8::new(0);
+// The layout ID owns the frame. Deriving the old host prevents mismatched
+// atomic reads when switching between Tide R2 and ION.
+static ACTIVE_UI_PRESET_KIND: AtomicU8 = AtomicU8::new(0);
 
-pub fn active_desktop_shell_mode() -> DesktopShellMode {
-    match ACTIVE_DESKTOP_SHELL_MODE.load(Ordering::Relaxed) {
-        1 => DesktopShellMode::TideArc,
-        _ => DesktopShellMode::Classic,
-    }
+pub fn active_ui_preset() -> crate::ui_preset::UiPreset {
+    use crate::ui_preset::UiPreset;
+    UiPreset::ALL.get(ACTIVE_UI_PRESET_KIND.load(Ordering::Relaxed) as usize)
+        .copied().unwrap_or(UiPreset::Classic)
 }
 
+pub fn active_desktop_shell_mode() -> DesktopShellMode {
+    active_ui_preset().profile().host
+}
+
+#[allow(dead_code)]
 pub fn set_active_desktop_shell_mode(mode: DesktopShellMode) {
-    ACTIVE_DESKTOP_SHELL_MODE.store(
-        match mode {
-            DesktopShellMode::Classic => 0,
-            DesktopShellMode::TideArc => 1,
-        },
-        Ordering::Relaxed,
-    );
+    set_active_ui_preset(crate::ui_preset::UiPreset::from_host(mode));
+}
+
+pub fn set_active_ui_preset(preset: crate::ui_preset::UiPreset) {
+    ACTIVE_UI_PRESET_KIND.store(preset as u8, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn active_ui_preset_id() -> &'static str {
+    active_ui_preset().profile().id
+}
+
+#[allow(dead_code)]
+pub fn set_active_ui_preset_id(raw: &str) {
+    use crate::ui_preset::UiPreset;
+    set_active_ui_preset(UiPreset::parse(raw).unwrap_or(UiPreset::Classic));
 }
 
 #[inline]
 pub fn is_tide_arc_shell() -> bool {
-    active_desktop_shell_mode() == DesktopShellMode::TideArc
+    active_ui_preset() == crate::ui_preset::UiPreset::TideArc
 }
 
 impl ThemeId {
@@ -2437,6 +2452,10 @@ static ACTIVE_THEME_ICON_SVGS: OnceLock<
     RwLock<std::collections::HashMap<crate::ui_kit::IconKind, String>>,
 > = OnceLock::new();
 static ACTIVE_PALETTE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn palette_epoch() -> u64 {
+    ACTIVE_PALETTE_EPOCH.load(Ordering::Acquire)
+}
 
 std::thread_local! {
     static CACHED_ACTIVE_PALETTE: std::cell::Cell<(u64, bool, ThemePalette)> =
@@ -4235,6 +4254,31 @@ pub fn serif_family_for(ctx: &egui::Context) -> FontFamily {
     FontFamily::Proportional
 }
 
+fn apply_component_metrics(style: &mut Style, id: ThemeId) {
+    let preset = active_ui_preset();
+    let component=preset.style_for(id.as_str());
+    let profile=preset.profile();
+    style.spacing.item_spacing=vec2(component.gap,(component.gap-3.0).clamp(6.0,9.0));
+    style.spacing.button_padding=vec2(component.gap,(profile.control_height-12.0)/4.0);
+    style.spacing.window_margin=Margin::same(profile.gutter as i8);
+    style.animation_time=match active_motion_mode(){
+        MotionMode::Off=>0.0,
+        MotionMode::Reduced=>0.09,
+        _=>f32::from(component.motion_ms)/1000.0,
+    };
+}
+
+pub(crate) fn sync_component_metrics(ctx:&egui::Context) {
+    let stamp=(active_ui_preset(),active_theme(),active_motion_mode());
+    let key=egui::Id::new("agentsoul.component-style-v1");
+    let changed=ctx.data_mut(|data|{
+        if data.get_temp::<(crate::ui_preset::UiPreset,ThemeId,MotionMode)>(key)==Some(stamp) {return false;}
+        data.insert_temp(key,stamp);
+        true
+    });
+    if changed{ctx.style_mut(|style|apply_component_metrics(style,stamp.1));}
+}
+
 fn build_style_for_palette_and_scale(tp: ThemePalette, _scale: f32) -> Style {
     let mut style = Style::default();
     style.visuals = build_visuals_for_palette(tp);
@@ -4261,9 +4305,7 @@ fn build_style_for_palette_and_scale(tp: ThemePalette, _scale: f32) -> Style {
         FontId::monospace(scaled_px(type_scale::CAPTION)),
     );
 
-    style.spacing.item_spacing = vec2(10.0, 8.0);
-    style.spacing.button_padding = vec2(12.0, 6.0);
-    style.spacing.window_margin = Margin::same(16);
+    apply_component_metrics(&mut style,tp.id);
     style.spacing.interact_size = vec2(36.0, 26.0);
     style.spacing.scroll.bar_width = 5.5;
     style.spacing.scroll.bar_inner_margin = 4.0;

@@ -42,6 +42,49 @@
     0 16px 42px rgba(8, 28, 84, 0.11);
 }
 
+/* ── 1b-2. ION 星潮 × 终末地物理光学玻璃（棱镜高光缘 + 6px 极细对准角标） ─ */
+[data-ui-preset="ion-star-tide"] .as-card,
+[data-ui-preset="ion-star-tide"] .as-drawer,
+[data-ui-preset="ion-star-tide"] .as-modal,
+[data-ui-preset="ion-star-tide"] .as-theme-popover {
+  border-color: var(--ion-border-prism);
+  box-shadow:
+    inset 0 1px 0 rgba(179, 245, 255, 0.42),
+    inset 0 -1px 0 rgba(143, 174, 255, 0.18),
+    inset 1px 0 0 var(--ion-surface-caustic),
+    0 0 0 0.5px rgba(85, 244, 241, 0.16),
+    0 18px 48px rgba(2, 8, 24, 0.52);
+  background-image:
+    linear-gradient(90deg, var(--ion-accent-tactical) 6px, transparent 6px),
+    linear-gradient(180deg, var(--ion-accent-tactical) 6px, transparent 6px),
+    linear-gradient(270deg, var(--ion-accent-primary) 6px, transparent 6px),
+    linear-gradient(0deg, var(--ion-accent-primary) 6px, transparent 6px),
+    linear-gradient(128deg, var(--ion-surface-caustic) 0%, transparent 40%, rgba(143, 174, 255, 0.08) 100%);
+  background-repeat: no-repeat;
+  background-size: 100% 1px, 1px 100%, 100% 1px, 1px 100%, 100% 100%;
+  background-position: top left, top left, bottom right, bottom right, center;
+}
+
+[data-ui-preset="ion-star-tide"] .as-card:hover {
+  border-color: var(--ion-accent-primary);
+  box-shadow:
+    inset 0 1px 0 rgba(179, 245, 255, 0.58),
+    inset 0 0 18px rgba(85, 244, 241, 0.10),
+    0 0 0 0.5px rgba(255, 225, 0, 0.24),
+    0 20px 54px rgba(2, 8, 24, 0.58);
+}
+
+[data-ui-preset="ion-star-tide"]:is([data-motion="reduced"],[data-motion="zen"]) .as-card,
+[data-ui-preset="ion-star-tide"][data-motion="off"] .as-card {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-ui-preset="ion-star-tide"] .as-card {
+    transition: none;
+  }
+}
+
 /* ── 1c. 单一外层折射铁律：严禁内层卡片/面板叠加二次模糊糊字，统一高可读磨砂浮雕面 ── */
 .as-card .as-card,
 .as-drawer .as-card,

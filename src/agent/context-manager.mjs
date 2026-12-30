@@ -77,6 +77,7 @@ import { runCompactionJob } from './compaction-executor.mjs';
 import { quoteDialogueBlock, quoteMissingDialogue, quoteOmittedUsers, quoteRefs, verifyQuotes } from '../memory/huanqi/dialogue-repair.mjs';
 import { archiveCompletedTools, isMachineUser, scalarLookup, rebindCheckpoint } from '../memory/huanqi/history-archive.mjs';
 import { originSeqs, prepareOriginLedger, verifyOrigins, normalizeLedgerVisibleText } from '../memory/huanqi/origin-ledger.mjs';
+import { keepBoundOrigins, inspectBoundEvidence, projectBoundEvidence } from '../memory/echo-context-evidence.mjs';
 import {
   openQuestionOriginSeqs,
   prepareOpenQuestionsHandoff,
@@ -1973,6 +1974,7 @@ function projectVerifiedPages(store, file) {
     const covered=Number(checkpoint?.coveredToSeq);
     const boundary=Number.isFinite(covered)?covered:(checkpoint?Number(checkpoint.seq):-Infinity);
     const keep=originSeqs(checkpoint);
+    keepBoundOrigins(checkpoint,keep);
     for(const r of quoteRefs(checkpoint))keep.add(r.seq);
     for(const seq of openQuestionOriginSeqs(checkpoint))keep.add(seq);
     const frames=[];
@@ -2074,6 +2076,7 @@ function readActiveFramesPaged(store, sessionId, { committing = false } = {}) {
   const coveredToSeq = checkpoint ? Number(checkpoint.coveredToSeq) : NaN;
   const boundary = checkpoint ? (Number.isFinite(coveredToSeq) ? coveredToSeq : Number(checkpoint.seq)) : -Infinity;
   const referenced = originSeqs(checkpoint);
+  keepBoundOrigins(checkpoint,referenced);
   for(const item of quoteRefs(checkpoint))referenced.add(item.seq);
   for (const seq of openQuestionOriginSeqs(checkpoint)) referenced.add(seq);
   // Only the old tool anchors need a second look. Locate their calls on
@@ -3333,6 +3336,15 @@ function planNativeCompaction({
     return { done: true, result: { ok: false, compacted: false, code: 'NOT_FOUND', error: '会话不存在：' + sid } };
   }
 
+  const bound=inspectBoundEvidence(rawFrames,sid,store.canReadOrigin?.bind(store));
+  if (bound && !bound.ok) return { done:true, result:staleCompaction(sid,bound.reason,dryRun) };
+  const bindings=bound ? { refs:bound.refs, tokens:bound.residency?estimateTokens(bound.residency):0 } : null;
+  if (bound) {
+    // Hash the unfiltered input. Keep mutable records out of the timeline,
+    // thread summary and worker; model input reopens the source by sequence.
+    if (!revision && typeof store.load === 'function') revision={digest:sha256Hex(JSON.stringify(rawFrames))};
+    rawFrames=rawFrames.filter(row=>!bound.managed.has(row.seq));
+  }
   const { frames: active } = selectActiveWindowFrames(rawFrames);
   const totalActive = active.length;
   let keepTail = Math.max(2, Math.floor(Number(keepTailFrames) || DEFAULT_CONTEXT_MANAGER_OPTS.keepTailFrames));
@@ -3400,6 +3412,7 @@ function planNativeCompaction({
   const built = buildCompactionSlicePlan({
     sid,
     rawFrames,
+    bindings,
     active,
     cut,
     keepTail,
@@ -3461,6 +3474,7 @@ function sameCompactionSource(store, plan) {
 function buildCompactionSlicePlan({
   sid,
   rawFrames,
+  bindings = null,
   active,
   cut,
   keepTail,
@@ -3491,12 +3505,14 @@ function buildCompactionSlicePlan({
   const tailStartSeq = tailKept.length && Number.isFinite(Number(tailKept[0].seq))
     ? Number(tailKept[0].seq)
     : null;
-  const beforeTokens = active.reduce((acc, f) => acc + frameTokens(f), 0);
-  const tailTokens = tailKept.reduce((acc, f) => acc + frameTokens(f), 0);
+  // Pinned evidence remains resident and must not be counted as savings.
+  const beforeTokens = active.reduce((acc, f) => acc + frameTokens(f), bindings?.tokens || 0);
+  const tailTokens = tailKept.reduce((acc, f) => acc + frameTokens(f), bindings?.tokens || 0);
   return {
     done: false,
     sid,
     rawFrames,
+    bindings,
     active,
     cut,
     keepTail,
@@ -3847,6 +3863,7 @@ function tryAdaptiveSafeBatchFallback(store, initialCandidate, { threadState, no
     const subPlan = buildCompactionSlicePlan({
       sid: basePlan.sid,
       rawFrames: basePlan.rawFrames,
+      bindings: basePlan.bindings,
       active,
       cut: safeCut,
       keepTail: basePlan.keepTail,
@@ -4163,6 +4180,7 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
 
   if (!sameCompactionSource(store, activePlan)) return staleCompaction(activePlan.sid,'source-changed');
 
+  const pinned=activePlan.bindings?.refs.filter(r=>r.seq<=activePlan.coveredToSeq);
   const summaryFrame = store.append(activePlan.sid, SUMMARY_FRAME_TYPE, {
     text: finalSummaryText,
     kind: 'native-checkpoint',
@@ -4179,7 +4197,8 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
     savedTokens: rawSavedTokens,
     ptr,
     timelineState: cand.timelineState,
-    compactionFidelity: fidelity,
+    compactionFidelity: pinned?.length ? { ...fidelity,
+      contextBindings:{version:1,sid:activePlan.sid,refs:pinned} } : fidelity,
     createdAt: now.toISOString(),
   });
 
@@ -4372,7 +4391,9 @@ export async function compactNativeSessionAsync({
   });
 
   if(callOpts?.signal?.aborted)return staleCompaction(plan.sid,'compaction-cancelled',dryRun);
-  const wantModel = checkpointOpts.modelFill !== false && Boolean(llm);
+  // Cached prompts may contain earlier bindings. Keep this checkpoint
+  // deterministic when it carries revocable context.
+  const wantModel = !plan.bindings && checkpointOpts.modelFill !== false && Boolean(llm);
   if (wantModel) {
     await fillTimelineWithModel(skeleton, {
       llm,
@@ -6645,7 +6666,7 @@ export function prepareHarnessContext({
     if (paged === null && !raw.length && store && typeof store.recent === 'function' && (typeof store.exists !== 'function' || store.exists(sid))) {
       raw = store.recent(sid, fetchLimit);
     }
-    const win = selectActiveWindowFrames(raw);
+    let win = selectActiveWindowFrames(raw);
     // A checkpoint whose original is gone must not reconstruct it on a read.
     if (verifyQuotes(win.checkpoint,raw,sid,store.canReadOrigin?.bind(store)) ||
         (win.checkpoint?.compactionFidelity?.origins &&
@@ -6664,6 +6685,7 @@ export function prepareHarnessContext({
           store?.canReadOrigin?.bind(store)
         )
       : null;
+    win=projectBoundEvidence(win,inspectBoundEvidence(raw,sid,store.canReadOrigin?.bind(store)));
     if (paged) win.skippedBeforeCheckpoint = paged.skippedBeforeCheckpoint;
     const projected = effectiveCacheMode === 'sliding-fold'
       ? foldOldToolResultFrames(win.frames, {

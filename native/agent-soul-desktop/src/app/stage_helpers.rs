@@ -17,6 +17,111 @@ impl crate::AgentSoulApp {
             return;
         };
 
+        // Dedicated ION v6.2 One-Shot OS live OpenGL 3.3 verification path
+        if std::env::var_os("AGENT_SOUL_VERIFY_ONESHOT").is_some() {
+            let os_id = Id::new("auto_verify_oneshot_state");
+            let (mut idx, mut wf, mut req) = ctx
+                .data(|d| d.get_temp::<(usize, u32, bool)>(os_id))
+                .unwrap_or((0, 0, false));
+            const OS_SHOTS: &[(&str, ion::IonDepth, bool, bool, u8)] = &[
+                ("ion-oneshot-L0-surface.png", ion::IonDepth::Surface, false, false, 0),
+                ("ion-oneshot-L1-chat-bridge.png", ion::IonDepth::Dialogue, false, true, 0),
+                ("ion-oneshot-L2-memory.png", ion::IonDepth::MemoryAbyss, false, false, 0),
+                ("ion-oneshot-L2-echo-hub.png", ion::IonDepth::MemoryAbyss, false, false, 1),
+                ("ion-oneshot-L3-workshop.png", ion::IonDepth::Workshop, false, false, 0),
+                ("ion-oneshot-L4-core.png", ion::IonDepth::OpticsCore, false, false, 0),
+                ("ion-oneshot-L4-settings.png", ion::IonDepth::OpticsCore, false, false, 1),
+                ("ion-oneshot-L0-light.png", ion::IonDepth::Surface, true, false, 0),
+            ];
+            let shot_ev = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(img) = shot_ev {
+                if let Some((fname, _, _, _, _)) = OS_SHOTS.get(idx) {
+                    let _ = std::fs::create_dir_all(out_dir);
+                    let w = img.width() as u32;
+                    let h = img.height() as u32;
+                    let mut buf = Vec::with_capacity((w * h * 4) as usize);
+                    for p in img.pixels.iter() {
+                        buf.extend_from_slice(&p.to_array());
+                    }
+                    let _ = image::save_buffer(
+                        out_dir.join(fname),
+                        &buf,
+                        w,
+                        h,
+                        image::ColorType::Rgba8,
+                    );
+                }
+                idx += 1;
+                wf = 0;
+                req = false;
+                if idx >= OS_SHOTS.len() {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    return;
+                }
+            }
+            if let Some((_, depth, light, dock, variant)) = OS_SHOTS.get(idx).copied() {
+                if wf == 0 {
+                    self.settings.wizard_open = false;
+                    self.setup_wizard.open = false;
+                    self.setup_wizard_auto_prompted = true;
+                    if active_theme() != ThemeId::IonTide {
+                        self.apply_and_persist_theme(ctx, ThemeId::IonTide);
+                    }
+                    self.theme_center.preview_ui_preset("ion-star-tide", DesktopShellMode::TideArc);
+                    self.set_desktop_shell_mode_preview(DesktopShellMode::TideArc);
+                    let mut cfg = ion::active_ion_optics_config();
+                    cfg.mode = ion::IonOpticsMode::Butterfly;
+                    cfg.light_mode = light;
+                    cfg.slow_mo = depth == ion::IonDepth::OpticsCore && variant == 0;
+                    cfg.active_pack = ion::IonWallpaperPack::Ion8;
+                    cfg.wallpaper_index = 0;
+                    ion::set_active_ion_optics_config(cfg);
+                    self.ion_oneshot.surface_view = ion_oneshot::IonSurfaceView::PureSea;
+                    self.ion_oneshot.memory_view = if depth == ion::IonDepth::MemoryAbyss && variant == 1 {
+                        self.memory_view_tab = MemoryViewTab::Echo;
+                        self.fetch_memory_view_subtab(MemoryViewTab::Echo);
+                        ion_oneshot::IonMemoryView::EchoHub
+                    } else {
+                        ion_oneshot::IonMemoryView::Constellation
+                    };
+                    self.ion_oneshot.workshop_sec = ToolsSubSection::Automation;
+                    self.ion_oneshot.core_view = if depth == ion::IonDepth::OpticsCore && variant == 1 {
+                        settings_panel::select_settings_subtab(
+                            &self.api,
+                            &mut self.settings,
+                            settings_panel::SettingsSubTab::ModelAndCore,
+                        );
+                        ion_oneshot::IonCoreView::Settings(settings_panel::SettingsSubTab::ModelAndCore)
+                    } else {
+                        ion_oneshot::IonCoreView::OpticsAndGallery
+                    };
+                    self.ion_oneshot.chat_expanded = false;
+                    self.chat.left_rail_open = false;
+                    self.chat.inspector.open = false;
+                    self.ion_oneshot.echo_sat_visible = true;
+                    self.ion_oneshot.echo_sat_pos = if dock {
+                        Some(pos2(98.0 + 560.0 + 66.0, 420.0))
+                    } else {
+                        None
+                    };
+                    self.ion_oneshot.set_depth(depth, true);
+                }
+                wf += 1;
+                if wf >= 8 && !req {
+                    req = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
+                }
+                ctx.data_mut(|d| d.insert_temp(os_id, (idx, wf, req)));
+                ctx.request_repaint();
+            }
+            return;
+        }
+
         const SHOTS: &[(&str, WorkspaceTab, ThemeId, bool)] = &[
             (
                 "ion-onboarding.png",
@@ -194,6 +299,9 @@ impl crate::AgentSoulApp {
             {
                 self.setup_wizard
                     .open_at(SetupWizardStep::Theme, target_theme);
+                self.tide_r2.set_view(tide_r2::TideR2View::Home);
+            } else {
+                self.tide_r2.set_view(tide_r2::TideR2View::Workspace);
             }
             self.palette_state.open = false;
             self.focused_dim = None;
@@ -680,12 +788,12 @@ pub(crate) fn load_theme_scene_texture(
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SCENE_IMAGE_BYTES {
         return None;
     }
-    let img = image::open(scene_path).ok()?.to_rgba8();
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+    let decoded = image::open(scene_path).ok()?;
+    if decoded.width() == 0 || decoded.height() == 0 || decoded.width() > 8192 || decoded.height() > 8192 {
         return None;
     }
-    let size = [w as usize, h as usize];
+    let img = crate::ui_assets::fit_surface_image(decoded, crate::ui_assets::texture_limit(ctx));
+    let size = [img.width() as usize, img.height() as usize];
     let color_img = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
     let handle = ctx.load_texture(
         format!("theme_scene_home_{theme_id}_{}", cache_key.len()),

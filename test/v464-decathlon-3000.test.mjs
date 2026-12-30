@@ -20,7 +20,18 @@ import { report as buildReportHtml } from '../benchmarks/decathlon/report.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..');
 const DEC_DIR = path.join(REPO_ROOT, 'benchmarks', 'decathlon');
+import { DEFAULT_CORPUS_ROOT as sharedRoot, resolveCorpusRoot } from '../benchmarks/v4/v4-utils.mjs';
 const HAS_CORPUS = fs.existsSync(path.join(DEFAULT_CORPUS_ROOT, 'manifest.v4.json'));
+
+test('Decathlon and v4 runners use the same frozen input without silent conflicts', () => {
+  const primary = { AGENTSOUL_BENCH_CORPUS_ROOT: 'sample-a' };
+  const legacy = { AGENTSOUL_V4_CORPUS_ROOT: 'sample-a' };
+  assert.equal(sharedRoot, DEFAULT_CORPUS_ROOT);
+  assert.equal(resolveCorpusRoot(primary), 'sample-a');
+  assert.equal(resolveCorpusRoot(legacy), 'sample-a');
+  assert.equal(resolveCorpusRoot({ ...primary, AGENTSOUL_V4_CORPUS_ROOT: './sample-a' }), 'sample-a');
+  assert.throws(() => resolveCorpusRoot({ ...primary, AGENTSOUL_V4_CORPUS_ROOT: 'sample-b' }), /same corpus/);
+});
 
 function sha256File(p) {
   return createHash('sha256').update(fs.readFileSync(p)).digest('hex');

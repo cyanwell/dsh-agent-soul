@@ -202,7 +202,7 @@
       "name": "ION · 月蝶星潮",
       "shortLabel": "星潮",
       "author": "AgentSoul",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "colorScheme": "dark",
       "official": true,
       "tags": [
@@ -213,7 +213,7 @@
         "orbital",
         "glass"
       ],
-      "sizeBytes": 889194,
+      "sizeBytes": 1290369,
       "wcagPass": true,
       "path": "themes/agentsoul-ion/manifest.json"
     },

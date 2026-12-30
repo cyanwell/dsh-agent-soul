@@ -12,6 +12,8 @@ use egui::{
     Response, ScrollArea, Sense, Stroke, Ui,
 };
 
+#[path = "echo_panel/hub.rs"]
+mod hub;
 #[path = "echo_panel/jouska_views.rs"]
 mod jouska_views;
 #[path = "echo_panel/ledger_subtab.rs"]
@@ -31,7 +33,7 @@ use jouska_views::{
 };
 use ledger_subtab::render_echo_ledger_subtab;
 use search_subtab::render_echo_search_subtab;
-use starmap_view::render_echo_starmap_subtab;
+pub(crate) use starmap_view::render_echo_starmap_subtab;
 
 #[cfg(test)]
 pub(crate) use starmap_layout::{
@@ -102,7 +104,17 @@ pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
             }
         },
     );
-    super::render_tide_r2_page_marker(ui, "02", "MEMORY ARCHIVE   /   ECHO");
+    if state.echo_jouska_active==Some(JouskaMemoryAxis::Handoff)
+       ||state.echo_jouska_active.is_none() && state.echo_sub_tab==EchoSubTab::Hmm{
+        hub::overview(ui,api,state);
+    }
+    let in_ion_oneshot = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(egui::Id::new("ion_oneshot_shell_active")))
+        .unwrap_or(false);
+    if !in_ion_oneshot {
+        super::render_tide_r2_page_marker(ui, "02", "MEMORY ARCHIVE   /   ECHO");
+    }
     ui.add_space(6.0);
 
     let in_tide_arc_shell = ui
@@ -122,7 +134,10 @@ pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
                         vec2(180.0, (avail_h - 20.0).max(240.0)),
                         Layout::top_down(Align::Min),
                         |rail| {
-                            render_echo_rail(rail, api, state);
+                            ScrollArea::vertical().id_salt("echo_layers_scroll")
+                                .auto_shrink([false,false])
+                                .max_height((avail_h - 20.0).max(220.0))
+                                .show(rail,|list|render_echo_rail(list,api,state));
                         },
                     );
                 });
@@ -171,6 +186,7 @@ fn refresh_jouska_axis(api: &ApiHub, state: &mut PanelsState, axis: JouskaMemory
             api.fetch_ledger_list(50, None, None);
         }
         JouskaMemoryAxis::Handoff => {
+            if state.echo_workspace_request.is_none(){state.echo_workspace_request=Some(api.echo_workspace_summary());}
             api.fetch_echo_last_turn_receipt();
             api.fetch_echo_topic_card(None);
             api.fetch_ledger_stats();
@@ -243,6 +259,7 @@ fn refresh_echo_subtab(api: &ApiHub, state: &mut PanelsState, tab: EchoSubTab) {
             api.fetch_storage_health();
         }
         EchoSubTab::Observatory => {
+            state.echo_v3.loaded = true;
             state.echo_v3.loading = true;
             state.echo_v3.v31_loading = true;
             state.echo_v3.embedder_loading = true;
@@ -267,30 +284,24 @@ fn render_echo_narrow_navigation(ui: &mut Ui, api: &ApiHub, state: &mut PanelsSt
         .show(ui, |nav| {
             nav.horizontal(|nav| {
                 nav.spacing_mut().item_spacing.x = 4.0;
-                for axis in JouskaMemoryAxis::ALL {
-                    let active = state.echo_jouska_active == Some(axis);
-                    if paint_echo_blade_tab(nav, axis.label_zh(), active, axis.accent(), font_px)
-                        .clicked()
-                    {
-                        state.echo_jouska_active = Some(axis);
-                        refresh_jouska_axis(api, state, axis);
-                    }
-                }
-                let (sep, _) = nav.allocate_exact_size(vec2(10.0, 28.0), Sense::hover());
-                nav.painter().line_segment(
-                    [pos2(sep.center().x, sep.top() + 6.0), pos2(sep.center().x, sep.bottom() - 6.0)],
-                    Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 160)),
-                );
-                for tab in EchoSubTab::ALL {
-                    let active = state.echo_jouska_active.is_none() && state.echo_sub_tab == tab;
-                    if paint_echo_blade_tab(nav, tab.label_zh(), active, tab.accent(), font_px)
-                        .clicked()
-                    {
-                        activate_echo_subtab(api, state, tab);
+                for (title,entries) in hub::SECTIONS {
+                    let here=entries.iter().any(|d|d.current(state));
+                    let dest=entries[0];
+                    if paint_echo_blade_tab(nav,title,here,tp.accent_primary,font_px).clicked() && !here {
+                        dest.activate(api,state);
                     }
                 }
             });
         });
+    if let Some((_,entries))=hub::SECTIONS.iter().find(|x|x.1.iter().any(|d|d.current(state))){
+        ui.horizontal_wrapped(|ui|{
+            for item in *entries{
+                if paint_echo_blade_tab(ui,item.label(),item.current(state),item.color(),font_px).clicked(){
+                    item.activate(api,state);
+                }
+            }
+        });
+    }
 }
 
 fn paint_echo_blade_tab(
@@ -376,70 +387,17 @@ fn render_echo_rail(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState) {
     let blade_slot = ui.painter().add(egui::Shape::Noop);
     let mut active_blade: Option<(Rect, Color32)> = None;
 
-    ui.label(crate::ui_kit::bold_text(
-        "织我 · 记忆主轴",
-        crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
-        tp.text_secondary,
-    ));
-    ui.add_space(4.0);
-    for axis in JouskaMemoryAxis::ALL {
-        let active = state.echo_jouska_active == Some(axis);
-        let resp = render_echo_rail_button(ui, axis.label_zh(), active, axis.accent());
-        if active {
-            active_blade = Some((resp.rect, axis.accent()));
+    for (title,entries) in hub::SECTIONS {
+        ui.label(crate::ui_kit::scoped_bold(ui,title,crate::theme::type_scale::CAPTION,tp.text_secondary));
+        ui.add_space(4.0);
+        for entry in entries {
+            let active=entry.current(state);
+            let resp=render_echo_rail_button(ui,entry.label(),active,entry.color());
+            if active{active_blade=Some((resp.rect,entry.color()));}
+            if resp.clicked(){entry.activate(api,state);}
         }
-        if resp.clicked() {
-            state.echo_jouska_active = Some(axis);
-            refresh_jouska_axis(api, state, axis);
-        }
+        ui.add_space(7.0);
     }
-
-    ui.add_space(10.0);
-    ui.label(crate::ui_kit::bold_text(
-        "核心检索",
-        crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
-        tp.text_secondary,
-    ));
-    ui.add_space(4.0);
-    for tab in [
-        EchoSubTab::Search,
-        EchoSubTab::StarMap,
-        EchoSubTab::Ledger,
-        EchoSubTab::Hmm,
-    ] {
-        let active = state.echo_jouska_active.is_none() && state.echo_sub_tab == tab;
-        let resp = render_echo_rail_button(ui, tab.label_zh(), active, tab.accent());
-        if active {
-            active_blade = Some((resp.rect, tab.accent()));
-        }
-        if resp.clicked() {
-            activate_echo_subtab(api, state, tab);
-        }
-    }
-
-    ui.add_space(10.0);
-    ui.label(crate::ui_kit::bold_text(
-        "引擎治理",
-        crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
-        tp.text_secondary,
-    ));
-    ui.add_space(4.0);
-    for tab in [
-        EchoSubTab::IndexSync,
-        EchoSubTab::Doctor,
-        EchoSubTab::Observatory,
-        EchoSubTab::Diary,
-    ] {
-        let active = state.echo_jouska_active.is_none() && state.echo_sub_tab == tab;
-        let resp = render_echo_rail_button(ui, tab.label_zh(), active, tab.accent());
-        if active {
-            active_blade = Some((resp.rect, tab.accent()));
-        }
-        if resp.clicked() {
-            activate_echo_subtab(api, state, tab);
-        }
-    }
-
     if let Some((target_rect, accent)) = active_blade {
         let shapes = crate::ui_kit::build_sliding_vertical_blade_shapes(
             ui,
@@ -487,55 +445,12 @@ fn activate_echo_subtab(api: &ApiHub, state: &mut PanelsState, tab: EchoSubTab) 
     state.echo_jouska_active = None;
     state.echo_sub_tab = tab;
     state.echo_last_seen_sub_tab = tab;
-    match tab {
-        EchoSubTab::Search => {}
-        EchoSubTab::StarMap => {
-            state.graph_topology_busy = true;
-            state.graph_topology_loaded = true;
-            state.graph_topology_error = None;
-            api.fetch_graph_topology(
-                non_empty_opt(&state.hmm_session_id),
-                Some(state.star_map.limit_nodes),
-            );
+    // Switching to the search box should not re-submit its last query.
+    if tab != EchoSubTab::Search {
+        if tab==EchoSubTab::Hmm && state.echo_workspace_request.is_none(){
+            state.echo_workspace_request=Some(api.echo_workspace_summary());
         }
-        EchoSubTab::Ledger => {
-            api.fetch_ledger_stats();
-            api.fetch_ledger_list(
-                30,
-                state.ledger_filter_type.clone(),
-                non_empty_opt(&state.ledger_filter_query),
-            );
-        }
-        EchoSubTab::Hmm => {
-            api.fetch_hmm_state(None);
-            state.hmm_candidates_busy = true;
-            state.hmm_candidates_loaded = true;
-            api.fetch_hmm_candidates();
-        }
-        EchoSubTab::IndexSync => {
-            api.fetch_echo_authority();
-            api.fetch_echo_live();
-            api.fetch_index_status();
-        }
-        EchoSubTab::Doctor => {
-            api.fetch_echo_doctor(false);
-            api.fetch_echo_sentinel(false);
-            state.storage_health_busy = true;
-            state.storage_health_loaded = true;
-            api.fetch_storage_health();
-        }
-        EchoSubTab::Observatory => {
-            state.echo_v3.loaded = true;
-            state.echo_v3.loading = true;
-            state.echo_v3.v31_loading = true;
-            state.echo_v3.embedder_loading = true;
-            state.echo_v3.v4_gov_loading = true;
-            api.fetch_echo_v3_observatory();
-            api.fetch_echo_v31_overview();
-            api.fetch_echo_embedder_status();
-            api.fetch_echo_v4_governance();
-        }
-        EchoSubTab::Diary => api.fetch_diary_list(),
+        refresh_echo_subtab(api,state,tab);
     }
 }
 

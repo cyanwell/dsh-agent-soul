@@ -1,0 +1,642 @@
+{
+  "schema": "work-guide/1",
+  "kit": "0.4.5",
+  "workflow": "9.1",
+  "tools": {
+    "interfaces": "architecture/interfaces.md",
+    "method": "architecture/PROTOCOL.md",
+    "atlas": "atlas/atlas.py",
+    "order-check": "skills/order_check.py"
+  },
+  "actions": {
+    "read": {
+      "label": "查决定",
+      "skills": [
+        "kb-read"
+      ],
+      "tools": [],
+      "write": false,
+      "when": "仅在需要核对项目依据时读取现行条目，引用来源和范围。"
+    },
+    "note": {
+      "label": "记决定",
+      "skills": [
+        "kb-note"
+      ],
+      "tools": [],
+      "write": true,
+      "when": "项目已明确委托记录，保留来源、适用范围和替代关系。"
+    },
+    "transfer": {
+      "label": "交接",
+      "skills": [
+        "handover"
+      ],
+      "tools": [],
+      "write": false,
+      "when": "核同任务的写入人、现行证据、未完成项与接手条件。"
+    },
+    "split": {
+      "label": "派工单",
+      "skills": [
+        "dispatch"
+      ],
+      "tools": [
+        "order-check"
+      ],
+      "write": false,
+      "when": "拟单并按批检查字段和冲突，不实际派送。"
+    },
+    "fields": {
+      "label": "查字段",
+      "skills": [],
+      "tools": [
+        "order-check"
+      ],
+      "write": false,
+      "when": "仅检查脱敏草案，不能据此决定派送。"
+    },
+    "plan-paper": {
+      "label": "论文分工",
+      "skills": [
+        "paper-writing-pipeline"
+      ],
+      "tools": [],
+      "write": false,
+      "when": "将写作和复现、复核分别指派。"
+    },
+    "plan-book": {
+      "label": "整书分工",
+      "skills": [
+        "book-translation-pipeline"
+      ],
+      "tools": [],
+      "write": false,
+      "when": "划分章节、术语维护和独立复读。"
+    },
+    "paper": {
+      "label": "论文起草",
+      "skills": [
+        "academic-paper-draft"
+      ],
+      "tools": [],
+      "write": true,
+      "when": "按确认的证据范围起草指定段落。"
+    },
+    "book": {
+      "label": "章节翻译",
+      "skills": [
+        "zh2en-book"
+      ],
+      "tools": [],
+      "write": true,
+      "when": "按项目术语表翻译获准书稿，不传原件。"
+    },
+    "atlas": {
+      "label": "关系星图",
+      "skills": [],
+      "tools": [
+        "atlas"
+      ],
+      "write": true,
+      "when": "展示调研关系，须使用统一版图义和来源清单。"
+    },
+    "design": {
+      "label": "接口设计",
+      "skills": [],
+      "tools": [
+        "interfaces"
+      ],
+      "write": false,
+      "when": "核对输入、输出、依赖和待确认项，未获准只交方案。"
+    },
+    "monitor": {
+      "label": "实验观测",
+      "skills": [],
+      "tools": [
+        "method"
+      ],
+      "write": false,
+      "when": "核对方法、对照、成本和停止规则，按原口径登记异常。"
+    },
+    "verify": {
+      "label": "独立复核",
+      "skills": [],
+      "tools": [
+        "method"
+      ],
+      "write": false,
+      "when": "独立复核同版证据，列反例和未验项，不批准发布。"
+    },
+    "protocol": {
+      "label": "核对口径",
+      "skills": [],
+      "tools": [
+        "method"
+      ],
+      "write": false,
+      "when": "沿研究契约核对来源、方法、前提和未知范围。"
+    },
+    "plain": {
+      "label": "常规",
+      "skills": [],
+      "tools": [],
+      "write": false,
+      "when": "本步按工单返回所需结果，不额外加载专项卡。"
+    }
+  },
+  "nodes": {
+    "E01": {
+      "posts": [],
+      "required": null,
+      "options": [],
+      "tag": "人工"
+    },
+    "E02": {
+      "posts": [
+        "P0"
+      ],
+      "required": "plain",
+      "options": [
+        "read"
+      ],
+      "tag": "总控"
+    },
+    "E03": {
+      "posts": [],
+      "required": null,
+      "options": [],
+      "tag": "核权"
+    },
+    "E04": {
+      "posts": [
+        "P0"
+      ],
+      "required": "split",
+      "options": [
+        "read",
+        "plan-paper",
+        "plan-book"
+      ],
+      "tag": "派工单"
+    },
+    "E05": {
+      "posts": [
+        "P1"
+      ],
+      "required": "design",
+      "options": [
+        "read"
+      ],
+      "tag": "接口设计"
+    },
+    "E06": {
+      "posts": [
+        "P1",
+        "P5",
+        "P6"
+      ],
+      "required": "design",
+      "options": [
+        "read"
+      ],
+      "tag": "接口设计"
+    },
+    "E07": {
+      "posts": [
+        "P7"
+      ],
+      "required": "verify",
+      "options": [
+        "read",
+        "fields"
+      ],
+      "tag": "独立复核"
+    },
+    "E08": {
+      "posts": [
+        "P0"
+      ],
+      "required": "plain",
+      "options": [
+        "read"
+      ],
+      "tag": "总控"
+    },
+    "E09": {
+      "posts": [
+        "P0"
+      ],
+      "required": "plain",
+      "options": [
+        "read"
+      ],
+      "tag": "总控"
+    },
+    "E11": {
+      "posts": [],
+      "required": null,
+      "options": [],
+      "tag": "停步"
+    },
+    "E12": {
+      "posts": [
+        "P0"
+      ],
+      "required": "plain",
+      "options": [
+        "read"
+      ],
+      "tag": "总控"
+    },
+    "E13": {
+      "posts": [],
+      "required": null,
+      "options": [],
+      "tag": "停步"
+    },
+    "E14": {
+      "posts": [],
+      "required": null,
+      "options": [],
+      "tag": "旁路"
+    },
+    "E15": {
+      "posts": [],
+      "required": null,
+      "options": [],
+      "tag": "核权"
+    },
+    "E16": {
+      "posts": [],
+      "required": null,
+      "options": [],
+      "tag": "发布岗"
+    },
+    "E17": {
+      "posts": [],
+      "required": null,
+      "options": [],
+      "tag": "停步"
+    },
+    "E18": {
+      "posts": [],
+      "required": null,
+      "options": [],
+      "tag": "核权"
+    },
+    "E19": {
+      "posts": [
+        "P0"
+      ],
+      "required": "plain",
+      "options": [
+        "read"
+      ],
+      "tag": "总控"
+    },
+    "E20": {
+      "posts": [
+        "P0"
+      ],
+      "required": "plain",
+      "options": [
+        "read"
+      ],
+      "tag": "总控"
+    },
+    "E21": {
+      "posts": [],
+      "required": null,
+      "options": [],
+      "tag": "人工"
+    },
+    "E22": {
+      "posts": [
+        "P5",
+        "P6"
+      ],
+      "required": "plain",
+      "options": [
+        "read",
+        "fields"
+      ],
+      "tag": "联验"
+    },
+    "E23": {
+      "posts": [
+        "P3",
+        "P4",
+        "P5",
+        "P6"
+      ],
+      "required": "plain",
+      "options": [
+        "paper",
+        "book",
+        "atlas",
+        "read",
+        "transfer"
+      ],
+      "tag": "文书"
+    },
+    "E24": {
+      "posts": [
+        "P2"
+      ],
+      "required": "plain",
+      "options": [
+        "atlas",
+        "read"
+      ],
+      "tag": "视觉"
+    },
+    "E25": {
+      "posts": [
+        "P3",
+        "P4"
+      ],
+      "required": "plain",
+      "options": [
+        "read"
+      ],
+      "tag": "实现"
+    },
+    "E26": {
+      "posts": [
+        "P5",
+        "P6"
+      ],
+      "required": "plain",
+      "options": [
+        "fields",
+        "read"
+      ],
+      "tag": "测试"
+    },
+    "E27": {
+      "posts": [
+        "P0",
+        "P1",
+        "P2",
+        "P3",
+        "P4",
+        "P5",
+        "P6"
+      ],
+      "required": "transfer",
+      "options": [
+        "read"
+      ],
+      "tag": "交接"
+    },
+    "R01": {
+      "posts": [
+        "P0"
+      ],
+      "required": "plain",
+      "options": [
+        "read"
+      ],
+      "tag": "总控"
+    },
+    "R02": {
+      "posts": [
+        "P1"
+      ],
+      "required": "protocol",
+      "options": [
+        "read"
+      ],
+      "tag": "核对口径"
+    },
+    "R03": {
+      "posts": [],
+      "required": null,
+      "options": [],
+      "tag": "核权"
+    },
+    "R04": {
+      "posts": [
+        "P1"
+      ],
+      "required": "protocol",
+      "options": [
+        "read"
+      ],
+      "tag": "核对口径"
+    },
+    "R05": {
+      "posts": [
+        "P1"
+      ],
+      "required": "protocol",
+      "options": [
+        "read"
+      ],
+      "tag": "核对口径"
+    },
+    "R06": {
+      "posts": [
+        "P1"
+      ],
+      "required": "protocol",
+      "options": [
+        "read"
+      ],
+      "tag": "核对口径"
+    },
+    "R07": {
+      "posts": [
+        "P5",
+        "P6"
+      ],
+      "required": "monitor",
+      "options": [
+        "read"
+      ],
+      "tag": "实验观测"
+    },
+    "R08": {
+      "posts": [
+        "P1",
+        "P6"
+      ],
+      "required": "protocol",
+      "options": [
+        "read"
+      ],
+      "tag": "核对口径"
+    },
+    "R09": {
+      "posts": [
+        "P5",
+        "P6"
+      ],
+      "required": "protocol",
+      "options": [
+        "read",
+        "note",
+        "transfer"
+      ],
+      "tag": "留证"
+    },
+    "R10": {
+      "posts": [],
+      "required": null,
+      "options": [],
+      "tag": "停步"
+    },
+    "R11": {
+      "posts": [
+        "P1"
+      ],
+      "required": "protocol",
+      "options": [
+        "read"
+      ],
+      "tag": "核对口径"
+    },
+    "R12": {
+      "posts": [
+        "P0"
+      ],
+      "required": "plain",
+      "options": [
+        "read"
+      ],
+      "tag": "总控"
+    },
+    "R13": {
+      "posts": [
+        "P7"
+      ],
+      "required": "verify",
+      "options": [
+        "read",
+        "fields"
+      ],
+      "tag": "独立复核"
+    },
+    "R14": {
+      "posts": [
+        "P0"
+      ],
+      "required": "protocol",
+      "options": [
+        "read",
+        "transfer"
+      ],
+      "tag": "归档"
+    },
+    "R15": {
+      "posts": [
+        "P1",
+        "P6"
+      ],
+      "required": "protocol",
+      "options": [
+        "read"
+      ],
+      "tag": "查来源"
+    },
+    "R16": {
+      "posts": [
+        "P1"
+      ],
+      "required": "protocol",
+      "options": [
+        "read"
+      ],
+      "tag": "核对口径"
+    },
+    "R17": {
+      "posts": [
+        "P1"
+      ],
+      "required": "protocol",
+      "options": [
+        "read"
+      ],
+      "tag": "核对口径"
+    },
+    "R18": {
+      "posts": [
+        "P5",
+        "P6"
+      ],
+      "required": "monitor",
+      "options": [
+        "read"
+      ],
+      "tag": "实验观测"
+    },
+    "R19": {
+      "posts": [
+        "P5",
+        "P6"
+      ],
+      "required": "monitor",
+      "options": [
+        "read"
+      ],
+      "tag": "实验观测"
+    },
+    "R20": {
+      "posts": [
+        "P1"
+      ],
+      "required": "protocol",
+      "options": [
+        "read"
+      ],
+      "tag": "核对口径"
+    },
+    "R21": {
+      "posts": [
+        "P1",
+        "P6"
+      ],
+      "required": "protocol",
+      "options": [
+        "read"
+      ],
+      "tag": "查来源"
+    },
+    "R22": {
+      "posts": [
+        "P5",
+        "P6"
+      ],
+      "required": "monitor",
+      "options": [
+        "read"
+      ],
+      "tag": "实验观测"
+    },
+    "R23": {
+      "posts": [
+        "P5",
+        "P6"
+      ],
+      "required": "monitor",
+      "options": [
+        "read"
+      ],
+      "tag": "实验观测"
+    },
+    "R24": {
+      "posts": [
+        "P5",
+        "P6"
+      ],
+      "required": "protocol",
+      "options": [
+        "read",
+        "note",
+        "transfer"
+      ],
+      "tag": "留证"
+    }
+  }
+}

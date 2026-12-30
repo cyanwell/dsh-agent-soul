@@ -1684,6 +1684,7 @@
 }
 
 </style>
+<link rel="stylesheet" href="/shared/echo-hub.css">
 </head>
 <body>
 <div class="as-page">
@@ -1693,7 +1694,7 @@
       <div>
         <h1>
           <span>ECHO 记忆中枢</span>
-          <span class="as-pill info" style="font-size:11.5px;font-family:var(--font-mono);font-variant-numeric:tabular-nums">AGS　/　4.6.4</span>
+          <span class="as-pill info" id="eh-version">AgentSoul</span>
         </h1>
         <div class="echo-hero-sub">
           查原话、追溯更正，或到「记忆观测台」看看本轮对话为什么想起了它。
@@ -1738,7 +1739,13 @@
     </div>
   </section>
 
-  <!-- 六标签主工作区 -->
+  <section id="echo-hub" aria-label="记忆链路" class="as-ui-panel">
+    <nav id="echo-flow" aria-label="记忆处理阶段"></nav>
+    <div class="eh-about">
+      <span id="echo-why" role="status">正在读取本机实例的可用能力…</span>
+      <button id="echo-overview-refresh" class="as-ui-button" type="button">刷新状态</button>
+    </div>
+  </section>
   <div class="echo-tabs-wrap">
     <div class="as-tabs" id="echoTabs" role="tablist">
       <button class="as-tab active" data-tab="search" type="button" aria-selected="true">
@@ -1758,6 +1765,9 @@
         <span>图脉冲</span>
       </button>
       <button class="as-tab" data-tab="review" type="button" aria-selected="false">约定复核</button>
+      <button class="as-tab" data-tab="inheritance" type="button" aria-selected="false">证据检查</button>
+      <button class="as-tab" data-tab="delivery" type="button" aria-selected="false">会话与换气</button>
+      <button class="as-tab" data-tab="evolution" type="button" aria-selected="false">进化实验</button>
       <button class="as-tab" data-tab="sync" type="button" aria-selected="false">索引与自动同步</button>
       <button class="as-tab" data-tab="doctor" type="button" aria-selected="false">15 项 ECHO 体检</button>
       <button class="as-tab" data-tab="observatory" type="button" aria-selected="false">记忆观测台</button>
@@ -1772,6 +1782,54 @@
     </div>
   </div>
 
+  <section class="tab-panel eh-panel" id="panel-inheritance">
+    <div class="eh-title"><h2>这段话能回答问题吗？</h2><span class="as-ui-status">本地计算</span></div>
+    <p>把检索问题和候选原话放在一起看。词义接近、信息齐全、结论正确是三件事。</p>
+    <div class="eh-inputs">
+      <label>当前问题<textarea id="eh-question" maxlength="768" rows="3" placeholder="例如，为什么把会议改到周五？"></textarea></label>
+      <label>候选原话<textarea id="eh-source" maxlength="3600" rows="3" placeholder="例如，会议改到了周五。"></textarea></label>
+    </div>
+    <div class="eh-buttons">
+      <button type="button" id="eh-inspect" class="as-ui-button">检查依据</button>
+      <button type="button" id="eh-gap" class="as-ui-button">试试缺少原因的例子</button>
+      <button type="button" id="eh-positive" class="as-ui-button">试试带原因的例子</button>
+    </div>
+    <div role="status" id="eh-evidence-report"></div>
+    <p>本页只做结构检查，内容不会写入记忆库或调用外部模型。仍需回到原始记录确认说话人和时间。</p>
+  </section>
+  <section class="tab-panel eh-panel" id="panel-delivery">
+    <div class="eh-title"><h2>哪些信息进入了上下文？</h2><a href="/onechat" class="as-ui-button">打开 OneChat</a></div>
+    <p>图脉冲根据话题提出线索，反射弧快速召回。换气负责在有限窗口里取舍。OneChat 将显式选择的原话按来源和预算重新核对。</p>
+    <div id="eh-delivery-report" aria-live="polite"></div>
+    <div class="eh-buttons">
+      <button type="button" data-eh-jump="hmm" class="as-ui-button">查看图脉冲</button>
+      <button type="button" data-eh-jump="review" class="as-ui-button">复核约定</button>
+      <button type="button" data-eh-jump="observatory" class="as-ui-button">追踪本轮召回</button>
+    </div>
+  </section>
+  <section class="tab-panel eh-panel" id="panel-evolution">
+    <div class="eh-title"><h2>比较两组记忆表现</h2><a class="as-ui-button" href="/memory-decathlon">记忆十项全能</a></div>
+    <p>每行填一个独立样本组的编号、领域、原得分、新得分，使用英文逗号隔开。得分范围为 0 至 1，同一段对话的多轮应先合为一组。</p>
+    <label>配对样本<textarea id="eh-pairs" maxlength="65536" rows="5" placeholder="a01,更正,0.68,0.72"></textarea></label>
+    <div class="eh-buttons">
+      <button class="as-ui-button" id="eh-compare" type="button">本机比较</button>
+      <button class="as-ui-button" id="eh-sample" type="button">载入虚构示例</button>
+    </div>
+    <div role="status" id="eh-quality-report"></div>
+    <p>本页不改变长期权重。候选方案还要通过独立复核、留出集与权限检查。任务验收数也不代表记忆准确率。</p>
+    <details id="eh-trial">
+      <summary>万我 RSI · 新能力、保留与迁移</summary>
+      <p>一组同源问题只算一份证据。每行填写组编号、新任务得分差、旧题由对变错的比例。后两项填小数。用英文逗号分隔。</p>
+      <p>有额外对照时，可依次追加 D_F、D_T、I、A、J、J_plus、A_K。基础设施缺失请填「组编号,缺测」，保留分母。勿填原文和个人信息。</p>
+      <label>独立样本组<textarea id="eh-blocks" wrap="off" rows="4" maxlength="65536" spellcheck="false" placeholder="a01,0.12,0.01&#10;a02,缺测"></textarea></label>
+      <div class="eh-buttons">
+        <button class="as-ui-button" type="button" id="eh-inspect-trial">检验四项条件</button>
+        <button class="as-ui-button" type="button" id="eh-demo-trial">载入虚构反例</button>
+      </div>
+      <div role="status" id="eh-trial-result" aria-live="polite"></div>
+    </details>
+    <details id="eh-workflow"><summary>万我工作流与模块依赖</summary><div id="eh-steps"></div></details>
+  </section>
   <!-- Tab 1: 记忆检索结果 -->
   <section class="tab-panel active" id="panel-search">
     <div id="searchResults">
@@ -2012,14 +2070,14 @@
         <label>核对项<input required maxlength="380" class="as-input" name="checks" placeholder="用逗号隔开，例如 版本号，测试范围，原文链接"></label>
         <label>关联会话 ID（可选）<input maxlength="128" class="as-input" name="sessionId" placeholder="只在此会话提及主题时，为助手预备线索"></label>
         <label class="pr-row pr-field"><input type="checkbox" name="shared">共享给已配对设备，允许对端更新处理状态</label>
-        <div class="pr-row"><button class="pr-button primary">保存约定</button><button class="pr-button" type="button" data-pulse="cancel">取消</button></div>
+        <div class="pr-row"><button class="pr-button primary" type="submit">保存约定</button><button class="pr-button" type="button" data-pulse="cancel">取消</button></div>
       </form>
       <form class="pr-form" data-pulse="review" hidden>
         <h3 data-pulse="inspect-title">核对草稿</h3>
         <p data-pulse="terms"></p>
         <label>当前草稿<textarea rows="5" class="as-input" required data-pulse="body" maxlength="16384" placeholder="发送到当前核心比对，不在复核记录中保存正文"></textarea></label>
         <label class="pr-row pr-field"><input type="checkbox" data-pulse="complete">这是完整草稿</label>
-        <div class="pr-row"><button class="pr-button primary">按原约定检查</button><button type="button" class="pr-button" data-pulse="close">收起并清空</button></div>
+        <div class="pr-row"><button class="pr-button primary" type="submit">按原约定检查</button><button type="button" class="pr-button" data-pulse="close">收起并清空</button></div>
         <div data-pulse="result" role="status"></div>
       </form>
       <div class="pr-row pr-filter" role="group" aria-label="筛选约定状态">
@@ -2275,6 +2333,7 @@
 <script type="module">
 import { initShell, toast } from '/shared/shell.js';
 import { mountEchoV3Observatory } from '/shared/echo-v3-observatory.js';
+import {mountMemoryHub} from '/shared/echo-hub.js';
 import { mountPulse } from '/shared/pulse-review.js';
 import {
   apiGet,
@@ -2290,7 +2349,7 @@ import {
 initShell({
   active: 'echo',
   title: 'ECHO 记忆中枢',
-  subtitle: '4 路真实记忆检索 · 《墨》SQLite 主动记忆 · HMM Top-1 推送 · 体检与日记',
+  subtitle: '来源、检索、证据、上下文与评估',
 });
 
 const $ = (id) => document.getElementById(id);
@@ -2424,12 +2483,14 @@ const S = {
 };
 
 let pulseReviewController;
-const TABS = new Set(['search', 'starmap', 'ledger', 'hmm', 'review', 'sync', 'doctor', 'observatory', 'diary']);
+const TABS = new Set(['search', 'starmap', 'ledger', 'hmm', 'review', 'sync', 'doctor', 'observatory', 'diary','delivery','inheritance','evolution']);
 let v3ObservatoryCtrl = null;
+let memoryHub;
 
 function switchTab(t, pushHash = true) {
   const target = TABS.has(t) ? t : 'search';
   S.tab = target;
+  memoryHub?.show(target);
   document.body.classList.toggle('echo-review-open',target==='review');
   if(target!=='review')pulseReviewController?.closeCold();
   document.querySelectorAll('#echoTabs .as-tab').forEach((b) => {
@@ -2450,6 +2511,8 @@ function switchTab(t, pushHash = true) {
   if (target === 'sync') loadSyncTab();
   if (target === 'ledger') loadLedgerTab();
   if (target === 'hmm') loadHmmState();
+  if (target === 'doctor') loadDoctorTab(false);
+  if (target === 'diary') loadDiaryTab();
   if (target === 'review') {
     pulseReviewController ??= mountPulse($('panel-review'),{apiGet,apiPost});
     pulseReviewController.refresh();
@@ -5563,17 +5626,11 @@ if ($('btnRefreshV4Obs')) {
 updateScopeUi();
 bindStarMapEvents();
 const initHash = location.hash.replace(/^#/, '');
-if (TABS.has(initHash)) switchTab(initHash, false);
+memoryHub=mountMemoryHub({apiGet,apiPost,switchTab,tab:()=>S.tab});
+switchTab(TABS.has(initHash)?initHash:'search',false);
 
-Promise.all([
-  loadStarMap(false).catch(() => {}),
-  loadLedgerTab().catch(() => {}),
-  loadHmmState(true).catch(() => {}),
-  loadSyncTab().catch(() => {}),
-  loadDoctorTab(false).catch(() => {}),
-  loadDiaryTab().catch(() => {}),
-]);
-
+// Keep heavy graph, ledger, doctor and index work off the first paint.
+// Each tab pulls its own live state when selected.
 createPoller(() => {
   if (S.tab === 'sync' && !document.hidden) return loadSyncTab();
 }, 30000, { immediate: false, pauseOnHidden: true }).start();

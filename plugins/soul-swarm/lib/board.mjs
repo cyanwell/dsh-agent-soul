@@ -161,6 +161,7 @@ export class SwarmBoard {
     refs = [],
     tags = [],
     kind = 'post',
+    explicitAudience = false,
     meta = null,
   }) {
     await this.load();
@@ -170,10 +171,13 @@ export class SwarmBoard {
     if (!body) throw new Error('board.post 需要非空 text');
 
     const ch = String(channel || 'general').replace(/^#+/, '').trim().slice(0, 80) || 'general';
-    const parsedMentions = extractMentions(body, mentions);
-    const parsedChannelMentions = extractChannelMentions(body, channelMentions);
+    // An explicitly addressed control message can quote @names, @all and
+    // [done]. Preserve its text and references, not extra dispatch commands.
+    const markup = explicitAudience ? '' : body;
+    const parsedMentions = extractMentions(markup, mentions);
+    const parsedChannelMentions = extractChannelMentions(markup, channelMentions);
     const parsedRefs = extractSeqRefs(body, refs);
-    const parsedTags = extractControlTags(body, tags);
+    const parsedTags = extractControlTags(markup, tags);
 
     const entry = {
       seq: ++this.seq,

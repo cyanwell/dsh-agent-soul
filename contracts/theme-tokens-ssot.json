@@ -98,7 +98,7 @@
   },
   "ionTokens": {
     "id": "agentsoul-ion",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "colors": {
       "surface": {
         "void": "#040D22",
@@ -108,7 +108,8 @@
         "input": "#06152D",
         "code": "#06132A",
         "glass": "rgba(10, 28, 54, 0.88)",
-        "glassStrong": "rgba(16, 41, 73, 0.95)"
+        "glassStrong": "rgba(16, 41, 73, 0.95)",
+        "caustic": "rgba(85, 244, 241, 0.14)"
       },
       "text": {
         "primary": "#EFF8FF",
@@ -121,6 +122,7 @@
         "secondary": "#8FAEFF",
         "highlight": "#ADFFFC",
         "warm": "#FFCC80",
+        "tactical": "#FFE100",
         "gradient": "linear-gradient(112deg, #55F4F1 0%, #82D9FF 52%, #8FAEFF 100%)",
         "glow": "rgba(85, 244, 241, 0.20)"
       },
@@ -134,7 +136,8 @@
         "subtle": "#294766",
         "default": "#385D7C",
         "glow": "#55C9D6",
-        "specular": "#B3F5FF"
+        "specular": "#B3F5FF",
+        "prism": "rgba(179, 245, 255, 0.52)"
       }
     }
   },
