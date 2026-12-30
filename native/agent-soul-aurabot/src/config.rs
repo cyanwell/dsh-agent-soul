@@ -306,6 +306,33 @@ impl Default for MergeConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WakeTriggerRule {
+    pub enabled: bool,
+    pub cooldown_sec: u64,
+    pub chance: f64,
+}
+
+impl Default for WakeTriggerRule {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cooldown_sec: 0,
+            chance: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WakeTriggersConfig {
+    pub at: WakeTriggerRule,
+    pub reply: WakeTriggerRule,
+    pub wake_word: WakeTriggerRule,
+    pub poke: WakeTriggerRule,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TitleFilterConfig {
@@ -975,6 +1002,7 @@ pub struct AurabotConfig {
     pub compaction_threshold: f64,
     pub merge: MergeConfig,
     pub group: GroupConfig,
+    pub wake_triggers: WakeTriggersConfig,
     pub title_filter: TitleFilterConfig,
     pub image_gen: ImageGenConfig,
     pub voice: VoiceConfig,
@@ -1030,6 +1058,7 @@ impl Default for AurabotConfig {
             compaction_threshold: 0.80,
             merge: MergeConfig::default(),
             group: GroupConfig::default(),
+            wake_triggers: WakeTriggersConfig::default(),
             title_filter: TitleFilterConfig::default(),
             image_gen: ImageGenConfig::default(),
             voice: VoiceConfig::default(),
@@ -1244,6 +1273,15 @@ impl AurabotConfig {
         self.title_filter.at_cooldown_sec = self.title_filter.at_cooldown_sec.clamp(10, 86_400);
         self.title_filter.group_at_cooldown_sec =
             self.title_filter.group_at_cooldown_sec.clamp(10, 86_400);
+        for rule in [
+            &mut self.wake_triggers.at,
+            &mut self.wake_triggers.reply,
+            &mut self.wake_triggers.wake_word,
+            &mut self.wake_triggers.poke,
+        ] {
+            rule.cooldown_sec = rule.cooldown_sec.clamp(0, 86_400);
+            rule.chance = clamp_f64(rule.chance, 1.0, 0.0, 1.0);
+        }
 
         // ImageGen
         self.image_gen.group_cooldown_sec = self.image_gen.group_cooldown_sec.clamp(0, 86_400);
@@ -1482,6 +1520,7 @@ impl AurabotConfig {
             compaction_threshold: self.compaction_threshold,
             merge: self.merge.clone(),
             group: self.group.clone(),
+            wake_triggers: self.wake_triggers.clone(),
             title_filter: self.title_filter.clone(),
             image_gen: PublicImageGenConfig {
                 enabled: self.image_gen.enabled,
@@ -2012,6 +2051,7 @@ pub struct PublicAurabotConfig {
     pub compaction_threshold: f64,
     pub merge: MergeConfig,
     pub group: GroupConfig,
+    pub wake_triggers: WakeTriggersConfig,
     pub title_filter: TitleFilterConfig,
     pub image_gen: PublicImageGenConfig,
     pub voice: PublicVoiceConfig,

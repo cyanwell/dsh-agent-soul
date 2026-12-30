@@ -948,6 +948,80 @@ pub fn render_group_title_filter(
         }
     });
 
+    ui.add_space(10.0);
+    studio_card(ui, &tp, Some(tp.accent_warm), false, |ui| {
+        card_heading(
+            ui,
+            &tp,
+            "唤醒策略（@ / 回复 / 唤醒词 / 戳一戳）",
+            "分别控制各类唤醒方式的开关、成功唤醒后的冷却时间（秒）以及唤醒触发概率",
+        );
+
+        let render_wake_row = |ui: &mut Ui,
+                                   label: &str,
+                                   rule: &mut crate::aurabot_ui::state::WakeTriggerRuleView,
+                                   accent: egui::Color32,
+                                   dirty: &mut bool| {
+            ui.horizontal_wrapped(|ui| {
+                if toggle_pill_switch(ui, &mut rule.enabled, label, accent).changed() {
+                    *dirty = true;
+                }
+                ui.add_enabled_ui(rule.enabled, |ui| {
+                    let mut cd = rule.cooldown_sec as f32;
+                    let cd_txt = if rule.cooldown_sec == 0 {
+                        "无冷却".to_string()
+                    } else {
+                        format!("冷却 {:.0} 秒", cd)
+                    };
+                    if themed_range_slider(ui, &tp, &mut cd, 0.0, 600.0, 5.0, &cd_txt, tp.accent_primary) {
+                        rule.cooldown_sec = cd.round() as u64;
+                        *dirty = true;
+                    }
+                    let mut pct = (rule.chance.clamp(0.0, 1.0) * 100.0) as f32;
+                    let pct_txt = format!("概率 {:.0}%", pct);
+                    if themed_range_slider(ui, &tp, &mut pct, 0.0, 100.0, 5.0, &pct_txt, tp.accent_warm) {
+                        rule.chance = ((pct / 100.0).clamp(0.0, 1.0) as f64 * 100.0).round() / 100.0;
+                        *dirty = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        };
+
+        let mut wake_dirty = false;
+        render_wake_row(
+            ui,
+            "群聊 @ 唤醒",
+            &mut state.draft_config.wake_triggers.at,
+            tp.accent_primary,
+            &mut wake_dirty,
+        );
+        render_wake_row(
+            ui,
+            "回复消息唤醒",
+            &mut state.draft_config.wake_triggers.reply,
+            tp.accent_secondary,
+            &mut wake_dirty,
+        );
+        render_wake_row(
+            ui,
+            "唤醒词触发",
+            &mut state.draft_config.wake_triggers.wake_word,
+            tp.semantic_info,
+            &mut wake_dirty,
+        );
+        render_wake_row(
+            ui,
+            "戳一戳唤醒",
+            &mut state.draft_config.wake_triggers.poke,
+            tp.accent_warm,
+            &mut wake_dirty,
+        );
+        if wake_dirty {
+            state.mark_dirty();
+        }
+    });
+
     action
 }
 

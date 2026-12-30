@@ -556,6 +556,94 @@ pub fn decide_group_reply(p: &GroupReplyInput<'_>) -> GroupReplyDecision {
     }
 }
 
+/// 唤醒触发类型（@ / 回复机器人 / 唤醒词 / 戳一戳）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WakeTriggerKind {
+    At,
+    Reply,
+    WakeWord,
+    Poke,
+}
+
+impl WakeTriggerKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::At => "@提及",
+            Self::Reply => "回复消息",
+            Self::WakeWord => "唤醒词",
+            Self::Poke => "戳一戳",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeTriggerDecision {
+    Allow,
+    Disabled,
+    Cooldown,
+    ChanceMissed,
+}
+
+/// 纯函数评估某次唤醒是否满足「开关 + 冷却时间 + 概率」策略。
+pub fn evaluate_wake_trigger(
+    rule: &crate::config::WakeTriggerRule,
+    last_fired_at_ms: Option<u64>,
+    now_ms: u64,
+    rand_val: f64,
+) -> WakeTriggerDecision {
+    if !rule.enabled {
+        return WakeTriggerDecision::Disabled;
+    }
+    if rule.cooldown_sec > 0 {
+        if let Some(last) = last_fired_at_ms {
+            let cd_ms = rule.cooldown_sec.saturating_mul(1_000);
+            if now_ms.saturating_sub(last) < cd_ms {
+                return WakeTriggerDecision::Cooldown;
+            }
+        }
+    }
+    let chance = if rule.chance.is_finite() {
+        rule.chance.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if chance <= 0.0 || (chance < 1.0 && rand_val >= chance) {
+        return WakeTriggerDecision::ChanceMissed;
+    }
+    WakeTriggerDecision::Allow
+}
+
+/// 进程内按 `(chat_id, WakeTriggerKind)` 跟踪唤醒冷却时间戳的线程安全门禁。
+#[derive(Debug, Default)]
+pub struct WakeTriggerGate {
+    last_fired: parking_lot::Mutex<std::collections::HashMap<(String, WakeTriggerKind), u64>>,
+}
+
+impl WakeTriggerGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 评估并（在放行时）原子记录本次唤醒时间戳，用于下一次唤醒冷却计算。
+    pub fn check_and_record(
+        &self,
+        chat_id: &str,
+        kind: WakeTriggerKind,
+        rule: &crate::config::WakeTriggerRule,
+        now_ms: u64,
+        rand_val: f64,
+    ) -> WakeTriggerDecision {
+        let mut map = self.last_fired.lock();
+        let key = (chat_id.to_string(), kind);
+        let last = map.get(&key).copied();
+        let decision = evaluate_wake_trigger(rule, last, now_ms, rand_val);
+        if decision == WakeTriggerDecision::Allow {
+            map.insert(key, now_ms);
+        }
+        decision
+    }
+}
+
 
 #[cfg(test)]
 mod v422_shared_contract_tests {

@@ -348,6 +348,20 @@ function normalizeConfigView(raw) {
       burstMax: Number((c.group && c.group.burstMax) ?? 8),
       burstWindowSec: Number((c.group && c.group.burstWindowSec) ?? 120),
     },
+    wakeTriggers: (() => {
+      const wt = (c.wakeTriggers && typeof c.wakeTriggers === 'object') ? c.wakeTriggers : {};
+      const normRule = (r) => ({
+        enabled: r ? r.enabled !== false : true,
+        cooldownSec: Number((r && r.cooldownSec) ?? 0),
+        chance: Number((r && r.chance) ?? 1),
+      });
+      return {
+        at: normRule(wt.at),
+        reply: normRule(wt.reply),
+        wakeWord: normRule(wt.wakeWord),
+        poke: normRule(wt.poke),
+      };
+    })(),
     titleFilter: {
       enabled: c.titleFilter ? c.titleFilter.enabled !== false : true,
       title: String((c.titleFilter && c.titleFilter.title) || '鱼'),
@@ -1573,6 +1587,27 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
               <label class="as-label">全群 @ 冷却 (秒)</label>
               <input class="as-input" type="number" data-bind="titleFilter.groupAtCooldownSec" data-type="int" value="${d.titleFilter.groupAtCooldownSec}">
             </div>
+          </div>
+        </div>
+
+        <div class="as-card">
+          <div class="as-card-header"><h3 class="as-card-title">唤醒策略（@ / 回复 / 唤醒词 / 戳一戳）</h3></div>
+          <div class="ab-form-grid">
+            ${[
+              ['at', '群聊 @ 唤醒'],
+              ['reply', '回复消息唤醒'],
+              ['wakeWord', '唤醒词触发'],
+              ['poke', '戳一戳唤醒'],
+            ].map(([k, lbl]) => {
+              const r = (d.wakeTriggers && d.wakeTriggers[k]) || { enabled: true, cooldownSec: 0, chance: 1 };
+              return `<div class="as-field">
+                <label class="ab-chk"><input type="checkbox" data-bind="wakeTriggers.${k}.enabled" data-type="bool"${r.enabled ? ' checked' : ''}> ${lbl}</label>
+                <div style="display:flex;gap:6px;margin-top:4px">
+                  <input class="as-input" type="number" min="0" max="86400" data-bind="wakeTriggers.${k}.cooldownSec" data-type="int" value="${r.cooldownSec}" title="冷却秒数" placeholder="冷却(秒)">
+                  <input class="as-input" type="number" min="0" max="1" step="0.05" data-bind="wakeTriggers.${k}.chance" data-type="float" value="${r.chance}" title="唤醒概率(0~1)" placeholder="概率(0~1)">
+                </div>
+              </div>`;
+            }).join('')}
           </div>
         </div>
 

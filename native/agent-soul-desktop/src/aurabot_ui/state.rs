@@ -782,6 +782,33 @@ impl Default for GroupPolicyView {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+pub struct WakeTriggerRuleView {
+    pub enabled: bool,
+    pub cooldown_sec: u64,
+    pub chance: f64,
+}
+
+impl Default for WakeTriggerRuleView {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cooldown_sec: 0,
+            chance: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WakeTriggersView {
+    pub at: WakeTriggerRuleView,
+    pub reply: WakeTriggerRuleView,
+    pub wake_word: WakeTriggerRuleView,
+    pub poke: WakeTriggerRuleView,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct TitleFilterView {
     pub enabled: bool,
     pub groups: Vec<String>,
@@ -1203,6 +1230,7 @@ pub struct AurabotPublicConfigView {
     pub deepseek_offpeak_saver: bool,
     pub merge: MergeConfigView,
     pub group: GroupPolicyView,
+    pub wake_triggers: WakeTriggersView,
     pub title_filter: TitleFilterView,
     pub image_gen: ImageGenPublicView,
     pub voice: VoiceConfigView,
@@ -1293,6 +1321,7 @@ impl Default for AurabotPublicConfigView {
             deepseek_offpeak_saver: false,
             merge: MergeConfigView::default(),
             group: GroupPolicyView::default(),
+            wake_triggers: WakeTriggersView::default(),
             title_filter: TitleFilterView::default(),
             image_gen: ImageGenPublicView::default(),
             voice: VoiceConfigView::default(),
@@ -1417,6 +1446,7 @@ impl AurabotPublicConfigView {
             "compactionThreshold": self.compaction_threshold,
             "merge": self.merge,
             "group": self.group,
+            "wakeTriggers": self.wake_triggers,
             "titleFilter": self.title_filter,
             "imageGen": {
                 "enabled": self.image_gen.enabled,

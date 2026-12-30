@@ -3489,3 +3489,73 @@ async fn test_26_test_send_image_owner_private_only_and_magic_validation() {
     assert_eq!(gw.calls.lock().unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_wake_triggers_config_cooldown_and_chance_gate() {
+    use agent_soul_aurabot::chat::group_policy::{
+        WakeTriggerDecision, WakeTriggerGate, WakeTriggerKind,
+    };
+
+    // 1) 默认值全开、0 冷却、100% 概率（100% 向后兼容）
+    let cfg_default = AurabotConfig::from_json_str(&json!({ "enabled": true }).to_string()).unwrap();
+    assert!(cfg_default.wake_triggers.at.enabled);
+    assert_eq!(cfg_default.wake_triggers.at.cooldown_sec, 0);
+    assert!((cfg_default.wake_triggers.at.chance - 1.0).abs() < 1e-9);
+    assert!(cfg_default.wake_triggers.poke.enabled);
+
+    // 2) 范围钳制校验
+    let cfg = AurabotConfig::from_json_str(
+        &json!({
+            "enabled": true,
+            "wakeTriggers": {
+                "at": { "enabled": true, "cooldownSec": 60, "chance": 0.5 },
+                "poke": { "enabled": false, "cooldownSec": 999999, "chance": 2.5 },
+                "wakeWord": { "enabled": true, "cooldownSec": 10, "chance": -0.3 }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(cfg.wake_triggers.at.cooldown_sec, 60);
+    assert!((cfg.wake_triggers.at.chance - 0.5).abs() < 1e-9);
+    assert!(!cfg.wake_triggers.poke.enabled);
+    assert_eq!(cfg.wake_triggers.poke.cooldown_sec, 86_400);
+    assert!((cfg.wake_triggers.poke.chance - 1.0).abs() < 1e-9);
+    assert!((cfg.wake_triggers.wake_word.chance - 0.0).abs() < 1e-9);
+
+    // 3) 门禁判定：关闭拦截 / 概率未命中不写冷却 / 命中后记录冷却 / 冷却内拦截 / 冷却后放行 / 按会话隔离
+    let gate = WakeTriggerGate::new();
+    let t0 = 1_760_000_000_000u64;
+
+    // 关闭状态直接拦截
+    assert_eq!(
+        gate.check_and_record("group:1", WakeTriggerKind::Poke, &cfg.wake_triggers.poke, t0, 0.0),
+        WakeTriggerDecision::Disabled
+    );
+
+    // 概率 0.5：rand=0.8 未命中（且不消耗冷却）
+    assert_eq!(
+        gate.check_and_record("group:1", WakeTriggerKind::At, &cfg.wake_triggers.at, t0, 0.8),
+        WakeTriggerDecision::ChanceMissed
+    );
+    // 紧接着 rand=0.2 命中并记录冷却起点 t0
+    assert_eq!(
+        gate.check_and_record("group:1", WakeTriggerKind::At, &cfg.wake_triggers.at, t0 + 1_000, 0.2),
+        WakeTriggerDecision::Allow
+    );
+    // 30 秒内处于 60s 冷却 -> 拦截
+    assert_eq!(
+        gate.check_and_record("group:1", WakeTriggerKind::At, &cfg.wake_triggers.at, t0 + 31_000, 0.1),
+        WakeTriggerDecision::Cooldown
+    );
+    // 另一个群不受 group:1 冷却影响
+    assert_eq!(
+        gate.check_and_record("group:2", WakeTriggerKind::At, &cfg.wake_triggers.at, t0 + 31_000, 0.1),
+        WakeTriggerDecision::Allow
+    );
+    // 超过 60s 后 group:1 再次放行
+    assert_eq!(
+        gate.check_and_record("group:1", WakeTriggerKind::At, &cfg.wake_triggers.at, t0 + 62_000, 0.1),
+        WakeTriggerDecision::Allow
+    );
+}
