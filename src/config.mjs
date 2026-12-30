@@ -707,6 +707,13 @@ export function loadConfig(file = path.join(appRoot(), 'config.json')) {
         spec.apiKeySource = 'none';
       }
     }
+    const activeProviderId = typeof cfg.llm.provider === 'string' ? cfg.llm.provider.trim() : '';
+    const activeSpec = activeProviderId ? cfg.llm.providers[activeProviderId] : null;
+    if (!cfg.llm.apiKey && activeSpec && typeof activeSpec === 'object' && activeSpec.apiKey) {
+      cfg.llm.apiKey = activeSpec.apiKey;
+      cfg.llm.apiKeySource = activeSpec.apiKeySource || ('config:llm.providers.' + activeProviderId);
+      delete cfg.llm.apiKeyRefError;
+    }
   }
   return cfg;
 }

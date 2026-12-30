@@ -1151,6 +1151,281 @@ export function migrateLegacyAurabotConfig({ dataDir, legacyConfigPath = null, n
 }
 
 /**
+ * 将 AuraBot 权威配置（aurabot/config.json）的关键控制面状态单向增量同步至规范 <dataDir>/presence/config.json：
+ * - 解决用户在 AuraBot 面板开启/关闭总开关、修改试运行/群策略/端点后，presence/config.json 仍停留在首启迁移旧值
+ *   导致 Core Outbox 持续返回 403 PRESENCE_DISABLED 的双轨失步问题；
+ * - 严格保持零明文写盘（不写入任何 token / accessToken / 带认证信息的 URL）；
+ * - 绝不覆盖非 QQ 通道（telegram/discord/webhook 等）或 migration 元数据；
+ * - 幂等：字段无实质变化时跳过落盘，不空转 configVersion。
+ */
+export function syncPresenceConfigFromAurabot({
+  dataDir,
+  aurabotConfig = null,
+  legacyConfigPath = null,
+  onlyIfNewer = false,
+  now = () => Date.now(),
+} = {}) {
+  if (!dataDir) {
+    return { ok: false, synced: false, changed: false, code: 'DATA_DIR_REQUIRED', error: '未配置数据目录' };
+  }
+  const cfgPath = presenceConfigPathOf(dataDir);
+  const existing = loadPresenceConfig({ dataDir });
+  if (existing.exists && existing.errorCode) {
+    return { ok: false, synced: false, changed: false, code: 'PRESENCE_CONFIG_CORRUPT', error: '规范配置损坏，拒绝同步覆盖' };
+  }
+
+  let abCfg = isPlainObject(aurabotConfig) ? aurabotConfig : null;
+  let sourcePath = null;
+  if (!abCfg) {
+    const found = discoverLegacyAurabotConfigPath({ dataDir, legacyConfigPath });
+    if (!found) {
+      return { ok: true, synced: false, changed: false, reason: 'aurabot_config_not_found' };
+    }
+    sourcePath = found.path;
+    if (onlyIfNewer && existing.exists) {
+      try {
+        const srcStat = fs.statSync(sourcePath);
+        const dstStat = fs.statSync(cfgPath);
+        if (srcStat.mtimeMs <= dstStat.mtimeMs) {
+          return {
+            ok: true,
+            synced: false,
+            changed: false,
+            reason: 'presence_newer_or_equal',
+            config: existing.config,
+            publicConfig: existing.publicConfig,
+          };
+        }
+      } catch { /* ignore stat errors and fall through */ }
+    }
+    try {
+      const rawBuf = fs.readFileSync(sourcePath);
+      const parsed = JSON.parse(rawBuf.toString('utf8').replace(/^\uFEFF/, ''));
+      if (!isPlainObject(parsed)) {
+        return { ok: false, synced: false, changed: false, code: 'AURABOT_CONFIG_INVALID', error: 'AuraBot 配置根对象必须为 JSON 对象' };
+      }
+      abCfg = parsed;
+    } catch {
+      return { ok: false, synced: false, changed: false, code: 'AURABOT_CONFIG_INVALID', error: 'AuraBot 配置读取或解析失败' };
+    }
+  }
+
+  if (!existing.exists && sourcePath) {
+    const mig = migrateLegacyAurabotConfig({ dataDir, legacyConfigPath: sourcePath, now });
+    return {
+      ok: Boolean(mig && mig.ok),
+      synced: Boolean(mig && mig.migrated),
+      changed: Boolean(mig && mig.migrated),
+      migrated: Boolean(mig && mig.migrated),
+      config: mig ? mig.config : null,
+      publicConfig: mig ? mig.publicConfig : null,
+      ...(mig && mig.code ? { code: mig.code } : {}),
+      ...(mig && mig.error ? { error: mig.error } : {}),
+    };
+  }
+
+  const current = (existing.exists && existing.config)
+    ? existing.config
+    : createDefaultPresenceConfig(now());
+
+  const patch = {};
+  let changed = !existing.exists;
+
+  const nextEnabled = Boolean(abCfg.enabled);
+  if (current.enabled !== nextEnabled) {
+    patch.enabled = nextEnabled;
+    changed = true;
+  }
+
+  if (abCfg.dryRun !== undefined) {
+    const nextDryRun = Boolean(abCfg.dryRun);
+    if (current.dryRun !== nextDryRun) {
+      patch.dryRun = nextDryRun;
+      changed = true;
+    }
+  }
+
+  if (abCfg.setupDone !== undefined) {
+    const nextSetupDone = Boolean(abCfg.setupDone);
+    if (current.setupDone !== nextSetupDone) {
+      patch.setupDone = nextSetupDone;
+      changed = true;
+    }
+  }
+
+  if (abCfg.ownerName != null) {
+    const nextOwnerName = String(abCfg.ownerName).trim();
+    if (nextOwnerName && current.ownerName !== nextOwnerName) {
+      patch.ownerName = nextOwnerName;
+      changed = true;
+    }
+  }
+
+  const nextQqOwners = [];
+  if (abCfg.ownerQQ != null && String(abCfg.ownerQQ).trim()) nextQqOwners.push(String(abCfg.ownerQQ).trim());
+  if (abCfg.ownerQq != null && String(abCfg.ownerQq).trim()) nextQqOwners.push(String(abCfg.ownerQq).trim());
+  const uniqueQqOwners = toStringArray(nextQqOwners);
+  if (uniqueQqOwners.length > 0) {
+    const curQqOwners = Array.isArray(current.ownerIdsByChannel?.onebot_qq) ? current.ownerIdsByChannel.onebot_qq : [];
+    if (JSON.stringify(curQqOwners) !== JSON.stringify(uniqueQqOwners)) {
+      patch.ownerIdsByChannel = {
+        ...(current.ownerIdsByChannel || {}),
+        onebot_qq: uniqueQqOwners,
+      };
+      changed = true;
+    }
+    const mergedOwners = toStringArray([...(Array.isArray(current.ownerIds) ? current.ownerIds : []), ...uniqueQqOwners]);
+    if (JSON.stringify(current.ownerIds || []) !== JSON.stringify(mergedOwners)) {
+      patch.ownerIds = mergedOwners;
+      changed = true;
+    }
+  }
+
+  const nextBots = [];
+  if (abCfg.botQQ != null && String(abCfg.botQQ).trim()) nextBots.push(String(abCfg.botQQ).trim());
+  if (abCfg.botQq != null && String(abCfg.botQq).trim()) nextBots.push(String(abCfg.botQq).trim());
+  const uniqueBots = toStringArray(nextBots);
+  if (uniqueBots.length > 0 && JSON.stringify(current.botIds || []) !== JSON.stringify(uniqueBots)) {
+    patch.botIds = uniqueBots;
+    changed = true;
+  }
+
+  const gw = isPlainObject(abCfg.gateway) ? abCfg.gateway : {};
+  const ob = isPlainObject(abCfg.onebot) ? abCfg.onebot : {};
+  const sl = isPlainObject(abCfg.snowluma) ? abCfg.snowluma : {};
+  const curQqCh = current.channels && current.channels.qq_onebot;
+  const hasOnebotLike = Boolean(
+    curQqCh
+    || uniqueBots.length > 0
+    || Object.keys(gw).length > 0
+    || Object.keys(ob).length > 0
+    || Object.keys(sl).length > 0
+    || typeof abCfg.gateway === 'string'
+  );
+  if (hasOnebotLike) {
+    const gwKind = typeof abCfg.gateway === 'string' ? abCfg.gateway.trim().toLowerCase() : '';
+    const rawEndpoint = gwKind === 'onebot'
+      ? String(ob.wsUrl || ob.httpUrl || gw.wsUrl || gw.url || sl.wsUrl || sl.httpUrl || '').trim()
+      : String(sl.wsUrl || sl.httpUrl || ob.wsUrl || ob.httpUrl || gw.wsUrl || gw.url || '').trim();
+    const sanitizedEp = sanitizePublicEndpoint(rawEndpoint) || '';
+    const hasCreds = Boolean(
+      sl.httpToken || sl.wsToken || sl.accessToken
+      || ob.token || ob.accessToken || ob.httpToken || ob.wsToken
+      || gw.token || gw.accessToken
+      || abCfg.accessToken || abCfg.token
+      || extractUrlHasSecret(rawEndpoint)
+    );
+    const nextQqCh = {
+      id: 'qq_onebot',
+      kind: (curQqCh && curQqCh.kind) || 'onebot_qq',
+      enabled: nextEnabled,
+      label: (curQqCh && curQqCh.label) || 'OneBot QQ',
+      endpoint: sanitizedEp || (curQqCh && curQqCh.endpoint) || '',
+      secretRef: (curQqCh && curQqCh.secretRef) || (hasCreds ? 'legacy:aurabot:onebot_credentials' : ''),
+      hasCredentials: Boolean((curQqCh && curQqCh.hasCredentials) || hasCreds),
+    };
+    const chChanged = !curQqCh
+      || curQqCh.enabled !== nextQqCh.enabled
+      || (sanitizedEp && curQqCh.endpoint !== nextQqCh.endpoint)
+      || curQqCh.hasCredentials !== nextQqCh.hasCredentials
+      || curQqCh.secretRef !== nextQqCh.secretRef;
+    if (chChanged) {
+      patch.channels = { qq_onebot: nextQqCh };
+      changed = true;
+    }
+  }
+
+  const hasGroupPolicyFields = Boolean(
+    isPlainObject(abCfg.groupPolicy)
+    || isPlainObject(abCfg.group_policy)
+    || isPlainObject(abCfg.allow)
+    || Array.isArray(abCfg.allowedGroups)
+    || Array.isArray(abCfg.allowed_groups)
+    || Array.isArray(abCfg.groups)
+  );
+  if (hasGroupPolicyFields) {
+    const rawGp = isPlainObject(abCfg.groupPolicy)
+      ? abCfg.groupPolicy
+      : (isPlainObject(abCfg.group_policy) ? abCfg.group_policy : {});
+    const rawAllow = isPlainObject(abCfg.allow) ? abCfg.allow : {};
+    const allowGroups = toStringArray(
+      rawGp.allowGroups
+      || rawGp.allow_groups
+      || rawAllow.groups
+      || abCfg.allowedGroups
+      || abCfg.allowed_groups
+      || abCfg.groups
+    );
+    const gpEnabled = rawGp.enabled !== undefined
+      ? Boolean(rawGp.enabled)
+      : Boolean(rawAllow.enabled || rawAllow.all || allowGroups.length > 0);
+    const nextGp = {
+      enabled: gpEnabled,
+      allowGroups,
+      requireMention: rawGp.requireMention !== false && rawGp.require_mention !== false,
+    };
+    const curGp = current.groupPolicy || {};
+    if (
+      Boolean(curGp.enabled) !== nextGp.enabled
+      || Boolean(curGp.requireMention) !== nextGp.requireMention
+      || JSON.stringify(curGp.allowGroups || []) !== JSON.stringify(nextGp.allowGroups)
+    ) {
+      patch.groupPolicy = nextGp;
+      changed = true;
+    }
+  }
+
+  const hasExplicitRustDirect = (
+    typeof abCfg.rustDirectWs === 'boolean'
+    || typeof sl.rustDirectWs === 'boolean'
+    || typeof ob.rustDirectWs === 'boolean'
+  );
+  if (hasExplicitRustDirect) {
+    const nextOwner = (abCfg.rustDirectWs === true || sl.rustDirectWs === true || ob.rustDirectWs === true)
+      ? 'rust_connector'
+      : 'core_direct_ws';
+    if ((current.runtime && current.runtime.preferredOwner) !== nextOwner) {
+      patch.runtime = { preferredOwner: nextOwner };
+      changed = true;
+    }
+  }
+
+  if (!changed) {
+    return {
+      ok: true,
+      synced: false,
+      changed: false,
+      reason: 'already_in_sync',
+      config: current,
+      publicConfig: existing.publicConfig || toPublicPresenceConfig(current),
+    };
+  }
+
+  const saved = savePresenceConfig({
+    dataDir,
+    patch,
+    allowSecretStorage: false,
+    now,
+  });
+  if (!saved.ok) {
+    return {
+      ok: false,
+      synced: false,
+      changed: false,
+      code: saved.code || 'SYNC_WRITE_FAILED',
+      error: saved.error || '同步写入规范配置失败',
+    };
+  }
+  return {
+    ok: true,
+    synced: true,
+    changed: true,
+    config: saved.config,
+    publicConfig: saved.publicConfig,
+  };
+}
+
+/**
  * 事务化安全回滚（P1-11）：
  * 必须在做任何删除或修改之前完整核验：
  *   1. migration-state 与原字节备份存在且 SHA-256 严格一致；
