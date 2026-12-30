@@ -61,6 +61,21 @@ export function compareRows(a,b){
  const div=a.length/10000;
  return {n:a.length,rescued,regressed,both,untouched,delta:round(100*(rescued-regressed)/a.length),interval:bootstrap(loops.map(x=>x/div))};
 }
+// Validate the fixed request policy, and retain every provider-reported
+// spelling separately. A spelling is not a verified model revision.
+export function modelReceipt(lane,labels){
+ assert(['shared','local','actual'].includes(lane));
+ const requested=lane==='actual'?'gpt-6.3-astra':spec.answerer;
+ const allowed=new Set(lane==='actual'?[requested]:[requested,'deepseek-flash']);
+ const counts=new Map();
+ for(const label of labels){
+    assert(allowed.has(label),'Unregistered response model');
+    counts.set(label,(counts.get(label)||0)+1);
+ }
+ assert(counts.size>0,'Missing response models');
+ const responseLabels=Object.fromEntries([...counts].sort(([a],[b])=>a.localeCompare(b)));
+ return {requested,returned:counts.size===1?[...counts.keys()][0]:null,responseLabels};
+}
 export function report(work,lane,ids,{dest,strict=true}={}){
  const phase=lane==='actual'?'local':lane;
  const files=join(work,lane==='actual'?'windows':'results',phase);
@@ -88,7 +103,7 @@ export function report(work,lane,ids,{dest,strict=true}={}){
    if(n!==10000){pending.push([arm,n]);continue}
    const map=new Map(all.map(x=>[x.q,x]));assert.equal(map.size,qs.length);
    const measured=[],table=[],hashes=[];let count=0;
-   const models=new Set();
+   const models=[];
    const composite={vectors:0,fts:0,continuation:0,changes:0,abstained:0};
    for(let i=0;i<100;i++){
     const slice=read(join(files,arm,pad(i)+'.json'));
@@ -106,7 +121,7 @@ export function report(work,lane,ids,{dest,strict=true}={}){
       const sig=sha(JSON.stringify([rule,k,input]));
       assert.equal(prediction.sig,sig,'answer/evidence mismatch');
       assert.equal(prediction.rule,rule);
-      models.add(prediction.returned);
+      models.push(prediction.returned);
       assert(Number.isFinite(ms)&&ms>=0);
       const {ok,proof,hit}=grade(key,corpusIds,prediction.prediction);
       measured.push({id:k,room:i,dim:Number(key.dimension.slice(1))-1,lang:key.lang,ms,ok,proof,hit,unknown:key.answer.includes('?'),parsed:prediction.parse==='parsed',count:visible.length});
@@ -114,9 +129,9 @@ export function report(work,lane,ids,{dest,strict=true}={}){
     }
    }
    assert.equal(binding.manifest,sha(JSON.stringify([rule,hashes])));
-   assert.equal(measured.length,10000);assert.equal(models.size,1);
+   assert.equal(measured.length,10000);assert.equal(models.length,measured.length);
    const ledger=JSON.stringify(table)+'\n';
-   const summary={arm,lane,returned:[...models][0],...buildStats(measured),receipt:sha(ledger),seen:binding.manifest};
+   const summary={arm,lane,...modelReceipt(lane,models),...buildStats(measured),receipt:sha(ledger),seen:binding.manifest};
    if(arm.startsWith('echo_')){summary.diagnostics=composite;pairs.set(arm,measured)}
    assert(summary.dimensions.every(x=>x.n===1000));
    assert.equal(summary.passed,summary.dimensions.reduce((s,x)=>s+x.passed,0));

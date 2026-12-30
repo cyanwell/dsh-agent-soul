@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {generate,sha} from '../benchmarks/decathlon/season2/generate.mjs';
 import {spec,canonicalEvidence,proofComplete,correctTuple,grade,renderTask} from '../benchmarks/decathlon/season2/rules.mjs';
-import {bootstrap,compareRows} from '../benchmarks/decathlon/season2/score.mjs';
+import {bootstrap,compareRows,modelReceipt} from '../benchmarks/decathlon/season2/score.mjs';
 const sample=generate({rooms:2,seed:'independent-unit-test-only-9'});
 test('One primary configuration per project, matched answer model and independent named controls',()=>{
  const data=JSON.parse(readFileSync(new URL('../benchmarks/decathlon/season2/registry.json',import.meta.url),'utf8'));
@@ -65,4 +65,19 @@ test('Paired confidence resamples history blocks and does not change the origina
  const diff=compareRows(rows,rows.map(x=>({...x,ok:(x.id%10)===0})));
  assert.equal(diff.rescued,100);assert.equal(diff.regressed,0);
  assert.equal(diff.delta,10);assert.deepEqual(diff.interval,[10,10]);
+});
+
+test('Only the recorded response labels are eligible. No heterogeneous revision is reported as a single label',()=>{
+ const formal='deepseek-v4.1-flash',alias='deepseek-flash';
+ assert.equal(spec.answerer,formal);
+ for(const lane of ['shared','local']){
+  const a=modelReceipt(lane,[formal,alias,alias]);
+  assert.deepEqual(a,{requested:formal,returned:null,responseLabels:{[formal]:1,[alias]:2}});
+  assert.equal(modelReceipt(lane,[alias]).returned,alias);
+  for(const v of ['unrelated','gpt-6.3-astra','',null,undefined])assert.throws(()=>modelReceipt(lane,[formal,v]));
+ }
+ assert.throws(()=>modelReceipt('actual',[alias]));
+ assert.throws(()=>modelReceipt('local',[]));
+ assert.throws(()=>modelReceipt('invalid',[formal]));
+ assert.deepEqual(modelReceipt('actual',['gpt-6.3-astra']).responseLabels,{'gpt-6.3-astra':1});
 });
