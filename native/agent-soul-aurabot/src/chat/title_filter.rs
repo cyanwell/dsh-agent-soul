@@ -160,6 +160,24 @@ impl TitleFilter {
         )
     }
 
+    /// 只读查询某群成员的缓存头衔是否命中配置的机器人头衔（用于多 AI 群聊身份隔离标注；
+    /// 不受 `title_filter.enabled` 拦截开关限制，因此即使不拦截互聊也能区分「其他 AI」与「自己」）。
+    pub fn cached_peer_bot_title(&self, cfg: &AurabotConfig, gid: &str, uid: &str) -> Option<String> {
+        if gid.is_empty() || uid.is_empty() {
+            return None;
+        }
+        let target = norm_title(&cfg.title_filter.title);
+        if target.is_empty() {
+            return None;
+        }
+        let key = format!("{gid}:{uid}");
+        let guard = self.inner.lock();
+        match guard.cache.get(&key) {
+            Some(entry) if !entry.is_error && entry.title == target => Some(target),
+            _ => None,
+        }
+    }
+
     /// 预写入成员头衔缓存（供外部事件或测试直接写入）。
     pub fn seed_cache(&self, gid: &str, uid: &str, title: &str) {
         let now = (self.clock)();

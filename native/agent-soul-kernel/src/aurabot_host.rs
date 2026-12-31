@@ -2173,6 +2173,18 @@ impl AurabotRuntimeState {
         let mut filtered_title: Option<String> = None;
         if msg.kind == ChatKind::Group {
             if let Some(mut ob_ev) = to_onebot_event(raw_val) {
+                // 即使 title_filter 未开启拦截，也预写入成员头衔缓存供多 AI 群聊身份隔离标注使用
+                if let Some(raw_title) = ob_ev
+                    .sender
+                    .as_ref()
+                    .and_then(|s| s.title.as_deref())
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                {
+                    self.api_state
+                        .title_filter
+                        .seed_cache(&msg.group_id, &msg.user_id, raw_title);
+                }
                 let ignored = self
                     .api_state
                     .title_filter

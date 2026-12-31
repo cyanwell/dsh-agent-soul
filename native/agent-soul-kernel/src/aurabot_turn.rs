@@ -1718,24 +1718,100 @@ fn build_dynamic_context(
     build_dynamic_context_from_dir(&runtime.aurabot_dir, cfg, turn, now_millis())
 }
 
-fn build_history_json(runtime: &AurabotRuntimeState, chat_id: &str) -> Vec<Value> {
+fn format_history_entry_for_llm(
+    role: &str,
+    sender_id: &str,
+    sender_name: &str,
+    content: &str,
+    is_group: bool,
+    bot_qq: &str,
+    peer_bot_title: Option<&str>,
+) -> (&'static str, String) {
+    let trimmed_text = content.trim();
+    let trimmed_uid = sender_id.trim();
+    let trimmed_name = sender_name.trim();
+    let trimmed_bot = bot_qq.trim();
+
+    if role == "assistant" || (!trimmed_bot.is_empty() && trimmed_uid == trimmed_bot) {
+        return ("assistant", trimmed_text.to_string());
+    }
+
+    if is_group {
+        let who = match (trimmed_name.is_empty(), trimmed_uid.is_empty()) {
+            (false, false) => format!("{trimmed_name}({trimmed_uid})"),
+            (false, true) => trimmed_name.to_string(),
+            (true, false) => trimmed_uid.to_string(),
+            (true, true) => "未知群友".to_string(),
+        };
+        let tag = match peer_bot_title.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => format!("[其他AI·头衔:{t}]"),
+            None => "[他人]".to_string(),
+        };
+        return ("user", format!("{tag} {who}: {trimmed_text}"));
+    }
+
+    let formatted = if !trimmed_name.is_empty() {
+        format!("{trimmed_name}: {trimmed_text}")
+    } else {
+        trimmed_text.to_string()
+    };
+    ("user", formatted)
+}
+
+fn format_group_user_message_with_identity_anchor(
+    user_message: &str,
+    is_group: bool,
+    bot_qq: &str,
+    peer_bot_title: Option<&str>,
+) -> String {
+    if !is_group {
+        return user_message.to_string();
+    }
+    let trimmed_bot = bot_qq.trim();
+    let self_part = if !trimmed_bot.is_empty() {
+        format!("你自己的唯一 QQ 是 {trimmed_bot}；")
+    } else {
+        String::new()
+    };
+    let peer_part = match peer_bot_title.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("本轮发言中包含带「{t}」头衔的其他 AI/机器人，请特别区分对方与你自己，切勿认领对方的设定或观点。"),
+        None => String::new(),
+    };
+    format!(
+        "【身份锚点】{self_part}历史中 assistant 是你自己说的话，下方所有带 [他人]/[其他AI] 或「昵称(QQ)：」前缀的消息均来自他人，绝不要把其他群友或其他 AI 的话当成你自己的观点或设定。{peer_part}\n{user_message}"
+    )
+}
+
+fn build_history_json(
+    runtime: &AurabotRuntimeState,
+    cfg: &AurabotConfig,
+    chat_id: &str,
+    bot_qq: &str,
+) -> Vec<Value> {
     let Ok(mut logs) = runtime.api_state.storage.list_chat_logs(Some(chat_id), 20) else {
         return Vec::new();
     };
     logs.reverse();
+    let group_id = chat_id.strip_prefix("group:");
+    let is_group = group_id.is_some();
     logs.into_iter()
         .filter(|entry| !entry.content.trim().is_empty())
         .map(|entry| {
-            let role = if entry.role == "assistant" {
-                "assistant"
-            } else {
-                "user"
-            };
-            let content = if role == "user" && !entry.sender_name.trim().is_empty() {
-                format!("{}: {}", entry.sender_name.trim(), entry.content.trim())
-            } else {
-                entry.content.trim().to_string()
-            };
+            let peer_title = group_id.and_then(|gid| {
+                runtime
+                    .api_state
+                    .title_filter
+                    .cached_peer_bot_title(cfg, gid, &entry.sender_id)
+            });
+            let (role, content) = format_history_entry_for_llm(
+                &entry.role,
+                &entry.sender_id,
+                &entry.sender_name,
+                &entry.content,
+                is_group,
+                bot_qq,
+                peer_title.as_deref(),
+            );
             json!({ "role": role, "content": content })
         })
         .collect()
@@ -2345,9 +2421,10 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
         .map(|m| m.sender_name)
         .unwrap_or_else(|| turn.chat.title.clone());
 
+    let bot_qq = runtime.effective_bot_qq(&cfg);
     let system_prompt = build_system_prompt(runtime, &cfg, turn);
     let mut dynamic_context = build_dynamic_context(runtime, &cfg, turn);
-    let history = build_history_json(runtime, &turn.chat.chat_id);
+    let history = build_history_json(runtime, &cfg, &turn.chat.chat_id, &bot_qq);
     let model_override = resolve_model_override(&cfg, &turn.chat);
     let vision_mode = normalize_vision_mode(&cfg.model.vision);
     let vision_enabled = vision_mode != "off";
@@ -2380,9 +2457,27 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
     } else {
         &[]
     };
-    let user_message = format_user_message_with_animation_hint(
+    let base_user_message = format_user_message_with_animation_hint(
         &turn.prompt_text,
         vision_enabled && collected.has_animated,
+    );
+    let detected_peer_bot_title = if is_group {
+        turn.from_filtered_title.clone().or_else(|| {
+            turn.senders.iter().find_map(|uid| {
+                runtime
+                    .api_state
+                    .title_filter
+                    .cached_peer_bot_title(&cfg, &group_id_str, uid)
+            })
+        })
+    } else {
+        None
+    };
+    let user_message = format_group_user_message_with_identity_anchor(
+        &base_user_message,
+        is_group,
+        &bot_qq,
+        detected_peer_bot_title.as_deref(),
     );
 
     let has_character_ref =
@@ -4406,5 +4501,75 @@ mod tests {
             "图片服务器返回 HTTP 404"
         );
         assert_eq!(sanitize_image_fetch_error("HTTP "), "图片拉取失败");
+    }
+
+    #[test]
+    fn group_identity_isolation_tags_history_and_prompt() {
+        // 1. 群聊普通成员打 [他人] + QQ 号
+        let (r1, c1) = format_history_entry_for_llm(
+            "user",
+            "846281146",
+            "主人",
+            "今天吃什么",
+            true,
+            "3991827809",
+            None,
+        );
+        assert_eq!(r1, "user");
+        assert_eq!(c1, "[他人] 主人(846281146): 今天吃什么");
+
+        // 2. 群聊其他 AI（命中头衔）打 [其他AI·头衔:鱼] + QQ 号
+        let (r2, c2) = format_history_entry_for_llm(
+            "user",
+            "111222333",
+            "另一条鱼",
+            "人家耳朵不稳",
+            true,
+            "3991827809",
+            Some("鱼"),
+        );
+        assert_eq!(r2, "user");
+        assert_eq!(c2, "[其他AI·头衔:鱼] 另一条鱼(111222333): 人家耳朵不稳");
+
+        // 3. 自己发的消息（按 role=assistant 或 sender_id==bot_qq）一律归为 assistant
+        let (r3, c3) = format_history_entry_for_llm(
+            "user",
+            "3991827809",
+            "蓝汐",
+            "人家才不是呢",
+            true,
+            "3991827809",
+            Some("鱼"),
+        );
+        assert_eq!(r3, "assistant");
+        assert_eq!(c3, "人家才不是呢");
+
+        // 4. 私聊保持简洁原样
+        let (r4, c4) = format_history_entry_for_llm(
+            "user",
+            "846281146",
+            "主人",
+            "晚安",
+            false,
+            "3991827809",
+            None,
+        );
+        assert_eq!(r4, "user");
+        assert_eq!(c4, "主人: 晚安");
+
+        // 5. 群聊本轮提示注入身份锚点与同群其他 AI 提醒；私聊不注入
+        let group_prompt = format_group_user_message_with_identity_anchor(
+            "【群聊 测试群】刚才新说的（1 条）\n[1] [他人] 另一条鱼(111222333)：人家耳朵不稳",
+            true,
+            "3991827809",
+            Some("鱼"),
+        );
+        assert!(group_prompt.contains("【身份锚点】"));
+        assert!(group_prompt.contains("3991827809"));
+        assert!(group_prompt.contains("带「鱼」头衔的其他 AI/机器人"));
+
+        let private_prompt =
+            format_group_user_message_with_identity_anchor("【私聊】主人(846281146)：早安", false, "3991827809", None);
+        assert_eq!(private_prompt, "【私聊】主人(846281146)：早安");
     }
 }

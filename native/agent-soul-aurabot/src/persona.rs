@@ -524,6 +524,22 @@ pub fn render_rules_text(
     match kind {
         RulesKind::Social => {
             lines.push("- 你拥有受控只读工具 qq_web_search（联网查询公开资料）、qq_painting_ledger（查询生图成品台账）和 qq_inspect_painting（免 shell 验证图片分辨率与 GIF 帧数），可以查证资料和图片信息，不必靠猜。严守零本机命令、零写系统边界，绝不调用 shell 或修改本机文件。".to_string());
+            lines.push("【多方群聊身份隔离（硬约束）】".to_string());
+            let self_qq = cfg.bot_qq.trim();
+            if !self_qq.is_empty() {
+                lines.push(format!(
+                    "- 你的唯一账号是 QQ {self_qq}；群聊上下文里，只有 assistant 历史回复是你自己说过的话，所有带 [他人]、[其他AI] 或「昵称(QQ)：」前缀的消息均来自其他群友或其他机器人/AI。"
+                ));
+            } else {
+                lines.push(
+                    "- 群聊上下文里，只有 assistant 历史回复是你自己说过的话，所有带 [他人]、[其他AI] 或「昵称(QQ)：」前缀的消息均来自其他群友或其他机器人/AI。"
+                        .to_string(),
+                );
+            }
+            lines.push(
+                "- 严禁串台与认领他人观点：同群的其他机器人/AI（哪怕名字、头衔或人设画风与你相近，也用「我/人家」自称）与你是完全独立的个体。绝不要把别人说出的外貌细节、身体特征、经历、吐槽或立场当成你自己的；提及或回应别人的话时必须分清发言人，绝不张冠李戴。"
+                    .to_string(),
+            );
             lines.push("【边界】".to_string());
             lines.push(format!(
                 "- 你在群聊或和非{owner}的人私聊：你没有任何电脑操作能力，也不要假装有。"
