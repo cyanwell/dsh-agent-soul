@@ -521,6 +521,11 @@ pub fn render_rules_text(
         }
     }
 
+    lines.push(
+        "- 【时间一致性】说话前先核对【当前时间】与历史消息的时间标签（[今天/昨天/MM-DD HH:MM]）：超过半小时或跨天的旧告别/作息（如昨晚的「晚安」「准备睡觉」）已经过去，绝不要在新时段或大白天接着旧「晚安」道晚安。"
+            .to_string(),
+    );
+
     match kind {
         RulesKind::Social => {
             lines.push("- 你拥有受控只读工具 qq_web_search（联网查询公开资料）、qq_painting_ledger（查询生图成品台账）和 qq_inspect_painting（免 shell 验证图片分辨率与 GIF 帧数），可以查证资料和图片信息，不必靠猜。严守零本机命令、零写系统边界，绝不调用 shell 或修改本机文件。".to_string());
@@ -552,4 +557,124 @@ pub fn render_rules_text(
     }
 
     lines.join("\n")
+}
+
+fn chinese_weekday(wd: chrono::Weekday) -> &'static str {
+    match wd {
+        chrono::Weekday::Mon => "周一",
+        chrono::Weekday::Tue => "周二",
+        chrono::Weekday::Wed => "周三",
+        chrono::Weekday::Thu => "周四",
+        chrono::Weekday::Fri => "周五",
+        chrono::Weekday::Sat => "周六",
+        chrono::Weekday::Sun => "周日",
+    }
+}
+
+fn chinese_day_period(hour: u32) -> &'static str {
+    match hour {
+        0..=4 => "凌晨",
+        5..=8 => "早晨",
+        9..=11 => "上午",
+        12..=13 => "中午",
+        14..=17 => "下午",
+        18..=22 => "晚上",
+        _ => "深夜",
+    }
+}
+
+fn ms_to_local_dt(ms: u64) -> Option<chrono::DateTime<chrono::Local>> {
+    use chrono::TimeZone;
+    if ms == 0 {
+        return None;
+    }
+    chrono::Local.timestamp_millis_opt(ms as i64).single()
+}
+
+/// 格式化当前本地时间锚点，供每轮动态上下文注入。
+pub fn format_current_time_anchor(now_ms: u64) -> Option<String> {
+    use chrono::{Datelike, Timelike};
+    let dt = ms_to_local_dt(now_ms)?;
+    Some(format!(
+        "【当前时间】{:04}-{:02}-{:02} {:02}:{:02}（{}·{}）",
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        chinese_weekday(dt.weekday()),
+        chinese_day_period(dt.hour()),
+    ))
+}
+
+/// 格式化单条历史消息的相对本地时间标签（如 `今天 00:46` / `昨天 23:50` / `12-25 09:10`）。
+pub fn format_history_timestamp_label(entry_ms: u64, now_ms: u64) -> Option<String> {
+    use chrono::{Datelike, Timelike};
+    let entry_dt = ms_to_local_dt(entry_ms)?;
+    let now_dt = ms_to_local_dt(now_ms)?;
+    let days_diff = (now_dt.date_naive() - entry_dt.date_naive()).num_days();
+    let hm = format!("{:02}:{:02}", entry_dt.hour(), entry_dt.minute());
+    let label = match days_diff {
+        0 => format!("今天 {hm}"),
+        1 => format!("昨天 {hm}"),
+        2 => format!("前天 {hm}"),
+        _ => format!("{:02}-{:02} {hm}", entry_dt.month(), entry_dt.day()),
+    };
+    Some(label)
+}
+
+/// 当上一条历史消息距今超过 30 分钟或已跨天时，生成醒目的时间跨度提醒，防止把旧告别/作息当成刚发生。
+pub fn format_time_gap_notice(last_entry_ms: u64, now_ms: u64) -> Option<String> {
+    if last_entry_ms == 0 || now_ms <= last_entry_ms {
+        return None;
+    }
+    let elapsed_mins = (now_ms - last_entry_ms) / 60_000;
+    let crossed_day = match (ms_to_local_dt(last_entry_ms), ms_to_local_dt(now_ms)) {
+        (Some(a), Some(b)) => a.date_naive() != b.date_naive(),
+        _ => false,
+    };
+    if elapsed_mins < 30 && !crossed_day {
+        return None;
+    }
+    let dur = if elapsed_mins >= 24 * 60 {
+        let days = elapsed_mins / (24 * 60);
+        let rem_hours = (elapsed_mins % (24 * 60)) / 60;
+        if rem_hours > 0 {
+            format!("{days} 天 {rem_hours} 小时")
+        } else {
+            format!("{days} 天")
+        }
+    } else if elapsed_mins >= 60 {
+        let hours = elapsed_mins / 60;
+        let mins = elapsed_mins % 60;
+        if mins > 0 {
+            format!("{hours} 小时 {mins} 分钟")
+        } else {
+            format!("{hours} 小时")
+        }
+    } else {
+        format!("{elapsed_mins} 分钟")
+    };
+    let last_label = format_history_timestamp_label(last_entry_ms, now_ms)
+        .map(|s| format!("（上一条时间：{s}）"))
+        .unwrap_or_default();
+    Some(format!(
+        "【时间跨度提醒】距离上一条历史消息已过去 {dur}{last_label}。请务必以【当前时间】为准：历史里过时的作息、告别或状态（如昨晚的「晚安」「准备睡觉」「去吃饭」等）早已结束，切勿把很久以前的话当成刚刚发生的！"
+    ))
+}
+
+/// 仅对 `user` 角色的历史消息附加本地时间标签，`assistant` 保持纯净以免模型模仿输出时间戳。
+pub fn apply_history_timestamp_prefix(
+    role: &str,
+    content: String,
+    entry_ms: u64,
+    now_ms: u64,
+) -> String {
+    if role != "user" {
+        return content;
+    }
+    match format_history_timestamp_label(entry_ms, now_ms) {
+        Some(label) => format!("[{label}] {content}"),
+        None => content,
+    }
 }
