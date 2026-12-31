@@ -38,7 +38,10 @@ use agent_soul_aurabot::media::{
     IMAGE_FETCH_TIMEOUT_SECS, MAX_SINGLE_IMAGE_BYTES, MAX_TURN_IMAGES, MAX_TURN_TOTAL_IMAGE_BYTES,
 };
 use agent_soul_aurabot::onebot::{now_millis, GroupMemberInfo, OneBotClient, OneBotSegment};
-use agent_soul_aurabot::persona::{render_rules_text, RulesKind};
+use agent_soul_aurabot::persona::{
+    apply_history_timestamp_prefix, format_current_time_anchor, format_time_gap_notice,
+    render_rules_text, RulesKind,
+};
 use agent_soul_aurabot::presence_bridge::{
     derive_presence_channel_id, is_allowed_outbox_action, CoreOutboxEnvelope, PresenceLeaseState,
     PRESENCE_OWNER_RUST_CONNECTOR,
@@ -1674,14 +1677,18 @@ fn build_system_prompt(
     build_static_system_prompt_parts(&persona_body, cfg, turn)
 }
 
-/// 动态回合上下文（心情 + 记忆召回），走独立 `dynamicContext` 字段注入 `<runtime_tail>`，不击穿静态前缀缓存。
+/// 动态回合上下文（当前时间 + 心情 + 记忆召回），走独立 `dynamicContext` 字段注入 `<runtime_tail>`，不击穿静态前缀缓存。
 fn build_dynamic_context_from_dir(
     aurabot_dir: &Path,
     cfg: &AurabotConfig,
     turn: &TurnSnapshot,
     now_ms: u64,
 ) -> String {
-    let mut sections: Vec<String> = Vec::with_capacity(2);
+    let mut sections: Vec<String> = Vec::with_capacity(4);
+
+    if let Some(time_anchor) = format_current_time_anchor(now_ms) {
+        sections.push(time_anchor);
+    }
 
     // 心情行
     let mood_store = MoodStore::new(aurabot_dir.join("mood.json"));
@@ -1714,31 +1721,43 @@ fn build_dynamic_context(
     runtime: &AurabotRuntimeState,
     cfg: &AurabotConfig,
     turn: &TurnSnapshot,
+    now_ms: u64,
 ) -> String {
-    build_dynamic_context_from_dir(&runtime.aurabot_dir, cfg, turn, now_millis())
+    build_dynamic_context_from_dir(&runtime.aurabot_dir, cfg, turn, now_ms)
 }
 
-fn build_history_json(runtime: &AurabotRuntimeState, chat_id: &str) -> Vec<Value> {
+fn build_history_json(
+    runtime: &AurabotRuntimeState,
+    chat_id: &str,
+    now_ms: u64,
+) -> (Vec<Value>, Option<u64>) {
     let Ok(mut logs) = runtime.api_state.storage.list_chat_logs(Some(chat_id), 20) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     logs.reverse();
-    logs.into_iter()
+    let mut last_created_ms: Option<u64> = None;
+    let out = logs
+        .into_iter()
         .filter(|entry| !entry.content.trim().is_empty())
         .map(|entry| {
+            if entry.created_at_ms > 0 {
+                last_created_ms = Some(entry.created_at_ms);
+            }
             let role = if entry.role == "assistant" {
                 "assistant"
             } else {
                 "user"
             };
-            let content = if role == "user" && !entry.sender_name.trim().is_empty() {
+            let base = if role == "user" && !entry.sender_name.trim().is_empty() {
                 format!("{}: {}", entry.sender_name.trim(), entry.content.trim())
             } else {
                 entry.content.trim().to_string()
             };
+            let content = apply_history_timestamp_prefix(role, base, entry.created_at_ms, now_ms);
             json!({ "role": role, "content": content })
         })
-        .collect()
+        .collect();
+    (out, last_created_ms)
 }
 
 #[derive(Default)]
@@ -2345,9 +2364,17 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
         .map(|m| m.sender_name)
         .unwrap_or_else(|| turn.chat.title.clone());
 
+    let now_ms = now_millis();
     let system_prompt = build_system_prompt(runtime, &cfg, turn);
-    let mut dynamic_context = build_dynamic_context(runtime, &cfg, turn);
-    let history = build_history_json(runtime, &turn.chat.chat_id);
+    let mut dynamic_context = build_dynamic_context(runtime, &cfg, turn, now_ms);
+    let (history, last_history_ms) = build_history_json(runtime, &turn.chat.chat_id, now_ms);
+    if let Some(gap_notice) = last_history_ms.and_then(|ms| format_time_gap_notice(ms, now_ms)) {
+        if dynamic_context.trim().is_empty() {
+            dynamic_context = gap_notice;
+        } else {
+            dynamic_context = format!("{dynamic_context}\n\n{gap_notice}");
+        }
+    }
     let model_override = resolve_model_override(&cfg, &turn.chat);
     let vision_mode = normalize_vision_mode(&cfg.model.vision);
     let vision_enabled = vision_mode != "off";
@@ -4406,5 +4433,35 @@ mod tests {
             "图片服务器返回 HTTP 404"
         );
         assert_eq!(sanitize_image_fetch_error("HTTP "), "图片拉取失败");
+    }
+
+    #[test]
+    fn context_time_constraints_tag_history_and_detect_large_gaps() {
+        // 使用固定时间戳（2026-12-31 15:25:00 +08:00 = 1798701900000 ms）测试
+        let now_ms: u64 = 1_798_701_900_000;
+        let anchor = format_current_time_anchor(now_ms).unwrap();
+        assert!(anchor.starts_with("【当前时间】"));
+
+        // 14 小时 39 分钟前
+        let earlier_ms = now_ms - (14 * 60 + 39) * 60_000;
+        let recent_ms = now_ms - 10 * 60_000;
+
+        // 1. 仅对 user 角色打时间戳，assistant 保持纯净
+        let user_tagged =
+            apply_history_timestamp_prefix("user", "主人: 晚安".into(), earlier_ms, now_ms);
+        assert!(user_tagged.starts_with('['));
+        assert!(user_tagged.ends_with("] 主人: 晚安"));
+
+        let assistant_clean =
+            apply_history_timestamp_prefix("assistant", "晚安主人".into(), earlier_ms, now_ms);
+        assert_eq!(assistant_clean, "晚安主人");
+
+        // 2. 10 分钟前不触发时间跨度提醒；14 小时 39 分钟前触发明确提醒
+        assert!(format_time_gap_notice(recent_ms, now_ms).is_none());
+
+        let gap_notice = format_time_gap_notice(earlier_ms, now_ms).unwrap();
+        assert!(gap_notice.contains("【时间跨度提醒】"));
+        assert!(gap_notice.contains("14 小时 39 分钟"));
+        assert!(gap_notice.contains("晚安"));
     }
 }
