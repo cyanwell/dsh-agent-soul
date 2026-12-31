@@ -682,16 +682,16 @@ pub fn build_turn_prompt(bucket: &DebounceBucket) -> String {
 
     let mut lines = Vec::with_capacity(bucket.messages.len());
     for (idx, m) in bucket.messages.iter().enumerate() {
-        let title_tag = m
+        let speaker_tag = m
             .filtered_title
             .as_deref()
             .filter(|t| !t.is_empty())
-            .map(|t| format!("[头衔:{t}]"))
-            .unwrap_or_default();
+            .map(|t| format!("[其他AI][头衔:{t}] "))
+            .unwrap_or_else(|| "[他人] ".to_string());
         lines.push(format!(
             "[{}] {}{}({})：{}",
             idx + 1,
-            title_tag,
+            speaker_tag,
             m.sender_name,
             m.sender_id,
             m.text
