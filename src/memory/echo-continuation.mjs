@@ -93,7 +93,10 @@ export function planContinuation(query,items,{limit=6,verify,protectedPtr=null}=
  }
  // High-IDF query terms distinguish the user's subject entity from generic
  // template words (e.g. "方案", "进度", "更新") that leak across unrelated tickets.
- const highIdfMaxDf=Math.max(2,Math.floor(slots.length*0.35));
+ // Cap at 70% of the scanned window so a dominant project name in a focused
+ // handoff window (e.g. "云杉" appearing in 40-55% of rows) is NOT misclassified
+ // as a generic template word.
+ const highIdfMaxDf=Math.max(3,Math.floor(slots.length*0.70));
  const isHighIdfTerm=k=>exact.test(k)||q.links.has(k)||(globalDf.get(k)||0)<=highIdfMaxDf;
  const highIdfQueryKeys=qKeysArr.filter(isHighIdfTerm);
  let changed=false,moves=0,checked=0,connected=0;
@@ -129,7 +132,7 @@ export function planContinuation(query,items,{limit=6,verify,protectedPtr=null}=
   }
   if(!proposals.length)continue;
   checked+=group.length;
-  proposals.sort((a,b)=>Number(b.explicit)-Number(a.explicit)||b.highIdfHits-a.highIdfHits||b.support-a.support||b.cross-a.cross);
+  proposals.sort((a,b)=>Number(b.explicit)-Number(a.explicit)||b.support-a.support||b.cross-a.cross);
   const winner=proposals[0],rival=proposals.find(p=>p.members.some(r=>!winner.members.includes(r)));
   // Ambiguity is a reason to retain the original list. A quoted name is
   // helpful for navigation, but can never grant access to an unseen source.
