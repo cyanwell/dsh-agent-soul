@@ -5,6 +5,7 @@ edition = "2021"
 description = "Agent Soul v4 native Rust kernel for fast session indexing, search, diagnose, overview, peer probe, fs-sweep and DSH turbo proxy"
 
 [dependencies]
+echo-decision = { path = "../echo-decision" }
 agent-soul-aurabot = { path = "../agent-soul-aurabot" }
 axum = "0.8.9"
 bytes = "1.12.2"

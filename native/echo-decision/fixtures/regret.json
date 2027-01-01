@@ -1,0 +1,88 @@
+{
+  "schema": "echo-decision/1",
+  "request": {
+    "op": "plan",
+    "input": {
+      "stamp": {
+        "scope": "demo.workspace",
+        "epoch": 7,
+        "policy": "offline.1"
+      },
+      "book": {
+        "roots": [
+          {
+            "id": "x",
+            "revision": 1,
+            "state": "live",
+            "tokens": 10
+          }
+        ],
+        "claims": [
+          {
+            "id": "enough",
+            "closed": true,
+            "positive": [
+              [
+                {
+                  "id": "x",
+                  "revision": 1
+                }
+              ]
+            ]
+          }
+        ]
+      },
+      "law": {
+        "mode": "shared",
+        "marginals": [
+          200000,
+          200000
+        ]
+      },
+      "budget": {
+        "compute": 0,
+        "tokens": 10,
+        "slots": 1,
+        "attention": 0
+      },
+      "actions": [
+        {
+          "id": "both",
+          "allowed": true,
+          "budget": {
+            "compute": 0,
+            "tokens": 0,
+            "slots": 0,
+            "attention": 0
+          },
+          "values": [
+            0,
+            0,
+            0,
+            100
+          ],
+          "requires": [
+            "enough"
+          ]
+        },
+        {
+          "id": "reserve",
+          "allowed": true,
+          "budget": {
+            "compute": 0,
+            "tokens": 0,
+            "slots": 0,
+            "attention": 0
+          },
+          "values": [
+            8,
+            8,
+            8,
+            8
+          ],
+          "requires": []
+        }
+      ]
+    }
+  }
+}

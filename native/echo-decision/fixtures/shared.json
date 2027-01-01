@@ -1,0 +1,99 @@
+{
+  "schema": "echo-decision/1",
+  "request": {
+    "op": "impact",
+    "input": {
+      "stamp": {
+        "scope": "demo.workspace",
+        "epoch": 7,
+        "policy": "offline.1"
+      },
+      "book": {
+        "roots": [
+          {
+            "id": "r",
+            "revision": 1,
+            "state": "live",
+            "tokens": 10
+          },
+          {
+            "id": "a",
+            "revision": 1,
+            "state": "live",
+            "tokens": 10
+          },
+          {
+            "id": "b",
+            "revision": 1,
+            "state": "live",
+            "tokens": 10
+          }
+        ],
+        "claims": [
+          {
+            "id": "build",
+            "closed": true,
+            "positive": [
+              [
+                {
+                  "id": "r",
+                  "revision": 1
+                },
+                {
+                  "id": "a",
+                  "revision": 1
+                }
+              ]
+            ]
+          },
+          {
+            "id": "announce",
+            "closed": true,
+            "positive": [
+              [
+                {
+                  "id": "r",
+                  "revision": 1
+                },
+                {
+                  "id": "b",
+                  "revision": 1
+                }
+              ]
+            ]
+          },
+          {
+            "id": "fallback",
+            "closed": true,
+            "positive": [
+              [
+                {
+                  "id": "r",
+                  "revision": 1
+                }
+              ],
+              [
+                {
+                  "id": "b",
+                  "revision": 1
+                }
+              ]
+            ]
+          }
+        ]
+      },
+      "changes": [],
+      "inspect": [
+        [
+          "build",
+          "announce"
+        ],
+        [
+          "announce",
+          "fallback"
+        ]
+      ],
+      "structureChanged": false
+    }
+  }
+}

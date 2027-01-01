@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import { reviewDelivery, explainDeliveryGap, describeAnswerCaution } from './echo-answer-chain.mjs';
 import { createPulseReview } from './echo-pulse-review.mjs';
+import { createDecisionShadow } from './echo-decision-shadow.mjs';
 import { createTurnRecheck } from './echo-recheck.mjs';
 import {createContextScope} from './echo-context-scheduler.mjs';
 import { proofKey, evaluateAsideSurfaceValue } from './echo-proof.mjs';
@@ -1215,12 +1216,14 @@ export function createEchoMemoryKernel(options = {}) {
 
   // 4. 实时可观测统计与追踪缓冲
   const recentTraces = [];
+  const decision = options.decisionShadow ? createDecisionShadow(options.decisionShadow) : null;
   const outcomeDiagnostics = [];
   const pendingTraces = new Map();
   const recallDedupCache = new Map();
   const turnRecheck = createTurnRecheck(pendingTraces);
 
   function clearRecallCache() {
+    decision?.clear();
     recallDedupCache.clear();
   }
 
@@ -1974,7 +1977,8 @@ export function createEchoMemoryKernel(options = {}) {
     };
   }
 
-  function recordTrace(trace) {
+  function recordTrace(trace, ticket, diagnostic) {
+    decision?.record(ticket, trace, diagnostic);
     recentTraces.unshift(trace);
     if (recentTraces.length > MAX_RECENT_TRACES) recentTraces.length = MAX_RECENT_TRACES;
   }
@@ -2018,6 +2022,7 @@ export function createEchoMemoryKernel(options = {}) {
     const q = stripPromptWrappers(rawQ, { forQuery: true }) || rawQ;
     const t0 = Date.now();
     const traceId = safeId('etr');
+    const ticket = decision?.begin(sessionId);
 
     if (!q) {
       return {
@@ -2796,7 +2801,7 @@ export function createEchoMemoryKernel(options = {}) {
       // Do not emit or credit a stale result when a correction arrives
       // during model warmup, retrieval or reranking.
       if (ledgerRevision(db).key!==effectiveRevision.key) return degradedRecall('ECHO_LEDGER_CHANGED');
-      recordTrace(trace);
+      recordTrace(trace, ticket, decision ? { rawCandidates: rawItems.length, selfEchoDropped } : undefined);
 
       // Empty and abstained requests are opportunities too. Keep the local
       // trace (no evidence credited) rather than selecting only successful hits.
@@ -2885,7 +2890,7 @@ export function createEchoMemoryKernel(options = {}) {
             const hit=structuredClone(cached.result),ms=Math.max(0,Date.now()-t0);
             const trace={...hit.trace,traceId,at:nowIso(),cacheHit:true,ms};
             delete trace.delivery;
-            recordTrace(trace);
+            recordTrace(trace, ticket);
             rememberDelivery(traceId,sessionId,q,hit.results,hit.deliveryReview?.conflict);
             return {...hit,trace,traceId,cacheHit:true,ms};
           }
@@ -3658,6 +3663,7 @@ export function createEchoMemoryKernel(options = {}) {
   }
 
   function close() {
+    decision?.close();
     pulseReview.close();
     clearModelIdleTimer();
     stopWeeklyScheduler();
@@ -4084,6 +4090,7 @@ export function createEchoMemoryKernel(options = {}) {
 
   return {
     getStatus,
+    ...(decision ? { reviewDecision: decision.reviewDecision } : {}),
     createContextScope,
     recall,
     clearRecallCache,

@@ -1,0 +1,62 @@
+{
+  "schema": "echo-decision/1",
+  "request": {
+    "op": "bounds",
+    "input": {
+      "stamp": {
+        "scope": "demo.workspace",
+        "epoch": 7,
+        "policy": "offline.1"
+      },
+      "sharedExogenous": true,
+      "comparableMenu": true,
+      "events": [
+        {
+          "id": "x",
+          "lowPpm": 500000,
+          "highPpm": 500000
+        },
+        {
+          "id": "y",
+          "lowPpm": 500000,
+          "highPpm": 500000
+        },
+        {
+          "id": "z",
+          "lowPpm": 500000,
+          "highPpm": 500000
+        }
+      ],
+      "proposed": {
+        "id": "keep",
+        "constant": 2,
+        "terms": [
+          {
+            "events": [
+              "x",
+              "y",
+              "z"
+            ],
+            "coefficient": 100
+          }
+        ]
+      },
+      "alternatives": [
+        {
+          "id": "switch",
+          "constant": 0,
+          "terms": [
+            {
+              "events": [
+                "y",
+                "z",
+                "x"
+              ],
+              "coefficient": 100
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

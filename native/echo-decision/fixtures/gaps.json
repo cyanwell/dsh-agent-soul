@@ -1,0 +1,93 @@
+{
+  "schema": "echo-decision/1",
+  "request": {
+    "op": "gaps",
+    "input": {
+      "stamp": {
+        "scope": "demo.workspace",
+        "epoch": 7,
+        "policy": "offline.1"
+      },
+      "book": {
+        "roots": [
+          {
+            "id": "a",
+            "revision": 1,
+            "state": "pending",
+            "tokens": 5
+          },
+          {
+            "id": "b",
+            "revision": 1,
+            "state": "pending",
+            "tokens": 5
+          },
+          {
+            "id": "c",
+            "revision": 1,
+            "state": "pending",
+            "tokens": 5
+          }
+        ],
+        "claims": [
+          {
+            "id": "release",
+            "closed": true,
+            "positive": [
+              [
+                {
+                  "id": "a",
+                  "revision": 1
+                },
+                {
+                  "id": "b",
+                  "revision": 1
+                }
+              ]
+            ]
+          },
+          {
+            "id": "other",
+            "closed": true,
+            "positive": [
+              [
+                {
+                  "id": "c",
+                  "revision": 1
+                }
+              ]
+            ]
+          }
+        ]
+      },
+      "available": [
+        {
+          "id": "a",
+          "revision": 1
+        },
+        {
+          "id": "b",
+          "revision": 1
+        },
+        {
+          "id": "c",
+          "revision": 1
+        }
+      ],
+      "targets": [
+        {
+          "claim": "release",
+          "outcome": "goal1",
+          "weight": 8
+        },
+        {
+          "claim": "other",
+          "outcome": "goal2",
+          "weight": 5
+        }
+      ],
+      "tokens": 10,
+      "slots": 2
+    }
+  }
+}
