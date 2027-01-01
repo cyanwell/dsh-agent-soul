@@ -326,6 +326,48 @@ test('1d. P2-01: revision-aware revocation and deterministic primary-evidence fo
     },
   ], { nowMs });
   assert.deepEqual(originRes.items.map((x) => x.ptr), ['log:s1#seq=41']);
+
+  // NEW-01 same-key originRootId isolation (key === originRootId at higher epoch=5):
+  // MUST keep rev-2 valid correction in BOTH normal AND degraded evaluation paths!
+  const sameKeyOriginItems = [
+    {
+      kind: 'context_evidence',
+      ptr: 'log:s1#seq=50',
+      contextEvidence: { key: 'shared.origin', from: nowMs - 10_000, state: 'revoked' },
+      echoSourceId: 'src-sk',
+      epoch: 1,
+      text: 'shared@1 已撤回',
+    },
+    {
+      kind: 'context_evidence',
+      ptr: 'log:s1#seq=51',
+      contextEvidence: { key: 'shared.origin', from: nowMs - 5_000, state: 'active' },
+      echoSourceId: 'src-sk',
+      epoch: 2,
+      text: 'shared@2 有效更正必须存活',
+    },
+    {
+      kind: 'context_evidence',
+      ptr: 'log:s1#seq=52',
+      originRootId: 'shared.origin',
+      isDerivedSummary: true,
+      contextEvidence: { key: 'shared.origin', from: nowMs - 1_000, state: 'active' },
+      echoSourceId: 'src-sk',
+      epoch: 5,
+      text: 'rev-5 同键派生摘要不得污染 rev-2',
+    },
+  ];
+  const normalSameKey = await gate.apply(sameKeyOriginItems, { nowMs });
+  assert.deepEqual(normalSameKey.items.map((x) => x.ptr), ['log:s1#seq=51'], 'normal path must keep rev-2');
+  const degradedGate = createDecisionGate({
+    mode: 'live-guarded',
+    nowFn: () => nowMs,
+    failureThreshold: 1,
+    kernelEvaluate: async () => ({ ok: false, error: 'REBUILD_REQUIRED' }),
+  });
+  const degradedSameKey = await degradedGate.apply(sameKeyOriginItems, { nowMs });
+  assert.equal(degradedSameKey.diagnostics.degraded, true);
+  assert.deepEqual(degradedSameKey.items.map((x) => x.ptr), ['log:s1#seq=51'], 'degraded path must keep rev-2');
 });
 
 test('1e. P2-02: crag OOV relief refuses unattributed fragments missing echoSourceId', () => {

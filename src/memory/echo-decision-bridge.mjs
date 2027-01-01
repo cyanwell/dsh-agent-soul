@@ -290,6 +290,12 @@ function isDerivedCandidate(item) {
   );
 }
 
+function isKeyAliasingOrigin(item, key) {
+  if (!key || !isDerivedCandidate(item)) return false;
+  const origin = item?.originRootId ?? item?.contextEvidence?.originRootId ?? item?.derivedFrom;
+  return typeof origin === 'string' && origin.trim() === key;
+}
+
 const INTERROGATIVE_OR_SOFT_CUE_RE = /[?？]|(?:吗|呢|是否|会不会|是不是|可能|或许|好像|似乎|打比方|喻作|比如|大概)/u;
 
 /**
@@ -356,9 +362,9 @@ export function buildGuardedBookFromCandidates(candidates, { nowMs = Date.now(),
     const lifecycle = classifyHardRootState(item, { nowMs, permit });
 
     // Record retired keys with their own revision only (NEW-01): NEVER propagate a vetoed
-    // descendant's higher epoch back onto its `originRootId` (which could poison a newer live correction).
+    // descendant's higher epoch back onto its `originRootId` (even when `key === originRootId`).
     if (lifecycle.state === 'retired' || lifecycle.state === 'denied') {
-      recordRetired(sourceId, key, epoch);
+      if (!isKeyAliasingOrigin(item, key)) recordRetired(sourceId, key, epoch);
       if (typeof item.ptr === 'string' && item.ptr.trim()) recordRetired(sourceId, item.ptr.trim(), epoch);
     } else if (lifecycle.state === 'live') {
       const prevLive = maxLiveEpochByRoot.get(rootId) ?? 0;
@@ -419,8 +425,9 @@ export function buildGuardedBookFromCandidates(candidates, { nowMs = Date.now(),
       const retiredMap = retiredEpochsBySource.get(meta.sourceId);
       if (!retiredMap || retiredMap.size === 0) continue;
       if (!isDerivedFromRetiredRoot(meta.item, retiredEpochsBySource, meta.epoch)) continue;
-      // Record ONLY the derived item's own key/ptr — never propagate its epoch back onto `originRootId`.
-      for (const idCandidate of [meta.key, meta.item?.ptr]) {
+      // Record ONLY the derived item's own key/ptr — never poison a shared `originRootId` key.
+      const closureIds = isKeyAliasingOrigin(meta.item, meta.key) ? [meta.item?.ptr] : [meta.key, meta.item?.ptr];
+      for (const idCandidate of closureIds) {
         if (typeof idCandidate === 'string' && idCandidate.trim()) {
           const clean = idCandidate.trim();
           const prev = retiredMap.get(clean);
@@ -573,8 +580,10 @@ export function enforceMandatoryExclusions(candidates, { nowMs = Date.now(), per
     const ep = safePositiveEpoch(item) ?? fallbackEpoch;
     if (!retiredEpochsBySource.has(s)) retiredEpochsBySource.set(s, new Map());
     const m = retiredEpochsBySource.get(s);
-    // Record ONLY the item's own key/ptr — never propagate a descendant's epoch back onto `originRootId`.
-    for (const k of [extractStructuredKey(item), item.ptr]) {
+    // Record ONLY the item's own key/ptr — never poison a shared `originRootId` key.
+    const itemKey = extractStructuredKey(item);
+    const retiredIds = isKeyAliasingOrigin(item, itemKey) ? [item.ptr] : [itemKey, item.ptr];
+    for (const k of retiredIds) {
       if (typeof k === 'string' && k.trim()) {
         const clean = k.trim();
         const prev = m.get(clean);
