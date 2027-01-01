@@ -353,4 +353,23 @@ impl ApiHub {
             );
         });
     }
+
+    /// `POST /api/themes/audit`
+    pub fn audit_theme(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/themes/audit",
+                Some(body),
+                Duration::from_secs(15),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemeAuditResult(res));
+        });
+    }
 }

@@ -133,4 +133,111 @@ impl ApiHub {
             );
         });
     }
+
+    fn presence_request(
+        &self,
+        route: &'static str,
+        method: Method,
+        path: String,
+        payload: Option<Value>,
+        timeout: Duration,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = payload.map(|v| serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec()));
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(&cfg, method, &path, body, timeout).await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::PresenceRouteResult {
+                    route: route.to_string(),
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// `GET /api/presence/config`
+    pub fn fetch_presence_config(&self) {
+        self.presence_request("config_get", Method::GET, "/api/presence/config".into(), None, Duration::from_secs(6));
+    }
+
+    /// `PUT /api/presence/config`
+    pub fn save_presence_config(&self, patch: Value) {
+        self.presence_request("config_put", Method::PUT, "/api/presence/config".into(), Some(patch), Duration::from_secs(8));
+    }
+
+    /// `POST /api/presence/migrate`
+    pub fn migrate_presence_config(&self, payload: Value) {
+        self.presence_request("migrate", Method::POST, "/api/presence/migrate".into(), Some(payload), Duration::from_secs(12));
+    }
+
+    /// `POST /api/presence/migrate/rollback`
+    pub fn rollback_presence_migration(&self, payload: Value) {
+        self.presence_request("migrate_rollback", Method::POST, "/api/presence/migrate/rollback".into(), Some(payload), Duration::from_secs(12));
+    }
+
+    /// `GET /api/presence/leases`
+    pub fn fetch_presence_leases(&self) {
+        self.presence_request("leases_get", Method::GET, "/api/presence/leases".into(), None, Duration::from_secs(6));
+    }
+
+    /// `POST /api/presence/leases/release`
+    pub fn release_presence_lease(&self, channel_id: String, instance_id: String, lease_epoch: u64) {
+        self.presence_request(
+            "leases_release",
+            Method::POST,
+            "/api/presence/leases/release".into(),
+            Some(json!({
+                "channelId": channel_id,
+                "instanceId": instance_id,
+                "leaseEpoch": lease_epoch,
+            })),
+            Duration::from_secs(8),
+        );
+    }
+
+    /// `GET /api/presence/proposals`
+    pub fn fetch_presence_proposals(&self) {
+        self.presence_request("proposals_get", Method::GET, "/api/presence/proposals".into(), None, Duration::from_secs(6));
+    }
+
+    /// `POST /api/presence/proposals/:id/approve`
+    pub fn approve_presence_proposal(&self, id: String, payload: Value) {
+        let ep = format!("/api/presence/proposals/{}/approve", encode_segment(&id));
+        self.presence_request("proposal_approve", Method::POST, ep, Some(payload), Duration::from_secs(10));
+    }
+
+    /// `POST /api/presence/proposals/:id/reject`
+    pub fn reject_presence_proposal(&self, id: String, payload: Value) {
+        let ep = format!("/api/presence/proposals/{}/reject", encode_segment(&id));
+        self.presence_request("proposal_reject", Method::POST, ep, Some(payload), Duration::from_secs(10));
+    }
+
+    /// `POST /api/presence/outbox/dispatch`
+    pub fn dispatch_presence_outbox(&self, payload: Value) {
+        self.presence_request("outbox_dispatch", Method::POST, "/api/presence/outbox/dispatch".into(), Some(payload), Duration::from_secs(15));
+    }
+
+    /// `POST /api/presence/companion/evaluate`
+    pub fn evaluate_presence_companion(&self, payload: Value) {
+        self.presence_request("companion_evaluate", Method::POST, "/api/presence/companion/evaluate".into(), Some(payload), Duration::from_secs(10));
+    }
+
+    /// `GET /api/presence/outbox`
+    pub fn fetch_presence_outbox(&self) {
+        self.presence_request("outbox_get", Method::GET, "/api/presence/outbox".into(), None, Duration::from_secs(6));
+    }
+
+    /// `GET /api/presence/webhooks`
+    pub fn fetch_presence_webhooks(&self) {
+        self.presence_request("webhooks_get", Method::GET, "/api/presence/webhooks".into(), None, Duration::from_secs(6));
+    }
+
+    /// `GET /api/presence/webhooks/diagnostics`
+    pub fn fetch_presence_webhook_diagnostics(&self) {
+        self.presence_request("webhooks_diagnostics", Method::GET, "/api/presence/webhooks/diagnostics".into(), None, Duration::from_secs(6));
+    }
 }

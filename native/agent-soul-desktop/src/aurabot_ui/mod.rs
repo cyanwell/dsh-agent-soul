@@ -995,6 +995,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = AurabotStudioState::default();
         state.dirty = true;
+        use crate::aurabot_ui::state::TitleFilterVerdict;
         state.sim_result = Some(AurabotSimulateResult {
             ok: true,
             group_id: "100000001".into(),
@@ -1003,7 +1004,13 @@ mod tests {
             mode: "must".into(),
             reason: "被 @".into(),
             cleaned_reply_preview: Some("今天米饭挺香的呀".into()),
-            title_filter_verdict: "命中受控头衔「鱼」：显式 @ 按双冷却放行 1 次".into(),
+            title_filter_verdict: TitleFilterVerdict {
+                evaluated: true,
+                applies: true,
+                ignored: false,
+                from_filtered_title: Some("鱼".into()),
+                reason: "命中受控头衔「鱼」：显式 @ 按双冷却放行 1 次".into(),
+            },
         });
 
         let info = AurabotContextInfo {
@@ -1356,5 +1363,65 @@ mod tests {
         }
 
         set_active_theme(prev_theme);
+    }
+
+    #[test]
+    fn test_p3_simulate_verdict_struct_string_and_tts_12_fields() {
+        // 1. Structured object from Rust backend POST /simulate
+        let obj_json = serde_json::json!({
+            "ok": true,
+            "groupId": "100001",
+            "relevance": 0.9,
+            "reply": true,
+            "mode": "must",
+            "reason": "explicit mention",
+            "titleFilterVerdict": {
+                "evaluated": true,
+                "applies": true,
+                "ignored": false,
+                "fromFilteredTitle": "鱼",
+                "reason": "命中受控头衔「鱼」放行 1 次"
+            }
+        });
+        let sim_obj: AurabotSimulateResult = serde_json::from_value(obj_json).unwrap();
+        assert!(sim_obj.title_filter_verdict.evaluated);
+        assert!(sim_obj.title_filter_verdict.applies);
+        assert!(!sim_obj.title_filter_verdict.ignored);
+        assert!(sim_obj.title_filter_verdict.summary_text().contains("鱼"));
+
+        // 2. Legacy string fallback
+        let str_json = serde_json::json!({
+            "ok": true,
+            "titleFilterVerdict": "legacy-verdict"
+        });
+        let sim_str: AurabotSimulateResult = serde_json::from_value(str_json).unwrap();
+        assert_eq!(sim_str.title_filter_verdict.summary_text(), "legacy-verdict");
+
+        // 3. Full 12-field TTS preview payload
+        let mut st = AurabotStudioState::default();
+        st.tts_test_text = "测试语音".into();
+        st.draft_config.voice.http_url_template = "http://127.0.0.1:9999/say".into();
+        st.draft_config.voice.breeze_key_file = "breeze.key".into();
+        let payload = st.build_tts_test_payload();
+        for key in [
+            "text",
+            "engine",
+            "voice",
+            "rate",
+            "pitch",
+            "breezeMode",
+            "breezeUrl",
+            "breezeVoiceId",
+            "breezeVoiceIdEn",
+            "breezeVoiceIdJa",
+            "httpUrlTemplate",
+            "breezeKeyFile",
+        ] {
+            assert!(payload.get(key).is_some(), "missing TTS test key: {key}");
+        }
+        assert_eq!(payload["httpUrlTemplate"], "http://127.0.0.1:9999/say");
+        use crate::aurabot_ui::state::AsyncSlotState;
+        assert_eq!(st.mood_load_state, AsyncSlotState::Unloaded);
+        assert_eq!(st.capabilities_load_state, AsyncSlotState::Unloaded);
     }
 }

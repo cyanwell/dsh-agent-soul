@@ -143,4 +143,67 @@ impl ApiHub {
             send_ext(&tx_ext, &repaint, ApiExtEvent::MicroRigValidated(res));
         });
     }
+
+    fn live2d_request(
+        &self,
+        route: &'static str,
+        method: Method,
+        path: String,
+        payload: Option<Value>,
+        timeout: Duration,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = payload.map(|v| serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec()));
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(&cfg, method, &path, body, timeout).await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::Live2dRouteResult {
+                    route: route.to_string(),
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// `GET /api/live2d/models`
+    pub fn fetch_live2d_models(&self) {
+        self.live2d_request("models", Method::GET, "/api/live2d/models".into(), None, Duration::from_secs(6));
+    }
+
+    /// `POST /api/live2d/active`
+    pub fn select_live2d_active(&self, model_id: String) {
+        self.live2d_request(
+            "active",
+            Method::POST,
+            "/api/live2d/active".into(),
+            Some(json!({ "modelId": model_id })),
+            Duration::from_secs(6),
+        );
+    }
+
+    /// `POST /api/live2d/import`
+    pub fn start_live2d_import(&self, payload: Value) {
+        self.live2d_request("import_start", Method::POST, "/api/live2d/import".into(), Some(payload), Duration::from_secs(20));
+    }
+
+    /// `GET /api/live2d/import/:jobId`
+    pub fn fetch_live2d_import_job(&self, job_id: String) {
+        let ep = format!("/api/live2d/import/{}", encode_segment(&job_id));
+        self.live2d_request("import_status", Method::GET, ep, None, Duration::from_secs(6));
+    }
+
+    /// `POST /api/live2d/import/:jobId/cancel`
+    pub fn cancel_live2d_import_job(&self, job_id: String) {
+        let ep = format!("/api/live2d/import/{}/cancel", encode_segment(&job_id));
+        self.live2d_request("import_cancel", Method::POST, ep, Some(json!({})), Duration::from_secs(8));
+    }
+
+    /// `GET /api/live2d/runtime-status`
+    pub fn fetch_live2d_runtime_status(&self) {
+        self.live2d_request("runtime_status", Method::GET, "/api/live2d/runtime-status".into(), None, Duration::from_secs(6));
+    }
 }

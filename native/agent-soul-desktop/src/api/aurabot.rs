@@ -410,11 +410,15 @@ impl ApiHub {
 
     /// 触发纯 Rust TTS 语音合成试听测试（`POST /api/aurabot/rust/api/tts/test`）。
     pub fn test_aurabot_tts(&self, text: String) {
+        self.test_aurabot_tts_with_preview(serde_json::json!({ "text": text }));
+    }
+
+    /// 带完整 12 字段预览参数的纯 Rust TTS 试听（`POST /api/aurabot/rust/api/tts/test`）。
+    pub fn test_aurabot_tts_with_preview(&self, payload: Value) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
-        let body = serde_json::to_vec(&serde_json::json!({ "text": text }))
-            .unwrap_or_else(|_| b"{}".to_vec());
+        let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
         self.rt.spawn(async move {
             let res = request_json_lenient::<Value>(
                 &cfg,
@@ -425,6 +429,116 @@ impl ApiHub {
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustTtsTest(res));
+        });
+    }
+
+    /// 拉取统一情绪 SSOT 状态（`GET /api/aurabot/rust/api/mood`）。
+    pub fn fetch_aurabot_mood(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/aurabot/rust/api/mood",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustMood(res));
+        });
+    }
+
+    /// 轻推统一情绪 SSOT（`POST /api/aurabot/rust/api/mood/nudge`）。
+    pub fn nudge_aurabot_mood(&self, delta: i32, reason: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = serde_json::to_vec(&serde_json::json!({ "delta": delta, "reason": reason }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/mood/nudge",
+                Some(body),
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustMood(res));
+        });
+    }
+
+    /// 拉取日记状态与配置（`GET /api/aurabot/rust/api/diary`）。
+    pub fn fetch_aurabot_diary(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/aurabot/rust/api/diary",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustDiary(res));
+        });
+    }
+
+    /// 强制从磁盘重载 AuraBot 配置（`POST /api/aurabot/rust/api/reload`）。
+    pub fn reload_aurabot_config(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/reload",
+                Some(b"{}".to_vec()),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustReload(res));
+        });
+    }
+
+    /// 拉取 Tier 2 桥接与本地 5 槽位真实就绪状态（`GET /api/aurabot/rust/api/capabilities`）。
+    pub fn fetch_aurabot_capabilities(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/aurabot/rust/api/capabilities",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustCapabilities(res));
+        });
+    }
+
+    /// 拉取 Core QQ 通道概览（`GET /api/qq`）。
+    pub fn fetch_aurabot_qq(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/qq",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotQqOverview(res));
         });
     }
 

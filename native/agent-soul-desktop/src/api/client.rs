@@ -540,6 +540,25 @@ pub enum ApiExtEvent {
     AurabotRustStickers(Result<Value, String>),
     AurabotRustModules(Result<Value, String>),
     AurabotRustTtsTest(Result<Value, String>),
+    AurabotRustMood(Result<Value, String>),
+    AurabotRustDiary(Result<Value, String>),
+    AurabotRustReload(Result<Value, String>),
+    AurabotRustCapabilities(Result<Value, String>),
+    AurabotQqOverview(Result<Value, String>),
+    PresenceRouteResult {
+        route: String,
+        result: Result<Value, String>,
+    },
+    Live2dRouteResult {
+        route: String,
+        result: Result<Value, String>,
+    },
+    EchoWorkspaceAction {
+        action: String,
+        result: Result<Value, String>,
+    },
+    V3ArchitectureStatus(Result<Value, String>),
+    ThemeAuditResult(Result<Value, String>),
 
     // ── 14. v2.6.0 GitHub CLI 协作 / 在线主题商店 / Always-On Intent 情绪池 ──
     GithubStatus(Result<Value, String>),
@@ -5533,7 +5552,7 @@ pub(crate) fn build_theme_external_asset_payload(theme_id: &str, url: &str) -> V
 
 
 #[allow(dead_code)]
-fn coalesce_adjacent_turn_deltas(events: Vec<ApiExtEvent>) -> Vec<ApiExtEvent> {
+pub(super) fn coalesce_adjacent_turn_deltas(events: Vec<ApiExtEvent>) -> Vec<ApiExtEvent> {
     let mut coalesced: Vec<ApiExtEvent> = Vec::with_capacity(events.len());
     for event in events {
         if let Some(previous) = coalesced.last_mut() {
@@ -5662,8 +5681,8 @@ pub(super) fn send_ext_if_changed(
 /// - 支持多行 `data:` 拼接、忽略 `: comment` 心跳行与 `data: [DONE]`。
 #[allow(dead_code)]
 pub struct SseStreamParser {
-    buf: Vec<u8>,
-    scan_from: usize,
+    pub(super) buf: Vec<u8>,
+    pub(super) scan_from: usize,
 }
 
 
@@ -6120,14 +6139,14 @@ pub(super) fn extract_error_text(status: StatusCode, body: &[u8]) -> String {
 }
 
 
-fn confirmed_snapshot_id(v:&Value) -> Option<&str> {
+pub(super) fn confirmed_snapshot_id(v:&Value) -> Option<&str> {
     if !v.get("ok")?.as_bool()? {return None;}
     v.pointer("/snapshot/id").or_else(||v.pointer("/snapshot/snapshotId"))
         .and_then(Value::as_str).map(str::trim).filter(|id|!id.is_empty())
 }
 
 
-fn confirmed_probe(v:&Value)->bool {
+pub(super) fn confirmed_probe(v:&Value)->bool {
     v.get("ok").and_then(Value::as_bool)==Some(true) &&
         v.get("results").and_then(Value::as_object).is_some_and(|rows| !rows.is_empty() &&
             rows.values().all(|r|r.is_object()&&(r.get("ok").and_then(Value::as_bool).is_some()
@@ -6144,7 +6163,7 @@ fn catalogue_transport_error(error: &str) -> bool {
 }
 
 
-async fn read_catalogue<T, Fetch, Fut>(
+pub(super) async fn read_catalogue<T, Fetch, Fut>(
     request: &AtomicU64,
     mine: u64,
     delays: &[Duration],
@@ -6289,7 +6308,7 @@ async fn dial_loopback_http1(
 }
 
 
-async fn http_request_once(
+pub(super) async fn http_request_once(
     connect_addr: String,
     host_header: String,
     method_ref: Method,

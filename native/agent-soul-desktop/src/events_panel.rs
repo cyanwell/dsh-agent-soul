@@ -303,6 +303,10 @@ impl EventsPanelState {
         api.fetch_aurabot_rust_usage();
         api.fetch_aurabot_stickers();
         api.fetch_aurabot_modules();
+        api.fetch_aurabot_mood();
+        api.fetch_aurabot_diary();
+        api.fetch_aurabot_capabilities();
+        api.fetch_aurabot_qq();
         api.probe_qq_gateway();
         api.fetch_aurabot_status();
         api.fetch_presence_status();
@@ -586,36 +590,52 @@ impl EventsPanelState {
                 self.aurabot_studio.sim_busy = false;
                 match res {
                     Ok(val) if val.get("ok").and_then(Value::as_bool) == Some(true) => {
-                        if let Ok(mut parsed) =
-                            serde_json::from_value::<AurabotSimulateResult>(val.clone())
-                        {
-                            // 优先采用后端权威返回的 titleFilterVerdict；仅当后端未返回时才由前端本地兜底预演
-                            if parsed.title_filter_verdict.trim().is_empty() {
-                                let target_title =
-                                    self.aurabot_studio.draft_config.title_filter.title.trim();
-                                let sim_title = self.aurabot_studio.sim_sender_title.trim();
-                                if self.aurabot_studio.draft_config.title_filter.enabled
-                                    && !target_title.is_empty()
-                                    && sim_title == target_title
-                                {
-                                    parsed.title_filter_verdict = if self
-                                        .aurabot_studio
-                                        .sim_mentioned
-                                        && self.aurabot_studio.draft_config.title_filter.allow_at
+                        match serde_json::from_value::<AurabotSimulateResult>(val.clone()) {
+                            Ok(mut parsed) => {
+                                // 优先采用后端权威返回的 titleFilterVerdict；仅当后端未返回时才由前端本地兜底预演
+                                if parsed.title_filter_verdict.is_empty() {
+                                    let target_title =
+                                        self.aurabot_studio.draft_config.title_filter.title.trim();
+                                    let sim_title = self.aurabot_studio.sim_sender_title.trim();
+                                    if self.aurabot_studio.draft_config.title_filter.enabled
+                                        && !target_title.is_empty()
+                                        && sim_title == target_title
                                     {
-                                        format!(
-                                            "命中受控头衔「{target_title}」：显式 @ 按双冷却放行 1 次（出站剥反 @/引用）"
-                                        )
-                                    } else {
-                                        format!("命中受控头衔「{target_title}」：将被头衔过滤器静默拦截")
-                                    };
+                                        let allowed_at = self.aurabot_studio.sim_mentioned
+                                            && self
+                                                .aurabot_studio
+                                                .draft_config
+                                                .title_filter
+                                                .allow_at;
+                                        parsed.title_filter_verdict =
+                                            crate::aurabot_ui::state::TitleFilterVerdict {
+                                                evaluated: true,
+                                                applies: true,
+                                                ignored: !allowed_at,
+                                                from_filtered_title: Some(
+                                                    target_title.to_string(),
+                                                ),
+                                                reason: if allowed_at {
+                                                    format!(
+                                                        "命中受控头衔「{target_title}」：显式 @ 按双冷却放行 1 次（出站剥反 @/引用）"
+                                                    )
+                                                } else {
+                                                    format!("命中受控头衔「{target_title}」：将被头衔过滤器静默拦截")
+                                                },
+                                            };
+                                    }
                                 }
+                                self.aurabot_studio.sim_result = Some(parsed);
+                                self.aurabot_studio
+                                    .set_notice("离线推演完成（零真 QQ 发送）", false);
+                                None
                             }
-                            self.aurabot_studio.sim_result = Some(parsed);
-                            self.aurabot_studio
-                                .set_notice("离线推演完成（零真 QQ 发送）", false);
+                            Err(err) => {
+                                let msg = format!("离线推演响应反序列化失败: {err}");
+                                self.aurabot_studio.set_notice(msg.clone(), true);
+                                Some((msg, false))
+                            }
                         }
-                        None
                     }
                     Ok(val) => {
                         let msg = val
@@ -989,6 +1009,134 @@ impl EventsPanelState {
                     self.outbox = Some(o.clone());
                 }
                 None
+            }
+
+            ApiExtEvent::AurabotRustMood(res) => {
+                match res {
+                    Ok(val) if val.get("ok").and_then(Value::as_bool) != Some(false) => {
+                        self.aurabot_studio.mood_state = Some(val.clone());
+                        self.aurabot_studio.mood_load_state =
+                            crate::aurabot_ui::state::AsyncSlotState::Ready;
+                        None
+                    }
+                    Ok(val) => {
+                        let msg = val
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("读取统一情绪状态失败")
+                            .to_string();
+                        self.aurabot_studio.mood_load_state =
+                            crate::aurabot_ui::state::AsyncSlotState::Disconnected;
+                        self.aurabot_studio.set_notice(msg.clone(), true);
+                        Some((msg, false))
+                    }
+                    Err(e) => {
+                        let msg = format!("统一情绪状态请求失败: {e}");
+                        self.aurabot_studio.mood_load_state =
+                            crate::aurabot_ui::state::AsyncSlotState::Disconnected;
+                        self.aurabot_studio.set_notice(msg.clone(), true);
+                        Some((msg, false))
+                    }
+                }
+            }
+
+            ApiExtEvent::AurabotRustDiary(res) => {
+                match res {
+                    Ok(val) if val.get("ok").and_then(Value::as_bool) != Some(false) => {
+                        let empty = val
+                            .get("state")
+                            .and_then(|s| s.get("history"))
+                            .and_then(Value::as_array)
+                            .map(|a| a.is_empty())
+                            .unwrap_or(true);
+                        self.aurabot_studio.diary_state = Some(val.clone());
+                        self.aurabot_studio.diary_load_state = if empty {
+                            crate::aurabot_ui::state::AsyncSlotState::Empty
+                        } else {
+                            crate::aurabot_ui::state::AsyncSlotState::Ready
+                        };
+                        None
+                    }
+                    Ok(val) => {
+                        let msg = val
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("读取日记状态失败")
+                            .to_string();
+                        self.aurabot_studio.diary_load_state =
+                            crate::aurabot_ui::state::AsyncSlotState::Disconnected;
+                        self.aurabot_studio.set_notice(msg.clone(), true);
+                        Some((msg, false))
+                    }
+                    Err(e) => {
+                        self.aurabot_studio.diary_load_state =
+                            crate::aurabot_ui::state::AsyncSlotState::Disconnected;
+                        let msg = format!("日记状态请求失败: {e}");
+                        self.aurabot_studio.set_notice(msg.clone(), true);
+                        Some((msg, false))
+                    }
+                }
+            }
+
+            ApiExtEvent::AurabotRustReload(res) => match res {
+                Ok(val) if val.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    if let Some(cfg_node) = val.get("config") {
+                        if let Ok(pub_cfg) =
+                            serde_json::from_value::<AurabotPublicConfigView>(cfg_node.clone())
+                        {
+                            self.aurabot_studio.apply_remote_config(pub_cfg);
+                        }
+                    }
+                    let msg = "已从磁盘强制重载 AuraBot 配置".to_string();
+                    self.aurabot_studio.set_notice(msg.clone(), false);
+                    Some((msg, true))
+                }
+                Ok(val) => {
+                    let msg = val
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("重载 AuraBot 配置失败")
+                        .to_string();
+                    self.aurabot_studio.set_notice(msg.clone(), true);
+                    Some((msg, false))
+                }
+                Err(e) => {
+                    let msg = format!("重载 AuraBot 配置失败: {e}");
+                    self.aurabot_studio.set_notice(msg.clone(), true);
+                    Some((msg, false))
+                }
+            },
+
+            ApiExtEvent::AurabotRustCapabilities(res) => {
+                match res {
+                    Ok(val) if val.get("ok").and_then(Value::as_bool) != Some(false) => {
+                        self.aurabot_studio.capabilities_state = Some(val.clone());
+                        self.aurabot_studio.capabilities_load_state =
+                            crate::aurabot_ui::state::AsyncSlotState::Ready;
+                        None
+                    }
+                    _ => {
+                        self.aurabot_studio.capabilities_load_state =
+                            crate::aurabot_ui::state::AsyncSlotState::Disconnected;
+                        None
+                    }
+                }
+            }
+
+            ApiExtEvent::AurabotQqOverview(res) => {
+                match res {
+                    Ok(val) if val.get("ok").and_then(Value::as_bool) != Some(false) => {
+                        self.aurabot_studio.qq_state = Some(val.clone());
+                        self.aurabot_studio.qq_load_state =
+                            crate::aurabot_ui::state::AsyncSlotState::Ready;
+                        None
+                    }
+                    _ => {
+                        self.aurabot_studio.qq_load_state =
+                            crate::aurabot_ui::state::AsyncSlotState::Disconnected;
+                        None
+                    }
+                }
             }
 
             ApiExtEvent::PresenceStatus(res) => {
@@ -1939,7 +2087,11 @@ fn render_aurabot_studio_tab(
             }
             AurabotStudioAction::TestTts(text) => {
                 state.aurabot_studio.tts_test_busy = true;
-                api.test_aurabot_tts(text);
+                let mut payload = state.aurabot_studio.build_tts_test_payload();
+                if !text.trim().is_empty() {
+                    payload["text"] = Value::String(text.trim().to_string());
+                }
+                api.test_aurabot_tts_with_preview(payload);
             }
             AurabotStudioAction::TestSendOwner => {
                 state.aurabot_action_busy = true;

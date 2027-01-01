@@ -1560,6 +1560,100 @@ pub struct AurabotSimulateRequest {
     pub is_group: bool,
 }
 
+/// UI 宪法 Rule 9：异步 6 态诚实枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AsyncSlotState {
+    #[default]
+    Unloaded,
+    Empty,
+    TrueZero,
+    Disconnected,
+    Cached,
+    Ready,
+}
+
+impl AsyncSlotState {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Unloaded => "未加载",
+            Self::Empty => "空",
+            Self::TrueZero => "真零",
+            Self::Disconnected => "未连接",
+            Self::Cached => "缓存",
+            Self::Ready => "已就绪",
+        }
+    }
+}
+
+/// 离线模拟推演中的头衔过滤结构化判定（对齐 Rust `agent-soul-aurabot` `POST /simulate` 返回）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TitleFilterVerdict {
+    pub evaluated: bool,
+    pub applies: bool,
+    pub ignored: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_filtered_title: Option<String>,
+    pub reason: String,
+}
+
+impl TitleFilterVerdict {
+    pub fn is_empty(&self) -> bool {
+        !self.evaluated
+            && !self.applies
+            && !self.ignored
+            && self
+                .from_filtered_title
+                .as_deref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+            && self.reason.trim().is_empty()
+    }
+
+    pub fn summary_text(&self) -> String {
+        let r = self.reason.trim();
+        if !r.is_empty() {
+            return r.to_string();
+        }
+        if self.ignored {
+            if let Some(ref t) = self.from_filtered_title {
+                return format!("命中受控头衔「{t}」：静默拦截");
+            }
+            return "命中头衔过滤规则：静默拦截".to_string();
+        }
+        if self.applies {
+            if let Some(ref t) = self.from_filtered_title {
+                return format!("命中受控头衔「{t}」：按规则放行");
+            }
+            return "已应用头衔过滤规则：放行".to_string();
+        }
+        if self.evaluated {
+            return "未命中受控头衔".to_string();
+        }
+        String::new()
+    }
+}
+
+/// 兼容结构化对象 `TitleFilterVerdict`、旧版字符串以及 `null` 的反序列化器。
+fn de_title_filter_verdict<'de, D>(deserializer: D) -> Result<TitleFilterVerdict, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::Null => Ok(TitleFilterVerdict::default()),
+        Value::String(s) => Ok(TitleFilterVerdict {
+            evaluated: !s.trim().is_empty(),
+            reason: s,
+            ..Default::default()
+        }),
+        Value::Object(_) => serde_json::from_value(val).map_err(serde::de::Error::custom),
+        other => Err(serde::de::Error::custom(format!(
+            "titleFilterVerdict 类型异常，期望对象或字符串，实际为 {other}"
+        ))),
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AurabotSimulateResult {
@@ -1570,7 +1664,8 @@ pub struct AurabotSimulateResult {
     pub mode: String,
     pub reason: String,
     pub cleaned_reply_preview: Option<String>,
-    pub title_filter_verdict: String,
+    #[serde(default, deserialize_with = "de_title_filter_verdict")]
+    pub title_filter_verdict: TitleFilterVerdict,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1698,6 +1793,16 @@ pub struct AurabotStudioState {
     pub chat_logs: Vec<AurabotLogEntry>,
     pub stickers: Vec<AurabotStickerView>,
     pub modules: Vec<AurabotModuleView>,
+
+    // P3: 统一情绪 SSOT / 日记 / Tier 2 能力健康 / QQ 状态（异步 6 态诚实）
+    pub mood_state: Option<Value>,
+    pub mood_load_state: AsyncSlotState,
+    pub diary_state: Option<Value>,
+    pub diary_load_state: AsyncSlotState,
+    pub capabilities_state: Option<Value>,
+    pub capabilities_load_state: AsyncSlotState,
+    pub qq_state: Option<Value>,
+    pub qq_load_state: AsyncSlotState,
 
     // 交互筛选与表单草稿
     pub new_allowed_group: String,
@@ -1884,6 +1989,14 @@ impl Default for AurabotStudioState {
             chat_logs: Vec::new(),
             stickers: Vec::new(),
             modules: default_modules,
+            mood_state: None,
+            mood_load_state: AsyncSlotState::Unloaded,
+            diary_state: None,
+            diary_load_state: AsyncSlotState::Unloaded,
+            capabilities_state: None,
+            capabilities_load_state: AsyncSlotState::Unloaded,
+            qq_state: None,
+            qq_load_state: AsyncSlotState::Unloaded,
             new_allowed_group: String::new(),
             new_allowed_private: String::new(),
             new_title_group: String::new(),
@@ -1942,6 +2055,25 @@ impl Default for AurabotStudioState {
 }
 
 impl AurabotStudioState {
+    /// 构建完整 12 字段 `POST /api/aurabot/rust/api/tts/test` 试听参数。
+    pub fn build_tts_test_payload(&self) -> Value {
+        let v = &self.draft_config.voice;
+        json!({
+            "text": self.tts_test_text.trim(),
+            "engine": v.engine,
+            "voice": v.voice,
+            "rate": v.rate,
+            "pitch": v.pitch,
+            "breezeMode": v.breeze_mode,
+            "breezeUrl": v.breeze_url,
+            "breezeVoiceId": v.breeze_voice_id,
+            "breezeVoiceIdEn": v.breeze_voice_id_en,
+            "breezeVoiceIdJa": v.breeze_voice_id_ja,
+            "httpUrlTemplate": v.http_url_template,
+            "breezeKeyFile": v.breeze_key_file,
+        })
+    }
+
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
     }

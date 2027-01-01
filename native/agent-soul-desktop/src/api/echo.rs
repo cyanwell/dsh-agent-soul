@@ -1293,4 +1293,125 @@ impl ApiHub {
             notify_repaint(&repaint);
         });
     }
+
+    /// `GET /api/echo/workspace?workflow=1`
+    pub fn fetch_echo_workspace_workflow(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/echo/workspace?workflow=1",
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::EchoWorkspaceAction {
+                    action: "workflow".to_string(),
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// `POST /api/echo/workspace/inspect`
+    pub fn echo_workspace_inspect(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/echo/workspace/inspect",
+                Some(body),
+                Duration::from_secs(10),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::EchoWorkspaceAction {
+                    action: "inspect".to_string(),
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// `POST /api/echo/workspace/study`
+    pub fn echo_workspace_study(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/echo/workspace/study",
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::EchoWorkspaceAction {
+                    action: "study".to_string(),
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// `POST /api/echo/workspace/compare`
+    pub fn echo_workspace_compare(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/echo/workspace/compare",
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::EchoWorkspaceAction {
+                    action: "compare".to_string(),
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// `GET /api/v3/architecture/status`
+    pub fn fetch_v3_architecture_status(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/v3/architecture/status",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::V3ArchitectureStatus(res));
+        });
+    }
 }

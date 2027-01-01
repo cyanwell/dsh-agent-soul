@@ -372,10 +372,11 @@ pub fn render_offline_simulator(
                     false,
                 );
                 if !res.title_filter_verdict.is_empty() {
+                    let verdict_text = res.title_filter_verdict.summary_text();
                     semantic_chip(
                         ui,
                         &tp,
-                        &res.title_filter_verdict,
+                        &verdict_text,
                         tp.accent_highlight,
                         false,
                     );
