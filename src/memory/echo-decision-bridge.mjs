@@ -241,18 +241,32 @@ function isDerivedFromRetiredRoot(item, retiredEpochsBySource, itemEpoch = null)
   const isRetiredKey = (k, refEpoch = null) => {
     if (!k || !retiredMap.has(k)) return false;
     const retiredAt = retiredMap.get(k);
-    // Revision-aware retirement: a newer revision (effEpoch > retiredAt) supersedes the retired revision
-    // unless explicitly referencing the retired revision or an older one.
     if (retiredAt === Infinity) return true;
-    const compareEpoch = refEpoch !== null ? refEpoch : effEpoch;
-    return compareEpoch <= retiredAt;
+    // NEW-01: An unversioned parent/origin reference MUST NOT inherit the descendant's
+    // newer epoch (fail-closed: a newer summary cannot resurrect a retired ancestor
+    // unless it explicitly pins a strictly newer revision proof!).
+    if (refEpoch === null) return true;
+    return refEpoch <= retiredAt;
   };
 
-  const selfOrigin = item.originRootId ?? item.contextEvidence?.originRootId ?? item.derivedFrom;
-  if (typeof selfOrigin === 'string' && isRetiredKey(selfOrigin.trim())) return true;
-
   const key = extractStructuredKey(item);
-  if (key && isRetiredKey(key)) return true;
+  // Same-key revision-aware self check: newer revision of the SAME key supersedes older retired revision.
+  if (key && retiredMap.has(key)) {
+    const retiredAt = retiredMap.get(key);
+    if (retiredAt === Infinity || effEpoch <= retiredAt) return true;
+  }
+
+  // Origin reference: if it names a different root key, never let descendant epoch override a retired origin
+  // unless an explicit originEpoch/originRevision strictly exceeds retiredAt.
+  const selfOrigin = item.originRootId ?? item.contextEvidence?.originRootId ?? item.derivedFrom;
+  if (typeof selfOrigin === 'string' && selfOrigin.trim()) {
+    const originKey = selfOrigin.trim();
+    const rawOriginEp = item.originEpoch ?? item.originRevision ?? item.contextEvidence?.originEpoch ?? item.contextEvidence?.originRevision;
+    const originEpoch = (rawOriginEp !== undefined && rawOriginEp !== null && Number.isSafeInteger(Number(rawOriginEp)) && Number(rawOriginEp) > 0)
+      ? Number(rawOriginEp)
+      : (originKey === key ? effEpoch : null);
+    if (isRetiredKey(originKey, originEpoch)) return true;
+  }
 
   const parents = item.contextEvidence?.parents ?? item.parents ?? [];
   if (Array.isArray(parents)) {
@@ -552,6 +566,21 @@ export function enforceMandatoryExclusions(candidates, { nowMs = Date.now(), per
     if (prev === undefined || val > prev) retiredEpochsBySource.get(s).set(k, val);
   }
 
+  const recordRetiredKeys = (item, fallbackEpoch = Infinity) => {
+    const s = String(item?.echoSourceId ?? item?.sourceId ?? '').trim();
+    if (!s) return;
+    const ep = safePositiveEpoch(item) ?? fallbackEpoch;
+    if (!retiredEpochsBySource.has(s)) retiredEpochsBySource.set(s, new Map());
+    const m = retiredEpochsBySource.get(s);
+    for (const k of [extractStructuredKey(item), item.ptr, item.originRootId]) {
+      if (typeof k === 'string' && k.trim()) {
+        const clean = k.trim();
+        const prev = m.get(clean);
+        if (prev === undefined || ep > prev) m.set(clean, ep);
+      }
+    }
+  };
+
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
     if (!item || typeof item !== 'object') continue;
@@ -561,12 +590,16 @@ export function enforceMandatoryExclusions(candidates, { nowMs = Date.now(), per
       if (!allowed) {
         vetoIndices.add(i);
         vetoed.push({ index: i, id: item.ptr ?? item.key ?? `idx:${i}`, reason: 'permit_denied', lane: isHardEvidenceFact(item, { permit }) ? 'hard' : 'soft' });
+        // P1-02: Record denied/revoked root BEFORE continuing so derived summaries are also vetoed!
+        if (isHardEvidenceFact(item, { permit })) recordRetiredKeys(item, safePositiveEpoch(item) ?? Infinity);
         continue;
       }
     }
     if (item.accessDenied === true || item.readable === false || item.private === true) {
       vetoIndices.add(i);
       vetoed.push({ index: i, id: item.ptr ?? item.key ?? `idx:${i}`, reason: 'access_denied', lane: isHardEvidenceFact(item) ? 'hard' : 'soft' });
+      // P1-02: Record access-denied structured root BEFORE continuing!
+      if (isHardEvidenceFact(item)) recordRetiredKeys(item, safePositiveEpoch(item) ?? Infinity);
       continue;
     }
     if (isHardEvidenceFact(item, { permit })) {
@@ -574,15 +607,7 @@ export function enforceMandatoryExclusions(candidates, { nowMs = Date.now(), per
       if (life.state === 'retired' || life.state === 'denied') {
         vetoIndices.add(i);
         vetoed.push({ index: i, id: item.ptr ?? extractStructuredKey(item) ?? `idx:${i}`, reason: life.reason, lane: 'hard' });
-        const s = String(item.echoSourceId ?? item.sourceId).trim();
-        const ep = safePositiveEpoch(item);
-        if (!retiredEpochsBySource.has(s)) retiredEpochsBySource.set(s, new Map());
-        for (const k of [extractStructuredKey(item), item.ptr, item.originRootId]) {
-          if (typeof k === 'string' && k.trim()) {
-            const prev = retiredEpochsBySource.get(s).get(k.trim());
-            if (prev === undefined || ep > prev) retiredEpochsBySource.get(s).set(k.trim(), ep);
-          }
-        }
+        recordRetiredKeys(item);
       }
     }
   }
@@ -600,15 +625,7 @@ export function enforceMandatoryExclusions(candidates, { nowMs = Date.now(), per
       if (!isDerivedFromRetiredRoot(item, retiredEpochsBySource)) continue;
       vetoIndices.add(i);
       vetoed.push({ index: i, id: item.ptr ?? extractStructuredKey(item) ?? `idx:${i}`, reason: 'ancestor_revoked', lane: 'hard' });
-      const s = String(item.echoSourceId ?? item.sourceId).trim();
-      const ep = safePositiveEpoch(item);
-      if (!retiredEpochsBySource.has(s)) retiredEpochsBySource.set(s, new Map());
-      for (const k of [extractStructuredKey(item), item.ptr, item.originRootId]) {
-        if (typeof k === 'string' && k.trim()) {
-          const prev = retiredEpochsBySource.get(s).get(k.trim());
-          if (prev === undefined || ep > prev) retiredEpochsBySource.get(s).set(k.trim(), ep);
-        }
-      }
+      recordRetiredKeys(item);
       changed = true;
     }
   }

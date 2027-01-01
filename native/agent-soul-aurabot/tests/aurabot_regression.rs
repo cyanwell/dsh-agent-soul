@@ -3926,6 +3926,25 @@ async fn test_p3_emotion_tts_modules_imagegen_persona_memory() {
         Some("TTS_PREVIEW_ORIGIN_OVERRIDE_FORBIDDEN")
     );
 
+    // Cloud mode must also reject loopback breezeUrl overrides (prevents leaking cloud creds to arbitrary local port)
+    let (st, bad_cloud_loopback) = call(
+        Method::POST,
+        "/aurabot/api/tts/test",
+        Some(json!({
+            "text": "cloud loopback check",
+            "engine": "breeze",
+            "breezeMode": "cloud",
+            "breezeUrl": "http://127.0.0.1:19999",
+            "breezeVoiceId": "v1"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_cloud_loopback["code"].as_str(),
+        Some("TTS_PREVIEW_ORIGIN_OVERRIDE_FORBIDDEN")
+    );
+
     let (st, bad_kf) = call(
         Method::POST,
         "/aurabot/api/tts/test",

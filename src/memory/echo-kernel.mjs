@@ -2826,11 +2826,11 @@ export function createEchoMemoryKernel(options = {}) {
         }
       }
       if (stagedPageIns.length > 0 && decisionGate.mode === 'live-guarded' && decisionGateResult) {
-        const survivingIds = new Set(filtered.map((it) => it.ptr || it.key || it.id).filter(Boolean));
+        // P1-03: Match staged cold pages by source-qualified `evidenceIdentity()` (never bare ptr/id).
+        const survivingIds = new Set(filtered.map(evidenceIdentity));
         for (let i = stagedPageIns.length - 1; i >= 0; i -= 1) {
           const sp = stagedPageIns[i];
-          const spId = sp.ptr || sp.id;
-          if (!spId || !survivingIds.has(spId)) {
+          if (!survivingIds.has(evidenceIdentity(sp))) {
             rejectedColdPageIns.push({ ptr: sp.ptr, sourceId: sp.sourceId, code: 'ECHO_DECISION_VETOED', reason: 'decision_gate_excluded' });
             stagedPageIns.splice(i, 1);
           }

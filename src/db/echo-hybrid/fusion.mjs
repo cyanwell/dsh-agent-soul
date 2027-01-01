@@ -146,14 +146,27 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
     const promotedFromText = promotedFrom && rowById.has(Number(promotedFrom))
       ? String(rowById.get(Number(promotedFrom)).text || '')
       : '';
+    const ledgerSourceId = (typeof opts.echoSourceId === 'string' && opts.echoSourceId.trim())
+      ? opts.echoSourceId.trim()
+      : '__mo_ledger__';
+    const ledgerEpoch = Number.isSafeInteger(Number(row.epoch ?? row.revision)) && Number(row.epoch ?? row.revision) > 0
+      ? Number(row.epoch ?? row.revision)
+      : (Number.isSafeInteger(rowId) && rowId > 0 ? rowId : 1);
     return {
       key: 'mo:' + rowId,
       kind: 'mo_ledger',
       surface: 'ledger',
       ptr: '墨:' + rowId,
+      factKey: 'mo:' + rowId,
+      echoSourceId: ledgerSourceId,
+      sourceId: ledgerSourceId,
+      epoch: ledgerEpoch,
+      revision: ledgerEpoch,
+      structuredEvidence: true,
       rowId,
       ledgerType: row.type,
       t: row.t,
+      validFrom: row.t || null,
       by: row.by,
       ref: row.ref || null,
       feel: safeFeel,
@@ -166,6 +179,7 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
       supersededBy: supRec ? resolveSupersedeTarget(supersededMap, rowId) : null,
       validUntil: supRec ? supRec.validUntil : null,
       supersedeReason: supRec ? supRec.reason : null,
+      ...(promotedFrom ? { parents: [{ key: '墨:' + promotedFrom, ptr: '墨:' + promotedFrom }] } : {}),
       ...(isAppendOnlyLedgerRow(row) && supersededMap.has(rowId) ? { appendOnlySupersedeBlocked: true } : {}),
       promotedFromSupersede: promotedFrom,
       promotedFromText,

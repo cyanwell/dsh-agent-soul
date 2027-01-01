@@ -1973,10 +1973,18 @@ export function createLive2dPetController(options = {}) {
 
           try {
             persistCatalogIfEnabled();
+            if (stagedResult && typeof stagedResult.finalizeCommit === 'function') {
+              await stagedResult.finalizeCommit();
+            }
           } catch {
             models.delete(entry.id);
             inMemoryAssetBytes.delete(entry.id);
-            if (modelsRootDir && committed.persistedAsset) {
+            if (stagedResult && typeof stagedResult.restoreBackup === 'function') {
+              const restored = await stagedResult.restoreBackup();
+              if (!restored && modelsRootDir && committed.persistedAsset) {
+                try { fs.rmSync(path.join(modelsRootDir, newModelId), { recursive: true, force: true }); } catch {}
+              }
+            } else if (modelsRootDir && committed.persistedAsset) {
               try { fs.rmSync(path.join(modelsRootDir, newModelId), { recursive: true, force: true }); } catch {}
             }
             await invokeCleanupSafely(stagedResult);

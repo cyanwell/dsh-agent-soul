@@ -28,6 +28,9 @@ import {
 import { planContinuation } from '../src/memory/echo-continuation.mjs';
 import { createEchoMemoryKernel } from '../src/memory/echo-kernel.mjs';
 import { evaluateCragGate } from '../src/db/echo-hybrid/crag.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { migrate } from '../src/db/migrate.mjs';
+import { buildSearchText } from '../src/db/index.mjs';
 
 test('1a. echo-decision-bridge: ERB1 default OFF & mode contract', () => {
   assert.equal(DEFAULT_ERB1_ENABLED, false);
@@ -189,6 +192,21 @@ test('1c. P1-02: circuit-breaker trips on timeoutMs, REBUILD_REQUIRED & invalid 
   assert.equal(rBad.diagnostics.degraded, true);
   assert.equal(rBad.diagnostics.reason, 'INVALID_SNAPSHOT');
   assert.deepEqual(rBad.items.map((x) => x.ptr), ['log:s1#seq=99']);
+
+  // P1-02 degraded multi-hop: permit_denied root MUST be recorded BEFORE skipping so derived summaries are also vetoed!
+  const degradedChainGate = createDecisionGate({
+    mode: 'live-guarded',
+    failureThreshold: 1,
+    kernelEvaluate: async () => ({ ok: false, error: 'REBUILD_REQUIRED' }),
+  });
+  const rDegradedChain = await degradedChainGate.apply([
+    { kind: 'mo_ledger', ptr: '墨:200', factKey: 'chain.a', echoSourceId: 'src-d', epoch: 1, validFrom: Date.now() - 1000, text: 'A denied' },
+    { kind: 'mo_ledger', ptr: '墨:201', factKey: 'chain.b', echoSourceId: 'src-d', epoch: 2, parents: ['chain.a'], validFrom: Date.now() - 500, text: 'B unversioned parent ref to A' },
+    { kind: 'mo_ledger', ptr: '墨:202', factKey: 'chain.c', echoSourceId: 'src-d', epoch: 3, parents: ['chain.b'], validFrom: Date.now() - 100, text: 'C derived from B' },
+    { kind: 'echo_word', ptr: 'log:s1#seq=203', text: '普通软对话保持 Fail-Open' },
+  ], { permit: (item) => item.ptr !== '墨:200' });
+  assert.equal(rDegradedChain.diagnostics.degraded, true);
+  assert.deepEqual(rDegradedChain.items.map((x) => x.ptr), ['log:s1#seq=203'], 'degraded permit_denied must transitively veto B & C even with higher descendant epochs');
 });
 
 test('1d. P2-01: revision-aware revocation and deterministic primary-evidence folding', async () => {
@@ -238,6 +256,44 @@ test('1d. P2-01: revision-aware revocation and deterministic primary-evidence fo
     },
   ], { nowMs });
   assert.deepEqual(foldRes.items.map((x) => x.ptr), ['log:s1#seq=19'], 'authoritative original must win over earlier-listed derived summary');
+
+  // NEW-01 mixed-revision: unversioned parent ref MUST NOT inherit descendant's higher epoch,
+  // while an explicitly versioned parent ref pointing to the live epoch=2 revision survives.
+  const mixedRes = await gate.apply([
+    {
+      kind: 'context_evidence',
+      ptr: 'log:s1#seq=30',
+      contextEvidence: { key: 'parent.x', from: nowMs - 10_000, state: 'revoked' },
+      echoSourceId: 'src-m',
+      epoch: 1,
+      text: 'X@1 已撤回',
+    },
+    {
+      kind: 'context_evidence',
+      ptr: 'log:s1#seq=31',
+      contextEvidence: { key: 'parent.x', from: nowMs - 5_000, state: 'active' },
+      echoSourceId: 'src-m',
+      epoch: 2,
+      text: 'X@2 有效更正',
+    },
+    {
+      kind: 'context_evidence',
+      ptr: 'log:s1#seq=32',
+      contextEvidence: { key: 'child.unversioned', from: nowMs - 2_000, state: 'active', parents: ['parent.x'] },
+      echoSourceId: 'src-m',
+      epoch: 5,
+      text: '未指定父版本的摘要不得复活已撤回 X@1',
+    },
+    {
+      kind: 'context_evidence',
+      ptr: 'log:s1#seq=33',
+      contextEvidence: { key: 'child.versioned', from: nowMs - 2_000, state: 'active', parents: [{ key: 'parent.x', epoch: 2 }] },
+      echoSourceId: 'src-m',
+      epoch: 5,
+      text: '显式绑定 X@2 的摘要保留',
+    },
+  ], { nowMs });
+  assert.deepEqual(mixedRes.items.map((x) => x.ptr), ['log:s1#seq=31', 'log:s1#seq=33']);
 });
 
 test('1e. P2-02: crag OOV relief refuses unattributed fragments missing echoSourceId', () => {
@@ -407,14 +463,65 @@ test('4. echo-kernel exposes decisionGate diagnostics and default ERB1=false', a
   assert.equal(st.circuitOpen, false);
 });
 
-test('5. P1-03: echo-kernel filters stagedPageIns to exact survivors and bypasses dedup cache in live-guarded mode', async () => {
-  // Verify static contract: cleanResultItem preserves epoch/ancestry/lifecycle metadata and
-  // echo-kernel guards both stagedPageIns and dedup cache against live-guarded bypass.
-  const hybridIndexSrc = fs.readFileSync(new URL('../src/db/echo-hybrid/index.mjs', import.meta.url), 'utf8');
-  for (const field of ['epoch', 'originRootId', 'derivedFrom', 'isDerivedSummary', 'parents', 'contextEvidence', 'revoked']) {
-    assert.ok(hybridIndexSrc.includes(`item.${field}`), `cleanResultItem must preserve ${field}`);
-  }
-  const kernelSrc = fs.readFileSync(new URL('../src/memory/echo-kernel.mjs', import.meta.url), 'utf8');
-  assert.ok(kernelSrc.includes('ECHO_DECISION_VETOED'), 'stagedPageIns must drop vetoed entries');
-  assert.ok(kernelSrc.includes('guardedBypassCache'), 'dedup cache must bypass in live-guarded mode');
+test('5. P1-03: runtime kernel.recall filters stagedPageIns by evidenceIdentity and bypasses dedup cache in live-guarded mode', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'echo-p103-rt-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  migrate(db);
+  const now = '2027-01-01T00:00:00.000Z';
+  db.prepare(`
+    INSERT INTO echo_index_sources
+    (echo_source_id, source_path, source_version, namespace, generation, state, cursor_seq, cursor_json,
+     words_count, summaries_count, src_seq_count, source_sha256, source_bytes, built_at, imported_at, importer)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  `).run('src-rt', '/synthetic', 'echo-index/1', 'log', 1, 'committed', 1, '{}', 1, 0, 0, 'a'.repeat(64), 100, now, now, 'test');
+  const txt = '星海数据库迁移端口已确认为 7310';
+  db.prepare(`
+    INSERT INTO echo_words (echo_source_id, word_ord, src_line, t, session, ws, seq, turn, log, role, kind, len, truncated, text, content_hash, content_class)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  `).run('src-rt', 0, 1, now, 's1', 'default', 1, 1, 'log', 'user', 'say', txt.length, 0, txt, 'b'.repeat(64), 'dialogue');
+  db.prepare(`
+    INSERT INTO echo_words_fts (search_text, raw_text, echo_source_id, word_ord, session, seq)
+    VALUES (?,?,?,?,?,?)
+  `).run(buildSearchText(txt).searchText, txt, 'src-rt', 0, 's1', 1);
+  const moInfo = db.prepare(`
+    INSERT INTO mo_ledger (t, type, text, by, actor_session, ref, feel, by_user)
+    VALUES (?,?,?,?,?,?,?,?)
+  `).run(now, 'fact', '星海数据库迁移已批准使用 7310 端口', 'owner', 's1', 'log:s1#seq=1', null, 1);
+  const moPtr = `墨:${Number(moInfo.lastInsertRowid)}`;
+
+  let allowMo = true;
+  const kernel = createEchoMemoryKernel({
+    dataDir: dir,
+    db,
+    enableVector: false,
+    config: { echo: { decisionGate: { mode: 'live-guarded' } } },
+    decisionGate: { mode: 'live-guarded', permit: (item) => (allowMo ? true : item.ptr !== moPtr) },
+  });
+  t.after(() => kernel.close());
+
+  const r1 = await kernel.recall({
+    sessionId: 's1',
+    query: '星海数据库迁移 7310 端口',
+    enableVector: false,
+    pagedOutPtrs: ['log:s1#seq=1'],
+    limit: 6,
+  });
+  assert.equal(r1.ok, true);
+  assert.ok(r1.results.some((x) => x.ptr === moPtr), 'first recall allows permitted mo_ledger item');
+  assert.equal(r1.results.find((x) => x.ptr === moPtr)?.structuredEvidence, true, 'fusion.mjs must tag mo_ledger with hard-lane structuredEvidence');
+
+  // Toggle permit to deny moPtr; dedup cache MUST NOT serve stale r1 hit!
+  allowMo = false;
+  const r2 = await kernel.recall({
+    sessionId: 's1',
+    query: '星海数据库迁移 7310 端口',
+    enableVector: false,
+    pagedOutPtrs: ['log:s1#seq=1'],
+    limit: 6,
+  });
+  assert.equal(r2.cacheHit ?? false, false, 'live-guarded recall must bypass dedup cache');
+  assert.ok(!r2.results.some((x) => x.ptr === moPtr), 'newly denied mo_ledger item must be excluded immediately');
+  assert.ok(r2.stagedPageIns.every((sp) => sp.ptr !== moPtr), 'stagedPageIns must not contain vetoed item');
 });

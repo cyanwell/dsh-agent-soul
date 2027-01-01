@@ -1246,7 +1246,7 @@ fn pick_image_model(ig: &crate::config::ImageGenConfig) -> String {
 /// OpenAI 兼容生图客户端（零硬编码密钥，支持多模型池 / `output_format: "gif"`）。
 #[derive(Debug, Clone)]
 pub struct ImageGenClient {
-    http: reqwest::Client,
+    http: Result<reqwest::Client, String>,
 }
 
 impl Default for ImageGenClient {
@@ -1261,8 +1261,12 @@ impl ImageGenClient {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(120))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .map_err(|e| format!("IMAGEGEN_HTTP_CLIENT_INIT_ERR: {e}"));
         Self { http }
+    }
+
+    fn client(&self) -> Result<&reqwest::Client, String> {
+        self.http.as_ref().map_err(Clone::clone)
     }
 
     /// 仅解析明确绑定至 `custom` provider 的独立凭据（P1-04：绝不向任意第三方 custom URL 透传共享/回退密钥）。
@@ -1420,7 +1424,7 @@ impl ImageGenClient {
                 )
             });
         let resp = self
-            .http
+            .client()?
             .post(format!("{trimmed}/v1/images/generations"))
             .json(&json!({
                 "prompt": req.prompt.trim(),
@@ -1519,7 +1523,7 @@ impl ImageGenClient {
         }
         let key_slice = [api_key.as_str()];
         let resp = self
-            .http
+            .client()?
             .post(&endpoint)
             .header("Authorization", format!("Bearer {api_key}"))
             .json(&payload)
@@ -1625,6 +1629,7 @@ impl ImageGenClient {
             u
         };
 
+        let client = self.client()?;
         let mut builder = if method_is_post {
             if ig.custom.body_type.eq_ignore_ascii_case("form") {
                 let mut pairs = Vec::with_capacity(ig.custom.params.len());
@@ -1638,7 +1643,7 @@ impl ImageGenClient {
                         ));
                     }
                 }
-                self.http
+                client
                     .post(&target_url)
                     .header("Content-Type", "application/x-www-form-urlencoded")
                     .body(pairs.join("&"))
@@ -1656,10 +1661,10 @@ impl ImageGenClient {
                         }
                     }
                 }
-                self.http.post(&target_url).json(&Value::Object(map))
+                client.post(&target_url).json(&Value::Object(map))
             }
         } else {
-            self.http.get(&target_url)
+            client.get(&target_url)
         };
         if let Some(ref key) = api_key {
             builder = builder.header("Authorization", format!("Bearer {key}"));
@@ -1712,7 +1717,7 @@ impl ImageGenClient {
             let trimmed = val.trim();
             if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
                 let dl = self
-                    .http
+                    .client()?
                     .get(trimmed)
                     .send()
                     .await
@@ -1765,7 +1770,7 @@ impl ImageGenClient {
                 .map_err(|e| format!("解码 b64_json 失败: {e}"))
         } else if let Some(url) = first.get("url").and_then(Value::as_str) {
             let dl = self
-                .http
+                .client()?
                 .get(url)
                 .send()
                 .await
@@ -1832,6 +1837,7 @@ impl ImageGenClient {
             });
 
         let api_key = Self::resolve_api_key_in_dir(cfg, aurabot_dir);
+        let client = self.client()?;
         let mut builder = if use_img2img {
             let boundary = format!("----AgentSoulImgEditBoundary{}", now_millis());
             let mp_body = build_multipart_image_edit_body(
@@ -1842,7 +1848,7 @@ impl ImageGenClient {
                 req.as_gif,
                 &req.reference_images,
             );
-            self.http
+            client
                 .post(&endpoint)
                 .header(
                     "Content-Type",
@@ -1859,7 +1865,7 @@ impl ImageGenClient {
             if req.as_gif {
                 payload["output_format"] = json!("gif");
             }
-            self.http.post(&endpoint).json(&payload)
+            client.post(&endpoint).json(&payload)
         };
         if let Some(ref key) = api_key {
             builder = builder.header("Authorization", format!("Bearer {key}"));

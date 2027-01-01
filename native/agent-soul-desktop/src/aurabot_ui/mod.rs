@@ -1143,7 +1143,7 @@ mod tests {
         assert!(!s.qq_channel_label.contains("离线"));
         assert_eq!(
             s.direct_ws_label,
-            "rustDirectWs: 实验（默认关闭，消息面由 Core 托管）"
+            "rustDirectWs: 已关闭（仅走控制面待命，消息面由 Core 托管）"
         );
     }
 

@@ -2243,15 +2243,16 @@ async fn post_tts_test(
     if let Some(ref bu) = req.breeze_url {
         let cand = bu.trim();
         if !cand.is_empty() && cand != cfg.voice.breeze_url.trim() {
+            let is_local_mode = cfg.voice.breeze_mode.trim().eq_ignore_ascii_case("local");
             let is_loopback = url_is_loopback_origin(cand);
             let same_origin = url_same_origin(cand, cfg.voice.breeze_url.trim());
-            if !same_origin && !is_loopback {
+            if !same_origin && !(is_local_mode && is_loopback) {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({
                         "ok": false,
                         "code": "TTS_PREVIEW_ORIGIN_OVERRIDE_FORBIDDEN",
-                        "error": "预览试听禁止临时覆盖非本机或跨源的 breezeUrl（请先保存配置）",
+                        "error": "预览试听禁止临时覆盖非同源的 breezeUrl（仅 local 模式允许本机回环地址；请先保存配置）",
                     })),
                 );
             }

@@ -231,6 +231,34 @@ test('live2d-import-executor: end-to-end atomic stage, commit, and rollback with
     await importer.rollbackStagedImport({ jobId: 'imp-rollback-check' });
     assert.equal(fs.existsSync(stagedTestDir), false);
 
+    // NEW-03: Backup retention preserves old bundle on rollback, deletes backup on finalizeCommit
+    const existingModelDir = path.join(dir, 'live2d-models', 'studio-backup-check');
+    fs.mkdirSync(existingModelDir, { recursive: true });
+    fs.writeFileSync(path.join(existingModelDir, 'avatar.microrig'), 'OLD_BUNDLE_BYTES');
+    const stagedForBackup = await importer.importExecutor({
+      jobId: 'imp-backup-1',
+      assetHandle: 'demo-rig',
+      modelName: 'Backup Test',
+      targetCarrier: 'microrig_v4',
+    });
+    const commitInfo = await stagedForBackup.commitStagedAsset(existingModelDir);
+    assert.ok(commitInfo.backupDir && fs.existsSync(commitInfo.backupDir), 'backup dir must remain until finalizeCommit');
+    assert.notEqual(fs.readFileSync(path.join(existingModelDir, 'avatar.microrig'), 'utf8'), 'OLD_BUNDLE_BYTES');
+    await stagedForBackup.rollback();
+    assert.equal(fs.readFileSync(path.join(existingModelDir, 'avatar.microrig'), 'utf8'), 'OLD_BUNDLE_BYTES');
+    assert.equal(fs.existsSync(commitInfo.backupDir), false);
+
+    const stagedForFinalize = await importer.importExecutor({
+      jobId: 'imp-backup-2',
+      assetHandle: 'demo-rig',
+      modelName: 'Finalize Test',
+      targetCarrier: 'microrig_v4',
+    });
+    const commitInfo2 = await stagedForFinalize.commitStagedAsset(existingModelDir);
+    assert.ok(commitInfo2.backupDir && fs.existsSync(commitInfo2.backupDir));
+    await stagedForFinalize.finalizeCommit();
+    assert.equal(fs.existsSync(commitInfo2.backupDir), false);
+
     ctrl.dispose();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

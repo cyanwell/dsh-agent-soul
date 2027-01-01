@@ -875,7 +875,36 @@ export function createLive2dImportExecutor(options = {}) {
     checkAborted(signal);
     onProgress('staging', 92);
 
+    let lastBackupDir = null;
+    let lastCommittedDir = null;
+    let commitFinalized = false;
+
+    const restoreBackup = async () => {
+      if (commitFinalized || !lastBackupDir || !lastCommittedDir) return false;
+      try {
+        if (!fs.existsSync(lastBackupDir)) return false;
+        if (fs.existsSync(lastCommittedDir)) {
+          fs.rmSync(lastCommittedDir, { recursive: true, force: true });
+        }
+        fs.renameSync(lastBackupDir, lastCommittedDir);
+        lastBackupDir = null;
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const finalizeCommit = async () => {
+      commitFinalized = true;
+      if (lastBackupDir && fs.existsSync(lastBackupDir)) {
+        try { fs.rmSync(lastBackupDir, { recursive: true, force: true }); } catch {}
+      }
+      lastBackupDir = null;
+      return true;
+    };
+
     const cleanup = async () => {
+      await restoreBackup();
       if (stagedDir && stagingRoot) {
         safeRmDir(stagingRoot, stagedDir);
       }
@@ -946,12 +975,17 @@ export function createLive2dImportExecutor(options = {}) {
           }
           throw renameErr;
         }
+        // NEW-03: Retain backupDir until catalog commit succeeds (caller invokes finalizeCommit)
+        // or rollback/restoreBackup restores the previous bundle cleanly.
         if (hadExisting && fs.existsSync(backupDir)) {
-          try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
+          lastBackupDir = backupDir;
+          lastCommittedDir = absDestDir;
+          commitFinalized = false;
         }
         return {
           relativePath: `live2d-models/${targetModelId}/avatar.${extForCarrier}`,
           bytes: primaryPayload,
+          backupDir: hadExisting ? backupDir : null,
         };
       } catch (err) {
         try { fs.rmSync(tmpCommitDir, { recursive: true, force: true }); } catch {}
@@ -976,6 +1010,8 @@ export function createLive2dImportExecutor(options = {}) {
         provenance: langcoreInfo.provenance,
       } : {}),
       commitStagedAsset,
+      restoreBackup,
+      finalizeCommit,
       cleanup,
       rollback: cleanup,
     };
