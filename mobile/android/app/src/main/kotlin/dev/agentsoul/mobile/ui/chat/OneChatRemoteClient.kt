@@ -47,6 +47,13 @@ internal object OneChatRemoteClient {
     private const val CONNECT_TIMEOUT_MS = 4000
     private const val READ_TIMEOUT_MS = 8000
 
+    /**
+     * Optional Keystore-backed credential supplier wired by host / Phase C FFI bridge.
+     * Never persisted in SharedPreferences or exposed in LinkStatus / UI state.
+     */
+    @Volatile
+    var tokenProvider: (() -> String?)? = null
+
     fun normalizeBaseUrl(rawAddress: String, scheme: String = "http"): String? {
         val trimmed = rawAddress.trim().removeSuffix("/")
         if (trimmed.isEmpty() || trimmed.contains(' ') || trimmed.contains('?')) return null

@@ -41,6 +41,15 @@ internal fun ColumnScope.OneChatScreen(
     val linkStatus by dev.agentsoul.mobile.ui.desktop.DesktopLinkState.status.collectAsStateWithLifecycle()
     val pairedOfflineReadOnly = linkStatus is dev.agentsoul.mobile.ui.desktop.LinkStatus.Paired &&
         (coreState == OneChatCoreSyncState.OfflineFallback || coreState == OneChatCoreSyncState.AuthDenied)
+    LaunchedEffect(linkStatus) {
+        val paired = linkStatus as? dev.agentsoul.mobile.ui.desktop.LinkStatus.Paired
+        if (paired != null) {
+            val token = OneChatRemoteClient.tokenProvider?.invoke()
+            vm.refreshOneChatCore(paired.address, token)
+        } else {
+            vm.refreshOneChatCore(null, null)
+        }
+    }
     val running = turn?.let { it.finished == null } == true
     val locked = sending || running || lease != null || ui.compacting || pairedOfflineReadOnly
     val enrolled = remember(ui.sessions,labels) {

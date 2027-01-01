@@ -436,6 +436,32 @@ test('langcore-live2d-studio provenance-gated importer enforces LICENSE.md + att
     assert.equal(LANGCORE_DESKTOP_BRIDGE_NOTE.bundledInRepo, false);
     await staged.cleanup();
     assert.equal(fs.existsSync(staged.stagedDir), false);
+
+    // Controller persists provenance + desktopBridgeRequired into catalog.json
+    const ctrl = createLive2dPetController({
+      configPath: path.join(dir, 'live2d-pet-config.json'),
+      dataDir: dir,
+      ...importer,
+    });
+    const started = ctrl.startImport({
+      assetHandle: 'ai-deepseek-demo',
+      modelName: 'DeepSeek Demo Local Pack',
+      targetCarrier: 'webgl2_open_rig',
+    }, { ownerScope: 'owner-lc' });
+    let snap = null;
+    for (let i = 0; i < 40; i += 1) {
+      await new Promise((r) => setTimeout(r, 25));
+      snap = ctrl.getImportJob(started.jobId, { ownerScope: 'owner-lc' });
+      if (snap.job && (snap.job.status === 'completed' || snap.job.status === 'failed')) break;
+    }
+    assert.equal(snap.job.status, 'completed');
+    const catalog = JSON.parse(fs.readFileSync(path.join(dir, 'live2d-models', 'catalog.json'), 'utf8'));
+    const entry = catalog.models.find((m) => m.id === snap.job.resultModelId);
+    assert.ok(entry, 'langcore entry should be persisted in catalog.json');
+    assert.equal(entry.desktopBridgeRequired, true);
+    assert.equal(entry.provenance.author, 'Community Fan Artist');
+    assert.equal(entry.provenance.redistributionAllowed, false);
+    ctrl.dispose();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
