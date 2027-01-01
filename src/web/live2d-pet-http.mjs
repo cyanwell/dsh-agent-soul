@@ -1008,6 +1008,20 @@ function sanitizeModelEntry(model) {
     ? Number(model.verifiedBytes)
     : null;
 
+  const safeProvenance = (model.provenance && typeof model.provenance === 'object' && !Array.isArray(model.provenance))
+    ? {
+        license: sanitizeDisplayText(model.provenance.license || '', 128),
+        sourceUrl: sanitizeDisplayText(model.provenance.sourceUrl || '', 256),
+        author: sanitizeDisplayText(model.provenance.author || '', 128),
+        ...(typeof model.provenance.licenseFile === 'string'
+          ? { licenseFile: sanitizeDisplayText(model.provenance.licenseFile, 64) }
+          : {}),
+        redistributionAllowed: Boolean(model.provenance.redistributionAllowed),
+        localOnly: Boolean(model.provenance.localOnly),
+      }
+    : null;
+  const desktopBridgeRequired = model.desktopBridgeRequired === true;
+
   return {
     schema: AVATAR_MANIFEST_SCHEMA,
     id: String(model.id),
@@ -1020,6 +1034,8 @@ function sanitizeModelEntry(model) {
     entryAsset: sanitizeDisplayText(safeEntry || `models/${model.id}/avatar.soulrig`, 128),
     ...(digestRaw ? { assetDigest: digestRaw } : {}),
     ...(verifiedBytes !== null ? { verifiedBytes } : {}),
+    ...(desktopBridgeRequired ? { desktopBridgeRequired: true } : {}),
+    ...(safeProvenance ? { provenance: safeProvenance } : {}),
     rendererBackend: sanitizeDisplayText(model.rendererBackend || carrierInfo.renderer, 48),
     estimatedVramMb: Math.round(clamp(model.estimatedVramMb, 2, 2048, 128)),
     licenseRequired: Boolean(model.licenseRequired ?? carrierInfo.licenseRequired),
@@ -1911,6 +1927,8 @@ export function createLive2dPetController(options = {}) {
             entryAsset: committed.entryAsset,
             estimatedVramMb: verified.estimatedVramMb,
             qaSummary: verified.qaSummary,
+            desktopBridgeRequired: Boolean(stagedResult && stagedResult.desktopBridgeRequired),
+            provenance: stagedResult && stagedResult.provenance ? stagedResult.provenance : null,
           });
           models.set(entry.id, entry);
           if (committed.bytes) {

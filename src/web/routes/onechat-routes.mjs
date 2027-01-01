@@ -1,25 +1,74 @@
-// Dedicated local channel. Normal /api/turn and its SSE wire format do not change.
+// Dedicated local channel with authenticated paired-device LAN access.
+// Normal /api/turn and its SSE wire format do not change.
 import path from 'node:path';
-import {createOneChat} from '../../harness/onechat.mjs';
-import {inspectStep,workflow} from '../../harness/wanwo-workflow.mjs';
+import { createOneChat } from '../../harness/onechat.mjs';
+import { inspectStep, workflow } from '../../harness/wanwo-workflow.mjs';
+import { presentedChatTokens } from '../../chat/pairing.mjs';
 
-export function makeOneChatRoutes({store,harnessRuntime,config,loop,auth,isLoopbackReq,json,readBody,
-  readonly,invalidate,workspace,kernel=()=>null}) {
+export function makeOneChatRoutes({
+  store, harnessRuntime, config, loop, auth, isLoopbackReq, json, readBody,
+  readonly, invalidate, workspace, kernel = () => null,
+  pairing = null, getMobileChat = null, verifyPairedDevice = null,
+}) {
   let board;
   // Workspace changes take effect on Core restart, like the underlying session store.
-  const boundWorkspace=path.resolve(config.workspace||workspace||path.join(config.dataDir,'workspace'));
-  function get(){
-    return board??=createOneChat({
-      store,harnessRuntime,workspace:boundWorkspace,
-      dataDir:config.dataDir,readonly,invalidate,contextScope:kernel()?.createContextScope?.(),
-      ready:()=>!!(loop?.llm && (typeof loop.llm.ready==='function'?loop.llm.ready():typeof loop.llm.chat==='function')),
+  const boundWorkspace = path.resolve(config.workspace || workspace || path.join(config.dataDir, 'workspace'));
+  function get() {
+    return board ??= createOneChat({
+      store, harnessRuntime, workspace: boundWorkspace,
+      dataDir: config.dataDir, readonly, invalidate, contextScope: kernel()?.createContextScope?.(),
+      ready: () => !!(loop?.llm && (typeof loop.llm.ready === 'function' ? loop.llm.ready() : typeof loop.llm.chat === 'function')),
     });
   }
-  async function handle(req,res,url){
-    const send=(code,data)=>json(res,code,data,{'Cache-Control':'no-store'});
-    if(!isLoopbackReq(req))return send(403,{ok:false,code:'LOOPBACK_ONLY'});
-    if(url.searchParams.has('token')||!auth.okHeaderOnly(req))return send(401,{ok:false,code:'HEADER_TOKEN_REQUIRED'});
-    try{
+  function resolvePairingVerifier() {
+    if (typeof verifyPairedDevice === 'function') return verifyPairedDevice;
+    const p = typeof pairing === 'function' ? pairing() : pairing;
+    if (p && typeof p.verify === 'function') return (tokens) => p.verify(tokens);
+    const mc = typeof getMobileChat === 'function' ? getMobileChat() : null;
+    if (mc && mc.pairing && typeof mc.pairing.verify === 'function') return (tokens) => mc.pairing.verify(tokens);
+    return null;
+  }
+  function authorizeRequest(req, url, send) {
+    // Never accept auth tokens via query string on loopback or LAN.
+    if (url.searchParams.has('token')) {
+      send(401, { ok: false, code: 'HEADER_TOKEN_REQUIRED' });
+      return { ok: false };
+    }
+    if (isLoopbackReq(req)) {
+      if (!auth.okHeaderOnly(req)) {
+        send(401, { ok: false, code: 'HEADER_TOKEN_REQUIRED' });
+        return { ok: false };
+      }
+      return { ok: true, mode: 'loopback', device: null };
+    }
+    // Non-loopback LAN access: fail-closed unless paired mobile device authenticates via header/cookie.
+    const verifier = resolvePairingVerifier();
+    if (!verifier) {
+      send(403, { ok: false, code: 'LOOPBACK_ONLY' });
+      return { ok: false };
+    }
+    const tokens = presentedChatTokens(req);
+    if (!tokens.length) {
+      send(401, { ok: false, code: 'DEVICE_TOKEN_REQUIRED' });
+      return { ok: false };
+    }
+    let device = null;
+    try {
+      device = verifier(tokens);
+    } catch {
+      device = null;
+    }
+    if (!device) {
+      send(403, { ok: false, code: 'DEVICE_NOT_PAIRED' });
+      return { ok: false };
+    }
+    return { ok: true, mode: 'lan_paired', device };
+  }
+  async function handle(req, res, url) {
+    const send = (code, data) => json(res, code, data, { 'Cache-Control': 'no-store' });
+    const access = authorizeRequest(req, url, send);
+    if (!access.ok) return;
+    try {
       if(req.method==='GET'){
         const step=url.searchParams.get('step');
         if(step){

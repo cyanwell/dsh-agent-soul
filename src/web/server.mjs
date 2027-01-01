@@ -108,6 +108,7 @@ import { createChannelLeaseManager, createPersistentPresenceEventStore } from '.
 import { createPresenceCoordinationBridge } from '../presence/coordination-bridge.mjs';
 import { createWebhookVerifier } from '../presence/envelope.mjs';
 import { isLive2dPetApiPath, handleLive2dPetApi, createLive2dPetController } from './live2d-pet-http.mjs';
+import { createLive2dImportExecutor } from './live2d-import-executor.mjs';
 import { createTeamHub } from '../team/team-hub.mjs';
 import { isTeamPath, handleTeamHttp, disposeTeamSse } from '../team/team-http.mjs';
 import { createCognitiveHub } from '../cognitive/cognitive-hub.mjs';
@@ -2300,9 +2301,13 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
   });
 
   // —— v4.0 Wave 10：Live2D 与桌宠浮窗统一 HTTP 控制器薄挂载 ——
+  const live2dImporter = createLive2dImportExecutor({
+    dataDir: (config && config.dataDir) || null,
+  });
   const ownedLive2dPetController = !live2dPetController
     ? createLive2dPetController({
         configPath: (config && config.dataDir) ? path.join(config.dataDir, 'live2d-pet-config.json') : null,
+        ...live2dImporter,
       })
     : null;
   const live2dPetCtrl = live2dPetController || ownedLive2dPetController;
@@ -2449,6 +2454,7 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
   const oneChat = makeOneChatRoutes({
     store, harnessRuntime, config, loop, auth, isLoopbackReq, json, readBody,
     readonly: readonlyEnabled, invalidate: invalidateSessionListCache, kernel:()=>memoryKernel,
+    getMobileChat: currentMobileChat,
     workspace: path.join(appRoot(), 'workspace'),
   });
   const echoWorkspace=createEchoWorkspaceRoute({

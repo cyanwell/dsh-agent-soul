@@ -315,10 +315,32 @@ function normalizeConfigView(raw) {
     botQQ: String(c.botQQ || c.botQq || ''),
     ownerQQ: String(c.ownerQQ || c.ownerQq || ''),
     ownerName: String(c.ownerName || '主人'),
-    ownerLevel: String(c.ownerLevel || 'full'),
+    ownerLevel: ['full', 'social', 'chat'].includes(String(c.ownerLevel || 'full').toLowerCase())
+      ? String(c.ownerLevel || 'full').toLowerCase()
+      : 'full',
+    workspaceDir: String(c.workspaceDir || ''),
+    rustDirectWs: Boolean(c.rustDirectWs ?? (c.snowluma && c.snowluma.rustDirectWs) ?? (c.onebot && c.onebot.rustDirectWs)),
     gateway: String(c.gateway || 'snowluma'),
     safeMode: Boolean(c.safeMode),
     longTasks: Boolean(c.longTasks),
+    merge: {
+      enabled: c.merge ? c.merge.enabled !== false : true,
+      waitSec: Number((c.merge && c.merge.waitSec) ?? 2.5),
+      maxSec: Number((c.merge && c.merge.maxSec) ?? 8.0),
+      groupWaitSec: Number((c.merge && c.merge.groupWaitSec) ?? 5.0),
+      groupMaxSec: Number((c.merge && c.merge.groupMaxSec) ?? 15.0),
+    },
+    files: {
+      enabled: c.files ? c.files.enabled !== false : true,
+      maxMb: Number((c.files && (c.files.maxMb ?? c.files.maxMB)) ?? 50),
+      imageByPath: c.files ? c.files.imageByPath !== false : true,
+    },
+    memory: {
+      enabled: c.memory ? c.memory.enabled !== false : true,
+      recallCount: Number((c.memory && c.memory.recallCount) ?? 6),
+      dailyConsolidate: c.memory ? c.memory.dailyConsolidate !== false : true,
+      consolidateTimes: Array.isArray(c.memory && c.memory.consolidateTimes) ? c.memory.consolidateTimes : ['04:00', '16:00'],
+    },
     allow: {
       private: Array.isArray(c.allow && c.allow.private) ? c.allow.private : [],
       groups: Array.isArray(c.allow && c.allow.groups) ? c.allow.groups : [],
@@ -340,6 +362,10 @@ function normalizeConfigView(raw) {
     },
     group: {
       wakeWords: Array.isArray(c.group && c.group.wakeWords) ? c.group.wakeWords : [],
+      interests: Array.isArray(c.group && c.group.interests) ? c.group.interests : [],
+      minRelevance: Number((c.group && c.group.minRelevance) ?? 0.35),
+      minRecentMessages: Number((c.group && c.group.minRecentMessages) ?? 2),
+      activeWindowSec: Number((c.group && c.group.activeWindowSec) ?? 180),
       interjectChance: Number((c.group && c.group.interjectChance) ?? 0.15),
       cooldownSec: Number((c.group && c.group.cooldownSec) ?? 90),
       maxPerHour: Number((c.group && c.group.maxPerHour) ?? 6),
@@ -347,6 +373,7 @@ function normalizeConfigView(raw) {
       engageSec: Number((c.group && c.group.engageSec) ?? 0),
       burstMax: Number((c.group && c.group.burstMax) ?? 8),
       burstWindowSec: Number((c.group && c.group.burstWindowSec) ?? 120),
+      overrides: (c.group && c.group.overrides && typeof c.group.overrides === 'object' && !Array.isArray(c.group.overrides)) ? c.group.overrides : {},
     },
     titleFilter: {
       enabled: c.titleFilter ? c.titleFilter.enabled !== false : true,
@@ -389,17 +416,26 @@ function normalizeConfigView(raw) {
       pitch: String((c.voice && c.voice.pitch) || '+0Hz'),
       asr: c.voice ? c.voice.asr !== false : true,
       autoChance: Number((c.voice && c.voice.autoChance) ?? 0.15),
+      autoMaxChars: Number((c.voice && c.voice.autoMaxChars) ?? 120),
+      httpUrlTemplate: String((c.voice && c.voice.httpUrlTemplate) || ''),
       breezeMode: String((c.voice && c.voice.breezeMode) || ''),
       breezeUrl: String((c.voice && c.voice.breezeUrl) || ''),
       breezeVoiceId: String((c.voice && c.voice.breezeVoiceId) || ''),
       breezeVoiceIdEn: String((c.voice && c.voice.breezeVoiceIdEn) || ''),
       breezeVoiceIdJa: String((c.voice && c.voice.breezeVoiceIdJa) || ''),
+      breezeKeyFile: String((c.voice && c.voice.breezeKeyFile) || ''),
     },
     imageGen: {
       enabled: Boolean(c.imageGen && c.imageGen.enabled),
-      provider: String((c.imageGen && c.imageGen.provider) || 'openai'),
+      provider: ['openai', 'custom', 'codex'].includes(String((c.imageGen && c.imageGen.provider) || 'openai').toLowerCase())
+        ? String((c.imageGen && c.imageGen.provider) || 'openai').toLowerCase()
+        : 'openai',
+      baseUrl: String((c.imageGen && c.imageGen.baseUrl) || ''),
       model: String((c.imageGen && c.imageGen.model) || ''),
       size: String((c.imageGen && c.imageGen.size) || '1024x1024'),
+      shape: String((c.imageGen && c.imageGen.shape) || 'her'),
+      stylePrompt: String((c.imageGen && c.imageGen.stylePrompt) || ''),
+      img2img: c.imageGen ? c.imageGen.img2img !== false : true,
       ownerOnly: Boolean(c.imageGen && c.imageGen.ownerOnly),
       groupCooldownSec: Number((c.imageGen && c.imageGen.groupCooldownSec) ?? 300),
       fileFirstOver1mb: c.imageGen ? c.imageGen.fileFirstOver1mb !== false : true,
@@ -448,6 +484,12 @@ function normalizeConfigView(raw) {
       intervalHours: Number((c.bili && c.bili.intervalHours) ?? 4),
       maxRunsPerDay: Number((c.bili && c.bili.maxRunsPerDay) ?? 3),
       shareToOwner: c.bili ? c.bili.shareToOwner !== false : true,
+    },
+    douyin: {
+      enabled: Boolean(c.douyin && c.douyin.enabled),
+      autoBrowse: c.douyin ? c.douyin.autoBrowse !== false : true,
+      intervalHours: Number((c.douyin && c.douyin.intervalHours) ?? 4),
+      maxRunsPerDay: Number((c.douyin && c.douyin.maxRunsPerDay) ?? 3),
     },
     song: {
       enabled: Boolean(c.song && c.song.enabled),
@@ -499,7 +541,25 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     personaTags: [],
     personaContent: '',
     ttsTesting: false,
+    ttsTestText: '你好，我是 AuraBot 语音试听测试。',
     ttsTestResult: null,
+    stickersState: { status: 'Unloaded', count: 0, dir: '', items: [], error: '' },
+    modulesState: { status: 'Unloaded', items: [], error: '' },
+    moodState: { status: 'Unloaded', data: null, error: '' },
+    diaryState: { status: 'Unloaded', data: null, error: '' },
+    reloadingConfig: false,
+    reloadingModuleId: '',
+    testSendInput: {
+      targetType: 'private',
+      targetId: '',
+      text: '你好，这是 AuraBot 联调测试消息。',
+      imageBase64: '',
+      allowGroupImage: false,
+    },
+    testSending: false,
+    testSendResult: null,
+    groupOverridesText: '{}',
+    groupOverridesError: '',
     usage: null,
     logs: [],
     logFilter: 'all',
@@ -640,6 +700,7 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
       state.lastLoadedConfig = deepClone(norm);
       if (!state.dirty || !state.configHydrated) {
         state.draft = deepClone(norm);
+        state.groupOverridesText = JSON.stringify(norm.group.overrides || {}, null, 2);
       }
       state.configHydrated = true;
     } else if (st && st.configPath) {
@@ -994,7 +1055,7 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     try {
       const v = state.draft.voice || {};
       const res = await apiPost('/api/aurabot/rust/api/tts/test', {
-        text: '你好，我是 AuraBot 语音试听测试。',
+        text: String(state.ttsTestText || '你好，我是 AuraBot 语音试听测试。').trim() || '你好，我是 AuraBot 语音试听测试。',
         engine: v.engine || 'auto',
         voice: v.voice || '',
         rate: v.rate || '+0%',
@@ -1004,6 +1065,8 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
         breezeVoiceId: v.breezeVoiceId || '',
         breezeVoiceIdEn: v.breezeVoiceIdEn || '',
         breezeVoiceIdJa: v.breezeVoiceIdJa || '',
+        httpUrlTemplate: v.httpUrlTemplate || '',
+        breezeKeyFile: v.breezeKeyFile || '',
       }, { timeoutMs: 20000 });
       state.ttsTestResult = res;
       if (!res || res.ok === false) {
@@ -1022,6 +1085,165 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
       toast(msg, 'bad');
     } finally {
       state.ttsTesting = false;
+      render();
+    }
+  }
+
+  async function loadStickers() {
+    state.stickersState = { ...state.stickersState, status: 'Unloaded', error: '' };
+    render();
+    try {
+      const res = await apiGet('/api/aurabot/rust/api/stickers', { timeoutMs: 8000 });
+      if (!res || res.ok === false) {
+        state.stickersState = { status: 'Disconnected', count: 0, dir: '', items: [], error: (res && res.error) || '表情包接口不可用' };
+      } else {
+        const items = Array.isArray(res.items) ? res.items : [];
+        const cnt = Number(res.count ?? items.length) || 0;
+        state.stickersState = {
+          status: cnt === 0 ? 'TrueZero' : 'Ready',
+          count: cnt,
+          dir: String(res.dir || ''),
+          items,
+          error: '',
+        };
+      }
+    } catch (err) {
+      state.stickersState = { status: 'Disconnected', count: 0, dir: '', items: [], error: err.message || String(err) };
+    }
+    render();
+  }
+
+  async function loadModules() {
+    state.modulesState = { ...state.modulesState, status: 'Unloaded', error: '' };
+    render();
+    try {
+      const res = await apiGet('/api/aurabot/rust/api/modules', { timeoutMs: 8000 });
+      if (!res || res.ok === false) {
+        state.modulesState = { status: 'Disconnected', items: [], error: (res && res.error) || '模块接口不可用' };
+      } else {
+        const items = Array.isArray(res.modules) ? res.modules : [];
+        state.modulesState = { status: items.length === 0 ? 'Empty' : 'Ready', items, error: '' };
+      }
+    } catch (err) {
+      state.modulesState = { status: 'Disconnected', items: [], error: err.message || String(err) };
+    }
+    render();
+  }
+
+  async function reloadModules(moduleId = '') {
+    state.reloadingModuleId = moduleId || '*';
+    render();
+    try {
+      const payload = moduleId ? { id: moduleId } : {};
+      const res = await apiPost('/api/aurabot/rust/api/modules/reload', payload, { timeoutMs: 12000 });
+      if (!res || res.ok === false) {
+        toast((res && res.error) || '模块重载失败', 'bad');
+      } else {
+        const items = Array.isArray(res.modules) ? res.modules : state.modulesState.items;
+        state.modulesState = { status: items.length === 0 ? 'Empty' : 'Ready', items, error: '' };
+        toast(moduleId ? `模块 ${moduleId} 已重载` : '全部原生模块已重载', 'ok');
+      }
+    } catch (err) {
+      toast('模块重载异常：' + (err.message || String(err)), 'bad');
+    } finally {
+      state.reloadingModuleId = '';
+      render();
+    }
+  }
+
+  async function loadMood() {
+    try {
+      const res = await apiGet('/api/aurabot/rust/api/mood', { timeoutMs: 8000 });
+      if (!res || res.ok === false) {
+        state.moodState = { status: 'Disconnected', data: null, error: (res && res.error) || '心情 SSOT 接口不可用' };
+      } else {
+        state.moodState = { status: res.mood ? 'Ready' : 'Empty', data: res.mood || null, error: '' };
+      }
+    } catch (err) {
+      state.moodState = { status: 'Disconnected', data: null, error: err.message || String(err) };
+    }
+    render();
+  }
+
+  async function loadDiary() {
+    try {
+      const res = await apiGet('/api/aurabot/rust/api/diary', { timeoutMs: 8000 });
+      if (!res || res.ok === false) {
+        state.diaryState = { status: 'Disconnected', data: null, error: (res && res.error) || '日记接口不可用' };
+      } else {
+        state.diaryState = { status: res.state ? 'Ready' : 'Empty', data: res, error: '' };
+      }
+    } catch (err) {
+      state.diaryState = { status: 'Disconnected', data: null, error: err.message || String(err) };
+    }
+    render();
+  }
+
+  async function reloadConfigFromDisk() {
+    if (state.reloadingConfig) return;
+    state.reloadingConfig = true;
+    render();
+    try {
+      const res = await apiPost('/api/aurabot/rust/api/reload', {}, { timeoutMs: 10000 });
+      if (!res || res.ok === false) {
+        setNotice(`强制重载失败：${(res && res.error) || '未知错误'}`, 'bad');
+        toast('强制重载失败', 'bad');
+      } else {
+        if (res.config && typeof res.config === 'object') {
+          const norm = normalizeConfigView(res);
+          state.baseConfig = deepClone(norm);
+          state.lastLoadedConfig = deepClone(norm);
+          state.draft = deepClone(norm);
+          state.groupOverridesText = JSON.stringify(norm.group.overrides || {}, null, 2);
+          state.configHydrated = true;
+          state.dirty = false;
+        }
+        setNotice('✓ 已从磁盘强制重载 AuraBot 配置到内存 (POST /reload)', 'ok');
+        toast('配置已重载', 'ok');
+      }
+    } catch (err) {
+      setNotice(`强制重载异常：${err.message || String(err)}`, 'bad');
+    } finally {
+      state.reloadingConfig = false;
+      render();
+    }
+  }
+
+  async function runTestSend() {
+    if (state.testSending) return;
+    const inp = state.testSendInput;
+    const tid = cleanQqDigits(inp.targetId);
+    if (!tid) {
+      toast('请先填写测试发送目标 QQ 号或群号', 'warn');
+      return;
+    }
+    state.testSending = true;
+    state.testSendResult = null;
+    render();
+    try {
+      const isGroup = inp.targetType === 'group';
+      const body = {
+        targetType: isGroup ? 'group' : 'private',
+        targetId: tid,
+        ...(isGroup ? { groupId: tid } : { userId: tid }),
+        ...(String(inp.text || '').trim() ? { text: String(inp.text).trim() } : {}),
+        ...(String(inp.imageBase64 || '').trim() ? { imageBase64: String(inp.imageBase64).trim() } : {}),
+        allowGroupImage: Boolean(inp.allowGroupImage),
+      };
+      const res = await apiPost('/api/aurabot/rust/api/test-send', body, { timeoutMs: 15000 });
+      state.testSendResult = res;
+      if (!res || res.ok === false) {
+        setNotice(`测试发送失败：${(res && (res.error || res.message)) || '未知错误'}`, 'bad');
+        toast('测试发送失败', 'bad');
+      } else {
+        setNotice('✓ 测试发送已提交 (POST /api/aurabot/rust/api/test-send)', 'ok');
+        toast('测试发送成功', 'ok');
+      }
+    } catch (err) {
+      state.testSendResult = { ok: false, error: err.message || String(err) };
+      toast('测试发送异常', 'bad');
+    } finally {
+      state.testSending = false;
       render();
     }
   }
@@ -1470,9 +1692,59 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
           <div class="ab-chk-grid" style="margin-top:8px">
             <label class="ab-chk"><input type="checkbox" data-bind="snowluma.autoStart" data-type="bool"${d.snowluma.autoStart ? ' checked' : ''}> 自动启动 SnowLuma</label>
             <label class="ab-chk"><input type="checkbox" data-bind="snowluma.autoAttach" data-type="bool"${d.snowluma.autoAttach ? ' checked' : ''}> 自动附着已有网关</label>
+            <label class="ab-chk"><input type="checkbox" data-bind="rustDirectWs" data-type="bool"${d.rustDirectWs ? ' checked' : ''}> Rust 直连 OneBot WS（<code>rust_connector</code> 单租约通道，仅影响迁移首选持有者）</label>
             <label class="ab-chk"><input type="checkbox" data-bind="longTasks" data-type="bool"${d.longTasks ? ' checked' : ''}> 允许长任务执行</label>
             <label class="ab-chk"><input type="checkbox" data-bind="safeMode" data-type="bool"${d.safeMode ? ' checked' : ''}> 安全模式 (Safe Mode)</label>
           </div>
+          <div class="ab-form-grid" style="margin-top:8px">
+            <div class="as-field">
+              <label class="as-label">AuraBot 独立工作目录 (workspaceDir)</label>
+              <input class="as-input as-mono" data-bind="workspaceDir" value="${escapeHtml(d.workspaceDir)}" placeholder="留空使用默认 dataDir/workspace">
+            </div>
+            <div class="as-field">
+              <label class="as-label">主人权限档位 (ownerLevel)</label>
+              <select class="as-select" data-bind="ownerLevel">
+                <option value="full"${d.ownerLevel === 'full' ? ' selected' : ''}>full（完整授权）</option>
+                <option value="social"${d.ownerLevel === 'social' ? ' selected' : ''}>social（仅社交）</option>
+                <option value="chat"${d.ownerLevel === 'chat' ? ' selected' : ''}>chat（仅对话）</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="as-card">
+          <div class="as-card-header">
+            <h3 class="as-card-title">真实测试发消息 (POST /api/aurabot/rust/api/test-send)</h3>
+            <span class="as-pill warn">发送文本或图片至指定 QQ</span>
+          </div>
+          <div class="ab-form-grid">
+            <div class="as-field">
+              <label class="as-label">目标类型</label>
+              <select class="as-select" id="abTestSendType">
+                <option value="private"${state.testSendInput.targetType === 'private' ? ' selected' : ''}>私聊 (private)</option>
+                <option value="group"${state.testSendInput.targetType === 'group' ? ' selected' : ''}>群聊 (group)</option>
+              </select>
+            </div>
+            <div class="as-field">
+              <label class="as-label">目标 QQ / 群号</label>
+              <input class="as-input as-mono" id="abTestSendTarget" value="${escapeHtml(state.testSendInput.targetId)}" placeholder="填写目标号码">
+            </div>
+            <div class="as-field">
+              <label class="as-label">可选图片 (PNG/JPEG/GIF/WEBP Base64 或 data URL)</label>
+              <input class="as-input as-mono" id="abTestSendImage" value="${escapeHtml(state.testSendInput.imageBase64)}" placeholder="留空仅发文本">
+            </div>
+          </div>
+          <div class="as-field" style="margin-top:8px">
+            <label class="as-label">测试消息文本</label>
+            <input class="as-input" id="abTestSendText" value="${escapeHtml(state.testSendInput.text)}">
+          </div>
+          <div class="ab-chk-grid" style="margin-top:6px">
+            <label class="ab-chk"><input type="checkbox" id="abTestSendAllowGroupImg"${state.testSendInput.allowGroupImage ? ' checked' : ''}> 允许向群发送测试图片 (allowGroupImage)</label>
+          </div>
+          <div style="display:flex;justify-content:flex-end;margin-top:8px">
+            <button type="button" class="as-btn as-btn-primary" data-ab-act="test-send"${state.testSending ? ' disabled' : ''}>${state.testSending ? '发送中…' : '发送联调测试消息'}</button>
+          </div>
+          ${state.testSendResult ? `<pre style="margin:10px 0 0;padding:10px 12px;border-radius:10px;background:var(--bg-input);border:1px solid var(--border-subtle);font-size:11.5px;white-space:pre-wrap;color:var(--text-secondary)">${escapeHtml(JSON.stringify(state.testSendResult, null, 2))}</pre>` : ''}
         </div>
       `;
     }
@@ -1547,6 +1819,51 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
               <label class="as-label">防刷屏阈值 burstMax</label>
               <input class="as-input" type="number" data-bind="group.burstMax" data-type="int" value="${d.group.burstMax}">
             </div>
+            <div class="as-field">
+              <label class="as-label">兴趣词 interests（逗号分隔）</label>
+              <input class="as-input" data-bind="group.interests" data-type="list" value="${escapeHtml(joinList(d.group.interests))}">
+            </div>
+            <div class="as-field">
+              <label class="as-label">最小相关性 minRelevance (0-1)</label>
+              <input class="as-input" type="number" step="0.05" min="0" max="1" data-bind="group.minRelevance" data-type="float" value="${d.group.minRelevance}">
+            </div>
+            <div class="as-field">
+              <label class="as-label">最少近期消息 minRecentMessages</label>
+              <input class="as-input" type="number" min="0" data-bind="group.minRecentMessages" data-type="int" value="${d.group.minRecentMessages}">
+            </div>
+            <div class="as-field">
+              <label class="as-label">活跃窗口 activeWindowSec (秒)</label>
+              <input class="as-input" type="number" min="0" data-bind="group.activeWindowSec" data-type="int" value="${d.group.activeWindowSec}">
+            </div>
+            <div class="as-field">
+              <label class="as-label">免打扰时段 quietHours (如 1, 8)</label>
+              <input class="as-input as-mono" id="abGroupQuietHours" value="${escapeHtml(joinList(d.group.quietHours))}" placeholder="1, 8">
+            </div>
+          </div>
+          <div class="as-field" style="margin-top:8px">
+            <label class="as-label">单群覆盖策略 group.overrides (JSON 对象)</label>
+            <textarea class="as-textarea as-mono" id="abGroupOverrides" rows="3" placeholder='{"123456":{"interjectChance":0.1}}'>${escapeHtml(state.groupOverridesText)}</textarea>
+            <div id="abGroupOverridesErr" style="margin-top:4px;font-size:11.5px;color:var(--status-bad);${state.groupOverridesError ? '' : 'display:none'}">${escapeHtml(state.groupOverridesError || '')}</div>
+          </div>
+        </div>
+
+        <div class="as-card">
+          <div class="as-card-header"><h3 class="as-card-title">消息合并、文件传输与轻量记忆</h3></div>
+          <div class="ab-chk-grid">
+            <label class="ab-chk"><input type="checkbox" data-bind="merge.enabled" data-type="bool"${d.merge.enabled ? ' checked' : ''}> 启用连续消息合并 (merge.enabled)</label>
+            <label class="ab-chk"><input type="checkbox" data-bind="files.enabled" data-type="bool"${d.files.enabled ? ' checked' : ''}> 启用文件收发 (files.enabled)</label>
+            <label class="ab-chk"><input type="checkbox" data-bind="files.imageByPath" data-type="bool"${d.files.imageByPath ? ' checked' : ''}> 本地路径传图 (files.imageByPath)</label>
+            <label class="ab-chk"><input type="checkbox" data-bind="memory.enabled" data-type="bool"${d.memory.enabled ? ' checked' : ''}> 启用轻量记忆 (memory.enabled)</label>
+            <label class="ab-chk"><input type="checkbox" data-bind="memory.dailyConsolidate" data-type="bool"${d.memory.dailyConsolidate ? ' checked' : ''}> 每日自动整合 (memory.dailyConsolidate)</label>
+          </div>
+          <div class="ab-form-grid" style="margin-top:8px">
+            <div class="as-field"><label class="as-label">私聊等待 merge.waitSec</label><input class="as-input" type="number" step="0.5" data-bind="merge.waitSec" data-type="float" value="${d.merge.waitSec}"></div>
+            <div class="as-field"><label class="as-label">私聊上限 merge.maxSec</label><input class="as-input" type="number" step="0.5" data-bind="merge.maxSec" data-type="float" value="${d.merge.maxSec}"></div>
+            <div class="as-field"><label class="as-label">群聊等待 merge.groupWaitSec</label><input class="as-input" type="number" step="0.5" data-bind="merge.groupWaitSec" data-type="float" value="${d.merge.groupWaitSec}"></div>
+            <div class="as-field"><label class="as-label">群聊上限 merge.groupMaxSec</label><input class="as-input" type="number" step="0.5" data-bind="merge.groupMaxSec" data-type="float" value="${d.merge.groupMaxSec}"></div>
+            <div class="as-field"><label class="as-label">文件大小上限 files.maxMb (MB)</label><input class="as-input" type="number" min="1" data-bind="files.maxMb" data-type="int" value="${d.files.maxMb}"></div>
+            <div class="as-field"><label class="as-label">记忆召回条数 memory.recallCount</label><input class="as-input" type="number" min="1" data-bind="memory.recallCount" data-type="int" value="${d.memory.recallCount}"></div>
+            <div class="as-field"><label class="as-label">整合时间点 memory.consolidateTimes</label><input class="as-input as-mono" data-bind="memory.consolidateTimes" data-type="list" value="${escapeHtml(joinList(d.memory.consolidateTimes))}" placeholder="04:00, 16:00"></div>
           </div>
         </div>
 
@@ -1698,23 +2015,64 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
               <label class="as-label">Breeze 日文音色 ID (voice.breezeVoiceIdJa)</label>
               <input class="as-input as-mono" data-bind="voice.breezeVoiceIdJa" value="${escapeHtml(d.voice.breezeVoiceIdJa)}" placeholder="可选日文音色 ID">
             </div>
+            <div class="as-field">
+              <label class="as-label">HTTP TTS URL 模板 (voice.httpUrlTemplate)</label>
+              <input class="as-input as-mono" data-bind="voice.httpUrlTemplate" value="${escapeHtml(d.voice.httpUrlTemplate)}" placeholder="http://127.0.0.1:9880/?text={text}">
+            </div>
+            <div class="as-field">
+              <label class="as-label">Breeze 密钥文件路径 (voice.breezeKeyFile)</label>
+              <input class="as-input as-mono" data-bind="voice.breezeKeyFile" value="${escapeHtml(d.voice.breezeKeyFile)}" placeholder="受控密钥文件路径（不回显内容）">
+            </div>
+            <div class="as-field">
+              <label class="as-label">自动语音概率 voice.autoChance (0-1)</label>
+              <input class="as-input" type="number" step="0.05" min="0" max="1" data-bind="voice.autoChance" data-type="float" value="${d.voice.autoChance}">
+            </div>
+            <div class="as-field">
+              <label class="as-label">自动语音字数上限 voice.autoMaxChars</label>
+              <input class="as-input" type="number" min="1" data-bind="voice.autoMaxChars" data-type="int" value="${d.voice.autoMaxChars}">
+            </div>
+            <div class="as-field">
+              <label class="as-label">试听预览文本</label>
+              <input class="as-input" id="abTtsTestText" value="${escapeHtml(state.ttsTestText)}">
+            </div>
           </div>
           ${state.ttsTestResult ? `<pre style="margin:10px 0 0;padding:10px 12px;border-radius:10px;background:var(--bg-input);border:1px solid var(--border-subtle);font-size:11.5px;white-space:pre-wrap;color:var(--text-secondary)">${escapeHtml(JSON.stringify(state.ttsTestResult, null, 2))}</pre>` : ''}
         </div>
 
         <div class="as-card">
-          <div class="as-card-header"><h3 class="as-card-title">生图与表情包策略</h3></div>
+          <div class="as-card-header">
+            <h3 class="as-card-title">生图与表情包策略</h3>
+            <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="load-stickers">刷新表情包库 (GET /stickers)</button>
+          </div>
           <div class="ab-chk-grid">
             <label class="ab-chk"><input type="checkbox" data-bind="imageGen.enabled" data-type="bool"${d.imageGen.enabled ? ' checked' : ''}> 启用生图能力</label>
             <label class="ab-chk"><input type="checkbox" data-bind="imageGen.ownerOnly" data-type="bool"${d.imageGen.ownerOnly ? ' checked' : ''}> 仅主人可用生图</label>
+            <label class="ab-chk"><input type="checkbox" data-bind="imageGen.img2img" data-type="bool"${d.imageGen.img2img ? ' checked' : ''}> 启用图生图 (imageGen.img2img)</label>
             <label class="ab-chk"><input type="checkbox" data-bind="imageGen.fileFirstOver1mb" data-type="bool"${d.imageGen.fileFirstOver1mb ? ' checked' : ''}> >1MB 大图优先 file:/// 发送</label>
             <label class="ab-chk"><input type="checkbox" data-bind="stickers.enabled" data-type="bool"${d.stickers.enabled ? ' checked' : ''}> 启用表情包库</label>
             <label class="ab-chk"><input type="checkbox" data-bind="stickers.collect" data-type="bool"${d.stickers.collect ? ' checked' : ''}> 自动收藏表情</label>
           </div>
           <div class="ab-form-grid" style="margin-top:8px">
+            <div class="as-field">
+              <label class="as-label">生图提供方 (imageGen.provider)</label>
+              <select class="as-select" data-bind="imageGen.provider">
+                <option value="openai"${d.imageGen.provider === 'openai' ? ' selected' : ''}>openai</option>
+                <option value="custom"${d.imageGen.provider === 'custom' ? ' selected' : ''}>custom</option>
+                <option value="codex"${d.imageGen.provider === 'codex' ? ' selected' : ''}>codex</option>
+              </select>
+            </div>
+            <div class="as-field"><label class="as-label">生图接口地址 (imageGen.baseUrl，必填)</label><input class="as-input as-mono" data-bind="imageGen.baseUrl" value="${escapeHtml(d.imageGen.baseUrl)}" placeholder="https://api.openai.com/v1"></div>
             <div class="as-field"><label class="as-label">生图模型</label><input class="as-input as-mono" data-bind="imageGen.model" value="${escapeHtml(d.imageGen.model)}"></div>
             <div class="as-field"><label class="as-label">默认尺寸</label><input class="as-input as-mono" data-bind="imageGen.size" value="${escapeHtml(d.imageGen.size)}"></div>
+            <div class="as-field"><label class="as-label">画面形态 (imageGen.shape)</label><input class="as-input as-mono" data-bind="imageGen.shape" value="${escapeHtml(d.imageGen.shape)}" placeholder="her / square / wide"></div>
+            <div class="as-field"><label class="as-label">默认画风提示词 (imageGen.stylePrompt)</label><input class="as-input" data-bind="imageGen.stylePrompt" value="${escapeHtml(d.imageGen.stylePrompt)}"></div>
             <div class="as-field"><label class="as-label">群生图冷却 (秒)</label><input class="as-input" type="number" data-bind="imageGen.groupCooldownSec" data-type="int" value="${d.imageGen.groupCooldownSec}"></div>
+          </div>
+          <div style="margin-top:10px;font-size:12px;color:var(--text-secondary)">
+            表情库状态：<span class="as-pill ${state.stickersState.status === 'Ready' ? 'ok' : (state.stickersState.status === 'Disconnected' ? 'bad' : 'info')}">${escapeHtml(state.stickersState.status)}</span>
+            ${state.stickersState.status === 'Ready' ? ` · 共 ${state.stickersState.count} 个表情` : ''}
+            ${state.stickersState.status === 'TrueZero' ? ' · 已读取，当前数量为 0' : ''}
+            ${state.stickersState.error ? ` · ${escapeHtml(state.stickersState.error)}` : ''}
           </div>
         </div>
       `;
@@ -1757,16 +2115,30 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
 
         <div class="as-card">
           <div class="as-card-header">
-            <h3 class="as-card-title">B 站自动值守与 AI 翻唱</h3>
-            <span class="as-pill ${d.bili.sessdataSet ? 'ok' : 'info'}">${d.bili.sessdataSet ? 'Cookie 已脱敏配置' : '未配 Cookie'}</span>
+            <h3 class="as-card-title">B 站自动值守、抖音与 AI 翻唱（Tier 2 桥接诚实六态）</h3>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <span class="as-pill ${d.bili.sessdataSet ? 'ok' : 'info'}">${d.bili.sessdataSet ? 'Cookie 已脱敏配置' : '未配 Cookie'}</span>
+              <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="load-mood">读取心情 SSOT (GET /mood)</button>
+              <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="load-diary">读取日记 (GET /diary)</button>
+            </div>
           </div>
           <div class="ab-chk-grid">
             <label class="ab-chk"><input type="checkbox" data-bind="bili.enabled" data-type="bool"${d.bili.enabled ? ' checked' : ''}> 启用 B 站值守</label>
             <label class="ab-chk"><input type="checkbox" data-bind="bili.autoBrowse" data-type="bool"${d.bili.autoBrowse ? ' checked' : ''}> 自动浏览推荐</label>
             <label class="ab-chk"><input type="checkbox" data-bind="bili.shareToOwner" data-type="bool"${d.bili.shareToOwner ? ' checked' : ''}> 发现好视频分享给主人</label>
+            <label class="ab-chk"><input type="checkbox" data-bind="douyin.enabled" data-type="bool"${d.douyin.enabled ? ' checked' : ''}> 启用抖音值守</label>
             <label class="ab-chk"><input type="checkbox" data-bind="song.enabled" data-type="bool"${d.song.enabled ? ' checked' : ''}> 启用 AI 翻唱</label>
             <label class="ab-chk"><input type="checkbox" data-bind="song.ownerOnly" data-type="bool"${d.song.ownerOnly ? ' checked' : ''}> 翻唱仅主人可用</label>
           </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+            <span class="as-pill ${d.bili.enabled ? (d.bili.sessdataSet ? 'Ready ok' : 'warn') : 'info'}">bili: ${d.bili.enabled ? (d.bili.sessdataSet ? 'Cached' : 'Disconnected') : 'Empty'}</span>
+            <span class="as-pill ${d.douyin.enabled ? 'warn' : 'info'}">douyin: ${d.douyin.enabled ? 'Unloaded' : 'Empty'}</span>
+            <span class="as-pill ${d.song.enabled ? 'warn' : 'info'}">song: ${d.song.enabled ? 'Unloaded' : 'Empty'}</span>
+            <span class="as-pill ${d.qzoneSocial.enabled ? 'ok' : 'info'}">qzone_social: ${d.qzoneSocial.enabled ? 'Ready' : 'Empty'}</span>
+            <span class="as-pill info">local.*: ${['tts', 'image', 'song', 'asr', 'video'].filter((k) => d.local[k]).length === 0 ? 'TrueZero' : 'Ready'}</span>
+          </div>
+          ${state.moodState.data ? `<pre style="margin:10px 0 0;padding:10px 12px;border-radius:10px;background:var(--bg-input);border:1px solid var(--border-subtle);font-size:11.5px;white-space:pre-wrap;color:var(--text-secondary)">心情 SSOT (${escapeHtml(state.moodState.status)}): ${escapeHtml(JSON.stringify(state.moodState.data, null, 2))}</pre>` : (state.moodState.error ? `<div style="margin-top:8px;font-size:11.5px;color:var(--status-bad)">心情读取失败 (${escapeHtml(state.moodState.status)})：${escapeHtml(state.moodState.error)}</div>` : '')}
+          ${state.diaryState.data ? `<pre style="margin:10px 0 0;padding:10px 12px;border-radius:10px;background:var(--bg-input);border:1px solid var(--border-subtle);font-size:11.5px;white-space:pre-wrap;color:var(--text-secondary)">空间日记 (${escapeHtml(state.diaryState.status)}): ${escapeHtml(JSON.stringify(state.diaryState.data, null, 2).slice(0, 600))}</pre>` : (state.diaryState.error ? `<div style="margin-top:8px;font-size:11.5px;color:var(--status-bad)">日记读取失败 (${escapeHtml(state.diaryState.status)})：${escapeHtml(state.diaryState.error)}</div>` : '')}
         </div>
       `;
     }
@@ -1858,8 +2230,26 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
 
       <div class="as-card">
         <div class="as-card-header">
-          <h3 class="as-card-title">安全边界与脱敏快照备份</h3>
-          <button type="button" class="as-btn as-btn-sm as-btn-primary" data-ab-act="backup">一键导出脱敏快照 (POST /backup)</button>
+          <h3 class="as-card-title">原生模块管理 (GET /modules · POST /modules/reload)</h3>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="load-modules">读取模块清单</button>
+            <button type="button" class="as-btn as-btn-sm as-btn-primary" data-ab-act="reload-modules"${state.reloadingModuleId === '*' ? ' disabled' : ''}>重载全部模块</button>
+          </div>
+        </div>
+        <div style="font-size:12px;color:var(--text-secondary)">
+          模块状态：<span class="as-pill ${state.modulesState.status === 'Ready' ? 'ok' : (state.modulesState.status === 'Disconnected' ? 'bad' : 'info')}">${escapeHtml(state.modulesState.status)}</span>
+          ${state.modulesState.error ? ` · ${escapeHtml(state.modulesState.error)}` : ''}
+        </div>
+        ${state.modulesState.items.length ? `<div class="ab-form-grid" style="margin-top:10px">${state.modulesState.items.map((m) => `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:8px;background:var(--bg-elevated);border:1px solid var(--border-subtle);font-size:12px"><span>${escapeHtml(m.name || m.id)} <span style="color:var(--text-muted)">(${escapeHtml(m.id)})</span></span><button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-reload-mod="${escapeHtml(m.id)}">重载</button></div>`).join('')}</div>` : ''}
+      </div>
+
+      <div class="as-card">
+        <div class="as-card-header">
+          <h3 class="as-card-title">安全边界、配置重载与脱敏快照备份</h3>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="reload-config"${state.reloadingConfig ? ' disabled' : ''}>${state.reloadingConfig ? '重载中…' : '强制重载配置 (POST /reload)'}</button>
+            <button type="button" class="as-btn as-btn-sm as-btn-primary" data-ab-act="backup">一键导出脱敏快照 (POST /backup)</button>
+          </div>
         </div>
         <div class="ab-chk-grid">
           <label class="ab-chk"><input type="checkbox" data-bind="security.dangerConfirm" data-type="bool"${d.security.dangerConfirm ? ' checked' : ''}> 高危操作二次确认</label>
@@ -2023,6 +2413,11 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
       render();
       return;
     }
+    const modReloadBtn = ev.target.closest('button[data-ab-reload-mod]');
+    if (modReloadBtn) {
+      reloadModules(modReloadBtn.dataset.abReloadMod || '');
+      return;
+    }
     const actEl = ev.target.closest('[data-ab-act]');
     if (!actEl) return;
     const act = actEl.dataset.abAct;
@@ -2110,6 +2505,20 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
       triggerSnowlumaAction('attach');
     } else if (act === 'tts-test') {
       testVoiceTts();
+    } else if (act === 'test-send') {
+      runTestSend();
+    } else if (act === 'load-stickers') {
+      loadStickers();
+    } else if (act === 'load-modules') {
+      loadModules();
+    } else if (act === 'reload-modules') {
+      reloadModules('');
+    } else if (act === 'load-mood') {
+      loadMood();
+    } else if (act === 'load-diary') {
+      loadDiary();
+    } else if (act === 'reload-config') {
+      reloadConfigFromDisk();
     } else if (act === 'backup') {
       triggerBackup();
     }
@@ -2150,6 +2559,40 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     if (target.id === 'abSimTitle') { state.simInput.senderTitle = target.value; return; }
     if (target.id === 'abSimMentioned') { state.simInput.mentioned = Boolean(target.checked); return; }
     if (target.id === 'abSimText') { state.simInput.text = target.value; return; }
+    if (target.id === 'abTtsTestText') { state.ttsTestText = target.value; return; }
+    if (target.id === 'abTestSendType') { state.testSendInput.targetType = target.value; return; }
+    if (target.id === 'abTestSendTarget') { state.testSendInput.targetId = target.value; return; }
+    if (target.id === 'abTestSendImage') { state.testSendInput.imageBase64 = target.value; return; }
+    if (target.id === 'abTestSendText') { state.testSendInput.text = target.value; return; }
+    if (target.id === 'abTestSendAllowGroupImg') { state.testSendInput.allowGroupImage = Boolean(target.checked); return; }
+    if (target.id === 'abGroupQuietHours') {
+      const nums = splitList(target.value).map((n) => parseInt(n, 10)).filter((n) => Number.isFinite(n) && n >= 0 && n <= 23);
+      if (nums.length >= 2) {
+        state.draft.group.quietHours = [nums[0], nums[1]];
+        state.dirty = true;
+      }
+      return;
+    }
+    if (target.id === 'abGroupOverrides') {
+      state.groupOverridesText = target.value;
+      const errEl = container.querySelector('#abGroupOverridesErr');
+      try {
+        const parsed = JSON.parse(target.value || '{}');
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          state.draft.group.overrides = parsed;
+          state.groupOverridesError = '';
+          if (errEl) { errEl.textContent = ''; errEl.style.display = 'none'; }
+          state.dirty = true;
+        } else {
+          state.groupOverridesError = 'group.overrides 必须是 JSON 对象（例如 {"123456":{...}}），当前改动未写入草稿';
+          if (errEl) { errEl.textContent = state.groupOverridesError; errEl.style.display = 'block'; }
+        }
+      } catch {
+        state.groupOverridesError = 'JSON 语法无效，当前改动未写入草稿，请修正后再保存';
+        if (errEl) { errEl.textContent = state.groupOverridesError; errEl.style.display = 'block'; }
+      }
+      return;
+    }
 
     const bindPath = target.dataset && target.dataset.bind;
     if (!bindPath) return;
