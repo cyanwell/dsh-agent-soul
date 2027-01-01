@@ -108,7 +108,7 @@ import { createChannelLeaseManager, createPersistentPresenceEventStore } from '.
 import { createPresenceCoordinationBridge } from '../presence/coordination-bridge.mjs';
 import { createWebhookVerifier } from '../presence/envelope.mjs';
 import { isLive2dPetApiPath, handleLive2dPetApi, createLive2dPetController } from './live2d-pet-http.mjs';
-import { createLive2dImportExecutor } from './live2d-import-executor.mjs';
+import { createLive2dImportExecutor, createLive2dRuntimeValidator } from './live2d-import-executor.mjs';
 import { createTeamHub } from '../team/team-hub.mjs';
 import { isTeamPath, handleTeamHttp, disposeTeamSse } from '../team/team-http.mjs';
 import { createCognitiveHub } from '../cognitive/cognitive-hub.mjs';
@@ -2307,6 +2307,7 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
   const ownedLive2dPetController = !live2dPetController
     ? createLive2dPetController({
         configPath: (config && config.dataDir) ? path.join(config.dataDir, 'live2d-pet-config.json') : null,
+        validateActivator: createLive2dRuntimeValidator(),
         ...live2dImporter,
       })
     : null;
@@ -2625,7 +2626,16 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
         hint: '该写接口需要通过请求头提供有效宿主鉴权 token（禁止 URL query token）',
       }, { 'Cache-Control': 'no-store' });
     }
-    if (isHeaderOnlyAuthPath(p)) {
+    const isOneChatLanAuth = p === '/api/onechat' && !isLoopbackReq(req);
+    if (isOneChatLanAuth && hasForbiddenQueryToken(url)) {
+      return json(res, 401, {
+        ok: false,
+        error: 'missing-or-bad-token',
+        code: 'HEADER_TOKEN_REQUIRED',
+        hint: '/api/onechat 仅接受请求头鉴权（严禁 URL ?token= 传参）',
+      }, { 'Cache-Control': 'no-store' });
+    }
+    if (isHeaderOnlyAuthPath(p) && !isOneChatLanAuth) {
       if (!auth.okHeaderOnly(req)) {
         const label = p.startsWith('/api/attachments') ? '/api/attachments' : p;
         return json(res, 401, {
@@ -2635,7 +2645,7 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
           hint: `${label} 仅接受 X-Soul-Token 或 Authorization: Bearer 请求头鉴权（严禁 URL ?token= 传参）`,
         });
       }
-    } else if ((needsAuth(p, req.method, req) || wave7WriteNeedsAuth) && !auth.ok(req, url)) {
+    } else if (!isOneChatLanAuth && (needsAuth(p, req.method, req) || wave7WriteNeedsAuth) && !auth.ok(req, url)) {
       return json(res, 401, {
         ok: false, code: 'UNAUTHORIZED', error: 'missing-or-bad-token',
         hint: '页面会内联注入；脚本请读 <dataDir>/token.txt 放到 X-Soul-Token 头里',

@@ -114,7 +114,7 @@ export async function handleStorageArkRoutes(req, res, p, url, ctx) {
           return json(res, 404, { ok: false, error: '未找到 meta.sqlite' });
         }
         try {
-          const { runDatabaseMaintenanceOffThread } = await import('../db/maintenance-worker.mjs');
+          const { runDatabaseMaintenanceOffThread } = await import('../../db/maintenance-worker.mjs');
           const resMaint = await runDatabaseMaintenanceOffThread(metaPath, { vacuum: false });
           return json(res, 200, { ok: true, ...resMaint });
         } catch (err) {

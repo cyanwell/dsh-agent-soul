@@ -536,7 +536,12 @@ async fn synthesize_breeze(
         ));
     }
     let is_local = cfg.breeze_mode.eq_ignore_ascii_case("local");
-    let api_key = resolve_breeze_api_key(cfg).unwrap_or_default();
+    // P1-04：local 模式严禁解析或转发任何云端凭据
+    let api_key = if is_local {
+        String::new()
+    } else {
+        resolve_breeze_api_key(cfg).unwrap_or_default()
+    };
     if !is_local && api_key.is_empty() {
         return Err(VoiceError::not_configured(
             "TTS_BREEZE_KEY_MISSING",
@@ -1186,6 +1191,7 @@ async fn call_breeze_tts(
     };
     let endpoint = format!("{base}/text-to-speech/{voice_id}");
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())?;
@@ -1323,7 +1329,7 @@ fn percent_encode_query(input: &str) -> String {
     out
 }
 
-/// 下载入站语音字节（带 15s 超时与最大字节上限，供 P0-4 ASR 管线使用）。
+/// 流式下载入站语音字节（P2-03：禁用重定向 + 前置 Content-Length 校验 + 分块累计硬上限，杜绝先全量读内存再判超限）。
 pub async fn download_audio_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, VoiceError> {
     let trimmed = url.trim();
     if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
@@ -1333,10 +1339,11 @@ pub async fn download_audio_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>
         ));
     }
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| VoiceError::request_failed("ASR_CLIENT_ERR", e.to_string()))?;
-    let resp = client
+    let mut resp = client
         .get(trimmed)
         .send()
         .await
@@ -1348,17 +1355,29 @@ pub async fn download_audio_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>
             format!("HTTP {}", status.as_u16()),
         ));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| VoiceError::request_failed("ASR_READ_ERR", redact_secrets(&e.to_string(), &[])))?;
-    if bytes.len() > max_bytes {
-        return Err(VoiceError::request_failed(
-            "ASR_AUDIO_TOO_LARGE",
-            format!("音频超过大小上限 ({} > {})", bytes.len(), max_bytes),
-        ));
+    if let Some(cl) = resp.content_length() {
+        if cl as usize > max_bytes {
+            return Err(VoiceError::request_failed(
+                "ASR_AUDIO_TOO_LARGE",
+                format!("音频超过大小上限 ({cl} > {max_bytes})"),
+            ));
+        }
     }
-    Ok(bytes.to_vec())
+    let mut buf: Vec<u8> = Vec::with_capacity(resp.content_length().unwrap_or(0).min(max_bytes as u64) as usize);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| VoiceError::request_failed("ASR_READ_ERR", redact_secrets(&e.to_string(), &[])))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(VoiceError::request_failed(
+                "ASR_AUDIO_TOO_LARGE",
+                format!("音频流超过大小上限 ({max_bytes})"),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 /// 调用本地 SenseVoice HTTP 接口（默认 `http://127.0.0.1:8898/asr`）转写 WAV 音频。

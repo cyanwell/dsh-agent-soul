@@ -2,7 +2,7 @@
 // Preserves exact behavior of server.mjs lines 3780–3924.
 
 export async function handleHarnessDomainRoutes(req, res, p, url, ctx) {
-  if (!(p === '/api/vms' || p.startsWith('/api/vms/') || p.startsWith('/api/harness/'))) return false;
+  if (!(p === '/api/vms' || p.startsWith('/api/vms/') || p.startsWith('/api/harness/') || p === '/api/model/global' || p === '/api/model/follow-host')) return false;
   const { appRoot, auth, classifyHttp, codingRepoRoot, config, configFile, fs, handleHarnessApi, handleVmHttp, harnessRuntime, hasForbiddenQueryToken, http, isHeaderAuthorized, isLoopbackReq, json, path, pluginHost, readBody, readonlyEnabled, rejection, reloadLlmFromConfigDisk, store } = ctx;
 
       // —— v4.5.0：Soul VM 轻量内置虚拟机控制面 (/api/vms/*，强制回环 + 写面与截屏 X-Soul-Token 401 + SOUL_READONLY 403) ——
@@ -92,7 +92,7 @@ export async function handleHarnessDomainRoutes(req, res, p, url, ctx) {
         try {
           const body = (await readBody(req)) || {};
           const isFollow = p === '/api/model/follow-host' || body.mode === 'follow-host';
-          const { syncGlobalModel } = await import('../harness/global-model-sync.mjs');
+          const { syncGlobalModel } = await import('../../harness/global-model-sync.mjs');
           const resolveCanonical = (targetPath) => {
             let cur = path.resolve(targetPath);
             const suffix = [];

@@ -27,6 +27,7 @@ import {
 } from '../src/memory/huanqi/open-questions-ledger.mjs';
 import { planContinuation } from '../src/memory/echo-continuation.mjs';
 import { createEchoMemoryKernel } from '../src/memory/echo-kernel.mjs';
+import { evaluateCragGate } from '../src/db/echo-hybrid/crag.mjs';
 
 test('1a. echo-decision-bridge: ERB1 default OFF & mode contract', () => {
   assert.equal(DEFAULT_ERB1_ENABLED, false);
@@ -129,7 +130,7 @@ test('1b. echo-decision-bridge: hard-evidence lane vetoes revoked/superseded & b
   assert.equal(chainRes.vetoed.length, 3);
 });
 
-test('1c. echo-decision-bridge: circuit-breaker trips on timeoutMs, REBUILD_REQUIRED & invalid snapshot', async () => {
+test('1c. P1-02: circuit-breaker trips on timeoutMs, REBUILD_REQUIRED & invalid snapshot while NEVER resurrecting revoked/denied evidence', async () => {
   const sample = [
     {
       kind: 'mo_ledger',
@@ -140,9 +141,14 @@ test('1c. echo-decision-bridge: circuit-breaker trips on timeoutMs, REBUILD_REQU
       revoked: true,
       text: '已撤回标记',
     },
+    {
+      kind: 'echo_word',
+      ptr: 'log:s1#seq=99',
+      text: '普通未标注对话内容保持 Fail-Open',
+    },
   ];
 
-  // Timeout fallback
+  // Timeout fallback: revoked structured item MUST still be vetoed; soft prose fails open!
   const timeoutGate = createDecisionGate({
     mode: 'live-guarded',
     timeoutMs: 20,
@@ -152,16 +158,16 @@ test('1c. echo-decision-bridge: circuit-breaker trips on timeoutMs, REBUILD_REQU
   });
   const rTimeout = await timeoutGate.apply(sample);
   assert.equal(rTimeout.diagnostics.degraded, true);
-  assert.equal(rTimeout.diagnostics.fallback, 'normal-recall');
+  assert.equal(rTimeout.diagnostics.fallback, 'mandatory-filter-only');
   assert.equal(rTimeout.diagnostics.reason, 'DECISION_TIMEOUT');
-  assert.equal(rTimeout.items.length, 1, 'timeout must fall back gracefully to normal recall');
+  assert.deepEqual(rTimeout.items.map((x) => x.ptr), ['log:s1#seq=99'], 'timeout must STILL exclude revoked items while soft prose fails open');
 
-  // Subsequent call hits open circuit immediately
+  // Subsequent call hits open circuit immediately and STILL excludes revoked items
   const rOpen = await timeoutGate.apply(sample);
   assert.equal(rOpen.diagnostics.reason, 'CIRCUIT_OPEN');
-  assert.equal(rOpen.items.length, 1);
+  assert.deepEqual(rOpen.items.map((x) => x.ptr), ['log:s1#seq=99']);
 
-  // REBUILD_REQUIRED trips breaker immediately
+  // REBUILD_REQUIRED trips breaker immediately and STILL excludes revoked items
   const rebuildGate = createDecisionGate({
     mode: 'live-guarded',
     failureThreshold: 3,
@@ -171,8 +177,9 @@ test('1c. echo-decision-bridge: circuit-breaker trips on timeoutMs, REBUILD_REQU
   assert.equal(rRebuild.diagnostics.degraded, true);
   assert.equal(rRebuild.diagnostics.reason, 'REBUILD_REQUIRED');
   assert.equal(rebuildGate.stats().circuitOpen, true);
+  assert.deepEqual(rRebuild.items.map((x) => x.ptr), ['log:s1#seq=99']);
 
-  // Invalid snapshot (thrown inside kernelEvaluate) falls back cleanly
+  // Invalid snapshot (thrown inside kernelEvaluate) still enforces mandatory exclusions
   const badSnapGate = createDecisionGate({
     mode: 'live-guarded',
     failureThreshold: 2,
@@ -181,7 +188,93 @@ test('1c. echo-decision-bridge: circuit-breaker trips on timeoutMs, REBUILD_REQU
   const rBad = await badSnapGate.apply(sample);
   assert.equal(rBad.diagnostics.degraded, true);
   assert.equal(rBad.diagnostics.reason, 'INVALID_SNAPSHOT');
-  assert.equal(rBad.items.length, 1);
+  assert.deepEqual(rBad.items.map((x) => x.ptr), ['log:s1#seq=99']);
+});
+
+test('1d. P2-01: revision-aware revocation and deterministic primary-evidence folding', async () => {
+  const nowMs = Date.parse('2027-01-01T00:00:00.000Z');
+  const gate = createDecisionGate({ mode: 'live-guarded', nowFn: () => nowMs });
+
+  // Older retired revision (epoch=1) must NOT veto a newer live correction (epoch=2) on the same root!
+  const revRes = await gate.apply([
+    {
+      kind: 'context_evidence',
+      ptr: 'log:s1#seq=1',
+      contextEvidence: { key: 'meeting.room', from: nowMs - 10_000, state: 'revoked' },
+      echoSourceId: 'src-r',
+      epoch: 1,
+      text: '旧会议室 A（已撤回）',
+    },
+    {
+      kind: 'context_evidence',
+      ptr: 'log:s1#seq=2',
+      contextEvidence: { key: 'meeting.room', from: nowMs - 5_000, state: 'active' },
+      echoSourceId: 'src-r',
+      epoch: 2,
+      text: '新会议室 B（有效更正）',
+    },
+  ], { nowMs });
+  assert.deepEqual(revRes.items.map((x) => x.ptr), ['log:s1#seq=2'], 'newer valid revision must survive older retired revision');
+
+  // When derived summary appears BEFORE authoritative original at equal epoch, original MUST be kept!
+  const foldRes = await gate.apply([
+    {
+      kind: 'context_evidence',
+      ptr: 'log:s1#seq=20',
+      originRootId: 'cfg.mode',
+      isDerivedSummary: true,
+      contextEvidence: { key: 'cfg.mode.summary', from: nowMs - 5_000, state: 'active' },
+      echoSourceId: 'src-r',
+      epoch: 3,
+      text: '派生摘要：模式为 strict',
+    },
+    {
+      kind: 'context_evidence',
+      ptr: 'log:s1#seq=19',
+      contextEvidence: { key: 'cfg.mode', from: nowMs - 5_000, state: 'active' },
+      echoSourceId: 'src-r',
+      epoch: 3,
+      text: '原始事实：模式为 strict',
+    },
+  ], { nowMs });
+  assert.deepEqual(foldRes.items.map((x) => x.ptr), ['log:s1#seq=19'], 'authoritative original must win over earlier-listed derived summary');
+});
+
+test('1e. P2-02: crag OOV relief refuses unattributed fragments missing echoSourceId', () => {
+  const mk = (src, seq, text, rawScore) => ({
+    key: `k:${src || 'empty'}:${seq}`,
+    ptr: `log:s1#seq=${seq}`,
+    echoSourceId: src,
+    channels: ['vector'],
+    rawScore,
+    vectorScore: rawScore,
+    score: rawScore,
+    text,
+    overlap: { lexicalCoverage: 0.16, weightedLexicalCoverage: 0.16, onlyGenericHits: false, exactSymbolCoverage: 0 },
+  });
+  // Individual docs each cover <35% of domainTerms (so baseOovLock triggers),
+  // while their union across Top-6 covers >=45% (would trigger relief ONLY if sourceIds are non-empty & matching).
+  const q = '星海迁移 容灾切换 演练结论 灰测节点 回滚预案';
+  const missingSrc = evaluateCragGate({
+    query: q,
+    candidates: [
+      mk('', 1, '星海迁移 概要', 0.62),
+      mk('', 2, '容灾切换 步骤', 0.59),
+      mk('', 3, '演练结论 归档', 0.57),
+      mk('', 4, '灰测节点 观察', 0.55),
+    ],
+  });
+  assert.equal(missingSrc.locks.oovLock, true, 'empty echoSourceId must NEVER unlock OOV refusal lock');
+  const matchingSrc = evaluateCragGate({
+    query: q,
+    candidates: [
+      mk('src-ok', 1, '星海迁移 概要', 0.62),
+      mk('src-ok', 2, '容灾切换 步骤', 0.59),
+      mk('src-ok', 3, '演练结论 归档', 0.57),
+      mk('src-ok', 4, '灰测节点 观察', 0.55),
+    ],
+  });
+  assert.equal(matchingSrc.locks.oovLock, false, 'matching non-empty echoSourceId union may unlock OOV lock');
 });
 
 test('2a. r2front Theorem B: interval-window truncation budget check', () => {
@@ -312,4 +405,16 @@ test('4. echo-kernel exposes decisionGate diagnostics and default ERB1=false', a
   assert.equal(st.mode, 'shadow');
   assert.equal(st.erb1Enabled, false);
   assert.equal(st.circuitOpen, false);
+});
+
+test('5. P1-03: echo-kernel filters stagedPageIns to exact survivors and bypasses dedup cache in live-guarded mode', async () => {
+  // Verify static contract: cleanResultItem preserves epoch/ancestry/lifecycle metadata and
+  // echo-kernel guards both stagedPageIns and dedup cache against live-guarded bypass.
+  const hybridIndexSrc = fs.readFileSync(new URL('../src/db/echo-hybrid/index.mjs', import.meta.url), 'utf8');
+  for (const field of ['epoch', 'originRootId', 'derivedFrom', 'isDerivedSummary', 'parents', 'contextEvidence', 'revoked']) {
+    assert.ok(hybridIndexSrc.includes(`item.${field}`), `cleanResultItem must preserve ${field}`);
+  }
+  const kernelSrc = fs.readFileSync(new URL('../src/memory/echo-kernel.mjs', import.meta.url), 'utf8');
+  assert.ok(kernelSrc.includes('ECHO_DECISION_VETOED'), 'stagedPageIns must drop vetoed entries');
+  assert.ok(kernelSrc.includes('guardedBypassCache'), 'dedup cache must bypass in live-guarded mode');
 });

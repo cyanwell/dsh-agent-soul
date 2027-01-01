@@ -22,7 +22,7 @@
   - `native/agent-soul-desktop/src/api.rs` -> `src/api/{mod,client,echo,aurabot,presence,theme,team,onechat,live2d}.rs` (with `api_contract_gate.rs` updated to scan all 9 modules)
 
 ### 2. ECHO Memory, Online Guarded Decision Gate, & S2 Root-Cause Fixes (`echo-lab`)
-- Integrated `research/echo-15` (`3be692ab`) and selective `genesis` holdout/isolation/alignment commits (`dc04a6bd`, `a7001408`, `89762e04`, `478a6894`, `eb4f6cc1`, `8c2292ce`), keeping host `Cargo.lock` files on `serde 1.0.229` (`1.0.230` isolated in `native/echo-decision/Cargo.lock`).
+- Integrated `research/echo-15` (`3be692ab`) and selective `genesis` holdout/isolation/alignment commits (`dc04a6bd`, `a7001408`, `89762e04`, `478a6894`, `eb4f6cc1`, `8c2292ce`), keeping all 4 principal host `Cargo.lock` files (`mobile`, `agent-soul-aurabot`, `agent-soul-kernel`, `agent-soul-desktop`, plus `always-on-intent`) on `serde 1.0.229` (`1.0.230` isolated in `native/echo-decision/Cargo.lock`; 3 auxiliary lockfiles `uniffi-bindgen-arkts`, `agentsoul-assets`, `agentsoul-ui` already carried `1.0.230` prior to `preview.3`).
 - Added online guarded `echo-decision` gate (`src/memory/echo-decision-bridge.mjs` + `src/memory/echo-kernel.mjs`) with hard-evidence veto (`closed=true`, multi-hop BFS revocation closure, derived summary root folding, zero resurrection), soft-evidence fail-open (`closed=false`, advisory only, caller `permit` still honored), circuit-breaker fallback, and `ERB1` default **OFF**.
 - Fixed S2 CRAG literal term over-rejection (`evaluateCragGate`), D08 implicit relational mode promotion (`effectiveRelationalMode`), and `echo-continuation.mjs` entity-slot/IDF hijack protection (`highIdfMaxDf = 0.70 * slots.length`, semantic `r.edit` check, `terms()` memoization).
 - Fixed interrogative false positives in `echo-scoped-review.mjs` (`evidenceCue`) and added interval-window truncation budget check + physically separated `mute`/`pause_search`/`revoke_read` in `open-questions-ledger.mjs`.
@@ -32,8 +32,8 @@
 - **Full 100-scene (10,000-query) S2 frozen-vector benchmark (on `f19d1186`, zero vectors regenerated)**:
   - **BGE 512d (`shared`)**: `4,782 -> 6,161 / 10,000` (**+1,379, +13.79pp**; beats `hybrid_rrf` `6,135`), D07 `672 -> 672`, D09 `703 -> 700` (-3 reported transparently), D08 `858 (85.8%)`, `abstained=843`, **`P50=45.28 ms` / `P95=94.00 ms`** (`542.9s`)
   - **Qwen3 1024d (`local`)**: `5,564 -> 6,442 / 10,000` (**+878, +8.78pp**), D07 `681 -> 681`, D09 `767 -> 774` (+7), D08 `907 (90.7%)`, `abstained=1,079`, **`P50=36.79 ms` / `P95=77.70 ms`** (`442.6s`)
-- **`benchmarks/decathlon/season2/field-check.mjs` (24 hand-written questions) & LoCoMo Cat-5 replay**: NOT RUN (no local `bge-small-zh/model.onnx` weights in offline sandbox)
-- **`benchmarks/echo-decision/check-hosts.mjs`**: pending Wave 5 (standalone `echo-decision.exe` release build + `29/29` Rust tests + `clippy -D warnings` clean verified)
+- **`benchmarks/decathlon/season2/field-check.mjs` (24×2 = 48 paired queries, real `bge-small-zh` ONNX)**: **28/48 → 30/48 (+2 gain, 0 loss)**. Note: `holdout.mjs:108` exited 1 only because `preview.2` abstained and `preview.3` answered on 3 cases (`zh/loose` idx=2 fwd+rev +2 proofs/`nearMissAdded=2`; `zh/no-shared-link` idx=10 fwd stopped abstaining with 0 credit).
+- **LoCoMo Cat-5 replay & `benchmarks/echo-decision/check-hosts.mjs`**: pending Wave 5 re-run after Codex P1 fixes.
 
 ### 3. Aurabot Tier 1/Tier 2, 10 TTS + ASR + ImageGen, & Emotion Convergence (`aurabot-rust`)
 - Retired isolated `MoodStore` in `native/agent-soul-aurabot/src/companion.rs`; converged onto shared Core SSOT `companion-mood.json` (`UnifiedEmotionStore` + `src/companion/mood-lite.mjs` + `src/companion/scene-state.mjs`).
@@ -70,8 +70,8 @@
 | `node tools/release/test-gate.mjs --require-all` | `[TBD]` |
 | Android `:app:testDebugUnitTest :app:assembleDebug` | NOT RUN (Android SDK / JDK 17 env unavailable in sandbox) |
 | Full 10k S2 frozen-vector benchmark | PASS (BGE `6,161/10,000` +13.79pp, P95 `94.00ms`; Qwen3 `6,442/10,000` +8.78pp, P95 `77.70ms`) |
-| `field-check.mjs` / LoCoMo Cat-5 replay | NOT RUN (no local `bge-small-zh/model.onnx` weights in offline sandbox) |
-| `benchmarks/echo-decision/check-hosts.mjs` | pending Wave 5 |
+| `field-check.mjs` (24×2, real `bge-small-zh` ONNX) | **28/48 → 30/48 (+2 gain, 0 loss)** *(3 abstain→answer diffs incl. `zh/no-shared-link` idx=10 fwd, 0 credit)* |
+| LoCoMo Cat-5 replay / `check-hosts.mjs` | pending Wave 5 re-run |
 | Codex GPT read-only independent red-team audit | `[TBD]` |
 
 ## Known Limitations & Follow-Ups

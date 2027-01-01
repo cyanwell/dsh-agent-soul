@@ -319,7 +319,11 @@ function normalizeConfigView(raw) {
       ? String(c.ownerLevel || 'full').toLowerCase()
       : 'full',
     workspaceDir: String(c.workspaceDir || ''),
-    rustDirectWs: Boolean(c.rustDirectWs ?? (c.snowluma && c.snowluma.rustDirectWs) ?? (c.onebot && c.onebot.rustDirectWs)),
+    rustDirectWs: c.rustDirectWs !== undefined
+      ? Boolean(c.rustDirectWs)
+      : ((c.snowluma && c.snowluma.rustDirectWs !== undefined)
+        ? Boolean(c.snowluma.rustDirectWs)
+        : ((c.onebot && c.onebot.rustDirectWs !== undefined) ? Boolean(c.onebot.rustDirectWs) : true)),
     gateway: String(c.gateway || 'snowluma'),
     safeMode: Boolean(c.safeMode),
     longTasks: Boolean(c.longTasks),
@@ -1692,7 +1696,7 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
           <div class="ab-chk-grid" style="margin-top:8px">
             <label class="ab-chk"><input type="checkbox" data-bind="snowluma.autoStart" data-type="bool"${d.snowluma.autoStart ? ' checked' : ''}> 自动启动 SnowLuma</label>
             <label class="ab-chk"><input type="checkbox" data-bind="snowluma.autoAttach" data-type="bool"${d.snowluma.autoAttach ? ' checked' : ''}> 自动附着已有网关</label>
-            <label class="ab-chk"><input type="checkbox" data-bind="rustDirectWs" data-type="bool"${d.rustDirectWs ? ' checked' : ''}> Rust 直连 OneBot WS（<code>rust_connector</code> 单租约通道，仅影响迁移首选持有者）</label>
+            <label class="ab-chk"><input type="checkbox" data-bind="rustDirectWs" data-type="bool"${d.rustDirectWs ? ' checked' : ''}> Rust 直连 OneBot WS（默认开启；<code>rust_connector</code> 单租约通道，显式关闭时交回 Core 托管）</label>
             <label class="ab-chk"><input type="checkbox" data-bind="longTasks" data-type="bool"${d.longTasks ? ' checked' : ''}> 允许长任务执行</label>
             <label class="ab-chk"><input type="checkbox" data-bind="safeMode" data-type="bool"${d.safeMode ? ' checked' : ''}> 安全模式 (Safe Mode)</label>
           </div>

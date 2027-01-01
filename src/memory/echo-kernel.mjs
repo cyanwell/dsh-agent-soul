@@ -2810,6 +2810,9 @@ export function createEchoMemoryKernel(options = {}) {
         ms,
       };
       // Online Zero-False-Reject echo-decision Gate (hard-evidence veto vs soft-evidence Fail-Open)
+      // P1-02 / P1-03: In live-guarded mode, `decisionGate.apply` always enforces mandatory
+      // permission/revocation exclusions (even on degraded evaluation), and the exact survivor
+      // set is enforced across ALL delivery channels including `stagedPageIns`.
       let decisionGateResult = null;
       if (decisionGate.mode !== 'off' && !abstained && filtered.length > 0) {
         decisionGateResult = await decisionGate.apply(filtered, {
@@ -2818,12 +2821,24 @@ export function createEchoMemoryKernel(options = {}) {
           knownRevokedRoots: decisionGateCfg.knownRevokedRoots,
           stamp: ticket?.issued ?? null,
         });
-        if (decisionGate.mode === 'live-guarded' && decisionGateResult.diagnostics?.applied) {
+        if (decisionGate.mode === 'live-guarded' && (decisionGateResult.diagnostics?.applied || decisionGateResult.diagnostics?.mandatoryExclusionsApplied)) {
           filtered.splice(0, filtered.length, ...decisionGateResult.items);
         }
       }
-      const finalAbstained = Boolean(abstained || (decisionGate.mode === 'live-guarded' && filtered.length === 0 && decisionGateResult?.diagnostics?.applied));
-      if (decisionGateResult?.diagnostics?.applied) {
+      if (stagedPageIns.length > 0 && decisionGate.mode === 'live-guarded' && decisionGateResult) {
+        const survivingIds = new Set(filtered.map((it) => it.ptr || it.key || it.id).filter(Boolean));
+        for (let i = stagedPageIns.length - 1; i >= 0; i -= 1) {
+          const sp = stagedPageIns[i];
+          const spId = sp.ptr || sp.id;
+          if (!spId || !survivingIds.has(spId)) {
+            rejectedColdPageIns.push({ ptr: sp.ptr, sourceId: sp.sourceId, code: 'ECHO_DECISION_VETOED', reason: 'decision_gate_excluded' });
+            stagedPageIns.splice(i, 1);
+          }
+        }
+        coldIns = stagedPageIns.length;
+      }
+      const finalAbstained = Boolean(abstained || (decisionGate.mode === 'live-guarded' && filtered.length === 0 && (decisionGateResult?.diagnostics?.applied || decisionGateResult?.diagnostics?.mandatoryExclusionsApplied)));
+      if (decisionGateResult && (decisionGateResult.diagnostics?.applied || decisionGateResult.diagnostics?.mandatoryExclusionsApplied)) {
         trace.verdict = finalAbstained ? 'abstain' : verdict;
         trace.abstained = finalAbstained;
         trace.returnedCount = finalAbstained ? 0 : filtered.length;
@@ -2927,7 +2942,11 @@ export function createEchoMemoryKernel(options = {}) {
       // Resolve the real reader before attempting a hit. An ephemeral
       // handle cannot validate a previous handle's data_version. A split
       // store needs independent versioning so is not cached as one database.
-      if(cacheEligible && (options.db || borrowedReader) && !(allowVector && resolveVectorsDbForMetaDb(db))){
+      // P1-03: Never serve stale dedup-cache hits when guarded permission/revocation dependencies are active.
+      const guardedBypassCache = decisionGate.mode === 'live-guarded'
+        || typeof decisionGateCfg.permit === 'function'
+        || (Array.isArray(decisionGateCfg.knownRevokedRoots) && decisionGateCfg.knownRevokedRoots.length > 0);
+      if(!guardedBypassCache && cacheEligible && (options.db || borrowedReader) && !(allowVector && resolveVectorsDbForMetaDb(db))){
         preDbVersionTag=getRecallDbVersionTag(db);
         canUseDedupCache=Boolean(preDbVersionTag);
       }

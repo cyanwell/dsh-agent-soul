@@ -231,28 +231,49 @@ function resolveCanonicalSourceRootId(item) {
   return stableHandle('root', `${sourceId}::${key}`);
 }
 
-function isDerivedFromRetiredRoot(item, retiredKeysBySource, parentIdsVisited = new Set()) {
+function isDerivedFromRetiredRoot(item, retiredEpochsBySource, itemEpoch = null) {
   const sourceId = String(item?.echoSourceId ?? item?.sourceId ?? '').trim();
   if (!sourceId) return false;
-  const retiredSet = retiredKeysBySource.get(sourceId);
-  if (!retiredSet || retiredSet.size === 0) return false;
+  const retiredMap = retiredEpochsBySource.get(sourceId);
+  if (!retiredMap || retiredMap.size === 0) return false;
+  const effEpoch = itemEpoch !== null ? itemEpoch : (safePositiveEpoch(item) ?? 0);
+
+  const isRetiredKey = (k, refEpoch = null) => {
+    if (!k || !retiredMap.has(k)) return false;
+    const retiredAt = retiredMap.get(k);
+    // Revision-aware retirement: a newer revision (effEpoch > retiredAt) supersedes the retired revision
+    // unless explicitly referencing the retired revision or an older one.
+    if (retiredAt === Infinity) return true;
+    const compareEpoch = refEpoch !== null ? refEpoch : effEpoch;
+    return compareEpoch <= retiredAt;
+  };
 
   const selfOrigin = item.originRootId ?? item.contextEvidence?.originRootId ?? item.derivedFrom;
-  if (typeof selfOrigin === 'string' && retiredSet.has(selfOrigin.trim())) return true;
+  if (typeof selfOrigin === 'string' && isRetiredKey(selfOrigin.trim())) return true;
 
   const key = extractStructuredKey(item);
-  if (key && retiredSet.has(key)) return true;
+  if (key && isRetiredKey(key)) return true;
 
   const parents = item.contextEvidence?.parents ?? item.parents ?? [];
   if (Array.isArray(parents)) {
     for (const p of parents) {
       const pKey = typeof p === 'string' ? p.trim() : (typeof p?.key === 'string' ? p.key.trim() : (typeof p?.ptr === 'string' ? p.ptr.trim() : ''));
-      if (!pKey || parentIdsVisited.has(pKey)) continue;
-      parentIdsVisited.add(pKey);
-      if (retiredSet.has(pKey)) return true;
+      const pEpoch = (p && typeof p === 'object' && Number.isSafeInteger(Number(p.epoch ?? p.revision)) && Number(p.epoch ?? p.revision) > 0)
+        ? Number(p.epoch ?? p.revision)
+        : null;
+      if (!pKey) continue;
+      if (isRetiredKey(pKey, pEpoch)) return true;
     }
   }
   return false;
+}
+
+function isDerivedCandidate(item) {
+  return Boolean(
+    item?.isDerivedSummary === true ||
+    (typeof item?.derivedFrom === 'string' && item.derivedFrom.trim()) ||
+    (typeof item?.originRootId === 'string' && item.originRootId.trim())
+  );
 }
 
 const INTERROGATIVE_OR_SOFT_CUE_RE = /[?？]|(?:吗|呢|是否|会不会|是不是|可能|或许|好像|似乎|打比方|喻作|比如|大概)/u;
@@ -271,22 +292,32 @@ export function buildGuardedBookFromCandidates(candidates, { nowMs = Date.now(),
   const claims = [];
   const hardMeta = [];
   const softAdvisory = [];
-  const retiredKeysBySource = new Map();
+  const retiredEpochsBySource = new Map();
+  const maxLiveEpochByRoot = new Map();
   const foldedSummaryCount = { total: 0, groups: new Map() };
 
-  // Seed externally known host-revoked roots (same-source scoped only)
+  const recordRetired = (sourceId, idKey, epochNum) => {
+    if (!sourceId || !idKey) return;
+    if (!retiredEpochsBySource.has(sourceId)) retiredEpochsBySource.set(sourceId, new Map());
+    const m = retiredEpochsBySource.get(sourceId);
+    const prev = m.get(idKey);
+    if (prev === undefined || epochNum > prev) m.set(idKey, epochNum);
+  };
+
+  // Seed externally known host-revoked roots (same-source scoped, revision-aware; missing epoch revokes all revisions)
   for (const rev of knownRevokedRoots || []) {
     if (!rev || typeof rev.echoSourceId !== 'string' || typeof rev.key !== 'string') continue;
     const s = rev.echoSourceId.trim();
-    if (!s || !rev.key.trim()) continue;
-    if (!retiredKeysBySource.has(s)) retiredKeysBySource.set(s, new Set());
-    retiredKeysBySource.get(s).add(rev.key.trim());
-    const rootId = stableHandle('root', `${s}::${rev.key.trim()}`);
-    const revNum = Number.isSafeInteger(Number(rev.epoch)) && Number(rev.epoch) > 0 ? Number(rev.epoch) : 1;
-    rootsById.set(rootId, { id: rootId, revision: revNum, state: 'retired', tokens: 0 });
+    const k = rev.key.trim();
+    if (!s || !k) continue;
+    const hasExplicitRevEpoch = rev.epoch !== undefined && rev.epoch !== null && Number.isSafeInteger(Number(rev.epoch)) && Number(rev.epoch) > 0;
+    const revNum = hasExplicitRevEpoch ? Number(rev.epoch) : 1;
+    recordRetired(s, k, hasExplicitRevEpoch ? revNum : Infinity);
+    const rootId = stableHandle('root', `${s}::${k}`);
+    rootsById.set(rootId, { id: rootId, revision: hasExplicitRevEpoch ? revNum : 1, state: 'retired', tokens: 0, externalUnbounded: !hasExplicitRevEpoch });
   }
 
-  // Pass 1: register hard-lane roots (folding same-source derived summaries onto one root ID)
+  // Pass 1: register hard-lane roots (revision-aware lifecycle; newer live revision supersedes older retired revision)
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
     if (!isHardEvidenceFact(item, { permit })) {
@@ -310,12 +341,14 @@ export function buildGuardedBookFromCandidates(candidates, { nowMs = Date.now(),
     const rootId = resolveCanonicalSourceRootId(item);
     const lifecycle = classifyHardRootState(item, { nowMs, permit });
 
-    // Record retired keys for ancestor/summary revocation propagation within the same source
+    // Record retired keys with their revision (P2-01) so an older retired revision never kills a newer correction
     if (lifecycle.state === 'retired' || lifecycle.state === 'denied') {
-      if (!retiredKeysBySource.has(sourceId)) retiredKeysBySource.set(sourceId, new Set());
-      if (key) retiredKeysBySource.get(sourceId).add(key);
-      if (typeof item.ptr === 'string' && item.ptr.trim()) retiredKeysBySource.get(sourceId).add(item.ptr.trim());
-      if (typeof item.originRootId === 'string' && item.originRootId.trim()) retiredKeysBySource.get(sourceId).add(item.originRootId.trim());
+      recordRetired(sourceId, key, epoch);
+      if (typeof item.ptr === 'string' && item.ptr.trim()) recordRetired(sourceId, item.ptr.trim(), epoch);
+      if (typeof item.originRootId === 'string' && item.originRootId.trim()) recordRetired(sourceId, item.originRootId.trim(), epoch);
+    } else if (lifecycle.state === 'live') {
+      const prevLive = maxLiveEpochByRoot.get(rootId) ?? 0;
+      if (epoch > prevLive) maxLiveEpochByRoot.set(rootId, epoch);
     }
 
     const existing = rootsById.get(rootId);
@@ -323,13 +356,24 @@ export function buildGuardedBookFromCandidates(candidates, { nowMs = Date.now(),
       // Fold same-source derived summary into the single canonical root (never double-vote!)
       foldedSummaryCount.total += 1;
       foldedSummaryCount.groups.set(rootId, (foldedSummaryCount.groups.get(rootId) || 1) + 1);
-      // Strict monotonicity: retired/denied ALWAYS dominates live/pending on the same root!
-      const rank = { retired: 4, denied: 3, pending: 2, live: 1 };
-      if (rank[lifecycle.state] > rank[existing.state]) {
+      if (existing.externalUnbounded) {
+        // External unbounded revocation dominates all revisions
+        existing.state = 'retired';
+        existing.tokens = 0;
+      } else if (epoch > existing.revision) {
+        // Strictly newer revision governs the canonical root state (P2-01)
+        existing.revision = epoch;
         existing.state = lifecycle.state;
         existing.tokens = lifecycle.state === 'live' ? 1 : 0;
+      } else if (epoch === existing.revision) {
+        // Same revision: retired/denied strictly dominates live/pending
+        const rank = { retired: 4, denied: 3, pending: 2, live: 1 };
+        if (rank[lifecycle.state] > rank[existing.state]) {
+          existing.state = lifecycle.state;
+          existing.tokens = lifecycle.state === 'live' ? 1 : 0;
+        }
       }
-      if (epoch > existing.revision) existing.revision = epoch;
+      // Older revision (epoch < existing.revision) never overwrites newer live root state!
     } else {
       rootsById.set(rootId, {
         id: rootId,
@@ -347,39 +391,72 @@ export function buildGuardedBookFromCandidates(candidates, { nowMs = Date.now(),
       rootId,
       epoch,
       lifecycle,
+      isDerived: isDerivedCandidate(item),
     });
   }
 
-  // Fixpoint multi-hop revocation closure per sourceId (catches A retired -> B -> C chains)
+  // Fixpoint multi-hop revocation closure per sourceId (catches A retired -> B -> C chains, revision-aware)
   let closureChanged = true;
   let guard = 0;
   while (closureChanged && guard < hardMeta.length + 1) {
     closureChanged = false;
     guard += 1;
     for (const meta of hardMeta) {
-      const retiredSet = retiredKeysBySource.get(meta.sourceId);
-      if (!retiredSet || retiredSet.size === 0) continue;
-      if (!isDerivedFromRetiredRoot(meta.item, retiredKeysBySource)) continue;
+      const retiredMap = retiredEpochsBySource.get(meta.sourceId);
+      if (!retiredMap || retiredMap.size === 0) continue;
+      if (!isDerivedFromRetiredRoot(meta.item, retiredEpochsBySource, meta.epoch)) continue;
       for (const idCandidate of [meta.key, meta.item?.ptr, meta.item?.originRootId]) {
-        if (typeof idCandidate === 'string' && idCandidate.trim() && !retiredSet.has(idCandidate.trim())) {
-          retiredSet.add(idCandidate.trim());
-          closureChanged = true;
+        if (typeof idCandidate === 'string' && idCandidate.trim()) {
+          const clean = idCandidate.trim();
+          const prev = retiredMap.get(clean);
+          if (prev === undefined || meta.epoch > prev) {
+            retiredMap.set(clean, meta.epoch);
+            closureChanged = true;
+          }
         }
       }
     }
   }
 
-  // Pass 2: build claims for hard-lane items, checking ancestor/root revocation within same source
-  const seenPrimaryRoots = new Set();
+  // Deterministic primary-evidence selection per canonical root (P2-01):
+  // highest epoch wins; at equal epoch, authoritative non-derived original beats derived summary.
+  const primaryIndexByRoot = new Map();
+  for (const meta of hardMeta) {
+    if (meta.lifecycle.state === 'retired' || meta.lifecycle.state === 'denied') continue;
+    const root = rootsById.get(meta.rootId);
+    if (root?.externalUnbounded) continue;
+    if (isDerivedFromRetiredRoot(meta.item, retiredEpochsBySource, meta.epoch)) continue;
+    const curIdx = primaryIndexByRoot.get(meta.rootId);
+    if (curIdx === undefined) {
+      primaryIndexByRoot.set(meta.rootId, meta.index);
+    } else {
+      const cur = hardMeta.find((m) => m.index === curIdx);
+      const betterEpoch = meta.epoch > cur.epoch;
+      const betterAuthority = meta.epoch === cur.epoch && cur.isDerived && !meta.isDerived;
+      if (betterEpoch || betterAuthority) {
+        primaryIndexByRoot.set(meta.rootId, meta.index);
+      }
+    }
+  }
+
+  // Pass 2: build claims for hard-lane items, checking revision-aware ancestor/root revocation within same source
   for (const meta of hardMeta) {
     const root = rootsById.get(meta.rootId);
-    const parentRevoked = isDerivedFromRetiredRoot(meta.item, retiredKeysBySource);
+    const parentRevoked = isDerivedFromRetiredRoot(meta.item, retiredEpochsBySource, meta.epoch);
+    const isSupersededOlderEpoch = Boolean(root && !root.externalUnbounded && meta.epoch < root.revision && (meta.lifecycle.state === 'retired' || meta.lifecycle.state === 'denied'));
     const claimId = stableHandle('claim', `${meta.sourceId}::${meta.index}::${meta.key}`);
     const ref = { id: meta.rootId, revision: root.revision };
 
+    const isItemRevoked = Boolean(
+      meta.lifecycle.state === 'retired' ||
+      meta.lifecycle.state === 'denied' ||
+      parentRevoked ||
+      root.externalUnbounded ||
+      isSupersededOlderEpoch
+    );
     let negRef = null;
-    if (parentRevoked || root.state === 'retired' || root.state === 'denied') {
-      const vetoRootId = stableHandle('veto', `${meta.sourceId}::${meta.rootId}`);
+    if (isItemRevoked) {
+      const vetoRootId = stableHandle('veto', `${meta.sourceId}::${meta.rootId}::${meta.index}`);
       if (!rootsById.has(vetoRootId)) {
         rootsById.set(vetoRootId, { id: vetoRootId, revision: root.revision, state: 'live', tokens: 1 });
       }
@@ -393,16 +470,11 @@ export function buildGuardedBookFromCandidates(candidates, { nowMs = Date.now(),
       negative: negRef ? [[negRef]] : [],
     });
 
-    const isDuplicateFoldedSummary = Boolean(
-      meta.item.isDerivedSummary === true ||
-      meta.item.derivedFrom ||
-      meta.item.originRootId ||
-      seenPrimaryRoots.has(meta.rootId)
-    );
+    const primaryIdx = primaryIndexByRoot.get(meta.rootId);
     meta.claimId = claimId;
     meta.parentRevoked = parentRevoked;
-    meta.foldedDuplicate = isDuplicateFoldedSummary && seenPrimaryRoots.has(meta.rootId);
-    seenPrimaryRoots.add(meta.rootId);
+    meta.isItemRevoked = isItemRevoked;
+    meta.foldedDuplicate = !isItemRevoked && primaryIdx !== undefined && meta.index !== primaryIdx;
   }
 
   // Soft-lane claims are ALWAYS explicitly `closed: false` so they can never be refuted/retired.
@@ -454,6 +526,98 @@ function runWithTimeout(fn, timeoutMs) {
         reject(err);
       });
   });
+}
+
+/**
+ * Mandatory synchronous permission & structured-revocation filter (P1-02).
+ * ALWAYS runs before and independently of optional native decision evaluation so timeout,
+ * REBUILD_REQUIRED, invalid snapshot, or open circuit NEVER resurrect revoked/denied evidence.
+ * Only unannotated soft-lane evidence (that passes caller `permit`) fails open.
+ */
+export function enforceMandatoryExclusions(candidates, { nowMs = Date.now(), permit, knownRevokedRoots = [] } = {}) {
+  const items = Array.isArray(candidates) ? candidates : [];
+  const vetoIndices = new Set();
+  const vetoed = [];
+  const retiredEpochsBySource = new Map();
+
+  for (const rev of knownRevokedRoots || []) {
+    if (!rev || typeof rev.echoSourceId !== 'string' || typeof rev.key !== 'string') continue;
+    const s = rev.echoSourceId.trim();
+    const k = rev.key.trim();
+    if (!s || !k) continue;
+    if (!retiredEpochsBySource.has(s)) retiredEpochsBySource.set(s, new Map());
+    const hasRevEpoch = rev.epoch !== undefined && rev.epoch !== null && Number.isSafeInteger(Number(rev.epoch)) && Number(rev.epoch) > 0;
+    const val = hasRevEpoch ? Number(rev.epoch) : Infinity;
+    const prev = retiredEpochsBySource.get(s).get(k);
+    if (prev === undefined || val > prev) retiredEpochsBySource.get(s).set(k, val);
+  }
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (!item || typeof item !== 'object') continue;
+    if (typeof permit === 'function') {
+      let allowed = false;
+      try { allowed = permit(item) === true; } catch { allowed = false; }
+      if (!allowed) {
+        vetoIndices.add(i);
+        vetoed.push({ index: i, id: item.ptr ?? item.key ?? `idx:${i}`, reason: 'permit_denied', lane: isHardEvidenceFact(item, { permit }) ? 'hard' : 'soft' });
+        continue;
+      }
+    }
+    if (item.accessDenied === true || item.readable === false || item.private === true) {
+      vetoIndices.add(i);
+      vetoed.push({ index: i, id: item.ptr ?? item.key ?? `idx:${i}`, reason: 'access_denied', lane: isHardEvidenceFact(item) ? 'hard' : 'soft' });
+      continue;
+    }
+    if (isHardEvidenceFact(item, { permit })) {
+      const life = classifyHardRootState(item, { nowMs, permit });
+      if (life.state === 'retired' || life.state === 'denied') {
+        vetoIndices.add(i);
+        vetoed.push({ index: i, id: item.ptr ?? extractStructuredKey(item) ?? `idx:${i}`, reason: life.reason, lane: 'hard' });
+        const s = String(item.echoSourceId ?? item.sourceId).trim();
+        const ep = safePositiveEpoch(item);
+        if (!retiredEpochsBySource.has(s)) retiredEpochsBySource.set(s, new Map());
+        for (const k of [extractStructuredKey(item), item.ptr, item.originRootId]) {
+          if (typeof k === 'string' && k.trim()) {
+            const prev = retiredEpochsBySource.get(s).get(k.trim());
+            if (prev === undefined || ep > prev) retiredEpochsBySource.get(s).set(k.trim(), ep);
+          }
+        }
+      }
+    }
+  }
+
+  // Fixpoint transitive revocation closure for hard-lane chains even under degraded evaluation
+  let changed = true;
+  let guard = 0;
+  while (changed && guard < items.length + 1) {
+    changed = false;
+    guard += 1;
+    for (let i = 0; i < items.length; i += 1) {
+      if (vetoIndices.has(i)) continue;
+      const item = items[i];
+      if (!isHardEvidenceFact(item, { permit })) continue;
+      if (!isDerivedFromRetiredRoot(item, retiredEpochsBySource)) continue;
+      vetoIndices.add(i);
+      vetoed.push({ index: i, id: item.ptr ?? extractStructuredKey(item) ?? `idx:${i}`, reason: 'ancestor_revoked', lane: 'hard' });
+      const s = String(item.echoSourceId ?? item.sourceId).trim();
+      const ep = safePositiveEpoch(item);
+      if (!retiredEpochsBySource.has(s)) retiredEpochsBySource.set(s, new Map());
+      for (const k of [extractStructuredKey(item), item.ptr, item.originRootId]) {
+        if (typeof k === 'string' && k.trim()) {
+          const prev = retiredEpochsBySource.get(s).get(k.trim());
+          if (prev === undefined || ep > prev) retiredEpochsBySource.get(s).set(k.trim(), ep);
+        }
+      }
+      changed = true;
+    }
+  }
+
+  return {
+    items: items.filter((_, idx) => !vetoIndices.has(idx)),
+    vetoIndices,
+    vetoed,
+  };
 }
 
 /**
@@ -538,17 +702,23 @@ export function createDecisionGate(config = {}) {
 
     if (isCircuitOpen(now)) {
       totalFallbacks += 1;
+      // P1-02: Even when the circuit is open, NEVER fail open on mandatory revocations or denied permits!
+      const mandatory = mode === 'live-guarded'
+        ? enforceMandatoryExclusions(items, { nowMs: context.nowMs ?? now, permit: context.permit, knownRevokedRoots: context.knownRevokedRoots })
+        : { items, vetoed: [] };
+      totalVetoed += mandatory.vetoed.length;
       return {
-        items,
-        vetoed: [],
+        items: mandatory.items,
+        vetoed: mandatory.vetoed,
         advisory: [],
         foldedDuplicatesDropped: 0,
         diagnostics: {
           mode,
           erb1Enabled,
-          applied: false,
+          applied: mode === 'live-guarded' && mandatory.vetoed.length > 0,
+          mandatoryExclusionsApplied: mode === 'live-guarded',
           degraded: true,
-          fallback: 'normal-recall',
+          fallback: 'mandatory-filter-only',
           reason: 'CIRCUIT_OPEN',
           lastErrorCode,
         },
@@ -612,8 +782,7 @@ export function createDecisionGate(config = {}) {
         const root = evalResult.roots.get(meta.rootId);
         const isVeto = (
           state === 'refuted' ||
-          root?.state === 'retired' ||
-          root?.state === 'denied' ||
+          meta.isItemRevoked === true ||
           meta.parentRevoked === true
         );
         if (isVeto) {
@@ -666,17 +835,24 @@ export function createDecisionGate(config = {}) {
     } catch (err) {
       const code = err?.code || 'INVALID_SNAPSHOT';
       recordFailure(code, now);
+      // P1-02: Even on timeout / REBUILD_REQUIRED / INVALID_SNAPSHOT, mandatory revocation & permit
+      // exclusions are strictly enforced in live-guarded mode (only advisory evidence fails open).
+      const mandatory = mode === 'live-guarded'
+        ? enforceMandatoryExclusions(items, { nowMs: context.nowMs ?? now, permit: context.permit, knownRevokedRoots: context.knownRevokedRoots })
+        : { items, vetoed: [] };
+      totalVetoed += mandatory.vetoed.length;
       return {
-        items,
-        vetoed: [],
+        items: mandatory.items,
+        vetoed: mandatory.vetoed,
         advisory: [],
         foldedDuplicatesDropped: 0,
         diagnostics: {
           mode,
           erb1Enabled,
-          applied: false,
+          applied: mode === 'live-guarded' && mandatory.vetoed.length > 0,
+          mandatoryExclusionsApplied: mode === 'live-guarded',
           degraded: true,
-          fallback: 'normal-recall',
+          fallback: 'mandatory-filter-only',
           reason: code,
         },
       };

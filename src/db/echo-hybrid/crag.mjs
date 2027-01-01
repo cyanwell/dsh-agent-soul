@@ -960,8 +960,12 @@ export function evaluateCragGate({
   //   Top-6 already holds verified same-source evidence consensus, while strictly preserving the OOV
   //   hard-lock for: negation/conflict/bitemporal queries, Hopfield-only candidates, pure missing
   //   exact-symbol probes, and zero-anchor OOV queries (D07 refusal & LoCoMo Cat-5 non-regression).
-  const top1SrcId = top1.echoSourceId ?? top1.sourceId ?? null;
-  const canEvalOovRelief = !top1Superseded
+  // P2-02: Require a non-empty verified echoSourceId/sourceId on top1 and matching sourceIds
+  // across the Top-6 pool so unattributed fragments can never relax the OOV refusal lock.
+  const rawTop1Src = top1.echoSourceId ?? top1.sourceId ?? '';
+  const top1SrcId = typeof rawTop1Src === 'string' && rawTop1Src.trim() ? rawTop1Src.trim() : null;
+  const canEvalOovRelief = Boolean(top1SrcId)
+    && !top1Superseded
     && !isHopfieldWithoutVector(top1)
     && !intent.hasNegation
     && !bitemp.active
@@ -973,8 +977,9 @@ export function evaluateCragGate({
   if (canEvalOovRelief) {
     const top6SameSrc = effectiveCandidates.slice(0, 6).filter((c) => {
       if (!c || c.superseded || isHopfieldWithoutVector(c)) return false;
-      const cSrc = c.echoSourceId ?? c.sourceId ?? null;
-      return !top1SrcId || !cSrc || cSrc === top1SrcId;
+      const rawCSrc = c.echoSourceId ?? c.sourceId ?? '';
+      const cSrc = typeof rawCSrc === 'string' && rawCSrc.trim() ? rawCSrc.trim() : null;
+      return Boolean(cSrc) && cSrc === top1SrcId;
     });
     const activeTermList = calibratedTerms.length >= 2 ? calibratedTerms : domainTerms;
     const unionMatched = new Set();

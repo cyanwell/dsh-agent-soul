@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   createLive2dImportExecutor,
+  createLive2dRuntimeValidator,
   detectLangcorePack,
   extractZipEntriesSafe,
   isSafeRelativeEntryPath,
@@ -21,6 +22,7 @@ import {
 } from '../src/web/live2d-import-executor.mjs';
 import { createLive2dPetController } from '../src/web/live2d-pet-http.mjs';
 import { makeOneChatRoutes } from '../src/web/routes/onechat-routes.mjs';
+import { createServer as createCoreWebServer } from '../src/web/server.mjs';
 import { createQqRuntime, QQ_READ_TOOLS } from '../src/adapters/qq/tools.mjs';
 import { SessionStore } from '../src/session/store.mjs';
 
@@ -145,7 +147,18 @@ test('live2d-import-executor: end-to-end atomic stage, commit, and rollback with
   try {
     const inbox = path.join(dir, 'live2d-import-inbox');
     fs.mkdirSync(inbox, { recursive: true });
-    const manifest = { name: 'demo', qa: { zOrder: true } };
+    const manifest = {
+      name: 'demo',
+      qa: {
+        zOrder: true,
+        alphaSeam: true,
+        whiteHalo: true,
+        faceAnchors: true,
+        uvMesh: true,
+        headRotation: true,
+        semanticCompleteness: true,
+      },
+    };
     const mBuf = Buffer.from(JSON.stringify(manifest), 'utf8');
     const hdr = Buffer.alloc(20);
     hdr.write('MICRORIG', 0, 'ascii');
@@ -157,12 +170,37 @@ test('live2d-import-executor: end-to-end atomic stage, commit, and rollback with
     const zipBuf = buildTestZip([{ name: 'avatar.microrig', data: rigBuf }]);
     fs.writeFileSync(path.join(inbox, 'demo-rig.zip'), zipBuf);
 
+    // P1-07: Bare .microrig missing explicit per-gate QA evidence MUST fail QA gate
+    const bareMBuf = Buffer.from(JSON.stringify({ name: 'bare-demo' }), 'utf8');
+    const bareHdr = Buffer.alloc(20);
+    bareHdr.write('MICRORIG', 0, 'ascii');
+    bareHdr.writeUInt16LE(1, 8);
+    bareHdr.writeUInt16LE(1, 10);
+    bareHdr.writeUInt32LE(bareMBuf.length, 12);
+    bareHdr.writeUInt32LE(makeCrc32(bareMBuf), 16);
+    fs.writeFileSync(path.join(inbox, 'bare-rig.zip'), Buffer.concat([buildTestZip([{ name: 'avatar.microrig', data: Buffer.concat([bareHdr, bareMBuf]) }])]));
+
     const importer = createLive2dImportExecutor({ dataDir: dir });
     const ctrl = createLive2dPetController({
       configPath: path.join(dir, 'live2d-pet-config.json'),
       dataDir: dir,
+      validateActivator: createLive2dRuntimeValidator(),
       ...importer,
     });
+
+    const bareStarted = ctrl.startImport({
+      assetHandle: 'bare-rig',
+      modelName: 'Bare Missing QA',
+      targetCarrier: 'microrig_v4',
+    }, { ownerScope: 'owner-a' });
+    let bareSnap = null;
+    for (let i = 0; i < 40; i += 1) {
+      await new Promise((r) => setTimeout(r, 25));
+      bareSnap = ctrl.getImportJob(bareStarted.jobId, { ownerScope: 'owner-a' });
+      if (bareSnap.job && (bareSnap.job.status === 'completed' || bareSnap.job.status === 'failed')) break;
+    }
+    assert.equal(bareSnap.job.status, 'failed');
+    assert.equal(bareSnap.job.errorCode, 'IMPORT_QA_BLOCKED');
 
     const started = ctrl.startImport({
       assetHandle: 'demo-rig',
@@ -437,10 +475,29 @@ test('langcore-live2d-studio provenance-gated importer enforces LICENSE.md + att
     await staged.cleanup();
     assert.equal(fs.existsSync(staged.stagedDir), false);
 
-    // Controller persists provenance + desktopBridgeRequired into catalog.json
+    // P2-08: Wrapper directory normalization + ambiguous manifest rejection
+    const wrappedRes = detectLangcorePack([
+      { relPath: 'ai-deepseek/rig.json', bytes: rigJson, ext: '.json' },
+      { relPath: 'ai-deepseek/pack.json', bytes: packJson, ext: '.json' },
+      { relPath: 'ai-deepseek/parts/head.png', bytes: png1x1, ext: '.png' },
+      { relPath: 'ai-deepseek/LICENSE.md', bytes: licenseMd, ext: '.md' },
+    ]);
+    assert.equal(wrappedRes.ok, true);
+    assert.equal(wrappedRes.packRootPrefix, 'ai-deepseek/');
+    const ambiguousRes = detectLangcorePack([
+      { relPath: 'rig.json', bytes: rigJson, ext: '.json' },
+      { relPath: 'sub/rig.json', bytes: rigJson, ext: '.json' },
+      { relPath: 'pack.json', bytes: packJson, ext: '.json' },
+    ]);
+    assert.equal(ambiguousRes.ok, false);
+    assert.equal(ambiguousRes.errorCode, 'AMBIGUOUS_LANGCORE_MANIFEST');
+
+    // Controller persists provenance + desktopBridgeRequired into catalog.json as NON-ACTIVATABLE
+    const validator = createLive2dRuntimeValidator();
     const ctrl = createLive2dPetController({
       configPath: path.join(dir, 'live2d-pet-config.json'),
       dataDir: dir,
+      validateActivator: validator,
       ...importer,
     });
     const started = ctrl.startImport({
@@ -459,10 +516,107 @@ test('langcore-live2d-studio provenance-gated importer enforces LICENSE.md + att
     const entry = catalog.models.find((m) => m.id === snap.job.resultModelId);
     assert.ok(entry, 'langcore entry should be persisted in catalog.json');
     assert.equal(entry.desktopBridgeRequired, true);
+    assert.equal(entry.activationState, 'staged_bridge_required');
+    assert.equal(entry.qaSummary.publishable, false);
     assert.equal(entry.provenance.author, 'Community Fan Artist');
     assert.equal(entry.provenance.redistributionAllowed, false);
+    // P1-07: Attempting to activate a bridge-required pack MUST fail closed with 422 DESKTOP_BRIDGE_REQUIRED
+    const actRes = await ctrl.activateModel({ modelId: entry.id });
+    assert.equal(actRes.ok, false);
+    assert.equal(actRes.status, 422);
+    assert.equal(actRes.code, 'DESKTOP_BRIDGE_REQUIRED');
+    assert.equal((await validator(entry)).ok, false);
+    assert.equal((await validator({ carrier: 'legacy_live2d' })).ok, false);
     ctrl.dispose();
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-01 full createServer integration: /api/onechat LAN paired Bearer token vs missing/unpaired/query', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-onechat-srv-'));
+  const store = new SessionStore(dir);
+  const pairedToken = 'paired-lan-device-token-abc';
+  const srv = createCoreWebServer({
+    store,
+    loop: { llm: { ready: () => false } },
+    tools: {},
+    config: { dataDir: dir, workspace: dir, host: '0.0.0.0', port: 7310, web: { allowedHosts: ['192.168.1.10'] } },
+    bus: null,
+    sched: null,
+    persona: null,
+    autonomy: null,
+    ledger: null,
+    control: null,
+    degradation: null,
+    harnessRuntime: { activeTurns: new Map(), getDrainReadiness: () => ({ draining: false }), runTurn: async () => ({ ok: true, text: 'ok' }) },
+    getMobileChat: () => ({
+      pairing: {
+        verify: (tokens) => (Array.isArray(tokens) && tokens.includes(pairedToken) ? { id: 'lan-phone-1', label: 'Phone' } : null),
+      },
+    }),
+  });
+
+  async function dispatchSynthetic({ method = 'GET', url = '/api/onechat', headers = {}, remoteAddress = '192.168.1.50', body = null } = {}) {
+    const req = new EventEmitter();
+    req.method = method;
+    req.url = url;
+    req.headers = { host: '192.168.1.10:7310', ...headers };
+    req.socket = { remoteAddress };
+    req.destroy = () => {};
+    let status = 0;
+    let raw = '';
+    const res = {
+      writableEnded: false,
+      headersSent: false,
+      setHeader() {},
+      writeHead(code) { status = code; this.headersSent = true; },
+      end(chunk = '') { raw += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk || ''); this.writableEnded = true; },
+    };
+    const done = new Promise((resolve) => {
+      const origEnd = res.end;
+      res.end = (chunk = '') => { origEnd.call(res, chunk); resolve(); };
+    });
+    srv.emit('request', req, res);
+    process.nextTick(() => {
+      if (body != null) req.emit('data', Buffer.from(JSON.stringify(body), 'utf8'));
+      req.emit('end');
+    });
+    await done;
+    return { status, body: raw ? JSON.parse(raw) : null };
+  }
+
+  try {
+    // 1) ?token= query param rejected before auth dispatch
+    const qRes = await dispatchSynthetic({ url: `/api/onechat?token=${pairedToken}` });
+    assert.equal(qRes.status, 401);
+    assert.equal(qRes.body.code, 'HEADER_TOKEN_REQUIRED');
+
+    // 2) LAN without token -> 401 DEVICE_TOKEN_REQUIRED
+    const noTok = await dispatchSynthetic({ headers: {} });
+    assert.equal(noTok.status, 401);
+    assert.equal(noTok.body.code, 'DEVICE_TOKEN_REQUIRED');
+
+    // 3) LAN with invalid/revoked Bearer token -> 403 DEVICE_NOT_PAIRED
+    const badTok = await dispatchSynthetic({ headers: { authorization: 'Bearer revoked-token' } });
+    assert.equal(badTok.status, 403);
+    assert.equal(badTok.body.code, 'DEVICE_NOT_PAIRED');
+
+    // 4) LAN with valid paired mobile Bearer token -> 200 GET & 201 POST
+    const okGet = await dispatchSynthetic({ headers: { authorization: `Bearer ${pairedToken}` } });
+    assert.equal(okGet.status, 200);
+    assert.equal(okGet.body.ok, true);
+
+    const okPost = await dispatchSynthetic({
+      method: 'POST',
+      headers: { authorization: `Bearer ${pairedToken}`, 'content-type': 'application/json' },
+      body: { action: 'topic', title: 'LAN Integration Topic' },
+    });
+    assert.equal(okPost.status, 201);
+    assert.equal(okPost.body.ok, true);
+  } finally {
+    try { srv.close(); } catch {}
+    store.closeAll();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

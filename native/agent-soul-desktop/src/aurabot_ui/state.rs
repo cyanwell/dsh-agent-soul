@@ -469,9 +469,9 @@ pub fn resolve_aurabot_channel_status(
         };
 
     let direct_ws_label = if direct_ws_active {
-        "rustDirectWs: 实验（已开启）"
+        "rustDirectWs: 默认开启（受 Core 租约门控，关闭后仅走控制面待命）"
     } else {
-        "rustDirectWs: 实验（默认关闭，消息面由 Core 托管）"
+        "rustDirectWs: 已关闭（仅走控制面待命，消息面由 Core 托管）"
     };
 
     AurabotChannelStatusSummary {
@@ -1312,7 +1312,7 @@ impl Default for AurabotPublicConfigView {
             modules: BTreeMap::new(),
             profile_perms,
             safe_mode: false,
-            rust_direct_ws: false,
+            rust_direct_ws: true,
         }
     }
 }

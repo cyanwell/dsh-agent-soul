@@ -1035,6 +1035,7 @@ function sanitizeModelEntry(model) {
     ...(digestRaw ? { assetDigest: digestRaw } : {}),
     ...(verifiedBytes !== null ? { verifiedBytes } : {}),
     ...(desktopBridgeRequired ? { desktopBridgeRequired: true } : {}),
+    ...(model.activationState === 'staged_bridge_required' ? { activationState: 'staged_bridge_required' } : {}),
     ...(safeProvenance ? { provenance: safeProvenance } : {}),
     rendererBackend: sanitizeDisplayText(model.rendererBackend || carrierInfo.renderer, 48),
     estimatedVramMb: Math.round(clamp(model.estimatedVramMb, 2, 2048, 128)),
@@ -1466,6 +1467,18 @@ export function createLive2dPetController(options = {}) {
         };
       }
 
+      if (target.desktopBridgeRequired === true || target.activationState === 'staged_bridge_required') {
+        lastActivationErrorCode = 'DESKTOP_BRIDGE_REQUIRED';
+        return {
+          ok: false,
+          status: 422,
+          code: 'DESKTOP_BRIDGE_REQUIRED',
+          rolledBack: true,
+          activeModelId: config.activeModelId,
+          error: '该模型仅完成本地暂存，当前桌面运行时缺少兼容渲染桥接，拒绝激活',
+        };
+      }
+
       if (!target.qaSummary || target.qaSummary.passed !== true || target.qaSummary.publishable !== true || target.qaSummary.hardFailures > 0) {
         lastActivationErrorCode = 'QA_GATE_FAILED';
         return {
@@ -1861,7 +1874,18 @@ export function createLive2dPetController(options = {}) {
           job.qaSummary = verified.qaSummary;
           if (verified.qaSummary) lastQaSummary = cloneJson(verified.qaSummary);
 
-          if (!verified.ok) {
+          // P1-07: Allow bridge-required packs (e.g. langcore with verified provenance) ONLY as staged, non-activatable catalog entries.
+          const isStagedBridgeOnly = Boolean(
+            stagedResult
+            && stagedResult.desktopBridgeRequired === true
+            && stagedResult.provenance
+            && typeof stagedResult.assetDigest === 'string'
+            && SAFE_SHA256_RE.test(stagedResult.assetDigest.trim())
+            && Number.isInteger(Number(stagedResult.verifiedBytes))
+            && Number(stagedResult.verifiedBytes) > 0
+          );
+
+          if (!verified.ok && !isStagedBridgeOnly) {
             await invokeCleanupSafely(stagedResult);
             job.status = 'failed';
             job.stage = verified.errorCode === IMPORT_ERROR_CODES.QA_BLOCKED ? 'qa_blocked' : 'failed';
@@ -1891,8 +1915,17 @@ export function createLive2dPetController(options = {}) {
             return;
           }
 
-          const newModelId = verified.modelId || `studio-${jobId.slice(4, 12)}`;
-          const committed = await commitStagedModelAsset(stagedResult, verified, newModelId, job.targetCarrier);
+          const effectiveVerified = verified.ok ? verified : {
+            ok: true,
+            assetDigest: stagedResult.assetDigest.trim().toLowerCase(),
+            verifiedBytes: Number(stagedResult.verifiedBytes),
+            estimatedVramMb: Math.round(clamp(stagedResult.estimatedVramMb, 2, 2048, 128)),
+            modelId: typeof stagedResult.modelId === 'string' && SAFE_ID_RE.test(stagedResult.modelId.trim()) ? stagedResult.modelId.trim() : null,
+            qaSummary: { ...(verified.qaSummary || {}), passed: false, publishable: false },
+          };
+
+          const newModelId = effectiveVerified.modelId || `studio-${jobId.slice(4, 12)}`;
+          const committed = await commitStagedModelAsset(stagedResult, effectiveVerified, newModelId, job.targetCarrier);
           if (!committed.ok) {
             await invokeCleanupSafely(stagedResult);
             job.status = 'failed';
@@ -1920,14 +1953,17 @@ export function createLive2dPetController(options = {}) {
             carrier: job.targetCarrier,
             builtin: false,
             persistedAsset: committed.persistedAsset,
-            assetDigest: verified.assetDigest,
-            verifiedBytes: verified.verifiedBytes,
+            assetDigest: effectiveVerified.assetDigest,
+            verifiedBytes: effectiveVerified.verifiedBytes,
             formatVersion: job.targetCarrier === 'soulrig_v5' ? '5.0.0' : '4.0.0',
             irSchema: job.targetCarrier === 'soulrig_v5' ? 'soulrig.ir.v1' : 'microrig.v4',
             entryAsset: committed.entryAsset,
-            estimatedVramMb: verified.estimatedVramMb,
-            qaSummary: verified.qaSummary,
+            estimatedVramMb: effectiveVerified.estimatedVramMb,
+            qaSummary: isStagedBridgeOnly
+              ? { ...(effectiveVerified.qaSummary || {}), passed: false, publishable: false }
+              : effectiveVerified.qaSummary,
             desktopBridgeRequired: Boolean(stagedResult && stagedResult.desktopBridgeRequired),
+            ...(isStagedBridgeOnly ? { activationState: 'staged_bridge_required' } : {}),
             provenance: stagedResult && stagedResult.provenance ? stagedResult.provenance : null,
           });
           models.set(entry.id, entry);

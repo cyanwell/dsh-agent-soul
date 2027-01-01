@@ -1345,7 +1345,10 @@ fn validate_test_send_image_base64(raw: &str) -> Result<(String, usize, &'static
     if trimmed.is_empty() {
         return Err("imageBase64 不能为空");
     }
-    let payload = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+    let payload = if trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
         let lower = trimmed.to_ascii_lowercase();
         let Some(marker_pos) = lower.find(";base64,") else {
             return Err("data URL 图片必须包含 ;base64, 标记");
@@ -2182,6 +2185,28 @@ struct TtsTestBody {
     breeze_key_file: Option<String>,
 }
 
+fn url_is_loopback_origin(raw: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    matches!(
+        u.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+    )
+}
+
+fn url_same_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (url::Url::parse(a.trim()), url::Url::parse(b.trim())) else {
+        return false;
+    };
+    ua.scheme() == ub.scheme()
+        && ua.host_str() == ub.host_str()
+        && ua.port_or_known_default() == ub.port_or_known_default()
+}
+
 async fn post_tts_test(
     State(state): State<Arc<AurabotApiState>>,
     Json(req): Json<TtsTestBody>,
@@ -2216,8 +2241,21 @@ async fn post_tts_test(
         }
     }
     if let Some(ref bu) = req.breeze_url {
-        if !bu.trim().is_empty() {
-            cfg.voice.breeze_url = bu.trim().to_string();
+        let cand = bu.trim();
+        if !cand.is_empty() && cand != cfg.voice.breeze_url.trim() {
+            let is_loopback = url_is_loopback_origin(cand);
+            let same_origin = url_same_origin(cand, cfg.voice.breeze_url.trim());
+            if !same_origin && !is_loopback {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "code": "TTS_PREVIEW_ORIGIN_OVERRIDE_FORBIDDEN",
+                        "error": "预览试听禁止临时覆盖非本机或跨源的 breezeUrl（请先保存配置）",
+                    })),
+                );
+            }
+            cfg.voice.breeze_url = cand.to_string();
         }
     }
     if let Some(ref vid) = req.breeze_voice_id {
@@ -2236,13 +2274,34 @@ async fn post_tts_test(
         }
     }
     if let Some(ref tpl) = req.http_url_template {
-        if !tpl.trim().is_empty() {
-            cfg.voice.http_url_template = tpl.trim().to_string();
+        let cand = tpl.trim();
+        if !cand.is_empty() && cand != cfg.voice.http_url_template.trim() {
+            let is_loopback = url_is_loopback_origin(cand);
+            let same_origin = url_same_origin(cand, cfg.voice.http_url_template.trim());
+            if !same_origin && !is_loopback {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "code": "TTS_PREVIEW_ORIGIN_OVERRIDE_FORBIDDEN",
+                        "error": "预览试听禁止临时覆盖非本机或跨源的 httpUrlTemplate（请先保存配置）",
+                    })),
+                );
+            }
+            cfg.voice.http_url_template = cand.to_string();
         }
     }
     if let Some(ref kf) = req.breeze_key_file {
-        if !kf.trim().is_empty() {
-            cfg.voice.breeze_key_file = kf.trim().to_string();
+        let cand = kf.trim();
+        if !cand.is_empty() && cand != cfg.voice.breeze_key_file.trim() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "code": "TTS_PREVIEW_KEY_FILE_OVERRIDE_FORBIDDEN",
+                    "error": "预览试听禁止临时覆盖 breezeKeyFile（请先在配置中保存密钥文件路径）",
+                })),
+            );
         }
     }
     cfg.normalize();

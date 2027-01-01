@@ -585,16 +585,9 @@ pub fn render_rules_text_with_health(
             .to_string(),
     );
 
-    // 画图能力可用性判定（精确覆盖 openai / custom / codex / local.image，零幻觉）
+    // 画图能力可用性判定（P2-04：单一权威来源 CapabilityHealth::imagegen_ready，零提示词幻觉）
     let ig = &cfg.image_gen;
-    let draw_ready = !disabled_modules.contains("imagegen")
-        && ((ig.enabled
-            && ((!ig.base_url.trim().is_empty()
-                && (!ig.model.trim().is_empty()
-                    || ig.models.iter().any(|m| !m.trim().is_empty())))
-                || (ig.provider == "custom" && !ig.custom.url.trim().is_empty())
-                || ig.provider == "codex"))
-            || health.local_image_ready);
+    let draw_ready = !disabled_modules.contains("imagegen") && health.imagegen_ready;
 
     if draw_ready {
         let who = if ig.owner_only {

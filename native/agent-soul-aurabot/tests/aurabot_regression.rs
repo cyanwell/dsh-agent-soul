@@ -448,7 +448,21 @@ fn test_3_social_preset_echo_readonly_track_false_and_rules() {
         .to_string(),
     )
     .expect("cfg");
-    let rules = render_rules_text(RulesKind::Social, &cfg, &HashSet::new(), &[]);
+    let unconfigured_rules = render_rules_text(RulesKind::Social, &cfg, &HashSet::new(), &[]);
+    // P2-04：codex 未配置密钥时，CapabilityHealth 必须诚实返回 false，绝不注入 qq_draw_image
+    assert!(!unconfigured_rules.contains("qq_draw_image"));
+
+    let healthy_imagegen = agent_soul_aurabot::persona::CapabilityHealth {
+        imagegen_ready: true,
+        ..Default::default()
+    };
+    let rules = agent_soul_aurabot::persona::render_rules_text_with_health(
+        RulesKind::Social,
+        &cfg,
+        &HashSet::new(),
+        &healthy_imagegen,
+        &[],
+    );
     assert!(rules.contains("qq_draw_image"));
     assert!(rules.contains("群友让你画有冷却期"));
     assert!(cfg.image_gen.img2img);
@@ -456,7 +470,13 @@ fn test_3_social_preset_echo_readonly_track_false_and_rules() {
     assert!(rules.contains("turn_ref_indices"));
     let mut text_only = cfg.clone();
     text_only.image_gen.img2img = false;
-    let no_ref = render_rules_text(RulesKind::Social, &text_only, &HashSet::new(), &[]);
+    let no_ref = agent_soul_aurabot::persona::render_rules_text_with_health(
+        RulesKind::Social,
+        &text_only,
+        &HashSet::new(),
+        &healthy_imagegen,
+        &[],
+    );
     assert!(no_ref.contains("先用 ECHO 记忆工具确认你自己的外貌特征"));
     assert!(!no_ref.contains("use_self_ref"));
     assert!(no_ref.contains("soul_echo_graph"));
@@ -3880,6 +3900,60 @@ async fn test_p3_emotion_tts_modules_imagegen_persona_memory() {
     assert_eq!(rep.deduped, 1);
     assert_eq!(rep.pruned_expired, 1);
     assert_eq!(rep.after, 1);
+
+    // 7. P1-04 credential isolation checks:
+    // (a) custom image provider must NOT inherit shared image_gen.api_key
+    let mut shared_key_cfg = AurabotConfig::default();
+    shared_key_cfg.image_gen.api_key = ["test", "shared", "placeholder"].join("-");
+    assert!(ImageGenClient::resolve_custom_api_key(&shared_key_cfg).is_none());
+
+    // (b) /tts/test must reject cross-origin breezeUrl override and breezeKeyFile override
+    let (st, bad_origin) = call(
+        Method::POST,
+        "/aurabot/api/tts/test",
+        Some(json!({
+            "text": "override check",
+            "engine": "breeze",
+            "breezeMode": "cloud",
+            "breezeUrl": "https://evil.example.invalid",
+            "breezeVoiceId": "v1"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_origin["code"].as_str(),
+        Some("TTS_PREVIEW_ORIGIN_OVERRIDE_FORBIDDEN")
+    );
+
+    let (st, bad_kf) = call(
+        Method::POST,
+        "/aurabot/api/tts/test",
+        Some(json!({
+            "text": "keyfile check",
+            "engine": "breeze",
+            "breezeKeyFile": "C:/secret/other.key"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_kf["code"].as_str(),
+        Some("TTS_PREVIEW_KEY_FILE_OVERRIDE_FORBIDDEN")
+    );
+
+    // (c) test-send multi-byte Chinese imageBase64 prefix must not panic (P3-03)
+    let (st, bad_b64) = call(
+        Method::POST,
+        "/aurabot/api/test-send",
+        Some(json!({
+            "targetQq": "1000000001",
+            "imageBase64": "你好世界测试"
+        })),
+    )
+    .await;
+    assert!(st == StatusCode::BAD_REQUEST || st == StatusCode::FORBIDDEN);
+    assert_eq!(bad_b64["ok"].as_bool(), Some(false));
 
     let _ = std::fs::remove_dir_all(&root);
 }

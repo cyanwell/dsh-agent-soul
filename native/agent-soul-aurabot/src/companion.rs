@@ -408,6 +408,44 @@ impl UnifiedEmotionStore {
             .clamp(10.0, 100.0) as i32
     }
 
+    /// 跨进程排他文件锁（防止 Rust 与 Node 并发读-改-写 `companion-mood.json` 丢更新）。
+    fn acquire_lock(&self) -> Result<MoodFileLockGuard, std::io::Error> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let lock_path = self.path.with_extension("json.lock");
+        let stale_after = Duration::from_secs(10);
+        for _ in 0..40 {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    use std::io::Write as _;
+                    let _ = write!(f, "{} {}", std::process::id(), now_millis());
+                    return Ok(MoodFileLockGuard { path: lock_path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = fs::metadata(&lock_path) {
+                        if let Ok(modified) = meta.modified() {
+                            if modified.elapsed().unwrap_or_default() > stale_after {
+                                let _ = fs::remove_file(&lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "获取 companion-mood.json 跨进程锁超时",
+        ))
+    }
+
     pub fn nudge(
         &self,
         delta: i32,
@@ -415,6 +453,7 @@ impl UnifiedEmotionStore {
         half_life_hours: f64,
         now_ms: u64,
     ) -> Result<MoodState, std::io::Error> {
+        let _lock = self.acquire_lock()?;
         let mut s = self.load();
         let before = decayed_mood(s.value, s.at, half_life_hours, now_ms)
             .round()
@@ -1219,10 +1258,31 @@ impl Default for ImageGenClient {
 impl ImageGenClient {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(120))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self { http }
+    }
+
+    /// 仅解析明确绑定至 `custom` provider 的独立凭据（P1-04：绝不向任意第三方 custom URL 透传共享/回退密钥）。
+    pub fn resolve_custom_api_key(cfg: &AurabotConfig) -> Option<String> {
+        if let Some(k) = cfg
+            .extra
+            .get("customImageApiKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(k.to_string());
+        }
+        if let Ok(v) = std::env::var("AURABOT_CUSTOM_IMAGE_API_KEY") {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+        None
     }
 
     /// 运行时读取生图 API Key：`cfg.image_gen.api_key` -> 环境变量 -> 私有密钥文件 -> `aurabot_dir/local/.ssll-api-key`。
@@ -1498,6 +1558,7 @@ impl ImageGenClient {
         req: &ImageGenRequest,
         aurabot_dir: Option<&Path>,
     ) -> Result<ImageGenOutput, String> {
+        let _ = aurabot_dir;
         let ig = &cfg.image_gen;
         let raw_url = ig.custom.url.trim();
         if raw_url.is_empty() {
@@ -1537,7 +1598,7 @@ impl ImageGenClient {
                 .replace("{style}", &custom_percent_encode(ig.style_prompt.trim()))
         };
 
-        let api_key = Self::resolve_api_key_in_dir(cfg, aurabot_dir);
+        let api_key = Self::resolve_custom_api_key(cfg);
         let key_slice: Vec<&str> = api_key.as_deref().into_iter().collect();
         let method_is_post = ig.custom.method.eq_ignore_ascii_case("POST");
         let target_url = if method_is_post {
@@ -1879,6 +1940,16 @@ impl ImageGenClient {
 
         cooldown.record_non_owner_draw(chat, perm.is_owner_turn, now_ms);
         Ok(saved_path)
+    }
+}
+
+struct MoodFileLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for MoodFileLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 

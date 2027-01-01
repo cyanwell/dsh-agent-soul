@@ -2,7 +2,7 @@
 // Keeps POST /api/storage/maintain from blocking the HTTP main thread / /api/health.
 import { isMainThread, parentPort, workerData, Worker } from 'node:worker_threads';
 import { openDatabase } from './engine.mjs';
-import { runDatabaseMaintenance } from './maintenance.mjs';
+import { runDatabaseMaintenance } from './tiered-storage.mjs';
 
 if (!isMainThread && parentPort && workerData?.__maintenanceWorker === true) {
   try {

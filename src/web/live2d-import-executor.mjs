@@ -434,29 +434,75 @@ function extractFieldFromLicenseText(text, keys) {
 
 /**
  * 识别并校验用户本地提供的 langcore-live2d-studio 角色包（零捆绑、零再分发）。
+ * P2-08：支持单层包裹目录归一化（如 `ai-deepseek/rig.json`），并拒绝歧义重复清单。
  * 判定结构：rig.json + pack.json + parts/*.{png,webp,jpg,jpeg} + 必备 LICENSE.md。
  * 严格遵循 docs/ui-constitution-v1.md Rule 5 Hard Gate C：强制要求 { license, sourceUrl, author } 溯源元数据。
  */
 export function detectLangcorePack(entries) {
-  const byLower = new Map();
-  for (const e of entries || []) {
-    byLower.set(String(e.relPath || '').toLowerCase(), e);
+  const list = Array.isArray(entries) ? entries : [];
+  const rigEntries = list.filter((e) => {
+    const norm = String(e.relPath || '').replace(/\\/g, '/').toLowerCase();
+    return norm === 'rig.json' || norm.endsWith('/rig.json');
+  });
+  const packEntries = list.filter((e) => {
+    const norm = String(e.relPath || '').replace(/\\/g, '/').toLowerCase();
+    return norm === 'pack.json' || norm.endsWith('/pack.json');
+  });
+  if (rigEntries.length === 0 && packEntries.length === 0) {
+    return { isLangcore: false, ok: true, provenance: null, packRootPrefix: '' };
   }
-  const rigEntry = byLower.get('rig.json');
-  const packEntry = byLower.get('pack.json');
-  if (!rigEntry || !packEntry) {
-    return { isLangcore: false, ok: true, provenance: null };
+  if (rigEntries.length > 1 || packEntries.length > 1) {
+    return {
+      isLangcore: true,
+      ok: false,
+      errorCode: 'AMBIGUOUS_LANGCORE_MANIFEST',
+      error: '检测到多个 rig.json 或 pack.json 清单，拒绝歧义导入',
+    };
+  }
+  if (rigEntries.length !== 1 || packEntries.length !== 1) {
+    return {
+      isLangcore: true,
+      ok: false,
+      errorCode: 'INVALID_LANGCORE_MANIFEST',
+      error: 'langcore 角色包必须同时包含 rig.json 与 pack.json',
+    };
   }
 
-  const rigJson = parseJsonSafe(rigEntry.bytes);
-  const packJson = parseJsonSafe(packEntry.bytes);
+  const rigPath = String(rigEntries[0].relPath || '').replace(/\\/g, '/');
+  const packPath = String(packEntries[0].relPath || '').replace(/\\/g, '/');
+  const rigDir = path.posix.dirname(rigPath) === '.' ? '' : `${path.posix.dirname(rigPath)}/`;
+  const packDir = path.posix.dirname(packPath) === '.' ? '' : `${path.posix.dirname(packPath)}/`;
+  if (rigDir !== packDir) {
+    return {
+      isLangcore: true,
+      ok: false,
+      errorCode: 'AMBIGUOUS_LANGCORE_MANIFEST',
+      error: 'rig.json 与 pack.json 必须位于同一包裹根目录',
+    };
+  }
+  const packRootPrefix = rigDir;
+  const relativeToPack = (relPath) => {
+    const norm = String(relPath || '').replace(/\\/g, '/');
+    if (!packRootPrefix) return norm;
+    return norm.startsWith(packRootPrefix) ? norm.slice(packRootPrefix.length) : null;
+  };
+
+  const rigJson = parseJsonSafe(rigEntries[0].bytes);
+  const packJson = parseJsonSafe(packEntries[0].bytes);
   if (!rigJson || !packJson) {
     return { isLangcore: true, ok: false, errorCode: 'INVALID_LANGCORE_MANIFEST', error: 'rig.json 或 pack.json 不是合法 JSON 对象' };
   }
 
-  const partImages = (entries || []).filter((e) =>
-    /^parts\/[^/]+\.(?:png|webp|jpg|jpeg)$/i.test(String(e.relPath || ''))
-  );
+  const byLower = new Map();
+  const partImages = [];
+  for (const e of list) {
+    const rel = relativeToPack(e.relPath);
+    if (rel === null) continue;
+    byLower.set(rel.toLowerCase(), { ...e, packRelPath: rel });
+    if (/^parts\/[^/]+\.(?:png|webp|jpg|jpeg)$/i.test(rel)) {
+      partImages.push(e);
+    }
+  }
   if (partImages.length === 0) {
     return { isLangcore: true, ok: false, errorCode: 'LANGCORE_PARTS_MISSING', error: 'langcore 角色包缺少 parts/ 图层纹理文件' };
   }
@@ -514,71 +560,107 @@ export function detectLangcorePack(entries) {
     isLangcore: true,
     ok: true,
     format: 'langcore_webgl2_layers',
+    packRootPrefix,
     partCount: partImages.length,
     desktopBridgeRequired: true,
     provenance: {
       license,
       sourceUrl: parsedSourceUrl.toString(),
       author,
-      licenseFile: licenseEntry.relPath,
+      licenseFile: licenseEntry.packRelPath || licenseEntry.relPath,
       redistributionAllowed,
       localOnly: true,
     },
   };
 }
 
-function evaluateExtractedQa(entries, primaryPayload, targetCarrier, limits, nowMs) {
+function isSoulRigBinaryValid(buf) {
+  // Require recognizable SoulRig magic header ("SOULRIG") or structured JSON container with layers/deformers.
+  if (!Buffer.isBuffer(buf) || buf.byteLength < 16) return false;
+  if (buf.subarray(0, 7).toString('ascii') === 'SOULRIG') return true;
+  const parsed = parseJsonSafe(buf);
+  return Boolean(parsed && (Array.isArray(parsed.layers) || Array.isArray(parsed.parts) || parsed.schema === 'soulrig.ir.v1'));
+}
+
+function isMoc3BinaryValid(buf) {
+  return Buffer.isBuffer(buf) && buf.byteLength >= 8 && buf.subarray(0, 4).toString('ascii') === 'MOC3';
+}
+
+function evaluateExtractedQa(entries, primaryPayload, targetCarrier, limits, nowMs, langcoreInfo = null) {
   const totalBytes = entries.reduce((sum, e) => sum + e.bytes.byteLength, 0);
   const estimatedVramMb = Math.max(8, Math.min(2048, Math.round((totalBytes / (1024 * 1024)) * 2.5) + 32));
-  const hasJsonManifest = entries.some((e) => e.ext === '.json' && parseJsonSafe(e.bytes) !== null);
-  const hasMicroRig = entries.some((e) => e.ext === '.microrig' && parseMicroRigManifest(e.bytes).ok);
-  const hasSoulRig = entries.some((e) => e.ext === '.soulrig' && e.bytes.byteLength > 0);
-  const hasMoc3 = entries.some((e) => e.ext === '.moc3' && e.bytes.byteLength > 0);
-  const hasImage = entries.some((e) => e.ext === '.png' || e.ext === '.webp' || e.ext === '.jpg' || e.ext === '.jpeg');
-  const hasPsd = entries.some((e) => e.ext === '.psd' && isPsdBuffer(e.bytes));
+  const mrEntry = entries.find((e) => e.ext === '.microrig');
+  const srEntry = entries.find((e) => e.ext === '.soulrig');
+  const moc3Entry = entries.find((e) => e.ext === '.moc3');
 
-  const validStructure = Boolean(hasMicroRig || hasSoulRig || (hasMoc3 && hasJsonManifest) || (hasJsonManifest && hasImage) || hasPsd);
-  const parsedManifest = (() => {
-    const mr = entries.find((e) => e.ext === '.microrig');
-    if (mr) {
-      const m = parseMicroRigManifest(mr.bytes);
-      if (m.ok) return m.manifest;
+  let carrierParsed = false;
+  let parsedManifest = null;
+  if (langcoreInfo && langcoreInfo.isLangcore) {
+    // Unsupported native desktop carrier: keep explicitly staged & non-activatable.
+    carrierParsed = false;
+  } else if (targetCarrier === 'microrig_v4' && mrEntry) {
+    const parsedMr = parseMicroRigManifest(mrEntry.bytes);
+    if (parsedMr.ok) {
+      carrierParsed = true;
+      parsedManifest = parsedMr.manifest;
     }
-    const js = entries.find((e) => e.ext === '.json');
-    if (js) return parseJsonSafe(js.bytes);
-    return null;
-  })();
+  } else if (targetCarrier === 'soulrig_v5' && srEntry && isSoulRigBinaryValid(srEntry.bytes)) {
+    carrierParsed = true;
+    parsedManifest = parseJsonSafe(srEntry.bytes)
+      || (entries.find((e) => e.ext === '.json') ? parseJsonSafe(entries.find((e) => e.ext === '.json').bytes) : null);
+  } else if (targetCarrier === 'legacy_live2d' && moc3Entry && isMoc3BinaryValid(moc3Entry.bytes)) {
+    const modelJson = entries.find((e) => e.ext === '.json' && parseJsonSafe(e.bytes) !== null);
+    if (modelJson) {
+      carrierParsed = true;
+      parsedManifest = parseJsonSafe(modelJson.bytes);
+    }
+  } else if (targetCarrier === 'webgl2_open_rig') {
+    const modelJson = entries.find((e) => e.ext === '.json' && parseJsonSafe(e.bytes) !== null);
+    if (modelJson) {
+      const parsed = parseJsonSafe(modelJson.bytes);
+      if (parsed && (parsed.schema || parsed.qa)) {
+        carrierParsed = true;
+        parsedManifest = parsed;
+      }
+    }
+  }
 
-  const qaMeta = parsedManifest && parsedManifest.qa && typeof parsedManifest.qa === 'object' ? parsedManifest.qa : null;
-  const gatePass = (name, defaultPass) => {
-    if (qaMeta && qaMeta[name] === false) return false;
-    return defaultPass;
+  // Require explicit per-gate QA evidence (never silently auto-pass missing visual/rig QA checks!).
+  const qaObj = parsedManifest && parsedManifest.qa && typeof parsedManifest.qa === 'object' ? parsedManifest.qa : null;
+  const qaGatesObj = qaObj && qaObj.gates && typeof qaObj.gates === 'object' ? qaObj.gates : qaObj;
+  const explicitGatePass = (name) => {
+    if (!carrierParsed || !qaGatesObj) return false;
+    const raw = qaGatesObj[name];
+    if (raw === true) return true;
+    if (raw && typeof raw === 'object' && raw.passed === true) return true;
+    return false;
   };
 
   const gates = {
-    zOrder: { passed: gatePass('zOrder', validStructure) },
-    alphaSeam: { passed: gatePass('alphaSeam', validStructure) },
-    whiteHalo: { passed: gatePass('whiteHalo', validStructure) },
-    faceAnchors: { passed: gatePass('faceAnchors', validStructure) },
-    uvMesh: { passed: gatePass('uvMesh', validStructure) },
-    headRotation: { passed: gatePass('headRotation', validStructure) },
+    zOrder: { passed: explicitGatePass('zOrder') },
+    alphaSeam: { passed: explicitGatePass('alphaSeam') },
+    whiteHalo: { passed: explicitGatePass('whiteHalo') },
+    faceAnchors: { passed: explicitGatePass('faceAnchors') },
+    uvMesh: { passed: explicitGatePass('uvMesh') },
+    headRotation: { passed: explicitGatePass('headRotation') },
     vramBudget: { passed: estimatedVramMb <= limits.maxVramBudgetMb, estimatedMb: estimatedVramMb },
-    semanticCompleteness: { passed: gatePass('semanticCompleteness', validStructure) },
+    semanticCompleteness: { passed: explicitGatePass('semanticCompleteness') },
   };
 
   const failedGates = REQUIRED_QA_GATES.filter((g) => !gates[g] || gates[g].passed !== true);
   const assetDigest = sha256Hex(primaryPayload);
-  const passed = failedGates.length === 0;
+  const isBridgeRequired = Boolean(langcoreInfo && langcoreInfo.isLangcore);
+  const publishable = !isBridgeRequired && carrierParsed && failedGates.length === 0;
 
   return {
     assetDigest,
     verifiedBytes: primaryPayload.byteLength,
     estimatedVramMb,
     qaSummary: {
-      passed,
-      publishable: passed,
+      passed: publishable,
+      publishable,
       hardFailures: failedGates.length,
-      warnings: targetCarrier === 'legacy_live2d' ? 1 : 0,
+      warnings: (targetCarrier === 'legacy_live2d' || isBridgeRequired) ? 1 : 0,
       failedGates,
       assetDigest,
       gates,
@@ -778,7 +860,7 @@ export function createLive2dImportExecutor(options = {}) {
 
     const primaryPayload = selectPrimaryPayload(entries, targetCarrier, langcoreInfo);
     const modelId = `studio-${String(jobId).replace(/^imp-/, '').slice(0, 12).toLowerCase()}`;
-    const qa = evaluateExtractedQa(entries, primaryPayload, targetCarrier, limits, nowFn());
+    const qa = evaluateExtractedQa(entries, primaryPayload, targetCarrier, limits, nowFn(), langcoreInfo);
 
     let stagedFilePath = null;
     if (stagedDir) {
@@ -805,24 +887,76 @@ export function createLive2dImportExecutor(options = {}) {
       }
       const absDestDir = path.resolve(destDir);
       const targetModelId = path.basename(absDestDir);
-      const targetFile = path.resolve(absDestDir, `avatar.${extForCarrier}`);
-      if (!isSameOrInsideRoot(absDestDir, targetFile) || !isInsideRoot(absDestDir, targetFile)) {
+      const modelsParent = path.dirname(absDestDir);
+      if (!isInsideRoot(modelsParent, absDestDir)) {
         throw Object.assign(new Error('COMMIT_PATH_ESCAPE'), { code: 'PATH_TRAVERSAL' });
       }
-      if (entries.length > 1) {
-        for (const item of entries) {
-          const outAsset = path.resolve(absDestDir, 'assets', item.relPath);
-          if (!isInsideRoot(absDestDir, outAsset)) {
-            throw Object.assign(new Error('COMMIT_PATH_ESCAPE'), { code: 'PATH_TRAVERSAL' });
+      // P2-08: Stage full verified bundle in a sibling temp dir, verify digests & absence of symlinks, then atomically rename into place.
+      const tmpCommitDir = path.join(modelsParent, `.tmp-${targetModelId}-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+      const backupDir = `${absDestDir}.bak-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+      fs.mkdirSync(tmpCommitDir, { recursive: true, mode: 0o700 });
+      try {
+        if (entries.length > 1) {
+          for (const item of entries) {
+            const outAsset = path.resolve(tmpCommitDir, 'assets', item.relPath);
+            if (!isInsideRoot(tmpCommitDir, outAsset)) {
+              throw Object.assign(new Error('COMMIT_PATH_ESCAPE'), { code: 'PATH_TRAVERSAL' });
+            }
+            atomicWriteFile(outAsset, item.bytes);
+            const st = fs.lstatSync(outAsset);
+            if (st.isSymbolicLink()) {
+              throw Object.assign(new Error('COMMIT_SYMLINK_FORBIDDEN'), { code: 'SYMLINK_FORBIDDEN' });
+            }
+            const writtenDigest = sha256Hex(fs.readFileSync(outAsset));
+            if (writtenDigest !== sha256Hex(item.bytes)) {
+              throw Object.assign(new Error('COMMIT_DIGEST_MISMATCH'), { code: 'DIGEST_MISMATCH' });
+            }
           }
-          atomicWriteFile(outAsset, item.bytes);
         }
+        const tmpAvatarFile = path.resolve(tmpCommitDir, `avatar.${extForCarrier}`);
+        if (!isInsideRoot(tmpCommitDir, tmpAvatarFile)) {
+          throw Object.assign(new Error('COMMIT_PATH_ESCAPE'), { code: 'PATH_TRAVERSAL' });
+        }
+        atomicWriteFile(tmpAvatarFile, primaryPayload);
+        const avatarDigest = sha256Hex(fs.readFileSync(tmpAvatarFile));
+        if (avatarDigest !== qa.assetDigest) {
+          throw Object.assign(new Error('COMMIT_DIGEST_MISMATCH'), { code: 'DIGEST_MISMATCH' });
+        }
+
+        let hadExisting = false;
+        if (fs.existsSync(absDestDir)) {
+          const existingStat = fs.lstatSync(absDestDir);
+          if (existingStat.isSymbolicLink()) {
+            throw Object.assign(new Error('COMMIT_SYMLINK_FORBIDDEN'), { code: 'SYMLINK_FORBIDDEN' });
+          }
+          // Only swap if existing dir is non-empty; empty dir created by controller can be replaced directly.
+          const existingEntries = fs.readdirSync(absDestDir);
+          if (existingEntries.length > 0) {
+            fs.renameSync(absDestDir, backupDir);
+            hadExisting = true;
+          } else {
+            fs.rmSync(absDestDir, { recursive: true, force: true });
+          }
+        }
+        try {
+          fs.renameSync(tmpCommitDir, absDestDir);
+        } catch (renameErr) {
+          if (hadExisting && fs.existsSync(backupDir) && !fs.existsSync(absDestDir)) {
+            try { fs.renameSync(backupDir, absDestDir); } catch {}
+          }
+          throw renameErr;
+        }
+        if (hadExisting && fs.existsSync(backupDir)) {
+          try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
+        }
+        return {
+          relativePath: `live2d-models/${targetModelId}/avatar.${extForCarrier}`,
+          bytes: primaryPayload,
+        };
+      } catch (err) {
+        try { fs.rmSync(tmpCommitDir, { recursive: true, force: true }); } catch {}
+        throw err;
       }
-      atomicWriteFile(targetFile, primaryPayload);
-      return {
-        relativePath: `live2d-models/${targetModelId}/avatar.${extForCarrier}`,
-        bytes: primaryPayload,
-      };
     };
 
     return {
@@ -837,6 +971,7 @@ export function createLive2dImportExecutor(options = {}) {
       qaSummary: qa.qaSummary,
       ...(langcoreInfo.isLangcore ? {
         format: langcoreInfo.format,
+        activationState: 'staged_bridge_required',
         desktopBridgeRequired: true,
         provenance: langcoreInfo.provenance,
       } : {}),
@@ -855,13 +990,37 @@ export function createLive2dImportExecutor(options = {}) {
   };
 }
 
+/**
+ * P1-07: Default runtime activation validator for `createLive2dPetController`.
+ * Fail-closed against unsupported carriers or bridge-required packs (e.g. `langcore` WebGL2 4x4 FFD).
+ */
+export function createLive2dRuntimeValidator({ supportedCarriers = ['soulrig_v5', 'microrig_v4'], allowBridgeRequired = false } = {}) {
+  const allowed = new Set(supportedCarriers);
+  return async function validateActivator(target) {
+    if (!target || typeof target !== 'object') {
+      return { ok: false, code: 'INVALID_MODEL' };
+    }
+    if (!allowBridgeRequired && target.desktopBridgeRequired === true) {
+      return { ok: false, code: 'DESKTOP_BRIDGE_REQUIRED' };
+    }
+    if (target.activationState === 'staged_bridge_required' && !allowBridgeRequired) {
+      return { ok: false, code: 'DESKTOP_BRIDGE_REQUIRED' };
+    }
+    if (!allowed.has(String(target.carrier || ''))) {
+      return { ok: false, code: 'UNSUPPORTED_RUNTIME_CARRIER' };
+    }
+    return { ok: true };
+  };
+}
+
 export const LIVE2D_IMPORT_MOUNT_SNIPPET = `
 // In src/web/server.mjs around L2298 (or src/core-entry.mjs):
-import { createLive2dImportExecutor } from './live2d-import-executor.mjs';
+import { createLive2dImportExecutor, createLive2dRuntimeValidator } from './live2d-import-executor.mjs';
 const live2dImporter = createLive2dImportExecutor({ dataDir: (config && config.dataDir) || null });
 const ownedLive2dPetController = !live2dPetController
   ? createLive2dPetController({
       configPath: (config && config.dataDir) ? path.join(config.dataDir, 'live2d-pet-config.json') : null,
+      validateActivator: createLive2dRuntimeValidator(),
       ...live2dImporter,
     })
   : null;

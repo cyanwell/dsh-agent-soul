@@ -1906,6 +1906,14 @@ function outerAuthGate (req, res, p) {
   if (OPEN_PATHS.has(p)) return false;
   // 页面/静态资源/GET 只读视图照旧放行 —— 加鉴权不能把面板弄死
   if (!needsAuth(p, req.method, req)) return false;
+  // Delegate non-loopback /api/onechat paired-device header auth to inner
+  // onechat-routes.mjs (which enforces hard 401/403; query ?token= still rejected here).
+  if (p === '/api/onechat' && !isLoopbackRequest(req)) {
+    try {
+      const u = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
+      if (!u.searchParams.has('token')) return false;
+    } catch { /* fall through to 401 */ }
+  }
   const headerOnly = isHeaderOnlyAuthPath(p);
   try {
     if (headerOnly) {

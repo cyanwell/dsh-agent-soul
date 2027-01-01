@@ -1319,17 +1319,22 @@ impl ApiHub {
         });
     }
 
-    /// `POST /api/echo/workspace/inspect`
-    pub fn echo_workspace_inspect(&self, payload: Value) {
+    /// `POST /api/echo/workspace` (`action: "inspect"`)
+    pub fn echo_workspace_inspect(&self, mut payload: Value) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("action".to_string(), json!("inspect"));
+        } else {
+            payload = json!({ "action": "inspect" });
+        }
         let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
         self.rt.spawn(async move {
             let res = request_json_lenient::<Value>(
                 &cfg,
                 Method::POST,
-                "/api/echo/workspace/inspect",
+                "/api/echo/workspace",
                 Some(body),
                 Duration::from_secs(10),
             )
@@ -1345,17 +1350,22 @@ impl ApiHub {
         });
     }
 
-    /// `POST /api/echo/workspace/study`
-    pub fn echo_workspace_study(&self, payload: Value) {
+    /// `POST /api/echo/workspace` (`action: "study"`)
+    pub fn echo_workspace_study(&self, mut payload: Value) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("action".to_string(), json!("study"));
+        } else {
+            payload = json!({ "action": "study" });
+        }
         let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
         self.rt.spawn(async move {
             let res = request_json_lenient::<Value>(
                 &cfg,
                 Method::POST,
-                "/api/echo/workspace/study",
+                "/api/echo/workspace",
                 Some(body),
                 Duration::from_secs(12),
             )
@@ -1371,17 +1381,22 @@ impl ApiHub {
         });
     }
 
-    /// `POST /api/echo/workspace/compare`
-    pub fn echo_workspace_compare(&self, payload: Value) {
+    /// `POST /api/echo/workspace` (`action: "compare"`)
+    pub fn echo_workspace_compare(&self, mut payload: Value) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("action".to_string(), json!("compare"));
+        } else {
+            payload = json!({ "action": "compare" });
+        }
         let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
         self.rt.spawn(async move {
             let res = request_json_lenient::<Value>(
                 &cfg,
                 Method::POST,
-                "/api/echo/workspace/compare",
+                "/api/echo/workspace",
                 Some(body),
                 Duration::from_secs(12),
             )
