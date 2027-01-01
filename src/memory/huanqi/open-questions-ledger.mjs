@@ -758,3 +758,134 @@ export function buildOpenQuestionsPursuitAdvice(manifest, { gamma = 1 } = {}) {
     recommendations,
   };
 }
+
+/**
+ * r2front Theorem B — Interval-window truncation budget check.
+ * Ensures a compaction/retention window `[windowStart, windowEnd)` never exceeds
+ * `maxBudget` and never silently truncates any required origin frame outside the window.
+ */
+export function checkIntervalWindowBudget({
+  totalFrames = 0,
+  windowStart = 0,
+  windowEnd = 0,
+  maxBudget = MAX_OPEN_QUESTIONS,
+  requiredOriginSeqs = [],
+} = {}) {
+  const total = Math.max(0, Math.trunc(Number(totalFrames) || 0));
+  const start = Math.trunc(Number(windowStart) || 0);
+  const end = Math.trunc(Number(windowEnd) || 0);
+  const budget = Math.trunc(Number(maxBudget) || 0);
+
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end > total) {
+    return {
+      ok: false,
+      code: 'INVALID_INTERVAL_WINDOW',
+      windowSize: 0,
+      maxBudget: budget,
+      truncatedSeqs: [],
+    };
+  }
+  const windowSize = end - start;
+  if (!Number.isSafeInteger(budget) || budget < 0 || windowSize > budget) {
+    return {
+      ok: false,
+      code: 'INTERVAL_WINDOW_BUDGET_VIOLATION',
+      windowSize,
+      maxBudget: budget,
+      truncatedSeqs: [],
+    };
+  }
+  const truncatedSeqs = [];
+  for (const seq of requiredOriginSeqs || []) {
+    if (!Number.isSafeInteger(seq) || seq < 0) continue;
+    if (seq < start || seq >= end) {
+      truncatedSeqs.push(seq);
+    }
+  }
+  truncatedSeqs.sort((a, b) => a - b);
+  if (truncatedSeqs.length > 0) {
+    return {
+      ok: false,
+      code: 'ORIGIN_TRUNCATED_OUTSIDE_WINDOW',
+      windowSize,
+      maxBudget: budget,
+      truncatedSeqs,
+    };
+  }
+  return {
+    ok: true,
+    code: null,
+    windowSize,
+    maxBudget: budget,
+    truncatedSeqs: [],
+  };
+}
+
+/**
+ * Align `ledger.enabled === false` semantics strictly across Huanqi & ECHO.
+ * Explicitly disabled (`false`) NEVER silently falls back to enabled.
+ */
+export function isLedgerActive(config) {
+  if (config === false) return false;
+  if (config && typeof config === 'object') {
+    if (config.enabled === false) return false;
+    if (config.ledger && typeof config.ledger === 'object' && config.ledger.enabled === false) return false;
+  }
+  return true;
+}
+
+/**
+ * Physically separate `mute`, `pause_search`, and `revoke_read` control planes.
+ * - `mute`: silences proactive notifications only; search & read permits/epoch stay intact.
+ * - `pause_search`: pauses background recall/search only; mute & read permits/epoch stay intact.
+ * - `revoke_read`: increments epoch, revokes read authority & invalidates scope permit immediately.
+ */
+export function createControlChannelState({ epoch = 1, permitId = null } = {}) {
+  const safeEpoch = Number.isSafeInteger(epoch) && epoch > 0 ? epoch : 1;
+  return {
+    muted: false,
+    searchPaused: false,
+    readRevoked: false,
+    epoch: safeEpoch,
+    permitId: typeof permitId === 'string' && permitId.trim() ? permitId.trim() : null,
+    revokedScopes: [],
+  };
+}
+
+export function applyControlAction(state, action, { revokedScopeId = null } = {}) {
+  const cur = state && typeof state === 'object' ? state : createControlChannelState();
+  const next = {
+    muted: Boolean(cur.muted),
+    searchPaused: Boolean(cur.searchPaused),
+    readRevoked: Boolean(cur.readRevoked),
+    epoch: Number.isSafeInteger(cur.epoch) && cur.epoch > 0 ? cur.epoch : 1,
+    permitId: cur.permitId ?? null,
+    revokedScopes: Array.isArray(cur.revokedScopes) ? cur.revokedScopes.slice() : [],
+  };
+
+  switch (action) {
+    case 'mute':
+      next.muted = true;
+      break;
+    case 'unmute':
+      next.muted = false;
+      break;
+    case 'pause_search':
+      next.searchPaused = true;
+      break;
+    case 'resume_search':
+      next.searchPaused = false;
+      break;
+    case 'revoke_read':
+      next.readRevoked = true;
+      next.epoch += 1;
+      next.permitId = null;
+      if (typeof revokedScopeId === 'string' && revokedScopeId.trim() && !next.revokedScopes.includes(revokedScopeId.trim())) {
+        next.revokedScopes.push(revokedScopeId.trim());
+      }
+      break;
+    default:
+      throw Object.assign(new Error(`Unknown control action: ${String(action)}`), { code: 'UNKNOWN_CONTROL_ACTION' });
+  }
+  return next;
+}

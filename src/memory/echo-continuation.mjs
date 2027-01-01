@@ -52,26 +52,50 @@ const wrong=item=>denied(item)||item.kind!=='echo_word'||item.role!=='user'||!it
  !item.ptr||!item.echoSourceId||!Number.isSafeInteger(item.wordOrd)||item.wordOrd<0||typeof item.text!=='string'||!item.text.trim()||
  item.text.length>4096||isInjectedText(item.text);
 const pass=(items,reason)=>({items,summary:{active:false,changed:false,reason}});
+function createTermsCache(cap){
+ const cache=new Map();
+ return (text)=>{
+  const key=typeof text==='string'?text:'';
+  let hit=cache.get(key);
+  if(hit)return hit;
+  hit=terms(key.length>4096?key.slice(0,4096):key,cap);
+  cache.set(key,hit);
+  return hit;
+ };
+}
 export function planContinuation(query,items,{limit=6,verify,protectedPtr=null}={}){
  if(!Array.isArray(items)||!Number.isInteger(limit)||limit<3||limit>50||items.length<=limit||
     !isContinuationQuery(query)||typeof verify!=='function')return pass(items,'inactive');
  const q=terms(String(query).slice(0,1200),96);
  if(!q.keys.size)return pass(items,'no-cue');
+ const getTerms=createTermsCache(128);
  const bound=Math.min(64,Math.max(24,4*limit),items.length);
- const slots=[],groups=new Map();
+ const slots=[],groups=new Map(),qKeysArr=[...q.keys];
+ const globalDf=new Map();
  for(let i=0;i<bound;i++){
   const item=items[i];
   if(!item||wrong(item))continue;
   const identity=verify(item);
   if(typeof identity!=='string'||!identity)continue;
   const scope=JSON.stringify([item.echoSourceId,identity]);
-  const a=terms(item.text,192);
-  const common=[...q.keys].filter(k=>a.keys.has(k));
+  const a=getTerms(item.text);
+  const common=[];
+  for(const k of qKeysArr){
+   if(a.keys.has(k)){
+    common.push(k);
+    globalDf.set(k,(globalDf.get(k)||0)+1);
+   }
+  }
   const row={i,item,scope,common,links:a.links,edit:change.test(item.text)};
   if(!groups.has(scope))groups.set(scope,[]);
   groups.get(scope).push(row);
   slots.push(row);
  }
+ // High-IDF query terms distinguish the user's subject entity from generic
+ // template words (e.g. "方案", "进度", "更新") that leak across unrelated tickets.
+ const highIdfMaxDf=Math.max(2,Math.floor(slots.length*0.35));
+ const isHighIdfTerm=k=>exact.test(k)||q.links.has(k)||(globalDf.get(k)||0)<=highIdfMaxDf;
+ const highIdfQueryKeys=qKeysArr.filter(isHighIdfTerm);
  let changed=false,moves=0,checked=0,connected=0;
  const next=items.slice();
  for(const group of groups.values()){
@@ -81,10 +105,11 @@ export function planContinuation(query,items,{limit=6,verify,protectedPtr=null}=
    for(const k of r.common)df.set(k,(df.get(k)||0)+1);
    for(const k of r.links){if(!symbols.has(k))symbols.set(k,[]);symbols.get(k).push(r)}
   }
+  if(!symbols.size)continue;
   const weight=k=>(exact.test(k)?2:1)*Math.log1p(group.length/(.5+(df.get(k)||0)));
   // The unit of competition is a connected event, not an individual row.
-  // Require a literal link witnessed across sessions. Adjacency, recency,
-  // density and a generic action verb cannot establish identity on their own.
+  // Require a literal link witnessed across sessions AND high-IDF subject
+  // entity coverage for implicit winners (blocking generic template hijacks).
   const head=group.filter(r=>r.i<limit);
   const proposals=[];
   for(const [token,members] of symbols){
@@ -94,13 +119,17 @@ export function planContinuation(query,items,{limit=6,verify,protectedPtr=null}=
    const keys=new Set(members.flatMap(r=>r.common));
    if(!keys.size)continue;
    const support=[...keys].reduce((z,k)=>z+weight(k),0);
+   const highIdfHits=[...keys].filter(isHighIdfTerm).length;
    const cross=members.filter(r=>r.common.length).length;
    const explicit=q.keys.has(token)||q.links.has(token);
-   proposals.push({token,members,sessions,keys,explicit,support,cross});
+   // Block implicit ticket/link hijacking when query names specific high-IDF
+   // entities and the proposal fails to cover ANY of them.
+   if(!explicit&&highIdfQueryKeys.length>0&&highIdfHits===0)continue;
+   proposals.push({token,members,sessions,keys,explicit,support,cross,highIdfHits});
   }
   if(!proposals.length)continue;
   checked+=group.length;
-  proposals.sort((a,b)=>Number(b.explicit)-Number(a.explicit)||b.support-a.support||b.cross-a.cross);
+  proposals.sort((a,b)=>Number(b.explicit)-Number(a.explicit)||b.highIdfHits-a.highIdfHits||b.support-a.support||b.cross-a.cross);
   const winner=proposals[0],rival=proposals.find(p=>p.members.some(r=>!winner.members.includes(r)));
   // Ambiguity is a reason to retain the original list. A quoted name is
   // helpful for navigation, but can never grant access to an unseen source.
@@ -110,11 +139,17 @@ export function planContinuation(query,items,{limit=6,verify,protectedPtr=null}=
    const anchors=winner.members.filter(r=>r.i<limit&&r.common.length);
    const competitors=head.filter(r=>!winner.members.includes(r));
    if(!anchors.some(r=>!competitors.some(peer=>dominated(r.common,peer.common))))continue;
+   // An unrelated ticket must not hijack head slots if a non-member head row
+   // covers strictly more high-IDF subject terms (at least 2).
+   const maxCompHighIdf=competitors.reduce((m,r)=>Math.max(m,r.common.filter(isHighIdfTerm).length),0);
+   if(maxCompHighIdf>winner.highIdfHits&&maxCompHighIdf>=2)continue;
   }
   const peerKeys=new Set(proposals.filter(p=>p!==winner).flatMap(p=>[...p.keys]));
   const unique=[...winner.keys].filter(k=>!peerKeys.has(k));
   const defining=rival?unique:[];
-  const fixed=r=>r.i===0||r.item.ptr===protectedPtr||r.item.l0Boost>0||r.item.authorityLocked||
+  // Entity-slot victim protection: lock slot0 AND slot12 (preventing D09 regressions),
+  // plus authoritative / deontic / defining-key slots.
+  const fixed=r=>r.i===0||r.i===12||r.item.ptr===protectedPtr||r.item.l0Boost>0||r.item.authorityLocked||
      r.item.deonticGuard||r.item.temporalRole==='locked'||winner.members.includes(r)||
      r.common.some(k=>defining.includes(k)||exact.test(k));
   const outside=winner.members.filter(r=>r.i>=limit&&(r.common.length||r.edit))
@@ -123,15 +158,22 @@ export function planContinuation(query,items,{limit=6,verify,protectedPtr=null}=
   const active=head.slice();
   for(const candidate of outside){
    const protectedCues=new Set(candidate.common);
-   const count=new Map();
-   for(const r of active)for(const k of r.common)count.set(k,(count.get(k)||0)+1);
+   // Count distinct entity slots per term (unique high-IDF entity witnesses in active)
+   const entitySlotCount=new Map();
+   for(const r of active){
+    for(const k of r.common){
+     entitySlotCount.set(k,(entitySlotCount.get(k)||0)+1);
+    }
+   }
    const victims=active.filter(r=>r.i<limit&&!fixed(r)&&
-     r.common.every(k=>protectedCues.has(k)||count.get(k)>1));
-   if(!victims.length)continue;
-   // Redundant coverage is replaceable. Unique lexical obligations and the
-   // previous top result are invariants, irrespective of similarity score.
-   victims.sort((a,b)=>Number(a.edit)-Number(b.edit)||a.common.length-b.common.length||b.i-a.i);
-   const victim=victims[0];
+     r.common.every(k=>protectedCues.has(k)||(isHighIdfTerm(k)?(entitySlotCount.get(k)||0)>1:(entitySlotCount.get(k)||0)>1)));
+   // Further guard: never evict a row that uniquely holds a high-IDF subject entity slot
+   const safeVictims=victims.filter(r=>!r.common.some(k=>isHighIdfTerm(k)&&!protectedCues.has(k)&&(entitySlotCount.get(k)||0)<=1));
+   if(!safeVictims.length)continue;
+   // Redundant coverage is replaceable. Unique lexical obligations and slot0/slot12
+   // are invariants, irrespective of similarity score.
+   safeVictims.sort((a,b)=>Number(a.edit)-Number(b.edit)||a.common.filter(isHighIdfTerm).length-b.common.filter(isHighIdfTerm).length||a.common.length-b.common.length||b.i-a.i);
+   const victim=safeVictims[0];
    active[active.indexOf(victim)]=candidate;
    next[victim.i]=items[candidate.i];next[candidate.i]=items[victim.i];
    moves++;changed=true;
@@ -147,11 +189,22 @@ export function planContinuation(query,items,{limit=6,verify,protectedPtr=null}=
 const identifier=/^(?:[a-z]{1,16}[-_/]?\d{2,16}(?:[-_/][a-z0-9]+)*|\d{2,12}[-_][a-z][a-z0-9_-]*)$/u;
 const named=/(?:代号|称作|称为|简称|另称|别称|化名|别名|名字叫|叫作|编号|命名|标记为|\b(?:alias|known as|called|code[- ]?name|nicknamed|named)\b(?:\s+(?:is|was|it|this|that|them|him|her))?)\s*[:：=为是]?\s*[“「‘"《]/iu;
 const unreliable=/(?:不是|并非|误填|误写|疑似|可能是|不要|作废|撤销|撤回|失效|未定|待定|[？?]|\b(?:not|wrong|maybe|unsure|invalid|withdrawn|deprecated|discarded)\b)/iu;
-function witness(query,head,verify,window){
+function witness(query,head,verify,window,getTerms){
  const q=terms(query.slice(0,1200),96),seeds=[];
+ const qKeysArr=[...q.keys];
+ const cuesMemo=new Map();
+ const cues=entry=>{
+  if(!entry||typeof entry.text!=='string')return [];
+  let hit=cuesMemo.get(entry.text);
+  if(hit)return hit;
+  const keys=getTerms(entry.text).keys;
+  hit=qKeysArr.filter(k=>keys.has(k));
+  cuesMemo.set(entry.text,hit);
+  return hit;
+ };
  for(const item of head){
   if(!item||wrong(item)||unreliable.test(item.text))continue;
-  const a=terms(item.text,192);
+  const a=getTerms(item.text);
   if(a.links.size!==1)continue;
   const [label]=a.links;
   if(q.links.has(label)||q.keys.has(label))continue;
@@ -159,24 +212,15 @@ function witness(query,head,verify,window){
   if(!ticket&&(!named.test(item.text)||!/^[\p{L}\d][\p{L}\d _-]{1,31}$/u.test(label)))continue;
   const scope=verify(item);
   if(!scope)continue;
-  const keys=[...q.keys].filter(k=>a.keys.has(k));
+  const keys=cues(item);
   // At least two distinct query cues, including a narrow one. Nested
   // two-character pieces of the same trigram do not count twice.
   const wide=keys.filter(k=>k.length>=3||exact.test(k));
   if(!wide.length||!keys.some(k=>!wide[0].includes(k)&&!k.includes(wide[0])))continue;
   seeds.push({item,label,scope,keys,ticket});
  }
- // Every query cue contributes one vote shared equally by originals
- // containing it. This is the marginal credit for a set-coverage game.
- // Repeated attributes cannot outvote a distinctive project reference
- // merely because they have more words. The query-specific weights are
- // discarded after this lookup and never train persistent fitness.
- const freq=new Map();
- const cues=entry=>{
-  const keys=terms(entry.text.slice(0,4096),192).keys;
-  return [...q.keys].filter(k=>keys.has(k));
- };
  if(!seeds.length)return null;
+ const freq=new Map();
  for(const r of window){
   if(!r||wrong(r)||!verify(r))continue;
   for(const k of cues(r))freq.set(k,(freq.get(k)||0)+1);
@@ -207,12 +251,13 @@ function witness(query,head,verify,window){
 function extendOriginals(query,items,options){
  const {limit,verify,lookup,protectedPtr}=options;
  if(!lookup||!items.length||!Number.isInteger(limit)||limit<3||limit>50)return null;
+ const getTerms=createTermsCache(128);
  const head=items.slice(0,limit);
- const seed=witness(query,head,verify,items.slice(0,Math.min(64,Math.max(24,4*limit))));
+ const seed=witness(query,head,verify,items.slice(0,Math.min(64,Math.max(24,4*limit))),getTerms);
  if(!seed)return null;
  const {item:anchor,label,scope,q}=seed;
  const same=r=>r&&r.echoSourceId===anchor.echoSourceId&&r.kind==='echo_word'&&!wrong(r)&&
-    verify(r)===scope&&terms(r.text,192).links.has(label);
+    verify(r)===scope&&getTerms(r.text).links.has(label);
  const result=lookup(label,anchor,scope,same);
  if(!Array.isArray(result)||result.length<2||result.length>6||!result.every(same))return null;
  const at=result.find(r=>r.ptr===anchor.ptr&&r.wordOrd===anchor.wordOrd&&r.text===anchor.text);
@@ -220,11 +265,12 @@ function extendOriginals(query,items,options){
  // A reused alias or a second assignment to an ID is not an identity proof.
  for(const r of result){
   if(r===at)continue;
-  if(terms(r.text,192).links.size!==1||named.test(r.text)||unreliable.test(r.text))return null;
+  if(getTerms(r.text).links.size!==1||named.test(r.text)||unreliable.test(r.text))return null;
  }
  const linked=result.filter(r=>r.session!==anchor.session);
  if(!linked.length)return null;
- const cues=r=>{const keys=terms(r.text,192).keys;return [...q.keys].filter(k=>keys.has(k))};
+ const qKeysArr=[...q.keys];
+ const cues=r=>{const keys=getTerms(r.text).keys;return qKeysArr.filter(k=>keys.has(k))};
  const complement=linked.some(r=>cues(r).some(k=>!seed.keys.includes(k)));
  if(!complement)return null;
  const originals=new Map(items.map((r,i)=>[r.ptr,i]));

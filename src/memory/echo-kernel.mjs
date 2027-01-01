@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import { reviewDelivery, explainDeliveryGap, describeAnswerCaution } from './echo-answer-chain.mjs';
 import { createPulseReview } from './echo-pulse-review.mjs';
 import { createDecisionShadow } from './echo-decision-shadow.mjs';
+import { createDecisionGate, DEFAULT_ERB1_ENABLED } from './echo-decision-bridge.mjs';
 import { createTurnRecheck } from './echo-recheck.mjs';
 import {createContextScope} from './echo-context-scheduler.mjs';
 import { proofKey, evaluateAsideSurfaceValue } from './echo-proof.mjs';
@@ -1217,6 +1218,16 @@ export function createEchoMemoryKernel(options = {}) {
   // 4. 实时可观测统计与追踪缓冲
   const recentTraces = [];
   const decision = options.decisionShadow ? createDecisionShadow(options.decisionShadow) : null;
+  const configDecisionGate = (config && config.echo && config.echo.decisionGate && typeof config.echo.decisionGate === 'object')
+    ? config.echo.decisionGate
+    : {};
+  const decisionGateCfg = (options.decisionGate && typeof options.decisionGate === 'object')
+    ? { ...configDecisionGate, ...options.decisionGate }
+    : configDecisionGate;
+  const decisionGate = createDecisionGate({
+    ...decisionGateCfg,
+    erb1Enabled: decisionGateCfg.erb1Enabled === true ? true : DEFAULT_ERB1_ENABLED,
+  });
   const outcomeDiagnostics = [];
   const pendingTraces = new Map();
   const recallDedupCache = new Map();
@@ -2798,6 +2809,21 @@ export function createEchoMemoryKernel(options = {}) {
         },
         ms,
       };
+      // Online Zero-False-Reject echo-decision Gate (hard-evidence veto vs soft-evidence Fail-Open)
+      let decisionGateResult = null;
+      if (decisionGate.mode !== 'off' && !abstained && filtered.length > 0) {
+        decisionGateResult = await decisionGate.apply(filtered, {
+          nowMs: Date.now(),
+          permit: decisionGateCfg.permit,
+          knownRevokedRoots: decisionGateCfg.knownRevokedRoots,
+          stamp: ticket?.issued ?? null,
+        });
+        if (decisionGate.mode === 'live-guarded' && decisionGateResult.diagnostics?.applied) {
+          filtered.splice(0, filtered.length, ...decisionGateResult.items);
+        }
+      }
+      const finalAbstained = Boolean(abstained || (decisionGate.mode === 'live-guarded' && filtered.length === 0 && decisionGateResult?.diagnostics?.applied));
+
       // Do not emit or credit a stale result when a correction arrives
       // during model warmup, retrieval or reranking.
       if (ledgerRevision(db).key!==effectiveRevision.key) return degradedRecall('ECHO_LEDGER_CHANGED');
@@ -2805,7 +2831,7 @@ export function createEchoMemoryKernel(options = {}) {
 
       // Empty and abstained requests are opportunities too. Keep the local
       // trace (no evidence credited) rather than selecting only successful hits.
-      if (!abstained && filtered.length > 0) {
+      if (!finalAbstained && filtered.length > 0) {
         rememberDelivery(traceId,sessionId,q,filtered,deliveryReview?.conflict);
       }
 
@@ -2813,10 +2839,10 @@ export function createEchoMemoryKernel(options = {}) {
         ok: true,
         traceId,
         stage: resolvedStage,
-        verdict: abstained ? 'abstain' : verdict,
+        verdict: finalAbstained ? 'abstain' : verdict,
         confidence: trace.confidence,
-        abstained,
-        abstainReason: trace.abstainReason,
+        abstained: finalAbstained,
+        abstainReason: finalAbstained ? (trace.abstainReason || (decisionGateResult?.vetoed?.length ? 'ECHO_DECISION_HARD_VETO' : null)) : trace.abstainReason,
         timedOut,
         embedderDeferredToBackground,
         stageTimings,
@@ -2825,7 +2851,7 @@ export function createEchoMemoryKernel(options = {}) {
         dedupedByActivePtrs: deduped,
         coldPageIns: coldIns,
         generationId: effectiveGenId,
-        stagedPageIns: abstained ? [] : stagedPageIns,
+        stagedPageIns: finalAbstained ? [] : stagedPageIns,
         rejectedColdPageIns,
         atomicGroups: res?.meta?.relational?.atomicGroups ?? res?.l1?.hybridMeta?.relational?.atomicGroups ?? null,
         pairCouplings: res?.meta?.relational?.pairCouplings ?? res?.l1?.hybridMeta?.relational?.pairCouplings ?? null,
@@ -2834,7 +2860,25 @@ export function createEchoMemoryKernel(options = {}) {
         deonticGuard,
         epistemicHint,
         crag,
+        verdictSemantics: {
+          verdict: finalAbstained ? 'abstain' : verdict,
+          meaning: finalAbstained
+            ? 'abstained_insufficient_or_vetoed_evidence'
+            : (verdict === 'high'
+              ? 'retrieval_confidence_high_not_verified_truth'
+              : 'needs_origin_verification'),
+          citedThresholdNote: '0.22 is the CRAG lexical/confidence floor or abstain cap, not a reply-citation probability',
+          isVerifiedAnswer: false,
+        },
         deliveryReview,
+        decisionGate: decisionGateResult
+          ? {
+            ...decisionGateResult.diagnostics,
+            vetoed: decisionGateResult.vetoed,
+            advisory: decisionGateResult.advisory,
+            foldedDuplicatesDropped: decisionGateResult.foldedDuplicatesDropped,
+          }
+          : { mode: decisionGate.mode, erb1Enabled: decisionGate.erb1Enabled, applied: false, degraded: false },
         supersededWarning: res?.supersededWarning ?? null,
         l0Hits: res?.l0Hits ?? [],
         l0Bypassed: trace.l0Bypassed,
@@ -2842,8 +2886,8 @@ export function createEchoMemoryKernel(options = {}) {
         channels: resolvedChannels,
         reranker: resolvedReranker,
         recallSnapshot: trace.recallSnapshot,
-        results: abstained ? [] : filtered,
-        ...eventDiagnosticsForRecall({ results: abstained ? [] : filtered }, [], { question: q }),
+        results: finalAbstained ? [] : filtered,
+        ...eventDiagnosticsForRecall({ results: finalAbstained ? [] : filtered }, [], { question: q }),
         trace,
         ms,
       };
@@ -4102,6 +4146,9 @@ export function createEchoMemoryKernel(options = {}) {
   return {
     getStatus,
     ...(decision ? { reviewDecision: decision.reviewDecision } : {}),
+    getDecisionGateStats: () => decisionGate.stats(),
+    decisionGateMode: decisionGate.mode,
+    erb1Enabled: decisionGate.erb1Enabled,
     createContextScope,
     recall,
     clearRecallCache,

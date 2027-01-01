@@ -30,8 +30,27 @@ test('empty holdout cannot reuse development questions or return an empty score'
 test('default evolution refuses insufficient evidence and releases the run lock', async t => {
   const { dir, fixturePath } = tiny(t);
   let now = Date.now();
+  const mockEmbedder = {
+    modelId: 'BAAI/bge-small-zh-v1.5',
+    dimension: 128,
+    modelSpec: {
+      modelId: 'BAAI/bge-small-zh-v1.5',
+      revision: 'r1',
+      modelSha256: 'a'.repeat(64),
+      tokenizerSpec: 'tok-v1',
+      preprocessSpec: '{}',
+      poolingSpec: 'cls',
+      normalize: true,
+      dimension: 128,
+      maxSeqLength: 512,
+    },
+    async embedQuery() { return new Float32Array(128).fill(0.088); },
+    async embedDocument() { return new Float32Array(128).fill(0.088); },
+  };
   const kernel = createEchoMemoryKernel({
     dataDir: dir, metaDbPath: path.join(dir, 'meta.sqlite'),
+    embedder: mockEmbedder,
+    verifyDarwinApprovalTicket: () => ({ ok: true }),
     darwinScheduler: { nowFn: () => now, startupDelayMs: 60000, evolveOptions: { fixturePath } },
   });
   t.after(() => kernel.close());
