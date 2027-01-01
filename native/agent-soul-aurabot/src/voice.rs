@@ -1,15 +1,18 @@
-//! 纯 Rust 语音能力：口语文本净化、BreezeBlue 三语自动选音色、BreezeBlue + 本地 HTTP TTS 自动回落与原子落盘、
-//! 以及本地 SenseVoice HTTP 语音转写（ASR）。
+//! 纯 Rust 语音能力：口语文本净化、全部 10 大 TTS 引擎真实分发（auto/edge/windows/cosyvoice/gptsovits/volcano/breeze/minimax/fish/http）
+//! 与结构化错误码（零假成功）、以及本地 SenseVoice HTTP 语音转写（ASR）。
 //!
 //! 凭据安全铁律：
 //! - 绝不在源码中硬编码任何 API Key；
-//! - 运行时从 `BREEZE_API_KEY` 环境变量或 `cfg.voice.breeze_key_file` 文件读取密钥；
+//! - 运行时从环境变量或 `cfg.voice.breeze_key_file` 文件读取密钥；
 //! - 所有报错与返回体均经过脱敏，绝不回显密钥。
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -20,16 +23,64 @@ use crate::config::{redact_secrets, AurabotConfig, VoiceConfig};
 
 pub const DEFAULT_SENSEVOICE_ASR_URL: &str = "http://127.0.0.1:8898/asr";
 
+/// 支持的全部 10 个 TTS 引擎标识。
+pub const SUPPORTED_TTS_ENGINES: &[&str] = &[
+    "auto",
+    "edge",
+    "windows",
+    "cosyvoice",
+    "gptsovits",
+    "volcano",
+    "breeze",
+    "minimax",
+    "fish",
+    "http",
+];
+
 #[derive(Debug, Error)]
 pub enum VoiceError {
     #[error("语音文本清洗后为空，无内容可朗读")]
     EmptyText,
-    #[error("未配置可用的语音引擎（BreezeBlue 或本地 HTTP TTS）: {0}")]
-    NotConfigured(String),
+    #[error("[{code}] {message}")]
+    NotConfigured {
+        code: &'static str,
+        message: String,
+    },
+    #[error("[{code}] {message}")]
+    RequestFailed {
+        code: &'static str,
+        message: String,
+    },
     #[error("语音请求失败: {0}")]
     Request(String),
     #[error("语音文件写入失败: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl VoiceError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::EmptyText => "TTS_EMPTY_TEXT",
+            Self::NotConfigured { code, .. } => code,
+            Self::RequestFailed { code, .. } => code,
+            Self::Request(_) => "TTS_REQUEST_FAILED",
+            Self::Io(_) => "TTS_IO_ERROR",
+        }
+    }
+
+    pub fn not_configured(code: &'static str, message: impl Into<String>) -> Self {
+        Self::NotConfigured {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn request_failed(code: &'static str, message: impl Into<String>) -> Self {
+        Self::RequestFailed {
+            code,
+            message: message.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,11 +150,12 @@ pub fn sanitize_spoken(text: &str) -> String {
         if keep {
             out.push(ch);
             prev_space = false;
-        } else if ch.is_whitespace() || matches!(ch, '\n' | '\r' | '\t') {
-            if !prev_space && !out.is_empty() {
-                out.push(' ');
-                prev_space = true;
-            }
+        } else if (ch.is_whitespace() || matches!(ch, '\n' | '\r' | '\t'))
+            && !prev_space
+            && !out.is_empty()
+        {
+            out.push(' ');
+            prev_space = true;
         }
         // 其它 Markdown / 括号 / 装饰符号 / emoji 全部静默过滤
     }
@@ -362,11 +414,9 @@ fn write_audio_atomic(
     Ok(final_path)
 }
 
-/// 合成语音：
-/// 1. 优先尝试 BreezeBlue (`POST {breeze_url}/text-to-speech/{voice_id}`，双头 `xi-api-key` + `Authorization: Bearer`，
-///    请求体 `{ text, voice_settings: { stability: 0.5, similarity_boost: 0.78 } }`，不强传 `model_id`)；
-/// 2. 不可用或失败时自动回退本地 HTTP TTS (`cfg.voice.http_url_template`，支持 `/say`、`/v1/audio/speech` 或 `{text}` 模板)；
-/// 3. 使用 `.part` + `rename` 原子落盘至 `output_dir`。
+/// 合成语音（覆盖全部 10 大引擎，未配置或失败时返回结构化错误码，零假成功）：
+/// - `auto`：`local.tts`（若启用并配置地址）→ `breeze` → `http`；
+/// - `breeze`、`http`、`edge`、`windows`、`cosyvoice`、`gptsovits`、`volcano`、`minimax`、`fish`。
 pub async fn synthesize_speech(
     cfg: &AurabotConfig,
     text: &str,
@@ -377,72 +427,749 @@ pub async fn synthesize_speech(
         return Err(VoiceError::EmptyText);
     }
 
-    let engine = cfg.voice.engine.trim().to_ascii_lowercase();
-    let try_breeze = matches!(engine.as_str(), "breeze" | "breezeblue" | "auto");
-    let mut breeze_err: Option<String> = None;
+    let raw_engine = cfg.voice.engine.trim().to_ascii_lowercase();
+    let engine = if raw_engine == "breezeblue" {
+        "breeze".to_string()
+    } else {
+        raw_engine
+    };
+    let lang = pick_breeze_voice(&spoken, &cfg.voice).lang;
 
-    if try_breeze {
-        let pick = pick_breeze_voice(&spoken, &cfg.voice);
-        let api_key = resolve_breeze_api_key(&cfg.voice);
-        if !pick.voice_id.is_empty() && api_key.is_some() {
-            let key = api_key.unwrap();
-            match call_breeze_tts(&cfg.voice.breeze_url, &pick.voice_id, &key, &spoken).await {
+    match engine.as_str() {
+        "edge" => synthesize_edge(&cfg.voice, &spoken, &lang, output_dir).await,
+        "windows" => synthesize_windows(&cfg.voice, &spoken, &lang, output_dir).await,
+        "cosyvoice" => synthesize_cosyvoice(&cfg.voice, &spoken, &lang, output_dir).await,
+        "gptsovits" => synthesize_gptsovits(&cfg.voice, &spoken, &lang, output_dir).await,
+        "volcano" => synthesize_volcano(&cfg.voice, &spoken, &lang, output_dir).await,
+        "minimax" => synthesize_minimax(&cfg.voice, &spoken, &lang, output_dir).await,
+        "fish" => synthesize_fish(&cfg.voice, &spoken, &lang, output_dir).await,
+        "breeze" => synthesize_breeze(&cfg.voice, &spoken, output_dir).await,
+        "http" => synthesize_http(&cfg.voice, &spoken, &lang, output_dir).await,
+        "" | "auto" => synthesize_auto(cfg, &spoken, &lang, output_dir).await,
+        other => Err(VoiceError::not_configured(
+            "TTS_UNKNOWN_ENGINE",
+            format!("不支持的语音引擎: {other}"),
+        )),
+    }
+}
+
+async fn synthesize_auto(
+    cfg: &AurabotConfig,
+    spoken: &str,
+    lang: &str,
+    output_dir: &Path,
+) -> Result<TtsSynthesisResult, VoiceError> {
+    let mut errors: Vec<String> = Vec::new();
+
+    // 1. local.tts 槽位（仅在显式启用且已配置 URL 时尝试）
+    if cfg.local.tts {
+        let local_url = cfg
+            .extra
+            .get("local")
+            .and_then(|v| v.get("ttsUrl").or_else(|| v.get("tts_url")))
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| std::env::var("AURABOT_LOCAL_TTS_URL").ok())
+            .unwrap_or_default();
+        if !local_url.trim().is_empty() {
+            match call_http_tts(local_url.trim(), &cfg.voice.voice, spoken).await {
                 Ok((bytes, ct)) => {
                     let ext = detect_audio_ext(&bytes, ct.as_deref());
                     let file = write_audio_atomic(output_dir, &bytes, ext)?;
                     return Ok(TtsSynthesisResult {
-                        engine: "breeze".to_string(),
-                        voice: pick.voice_id,
-                        lang: pick.lang,
+                        engine: "local.tts".to_string(),
+                        voice: cfg.voice.voice.clone(),
+                        lang: lang.to_string(),
                         bytes: bytes.len(),
                         format: ext.to_string(),
                         file,
                     });
                 }
-                Err(err) => {
-                    breeze_err = Some(redact_secrets(&err, &[&key]));
+                Err(err) => errors.push(format!("local.tts: {err}")),
+            }
+        }
+    }
+
+    // 2. BreezeBlue（云端需 Key，本地模式直连 breezeUrl）
+    let pick = pick_breeze_voice(spoken, &cfg.voice);
+    let is_local_breeze = cfg.voice.breeze_mode.eq_ignore_ascii_case("local");
+    let breeze_ready = !pick.voice_id.is_empty()
+        && (is_local_breeze || resolve_breeze_api_key(&cfg.voice).is_some());
+    if breeze_ready {
+        match synthesize_breeze(&cfg.voice, spoken, output_dir).await {
+            Ok(res) => return Ok(res),
+            Err(err) => errors.push(format!("breeze: {err}")),
+        }
+    }
+
+    // 3. HTTP TTS 模板
+    if !cfg.voice.http_url_template.trim().is_empty() {
+        match synthesize_http(&cfg.voice, spoken, lang, output_dir).await {
+            Ok(res) => return Ok(res),
+            Err(err) => errors.push(format!("http: {err}")),
+        }
+    }
+
+    if errors.is_empty() {
+        return Err(VoiceError::not_configured(
+            "TTS_NOT_CONFIGURED",
+            "未配置可用的语音引擎（breeze / http / local.tts），请先在语音设置中配置",
+        ));
+    }
+
+    Err(VoiceError::request_failed(
+        "TTS_AUTO_ALL_FAILED",
+        errors.join("；"),
+    ))
+}
+
+async fn synthesize_breeze(
+    cfg: &VoiceConfig,
+    spoken: &str,
+    output_dir: &Path,
+) -> Result<TtsSynthesisResult, VoiceError> {
+    let pick = pick_breeze_voice(spoken, cfg);
+    if pick.voice_id.trim().is_empty() {
+        return Err(VoiceError::not_configured(
+            "TTS_BREEZE_VOICE_MISSING",
+            "BreezeBlue 未配置 voiceId",
+        ));
+    }
+    let is_local = cfg.breeze_mode.eq_ignore_ascii_case("local");
+    let api_key = resolve_breeze_api_key(cfg).unwrap_or_default();
+    if !is_local && api_key.is_empty() {
+        return Err(VoiceError::not_configured(
+            "TTS_BREEZE_KEY_MISSING",
+            "BreezeBlue 云端模式缺少 BREEZE_API_KEY 或 breezeKeyFile",
+        ));
+    }
+    match call_breeze_tts(&cfg.breeze_url, &pick.voice_id, &api_key, spoken).await {
+        Ok((bytes, ct)) => {
+            let ext = detect_audio_ext(&bytes, ct.as_deref());
+            let file = write_audio_atomic(output_dir, &bytes, ext)?;
+            Ok(TtsSynthesisResult {
+                engine: "breeze".to_string(),
+                voice: pick.voice_id,
+                lang: pick.lang,
+                bytes: bytes.len(),
+                format: ext.to_string(),
+                file,
+            })
+        }
+        Err(err) => {
+            let key_arr = [api_key.as_str()];
+            let secrets: &[&str] = if api_key.is_empty() { &[] } else { &key_arr };
+            Err(VoiceError::request_failed(
+                "TTS_BREEZE_FAILED",
+                redact_secrets(&err, secrets),
+            ))
+        }
+    }
+}
+
+async fn synthesize_http(
+    cfg: &VoiceConfig,
+    spoken: &str,
+    lang: &str,
+    output_dir: &Path,
+) -> Result<TtsSynthesisResult, VoiceError> {
+    let http_tpl = cfg.http_url_template.trim();
+    if http_tpl.is_empty() {
+        return Err(VoiceError::not_configured(
+            "TTS_HTTP_URL_MISSING",
+            "未配置 voice.httpUrlTemplate",
+        ));
+    }
+    match call_http_tts(http_tpl, &cfg.voice, spoken).await {
+        Ok((bytes, ct)) => {
+            let ext = detect_audio_ext(&bytes, ct.as_deref());
+            let file = write_audio_atomic(output_dir, &bytes, ext)?;
+            Ok(TtsSynthesisResult {
+                engine: "http".to_string(),
+                voice: cfg.voice.clone(),
+                lang: lang.to_string(),
+                bytes: bytes.len(),
+                format: ext.to_string(),
+                file,
+            })
+        }
+        Err(err) => Err(VoiceError::request_failed(
+            "TTS_HTTP_FAILED",
+            redact_secrets(&err, &[]),
+        )),
+    }
+}
+
+async fn synthesize_edge(
+    cfg: &VoiceConfig,
+    spoken: &str,
+    lang: &str,
+    output_dir: &Path,
+) -> Result<TtsSynthesisResult, VoiceError> {
+    fs::create_dir_all(output_dir)?;
+    let voice = if cfg.voice.trim().is_empty() {
+        "zh-CN-XiaoyiNeural"
+    } else {
+        cfg.voice.trim()
+    };
+    let rate = if cfg.rate.trim().is_empty() {
+        "+0%"
+    } else {
+        cfg.rate.trim()
+    };
+    let pitch = if cfg.pitch.trim().is_empty() {
+        "+0Hz"
+    } else {
+        cfg.pitch.trim()
+    };
+    let stem = Uuid::new_v4().to_string();
+    let out_file = output_dir.join(format!("{stem}.mp3"));
+    let out_str = out_file.to_string_lossy().to_string();
+    let args = [
+        "--voice".to_string(),
+        voice.to_string(),
+        format!("--rate={rate}"),
+        format!("--pitch={pitch}"),
+        "--text".to_string(),
+        spoken.to_string(),
+        "--write-media".to_string(),
+        out_str.clone(),
+    ];
+
+    let (ok, err_msg) = tokio::task::spawn_blocking(move || {
+        // 优先直接调 edge-tts，其次尝试 python -m edge_tts
+        let first = Command::new("edge-tts").args(&args).output();
+        let output = match first {
+            Ok(o) => o,
+            Err(_) => {
+                let mut py_args = vec!["-m".to_string(), "edge_tts".to_string()];
+                py_args.extend(args.iter().cloned());
+                match Command::new("python").args(&py_args).output() {
+                    Ok(o) => o,
+                    Err(e) => {
+                        return (
+                            false,
+                            format!("EDGE_CLI_MISSING: 未找到 edge-tts 或 python ({e})"),
+                        );
+                    }
                 }
             }
-        } else if engine == "breeze" || engine == "breezeblue" {
-            breeze_err = Some("BreezeBlue 缺少 voice_id 或运行时 API Key".to_string());
+        };
+        if output.status.success() {
+            (true, String::new())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            (false, format!("edge-tts 退出非零: {}", stderr.trim()))
+        }
+    })
+    .await
+    .map_err(|e| VoiceError::request_failed("TTS_EDGE_JOIN_ERROR", e.to_string()))?;
+
+    if !ok {
+        let _ = fs::remove_file(&out_file);
+        if err_msg.starts_with("EDGE_CLI_MISSING:") {
+            return Err(VoiceError::not_configured("TTS_EDGE_CLI_MISSING", err_msg));
+        }
+        return Err(VoiceError::request_failed("TTS_EDGE_FAILED", err_msg));
+    }
+
+    let bytes = fs::read(&out_file).unwrap_or_default();
+    if bytes.is_empty() {
+        let _ = fs::remove_file(&out_file);
+        return Err(VoiceError::request_failed(
+            "TTS_EDGE_EMPTY_OUTPUT",
+            "edge-tts 未生成有效音频文件",
+        ));
+    }
+    Ok(TtsSynthesisResult {
+        engine: "edge".to_string(),
+        voice: voice.to_string(),
+        lang: lang.to_string(),
+        bytes: bytes.len(),
+        format: "mp3".to_string(),
+        file: out_file,
+    })
+}
+
+async fn synthesize_windows(
+    cfg: &VoiceConfig,
+    spoken: &str,
+    lang: &str,
+    output_dir: &Path,
+) -> Result<TtsSynthesisResult, VoiceError> {
+    if !cfg!(windows) {
+        return Err(VoiceError::not_configured(
+            "TTS_WINDOWS_ONLY",
+            "Windows SAPI 语音合成仅支持 Windows 平台",
+        ));
+    }
+    fs::create_dir_all(output_dir)?;
+    let stem = Uuid::new_v4().to_string();
+    let out_file = output_dir.join(format!("{stem}.wav"));
+    let out_str = out_file.to_string_lossy().to_string();
+    let rate_pct = cfg
+        .rate
+        .trim()
+        .trim_end_matches('%')
+        .parse::<i32>()
+        .unwrap_or(0)
+        .clamp(-50, 50);
+    // System.Speech.Rate 范围 [-10, 10]
+    let sapi_rate = ((rate_pct as f64) / 5.0).round().clamp(-10.0, 10.0) as i32;
+    let voice_name = cfg.voice.trim().to_string();
+    let text_owned = spoken.to_string();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Speech
+$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
+try {
+  $synth.Rate = [int]$env:AS_TTS_RATE
+  $reqVoice = $env:AS_TTS_VOICE
+  if ($reqVoice) {
+    $hit = $synth.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Name -like "*$reqVoice*" } | Select-Object -First 1
+    if ($hit) { $synth.SelectVoice($hit.VoiceInfo.Name) }
+  }
+  $synth.SetOutputToWaveFile($env:AS_TTS_OUT)
+  $synth.Speak($env:AS_TTS_TEXT)
+} finally {
+  $synth.Dispose()
+}
+"#;
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script,
+            ])
+            .env("AS_TTS_OUT", &out_str)
+            .env("AS_TTS_TEXT", &text_owned)
+            .env("AS_TTS_RATE", sapi_rate.to_string())
+            .env("AS_TTS_VOICE", &voice_name)
+            .output()
+    })
+    .await
+    .map_err(|e| VoiceError::request_failed("TTS_WINDOWS_JOIN_ERROR", e.to_string()))?;
+
+    match res {
+        Ok(out) if out.status.success() => {
+            let bytes = fs::read(&out_file).unwrap_or_default();
+            if bytes.is_empty() {
+                let _ = fs::remove_file(&out_file);
+                return Err(VoiceError::request_failed(
+                    "TTS_WINDOWS_EMPTY_OUTPUT",
+                    "Windows SAPI 未生成有效音频",
+                ));
+            }
+            Ok(TtsSynthesisResult {
+                engine: "windows".to_string(),
+                voice: if cfg.voice.trim().is_empty() {
+                    "windows-default".to_string()
+                } else {
+                    cfg.voice.trim().to_string()
+                },
+                lang: lang.to_string(),
+                bytes: bytes.len(),
+                format: "wav".to_string(),
+                file: out_file,
+            })
+        }
+        Ok(out) => {
+            let _ = fs::remove_file(&out_file);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Err(VoiceError::request_failed(
+                "TTS_WINDOWS_SAPI_FAILED",
+                format!("Windows SAPI 合成失败: {}", stderr.trim()),
+            ))
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&out_file);
+            Err(VoiceError::not_configured(
+                "TTS_WINDOWS_PS_MISSING",
+                format!("无法启动 powershell.exe: {e}"),
+            ))
         }
     }
+}
 
-    // 回退到本地 HTTP TTS
-    let http_tpl = cfg.voice.http_url_template.trim();
-    if !http_tpl.is_empty() {
-        match call_http_tts(http_tpl, &cfg.voice.voice, &spoken).await {
-            Ok((bytes, ct)) => {
-                let ext = detect_audio_ext(&bytes, ct.as_deref());
-                let file = write_audio_atomic(output_dir, &bytes, ext)?;
-                return Ok(TtsSynthesisResult {
-                    engine: "http".to_string(),
-                    voice: cfg.voice.voice.clone(),
-                    lang: pick_breeze_voice(&spoken, &cfg.voice).lang,
-                    bytes: bytes.len(),
-                    format: ext.to_string(),
-                    file,
-                });
-            }
-            Err(http_err) => {
-                let combined = match breeze_err {
-                    Some(be) => {
-                        format!("BreezeBlue 失败({be})；本地 HTTP TTS 回退失败({http_err})")
-                    }
-                    None => format!("本地 HTTP TTS 失败: {http_err}"),
-                };
-                return Err(VoiceError::Request(redact_secrets(&combined, &[])));
-            }
-        }
+async fn synthesize_cosyvoice(
+    cfg: &VoiceConfig,
+    spoken: &str,
+    lang: &str,
+    output_dir: &Path,
+) -> Result<TtsSynthesisResult, VoiceError> {
+    let base = cfg.cosyvoice_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(VoiceError::not_configured(
+            "TTS_COSYVOICE_URL_MISSING",
+            "未配置 voice.cosyvoiceUrl",
+        ));
     }
-
-    if let Some(be) = breeze_err {
-        return Err(VoiceError::Request(be));
+    let mode = if cfg.cosyvoice_mode.trim().is_empty() {
+        "sft"
+    } else {
+        cfg.cosyvoice_mode.trim()
+    };
+    let spk = if cfg.cosyvoice_spk_id.trim().is_empty() {
+        "中文女"
+    } else {
+        cfg.cosyvoice_spk_id.trim()
+    };
+    let endpoint = format!("{base}/inference_{mode}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| VoiceError::request_failed("TTS_COSYVOICE_CLIENT_ERR", e.to_string()))?;
+    let resp = client
+        .post(&endpoint)
+        .form(&[("tts_text", spoken), ("spk_id", spk)])
+        .send()
+        .await
+        .map_err(|e| {
+            VoiceError::request_failed(
+                "TTS_COSYVOICE_UNREACHABLE",
+                format!("无法连接 CosyVoice ({endpoint}): {e}"),
+            )
+        })?;
+    let status = resp.status();
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| VoiceError::request_failed("TTS_COSYVOICE_READ_ERR", e.to_string()))?;
+    if !status.is_success() || body.is_empty() {
+        return Err(VoiceError::request_failed(
+            "TTS_COSYVOICE_HTTP_ERROR",
+            format!("CosyVoice 返回 HTTP {} (bytes={})", status.as_u16(), body.len()),
+        ));
     }
+    let ext = detect_audio_ext(&body, ct.as_deref());
+    let file = write_audio_atomic(output_dir, &body, ext)?;
+    Ok(TtsSynthesisResult {
+        engine: "cosyvoice".to_string(),
+        voice: spk.to_string(),
+        lang: lang.to_string(),
+        bytes: body.len(),
+        format: ext.to_string(),
+        file,
+    })
+}
 
-    Err(VoiceError::NotConfigured(
-        "未配置 BreezeBlue（voiceId/API Key）且 voice.httpUrlTemplate 为空".to_string(),
-    ))
+async fn synthesize_gptsovits(
+    cfg: &VoiceConfig,
+    spoken: &str,
+    lang: &str,
+    output_dir: &Path,
+) -> Result<TtsSynthesisResult, VoiceError> {
+    let base = cfg.gptsovits_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(VoiceError::not_configured(
+            "TTS_GPTSOVITS_URL_MISSING",
+            "未配置 voice.gptsovitsUrl",
+        ));
+    }
+    let text_lang = match lang {
+        "ja" => "ja",
+        "en" => "en",
+        _ => "zh",
+    };
+    let endpoint = format!("{base}/tts");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| VoiceError::request_failed("TTS_GPTSOVITS_CLIENT_ERR", e.to_string()))?;
+    let resp = client
+        .post(&endpoint)
+        .json(&json!({
+            "text": spoken,
+            "text_lang": text_lang,
+            "media_type": "wav",
+        }))
+        .send()
+        .await
+        .map_err(|e| {
+            VoiceError::request_failed(
+                "TTS_GPTSOVITS_UNREACHABLE",
+                format!("无法连接 GPT-SoVITS ({endpoint}): {e}"),
+            )
+        })?;
+    let status = resp.status();
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| VoiceError::request_failed("TTS_GPTSOVITS_READ_ERR", e.to_string()))?;
+    if !status.is_success() || body.is_empty() {
+        return Err(VoiceError::request_failed(
+            "TTS_GPTSOVITS_HTTP_ERROR",
+            format!("GPT-SoVITS 返回 HTTP {} (bytes={})", status.as_u16(), body.len()),
+        ));
+    }
+    let ext = detect_audio_ext(&body, ct.as_deref());
+    let file = write_audio_atomic(output_dir, &body, ext)?;
+    Ok(TtsSynthesisResult {
+        engine: "gptsovits".to_string(),
+        voice: cfg.voice.clone(),
+        lang: lang.to_string(),
+        bytes: body.len(),
+        format: ext.to_string(),
+        file,
+    })
+}
+
+async fn synthesize_volcano(
+    cfg: &VoiceConfig,
+    spoken: &str,
+    lang: &str,
+    output_dir: &Path,
+) -> Result<TtsSynthesisResult, VoiceError> {
+    let app_id = std::env::var("VOLCANO_TTS_APP_ID")
+        .or_else(|_| std::env::var("VOLC_TTS_APP_ID"))
+        .unwrap_or_default();
+    let token = std::env::var("VOLCANO_TTS_TOKEN")
+        .or_else(|_| std::env::var("VOLCANO_ACCESS_TOKEN"))
+        .unwrap_or_default();
+    let app_id = app_id.trim();
+    let token = token.trim();
+    if app_id.is_empty() || token.is_empty() {
+        return Err(VoiceError::not_configured(
+            "TTS_VOLCANO_NOT_CONFIGURED",
+            "火山引擎 TTS 缺少环境变量 VOLCANO_TTS_APP_ID 或 VOLCANO_TTS_TOKEN",
+        ));
+    }
+    let voice_type = if cfg.volcano_voice_type.trim().is_empty() {
+        "zh_female_vv_uranus_bigtts"
+    } else {
+        cfg.volcano_voice_type.trim()
+    };
+    let req_id = Uuid::new_v4().to_string();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| VoiceError::request_failed("TTS_VOLCANO_CLIENT_ERR", e.to_string()))?;
+    let resp = client
+        .post("https://openspeech.bytedance.com/api/v1/tts")
+        .header("Authorization", format!("Bearer;{token}"))
+        .json(&json!({
+            "app": { "appid": app_id, "token": token, "cluster": "volcano_tts" },
+            "user": { "uid": "agentsoul-aurabot" },
+            "audio": { "voice_type": voice_type, "encoding": "mp3", "speed_ratio": 1.0 },
+            "request": { "reqid": req_id, "text": spoken, "operation": "query" }
+        }))
+        .send()
+        .await
+        .map_err(|e| {
+            VoiceError::request_failed("TTS_VOLCANO_UNREACHABLE", redact_secrets(&e.to_string(), &[token]))
+        })?;
+    let status = resp.status();
+    let body_text = resp
+        .text()
+        .await
+        .map_err(|e| VoiceError::request_failed("TTS_VOLCANO_READ_ERR", redact_secrets(&e.to_string(), &[token])))?;
+    if !status.is_success() {
+        return Err(VoiceError::request_failed(
+            "TTS_VOLCANO_HTTP_ERROR",
+            redact_secrets(&format!("HTTP {}: {}", status.as_u16(), &body_text[..body_text.len().min(200)]), &[token]),
+        ));
+    }
+    let v: Value = serde_json::from_str(&body_text)
+        .map_err(|e| VoiceError::request_failed("TTS_VOLCANO_BAD_JSON", e.to_string()))?;
+    let b64 = v
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| VoiceError::request_failed("TTS_VOLCANO_NO_AUDIO", "响应缺少 base64 音频字段 data"))?;
+    let bytes = B64
+        .decode(b64.trim())
+        .map_err(|e| VoiceError::request_failed("TTS_VOLCANO_BAD_BASE64", e.to_string()))?;
+    if bytes.is_empty() {
+        return Err(VoiceError::request_failed("TTS_VOLCANO_EMPTY_AUDIO", "火山 TTS 返回空音频"));
+    }
+    let file = write_audio_atomic(output_dir, &bytes, "mp3")?;
+    Ok(TtsSynthesisResult {
+        engine: "volcano".to_string(),
+        voice: voice_type.to_string(),
+        lang: lang.to_string(),
+        bytes: bytes.len(),
+        format: "mp3".to_string(),
+        file,
+    })
+}
+
+async fn synthesize_minimax(
+    cfg: &VoiceConfig,
+    spoken: &str,
+    lang: &str,
+    output_dir: &Path,
+) -> Result<TtsSynthesisResult, VoiceError> {
+    let api_key = std::env::var("MINIMAX_API_KEY").unwrap_or_default();
+    let api_key = api_key.trim();
+    if api_key.is_empty() {
+        return Err(VoiceError::not_configured(
+            "TTS_MINIMAX_NOT_CONFIGURED",
+            "MiniMax TTS 缺少环境变量 MINIMAX_API_KEY",
+        ));
+    }
+    let voice_id = if cfg.minimax_voice_id.trim().is_empty() {
+        "Chinese (Mandarin)_Soft_Girl"
+    } else {
+        cfg.minimax_voice_id.trim()
+    };
+    let model = if cfg.minimax_model.trim().is_empty() {
+        "speech-2.8-turbo"
+    } else {
+        cfg.minimax_model.trim()
+    };
+    let group_id = std::env::var("MINIMAX_GROUP_ID").unwrap_or_default();
+    let endpoint = if group_id.trim().is_empty() {
+        "https://api.minimax.chat/v1/t2a_v2".to_string()
+    } else {
+        format!("https://api.minimax.chat/v1/t2a_v2?GroupId={}", percent_encode_query(group_id.trim()))
+    };
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| VoiceError::request_failed("TTS_MINIMAX_CLIENT_ERR", e.to_string()))?;
+    let resp = client
+        .post(&endpoint)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .json(&json!({
+            "model": model,
+            "text": spoken,
+            "stream": false,
+            "voice_setting": { "voice_id": voice_id, "speed": 1.0, "vol": 1.0, "pitch": 0 },
+            "audio_setting": { "sample_rate": 32000, "bitrate": 128000, "format": "mp3", "channel": 1 }
+        }))
+        .send()
+        .await
+        .map_err(|e| VoiceError::request_failed("TTS_MINIMAX_UNREACHABLE", redact_secrets(&e.to_string(), &[api_key])))?;
+    let status = resp.status();
+    let body_text = resp
+        .text()
+        .await
+        .map_err(|e| VoiceError::request_failed("TTS_MINIMAX_READ_ERR", redact_secrets(&e.to_string(), &[api_key])))?;
+    if !status.is_success() {
+        return Err(VoiceError::request_failed(
+            "TTS_MINIMAX_HTTP_ERROR",
+            redact_secrets(&format!("HTTP {}: {}", status.as_u16(), &body_text[..body_text.len().min(200)]), &[api_key]),
+        ));
+    }
+    let v: Value = serde_json::from_str(&body_text)
+        .map_err(|e| VoiceError::request_failed("TTS_MINIMAX_BAD_JSON", e.to_string()))?;
+    let hex_audio = v
+        .get("data")
+        .and_then(|d| d.get("audio"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| VoiceError::request_failed("TTS_MINIMAX_NO_AUDIO", "响应缺少 data.audio"))?;
+    let bytes = decode_hex_bytes(hex_audio.trim())
+        .ok_or_else(|| VoiceError::request_failed("TTS_MINIMAX_BAD_HEX", "无法解码 MiniMax 十六进制音频"))?;
+    if bytes.is_empty() {
+        return Err(VoiceError::request_failed("TTS_MINIMAX_EMPTY_AUDIO", "MiniMax 返回空音频"));
+    }
+    let file = write_audio_atomic(output_dir, &bytes, "mp3")?;
+    Ok(TtsSynthesisResult {
+        engine: "minimax".to_string(),
+        voice: voice_id.to_string(),
+        lang: lang.to_string(),
+        bytes: bytes.len(),
+        format: "mp3".to_string(),
+        file,
+    })
+}
+
+async fn synthesize_fish(
+    cfg: &VoiceConfig,
+    spoken: &str,
+    lang: &str,
+    output_dir: &Path,
+) -> Result<TtsSynthesisResult, VoiceError> {
+    let api_key = std::env::var("FISH_AUDIO_API_KEY")
+        .or_else(|_| std::env::var("FISH_API_KEY"))
+        .unwrap_or_default();
+    let api_key = api_key.trim();
+    if api_key.is_empty() {
+        return Err(VoiceError::not_configured(
+            "TTS_FISH_NOT_CONFIGURED",
+            "Fish Audio TTS 缺少环境变量 FISH_AUDIO_API_KEY",
+        ));
+    }
+    let mut payload = json!({
+        "text": spoken,
+        "format": "mp3",
+    });
+    if !cfg.fish_reference_id.trim().is_empty() {
+        payload["reference_id"] = json!(cfg.fish_reference_id.trim());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| VoiceError::request_failed("TTS_FISH_CLIENT_ERR", e.to_string()))?;
+    let resp = client
+        .post("https://api.fish.audio/v1/tts")
+        .header("Authorization", format!("Bearer {api_key}"))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| VoiceError::request_failed("TTS_FISH_UNREACHABLE", redact_secrets(&e.to_string(), &[api_key])))?;
+    let status = resp.status();
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| VoiceError::request_failed("TTS_FISH_READ_ERR", redact_secrets(&e.to_string(), &[api_key])))?;
+    if !status.is_success() || bytes.is_empty() {
+        return Err(VoiceError::request_failed(
+            "TTS_FISH_HTTP_ERROR",
+            format!("Fish Audio 返回 HTTP {} (bytes={})", status.as_u16(), bytes.len()),
+        ));
+    }
+    let ext = detect_audio_ext(&bytes, ct.as_deref());
+    let file = write_audio_atomic(output_dir, &bytes, ext)?;
+    Ok(TtsSynthesisResult {
+        engine: "fish".to_string(),
+        voice: if cfg.fish_reference_id.trim().is_empty() {
+            "fish-default".to_string()
+        } else {
+            cfg.fish_reference_id.trim().to_string()
+        },
+        lang: lang.to_string(),
+        bytes: bytes.len(),
+        format: ext.to_string(),
+        file,
+    })
+}
+
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let b = hex.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let pair = std::str::from_utf8(&b[i..i + 2]).ok()?;
+        let val = u8::from_str_radix(pair, 16).ok()?;
+        out.push(val);
+        i += 2;
+    }
+    Some(out)
 }
 
 async fn call_breeze_tts(
@@ -470,11 +1197,15 @@ async fn call_breeze_tts(
         }
     });
 
-    let resp = client
+    let mut builder = client
         .post(&endpoint)
-        .header("xi-api-key", api_key)
-        .header("Authorization", format!("Bearer {api_key}"))
-        .header("Accept", "audio/mpeg")
+        .header("Accept", "audio/mpeg");
+    if !api_key.is_empty() {
+        builder = builder
+            .header("xi-api-key", api_key)
+            .header("Authorization", format!("Bearer {api_key}"));
+    }
+    let resp = builder
         .json(&payload)
         .send()
         .await
@@ -589,6 +1320,44 @@ fn percent_encode_query(input: &str) -> String {
         }
     }
     out
+}
+
+/// 下载入站语音字节（带 15s 超时与最大字节上限，供 P0-4 ASR 管线使用）。
+pub async fn download_audio_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, VoiceError> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err(VoiceError::request_failed(
+            "ASR_INVALID_AUDIO_URL",
+            "仅支持 http/https 语音下载地址",
+        ));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| VoiceError::request_failed("ASR_CLIENT_ERR", e.to_string()))?;
+    let resp = client
+        .get(trimmed)
+        .send()
+        .await
+        .map_err(|e| VoiceError::request_failed("ASR_DOWNLOAD_ERR", redact_secrets(&e.to_string(), &[])))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(VoiceError::request_failed(
+            "ASR_DOWNLOAD_HTTP_ERR",
+            format!("HTTP {}", status.as_u16()),
+        ));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| VoiceError::request_failed("ASR_READ_ERR", redact_secrets(&e.to_string(), &[])))?;
+    if bytes.len() > max_bytes {
+        return Err(VoiceError::request_failed(
+            "ASR_AUDIO_TOO_LARGE",
+            format!("音频超过大小上限 ({} > {})", bytes.len(), max_bytes),
+        ));
+    }
+    Ok(bytes.to_vec())
 }
 
 /// 调用本地 SenseVoice HTTP 接口（默认 `http://127.0.0.1:8898/asr`）转写 WAV 音频。

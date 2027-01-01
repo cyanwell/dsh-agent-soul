@@ -8,7 +8,7 @@
 //!   群聊策略状态机与部分覆盖 (`group_policy`)、模型回复拆分 (`reply_parser`)、出站防泄露与乒乓链斩断 (`outbound_guard`)、对话中枢 (`hub`)；
 //! - [`voice`]：口语文本净化、BreezeBlue 三语自动音色与本地 HTTP TTS 回退、SenseVoice HTTP ASR；
 //! - [`snowluma`]：纯 Rust SnowLuma 目录检测、WebUI 探活、后台无窗启停与 QQ 进程安全注入；
-//! - [`companion`]：磁盘兼容 `StickerLibrary` / `MoodStore` / `DiaryStore` / `MemoryFileStore` 与 OpenAI 兼容生图客户端；
+//! - [`companion`]：磁盘兼容 `StickerLibrary` / `UnifiedEmotionStore` / `DiaryStore` / `MemoryFileStore` 与多 provider 生图客户端；
 //! - [`media`]：画作图库、群生图分权冷却、大图防 `ECONNRESET` 发图管线与表情包索引；
 //! - [`persona`]：多节人设读写、规则渲染与社交分身只读工具安全隔离；
 //! - [`presence_bridge`]：灵犀（Presence）编译期零密钥公开配置 DTO、单租约守卫与 Core Outbox 命令封装；

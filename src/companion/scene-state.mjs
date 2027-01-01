@@ -1024,4 +1024,69 @@ export class SceneStateMachine {
       state: cloneJson(state),
     };
   }
+
+  /**
+   * 统一情绪状态桥接钩子（只读，不破坏 5 级决策顺序与 Revoke-Wins 栅栏）。
+   * 供 Desktop / Web / QQ 共享同一个 AgentSoul Core 情绪 SSOT。
+   */
+  getUnifiedEmotionOverlay(scope, sceneId) {
+    const auth = this._authorize(scope, sceneId);
+    if (!auth.ok) return auth.deniedResponse;
+    const entry = this._users.get(auth.userId)?.get(auth.personaId)?.get(auth.sceneId);
+    if (!entry) {
+      return {
+        ok: true,
+        status: 'empty',
+        paused: false,
+        mode: 'chat',
+        revokedAt: null,
+        sceneVersion: 0,
+        toneBias: 'neutral',
+      };
+    }
+    const s = entry.state;
+    const toneBias = s.paused
+      ? 'calm'
+      : (s.mode === 'clarify' || s.mode === 'care' ? 'careful' : 'neutral');
+    return {
+      ok: true,
+      status: 'ok',
+      paused: Boolean(s.paused),
+      mode: s.mode || 'chat',
+      revokedAt: s.revoked_at ?? null,
+      sceneVersion: s.scene_version ?? 1,
+      toneBias,
+    };
+  }
+}
+
+/**
+ * 将轻量半衰期心情（mood-lite）与场景安全状态（scene-state）合成统一情绪视图。
+ * 规则：scene.paused 时抑制主动搭话（allowProactive=false），并将有效语气收敛为 calm。
+ */
+export function composeUnifiedEmotionState({ moodSnapshot = null, sceneOverlay = null } = {}) {
+  const mood = moodSnapshot && typeof moodSnapshot === 'object' ? moodSnapshot : {};
+  const scene = sceneOverlay && typeof sceneOverlay === 'object' ? sceneOverlay : {};
+  const value = Number.isFinite(Number(mood.value)) ? Math.round(Number(mood.value)) : 60;
+  const label = String(mood.label || '平平常常');
+  const paused = Boolean(scene.paused);
+  const toneBias = String(scene.toneBias || (paused ? 'calm' : 'neutral'));
+  const allowProactive = !paused && value >= 35;
+  const effectiveTone = paused
+    ? 'calm'
+    : (toneBias === 'careful' ? 'careful' : label);
+  return {
+    source: 'agentsoul-core-emotion',
+    value,
+    label,
+    reason: String(mood.reason || ''),
+    contextLine: paused ? '' : String(mood.contextLine || ''),
+    paused,
+    mode: String(scene.mode || 'chat'),
+    sceneVersion: Number.isFinite(Number(scene.sceneVersion)) ? Number(scene.sceneVersion) : 0,
+    toneBias,
+    effectiveTone,
+    allowProactive,
+    history: Array.isArray(mood.history) ? mood.history : [],
+  };
 }
