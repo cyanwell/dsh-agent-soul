@@ -146,12 +146,17 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     internal val oneCoreTopics: StateFlow<List<OneChatCoreTopic>> = _oneCoreTopics.asStateFlow()
     private val _oneCoreError = MutableStateFlow<String?>(null)
     internal val oneCoreError: StateFlow<String?> = _oneCoreError.asStateFlow()
+    private val oneCoreEpoch = java.util.concurrent.atomic.AtomicLong(0)
+    private var oneCoreJob: Job? = null
 
     /**
      * Prefer paired Core `/api/onechat` snapshot over local-only topics when paired.
      * Falls back gracefully to read-only local mode when offline or unreachable.
+     * Call with Keystore-backed deviceToken provider once Phase C FFI hook exposes token access.
      */
     internal fun refreshOneChatCore(coreBaseUrl: String?, deviceToken: String?) {
+        val epoch = oneCoreEpoch.incrementAndGet()
+        oneCoreJob?.cancel()
         val cleanUrl = coreBaseUrl?.trim().orEmpty()
         if (cleanUrl.isEmpty()) {
             _oneCoreState.value = OneChatCoreSyncState.Unpaired
@@ -160,8 +165,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         _oneCoreState.value = OneChatCoreSyncState.Syncing
-        viewModelScope.launch {
+        oneCoreJob = viewModelScope.launch {
             val res = OneChatRemoteClient.fetchSnapshot(cleanUrl, deviceToken)
+            if (oneCoreEpoch.get() != epoch) return@launch
             _oneCoreState.value = res.state
             _oneCoreError.value = res.error
             if (res.state == OneChatCoreSyncState.Synced) {

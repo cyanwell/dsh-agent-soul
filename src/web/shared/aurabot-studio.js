@@ -559,6 +559,7 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     testSending: false,
     testSendResult: null,
     groupOverridesText: '{}',
+    groupOverridesError: '',
     usage: null,
     logs: [],
     logFilter: 'all',
@@ -1842,6 +1843,7 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
           <div class="as-field" style="margin-top:8px">
             <label class="as-label">单群覆盖策略 group.overrides (JSON 对象)</label>
             <textarea class="as-textarea as-mono" id="abGroupOverrides" rows="3" placeholder='{"123456":{"interjectChance":0.1}}'>${escapeHtml(state.groupOverridesText)}</textarea>
+            <div id="abGroupOverridesErr" style="margin-top:4px;font-size:11.5px;color:var(--status-bad);${state.groupOverridesError ? '' : 'display:none'}">${escapeHtml(state.groupOverridesError || '')}</div>
           </div>
         </div>
 
@@ -2573,14 +2575,21 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     }
     if (target.id === 'abGroupOverrides') {
       state.groupOverridesText = target.value;
+      const errEl = container.querySelector('#abGroupOverridesErr');
       try {
         const parsed = JSON.parse(target.value || '{}');
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           state.draft.group.overrides = parsed;
+          state.groupOverridesError = '';
+          if (errEl) { errEl.textContent = ''; errEl.style.display = 'none'; }
           state.dirty = true;
+        } else {
+          state.groupOverridesError = 'group.overrides 必须是 JSON 对象（例如 {"123456":{...}}），当前改动未写入草稿';
+          if (errEl) { errEl.textContent = state.groupOverridesError; errEl.style.display = 'block'; }
         }
       } catch {
-        // 保留草稿等待修正
+        state.groupOverridesError = 'JSON 语法无效，当前改动未写入草稿，请修正后再保存';
+        if (errEl) { errEl.textContent = state.groupOverridesError; errEl.style.display = 'block'; }
       }
       return;
     }

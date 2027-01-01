@@ -391,6 +391,24 @@ test('langcore-live2d-studio provenance-gated importer enforces LICENSE.md + att
   assert.equal(missingLic.ok, false);
   assert.equal(missingLic.errorCode, 'PROVENANCE_REQUIRED');
 
+  // Conflicting permissive pack.json vs restrictive LICENSE.md -> must stay non-redistributable
+  const conflictPack = Buffer.from(JSON.stringify({
+    id: 'ai-conflict',
+    provenance: {
+      license: 'MIT',
+      sourceUrl: 'https://github.com/Misakago/langcore-live2d-studio',
+      author: 'Community Fan Artist',
+    },
+  }), 'utf8');
+  const conflictRes = detectLangcorePack([
+    { relPath: 'rig.json', bytes: rigJson, ext: '.json' },
+    { relPath: 'pack.json', bytes: conflictPack, ext: '.json' },
+    { relPath: 'parts/head.png', bytes: png1x1, ext: '.png' },
+    { relPath: 'LICENSE.md', bytes: licenseMd, ext: '.md' },
+  ]);
+  assert.equal(conflictRes.ok, true);
+  assert.equal(conflictRes.provenance.redistributionAllowed, false);
+
   // Complete provenance -> accepted locally, flagged non-redistributable + bridge required
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-langcore-imp-'));
   try {

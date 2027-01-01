@@ -506,7 +506,10 @@ export function detectLangcorePack(entries) {
     };
   }
 
-  const redistributionAllowed = !NON_REDISTRIBUTABLE_LICENSE_RE.test(license);
+  // Cross-check both declared license and LICENSE.md text so a permissive pack.json cannot override restrictive terms.
+  const licenseRestricted = NON_REDISTRIBUTABLE_LICENSE_RE.test(license)
+    || NON_REDISTRIBUTABLE_LICENSE_RE.test(licenseText);
+  const redistributionAllowed = !licenseRestricted;
   return {
     isLangcore: true,
     ok: true,
