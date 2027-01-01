@@ -10,6 +10,8 @@
 import fs from 'node:fs';
 import { reviewDelivery, explainDeliveryGap, describeAnswerCaution } from './echo-answer-chain.mjs';
 import { createPulseReview } from './echo-pulse-review.mjs';
+import { createDecisionShadow } from './echo-decision-shadow.mjs';
+import { createDecisionGate, DEFAULT_ERB1_ENABLED } from './echo-decision-bridge.mjs';
 import { createTurnRecheck } from './echo-recheck.mjs';
 import {createContextScope} from './echo-context-scheduler.mjs';
 import { proofKey, evaluateAsideSurfaceValue } from './echo-proof.mjs';
@@ -1215,12 +1217,24 @@ export function createEchoMemoryKernel(options = {}) {
 
   // 4. 实时可观测统计与追踪缓冲
   const recentTraces = [];
+  const decision = options.decisionShadow ? createDecisionShadow(options.decisionShadow) : null;
+  const configDecisionGate = (config && config.echo && config.echo.decisionGate && typeof config.echo.decisionGate === 'object')
+    ? config.echo.decisionGate
+    : {};
+  const decisionGateCfg = (options.decisionGate && typeof options.decisionGate === 'object')
+    ? { ...configDecisionGate, ...options.decisionGate }
+    : configDecisionGate;
+  const decisionGate = createDecisionGate({
+    ...decisionGateCfg,
+    erb1Enabled: decisionGateCfg.erb1Enabled === true ? true : DEFAULT_ERB1_ENABLED,
+  });
   const outcomeDiagnostics = [];
   const pendingTraces = new Map();
   const recallDedupCache = new Map();
   const turnRecheck = createTurnRecheck(pendingTraces);
 
   function clearRecallCache() {
+    decision?.clear();
     recallDedupCache.clear();
   }
 
@@ -1974,7 +1988,8 @@ export function createEchoMemoryKernel(options = {}) {
     };
   }
 
-  function recordTrace(trace) {
+  function recordTrace(trace, ticket, diagnostic) {
+    decision?.record(ticket, trace, diagnostic);
     recentTraces.unshift(trace);
     if (recentTraces.length > MAX_RECENT_TRACES) recentTraces.length = MAX_RECENT_TRACES;
   }
@@ -2018,6 +2033,7 @@ export function createEchoMemoryKernel(options = {}) {
     const q = stripPromptWrappers(rawQ, { forQuery: true }) || rawQ;
     const t0 = Date.now();
     const traceId = safeId('etr');
+    const ticket = decision?.begin(sessionId);
 
     if (!q) {
       return {
@@ -2793,14 +2809,37 @@ export function createEchoMemoryKernel(options = {}) {
         },
         ms,
       };
+      // Online Zero-False-Reject echo-decision Gate (hard-evidence veto vs soft-evidence Fail-Open)
+      let decisionGateResult = null;
+      if (decisionGate.mode !== 'off' && !abstained && filtered.length > 0) {
+        decisionGateResult = await decisionGate.apply(filtered, {
+          nowMs: Date.now(),
+          permit: decisionGateCfg.permit,
+          knownRevokedRoots: decisionGateCfg.knownRevokedRoots,
+          stamp: ticket?.issued ?? null,
+        });
+        if (decisionGate.mode === 'live-guarded' && decisionGateResult.diagnostics?.applied) {
+          filtered.splice(0, filtered.length, ...decisionGateResult.items);
+        }
+      }
+      const finalAbstained = Boolean(abstained || (decisionGate.mode === 'live-guarded' && filtered.length === 0 && decisionGateResult?.diagnostics?.applied));
+      if (decisionGateResult?.diagnostics?.applied) {
+        trace.verdict = finalAbstained ? 'abstain' : verdict;
+        trace.abstained = finalAbstained;
+        trace.returnedCount = finalAbstained ? 0 : filtered.length;
+        if (finalAbstained && !trace.abstainReason && decisionGateResult.vetoed?.length) {
+          trace.abstainReason = 'ECHO_DECISION_HARD_VETO';
+        }
+      }
+
       // Do not emit or credit a stale result when a correction arrives
       // during model warmup, retrieval or reranking.
       if (ledgerRevision(db).key!==effectiveRevision.key) return degradedRecall('ECHO_LEDGER_CHANGED');
-      recordTrace(trace);
+      recordTrace(trace, ticket, decision ? { rawCandidates: rawItems.length, selfEchoDropped } : undefined);
 
       // Empty and abstained requests are opportunities too. Keep the local
       // trace (no evidence credited) rather than selecting only successful hits.
-      if (!abstained && filtered.length > 0) {
+      if (!finalAbstained && filtered.length > 0) {
         rememberDelivery(traceId,sessionId,q,filtered,deliveryReview?.conflict);
       }
 
@@ -2808,10 +2847,10 @@ export function createEchoMemoryKernel(options = {}) {
         ok: true,
         traceId,
         stage: resolvedStage,
-        verdict: abstained ? 'abstain' : verdict,
+        verdict: finalAbstained ? 'abstain' : verdict,
         confidence: trace.confidence,
-        abstained,
-        abstainReason: trace.abstainReason,
+        abstained: finalAbstained,
+        abstainReason: finalAbstained ? (trace.abstainReason || (decisionGateResult?.vetoed?.length ? 'ECHO_DECISION_HARD_VETO' : null)) : trace.abstainReason,
         timedOut,
         embedderDeferredToBackground,
         stageTimings,
@@ -2820,7 +2859,7 @@ export function createEchoMemoryKernel(options = {}) {
         dedupedByActivePtrs: deduped,
         coldPageIns: coldIns,
         generationId: effectiveGenId,
-        stagedPageIns: abstained ? [] : stagedPageIns,
+        stagedPageIns: finalAbstained ? [] : stagedPageIns,
         rejectedColdPageIns,
         atomicGroups: res?.meta?.relational?.atomicGroups ?? res?.l1?.hybridMeta?.relational?.atomicGroups ?? null,
         pairCouplings: res?.meta?.relational?.pairCouplings ?? res?.l1?.hybridMeta?.relational?.pairCouplings ?? null,
@@ -2829,7 +2868,25 @@ export function createEchoMemoryKernel(options = {}) {
         deonticGuard,
         epistemicHint,
         crag,
+        verdictSemantics: {
+          verdict: finalAbstained ? 'abstain' : verdict,
+          meaning: finalAbstained
+            ? 'abstained_insufficient_or_vetoed_evidence'
+            : (verdict === 'high'
+              ? 'retrieval_confidence_high_not_verified_truth'
+              : 'needs_origin_verification'),
+          citedThresholdNote: '0.22 is the CRAG lexical/confidence floor or abstain cap, not a reply-citation probability',
+          isVerifiedAnswer: false,
+        },
         deliveryReview,
+        decisionGate: decisionGateResult
+          ? {
+            ...decisionGateResult.diagnostics,
+            vetoed: decisionGateResult.vetoed,
+            advisory: decisionGateResult.advisory,
+            foldedDuplicatesDropped: decisionGateResult.foldedDuplicatesDropped,
+          }
+          : { mode: decisionGate.mode, erb1Enabled: decisionGate.erb1Enabled, applied: false, degraded: false },
         supersededWarning: res?.supersededWarning ?? null,
         l0Hits: res?.l0Hits ?? [],
         l0Bypassed: trace.l0Bypassed,
@@ -2837,8 +2894,8 @@ export function createEchoMemoryKernel(options = {}) {
         channels: resolvedChannels,
         reranker: resolvedReranker,
         recallSnapshot: trace.recallSnapshot,
-        results: abstained ? [] : filtered,
-        ...eventDiagnosticsForRecall({ results: abstained ? [] : filtered }, [], { question: q }),
+        results: finalAbstained ? [] : filtered,
+        ...eventDiagnosticsForRecall({ results: finalAbstained ? [] : filtered }, [], { question: q }),
         trace,
         ms,
       };
@@ -2885,7 +2942,7 @@ export function createEchoMemoryKernel(options = {}) {
             const hit=structuredClone(cached.result),ms=Math.max(0,Date.now()-t0);
             const trace={...hit.trace,traceId,at:nowIso(),cacheHit:true,ms};
             delete trace.delivery;
-            recordTrace(trace);
+            recordTrace(trace, ticket);
             rememberDelivery(traceId,sessionId,q,hit.results,hit.deliveryReview?.conflict);
             return {...hit,trace,traceId,cacheHit:true,ms};
           }
@@ -3310,10 +3367,16 @@ export function createEchoMemoryKernel(options = {}) {
           embedder: resolvedEmbedder,
         });
         // v3.2.0 双榜门禁：Dev 榜搜索 + Holdout 榜验真
-        evalFn = defaultEvaluator.devCount > 0 && defaultEvaluator.holdoutCount > 0
-          ? defaultEvaluator.evaluateDev
-          : defaultEvaluator.evaluateGenome;
-        if (typeof holdoutFn !== 'function' && defaultEvaluator.holdoutCount > 0) {
+        evalFn = defaultEvaluator.evaluateDev;
+        if (typeof holdoutFn !== 'function') {
+          if (!defaultEvaluator.holdoutCount) {
+            return {
+              ok: false, promoted: false, code: 'INSUFFICIENT_HOLDOUT',
+              error: '独立留出题为空，无法验证候选效果。请补充题库后重试。',
+              evaluatorSource: defaultEvaluator.source,
+              queryCount: defaultEvaluator.queryCount, holdoutCount: 0,
+            };
+          }
           holdoutFn = defaultEvaluator.evaluateHoldout;
         }
         if (typeof pickJudgeCases !== 'function') {
@@ -3428,6 +3491,11 @@ export function createEchoMemoryKernel(options = {}) {
       });
       if (result && result.ok === false && result.code === 'EVOLUTION_BUSY') {
         return { triggered: false, reason: 'busy' };
+      }
+      if (result?.ok === false) {
+        darwinPolicy.lastAutoError = result.error || result.code;
+        try { persistDarwinPolicy(); } catch {}
+        return { triggered: false, reason: 'error', error: darwinPolicy.lastAutoError, code: result.code };
       }
       darwinPolicy.lastAutoError = null;
       try { persistDarwinPolicy(); } catch {}
@@ -3658,6 +3726,7 @@ export function createEchoMemoryKernel(options = {}) {
   }
 
   function close() {
+    decision?.close();
     pulseReview.close();
     clearModelIdleTimer();
     stopWeeklyScheduler();
@@ -4084,6 +4153,10 @@ export function createEchoMemoryKernel(options = {}) {
 
   return {
     getStatus,
+    ...(decision ? { reviewDecision: decision.reviewDecision } : {}),
+    getDecisionGateStats: () => decisionGate.stats(),
+    decisionGateMode: decisionGate.mode,
+    erb1Enabled: decisionGate.erb1Enabled,
     createContextScope,
     recall,
     clearRecallCache,

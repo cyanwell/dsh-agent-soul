@@ -1564,7 +1564,7 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
 }
 
 fn print_usage() {
-    println!("agent-soul-kernel {}\nUsage: agent-soul-kernel [OPTIONS]\n\nOptions:\n  --data-dir <PATH>       Data directory (default: data)\n  --port <PORT>           HTTP port (default: 0)\n  --soul-root <PATH>      Soul root directory\n  --watch-stdin           Watch stdin for shutdown\n  --dsh-proxy-port <PORT> Start DSH proxy\n  --dsh-upstream <URL>    DSH upstream URL\n  --soul-url <URL>        Core URL\n  -h, --help              Print help\n  -V, --version           Print version", env!("CARGO_PKG_VERSION"));
+    println!("agent-soul-kernel {}\nUsage: agent-soul-kernel [OPTIONS]\n\nOptions:\n  --echo-decision         Read one shadow decision from stdin, then exit (standalone)\n  --data-dir <PATH>       Data directory (default: data)\n  --port <PORT>           HTTP port (default: 0)\n  --soul-root <PATH>      Soul root directory\n  --watch-stdin           Watch stdin for shutdown\n  --dsh-proxy-port <PORT> Start DSH proxy\n  --dsh-upstream <URL>    DSH upstream URL\n  --soul-url <URL>        Core URL\n  -h, --help              Print help\n  -V, --version           Print version", env!("CARGO_PKG_VERSION"));
 }
 
 fn parse_args_from<I>(iter: I) -> CliArgs
@@ -1640,6 +1640,13 @@ where
 #[tokio::main]
 async fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    // Opt-in offline, one-shot analysis. No DB, routes, proxy or user settings.
+    if raw_args.len() == 1 && raw_args[0] == "--echo-decision" {
+        if echo_decision::review_stream(std::io::stdin().lock(), std::io::stdout().lock()).is_err() {
+            std::process::exit(2);
+        }
+        return;
+    }
     if let Err(error) = validate_cli_args(&raw_args) {
         eprintln!("error: {error}\nTry '--help' for usage.");
         std::process::exit(2);

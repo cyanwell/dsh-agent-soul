@@ -37,6 +37,7 @@ dependencies = [
  "agent-soul-aurabot",
  "axum",
  "bytes",
+ "echo-decision",
  "flate2",
  "http",
  "http-body",
@@ -234,6 +235,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "echo-decision"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

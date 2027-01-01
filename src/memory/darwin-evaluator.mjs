@@ -554,9 +554,8 @@ export async function createDefaultDarwinEvaluator({
 
   async function evaluateGenome(genome, evalOpts = {}) {
     const split = evalOpts && evalOpts.split ? String(evalOpts.split) : 'all';
-    const targetList = split === 'dev'
-      ? devQueries
-      : (split === 'holdout' ? holdoutQueries : fixture.queries);
+    if (split === 'holdout') return evaluateHoldout(genome, evalOpts);
+    const targetList = split === 'dev' ? devQueries : fixture.queries;
     return await evaluateQueries(targetList, genome, evalOpts);
   }
 
@@ -565,7 +564,10 @@ export async function createDefaultDarwinEvaluator({
   }
 
   async function evaluateHoldout(genome, evalOpts = {}) {
-    return await evaluateQueries(holdoutQueries.length > 0 ? holdoutQueries : fixture.queries, genome, evalOpts);
+    if (!holdoutQueries.length) {
+      throw Object.assign(new Error('独立留出题为空，无法验证候选效果'), { code: 'INSUFFICIENT_HOLDOUT' });
+    }
+    return await evaluateQueries(holdoutQueries, genome, evalOpts);
   }
 
   function selectJudgeCases({ baseline, champion, maxCases = 20 }) {

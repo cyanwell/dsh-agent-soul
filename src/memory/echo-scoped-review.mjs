@@ -13,12 +13,19 @@ const epoch=s=>sha([s.echo_source_id,s.namespace,s.generation,s.state,s.source_s
 const validOrigin=/^(log|v4log):([^#\r\n]{1,255})#seq=(\d+)$/u;
 
 // An event can mention a disabled device without withdrawing a claim.
+// Interrogative sentences (e.g. "取消了吗？", "is it cancelled?") are queries, never transitions.
 // Describe textual cues, never a new authorization or an inferred cause.
+const INTERROGATIVE_CUE_RE = /(?:[?？]\s*$|(?:吗|呢|么|否)\s*[。.!！?？]*$|(?:是否|是不是|会不会|有没有|到底|究竟)(?=.*(?:撤回|撤销|废止|取消|废弃|停用|改为|改成|调整为|变更为|替换为|更新为|改到|withdrawn|revoked|cancelled|changed))|^\s*(?:is|was|were|are|did|does|has|have|can|could|should|would)\b[^.!。\n]{0,48}\b(?:withdraw\w*|revok\w*|cancell?ed|chang\w*|revis\w*))/iu;
+
 export function evidenceCue(text) {
-  const attribution=inspectUtterance({text}).attribution;
-  let transition=classifyChineseStateTransition(text).transition;
-  if(transition==='withdraw' && !/(?:撤回|撤销|废止|取消|废弃|不再有效|不再适用|withdrawn|revoked|cancelled)/iu.test(text)){
-    transition=/(?:调整为|改为|变更为|替换为|改成|更新为|改到|changed to)/iu.test(text)?'revise':'none';
+  const raw = String(text ?? '');
+  const attribution=inspectUtterance({text: raw}).attribution;
+  if (INTERROGATIVE_CUE_RE.test(raw.trim())) {
+    return {attribution,transition:'none'};
+  }
+  let transition=classifyChineseStateTransition(raw).transition;
+  if(transition==='withdraw' && !/(?:撤回|撤销|废止|取消|废弃|不再有效|不再适用|withdrawn|revoked|cancelled)/iu.test(raw)){
+    transition=/(?:调整为|改为|变更为|替换为|改成|更新为|改到|changed to)/iu.test(raw)?'revise':'none';
   }
   return {attribution,transition};
 }

@@ -1309,7 +1309,12 @@ async function searchHybridOnConnection(db, q, options) {
   }
 
   // 5b-rel: ECHO v4.3 Self-Driving Relational Rerank & Independent Non-Backtracking Operator (默认灰度 'off'，零行为变更)
-  const effectiveRelationalMode = (relationalMode === 'off' && residualSecondHopEnabled && opts.relationalMode !== 'off')
+  // S2 Root-Cause 2 fix (D08 causal multi-hop): only promote relationalMode='off' to 'on' on
+  // EXPLICIT residual opt-in (enableResidualSecondHop:true / AGENT_SOUL_ECHO_RESIDUAL_HOP=on),
+  // never from implicit causal/evolution keyword detection (recovered +204/-1 BGE, +348/-11 window).
+  const explicitResidualOptIn = opts.enableResidualSecondHop === true
+    || ['on', '1', 'true'].includes(String(process.env.AGENT_SOUL_ECHO_RESIDUAL_HOP || '').trim().toLowerCase());
+  const effectiveRelationalMode = (relationalMode === 'off' && explicitResidualOptIn && opts.relationalMode !== 'off')
     ? 'on'
     : relationalMode;
   let relationalRerankSummary = {

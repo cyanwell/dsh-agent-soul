@@ -1,0 +1,102 @@
+{
+  "schema": "echo-decision/1",
+  "request": {
+    "op": "plan",
+    "input": {
+      "stamp": {
+        "scope": "demo.workspace",
+        "epoch": 7,
+        "policy": "offline.1"
+      },
+      "book": {
+        "roots": [],
+        "claims": []
+      },
+      "law": {
+        "mode": "shared",
+        "marginals": [
+          500000,
+          500000
+        ]
+      },
+      "budget": {
+        "compute": 2,
+        "tokens": 0,
+        "slots": 0,
+        "attention": 0
+      },
+      "actions": [
+        {
+          "id": "same",
+          "allowed": true,
+          "budget": {
+            "compute": 0,
+            "tokens": 0,
+            "slots": 0,
+            "attention": 0
+          },
+          "values": [
+            10,
+            0,
+            0,
+            10
+          ],
+          "requires": []
+        },
+        {
+          "id": "different",
+          "allowed": true,
+          "budget": {
+            "compute": 0,
+            "tokens": 0,
+            "slots": 0,
+            "attention": 0
+          },
+          "values": [
+            0,
+            10,
+            10,
+            0
+          ],
+          "requires": []
+        }
+      ],
+      "probes": [
+        {
+          "id": "x",
+          "allowed": true,
+          "budget": {
+            "compute": 1,
+            "tokens": 0,
+            "slots": 0,
+            "attention": 0
+          },
+          "price": 1,
+          "signals": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "id": "y",
+          "allowed": true,
+          "budget": {
+            "compute": 1,
+            "tokens": 0,
+            "slots": 0,
+            "attention": 0
+          },
+          "price": 1,
+          "signals": [
+            0,
+            1,
+            0,
+            1
+          ]
+        }
+      ]
+    }
+  }
+}

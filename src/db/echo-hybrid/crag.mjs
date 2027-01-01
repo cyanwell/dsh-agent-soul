@@ -954,10 +954,77 @@ export function evaluateCragGate({
   }
   const densePoolDualEntitySupport = hybridDensePoolDualSupport || proposalDensePoolDualSupport;
   const effectiveSoftMultichannelSupport = softMultichannelSupport || densePoolDualEntitySupport;
+
+  // S2 Root-Cause 1 fix (decoupled literal term gate):
+  //   Allow semantic paraphrase / distributed multi-hop / multi-fragment proofs whose non-Hopfield
+  //   Top-6 already holds verified same-source evidence consensus, while strictly preserving the OOV
+  //   hard-lock for: negation/conflict/bitemporal queries, Hopfield-only candidates, pure missing
+  //   exact-symbol probes, and zero-anchor OOV queries (D07 refusal & LoCoMo Cat-5 non-regression).
+  const top1SrcId = top1.echoSourceId ?? top1.sourceId ?? null;
+  const canEvalOovRelief = !top1Superseded
+    && !isHopfieldWithoutVector(top1)
+    && !intent.hasNegation
+    && !bitemp.active
+    && conflictCheck.conflicts.length === 0
+    && !(intent.hasExactSymbols && exactSymbolCoverage === 0)
+    && domainTerms.length >= 2;
+  let top6DistributedUnionSupport = false;
+  let semanticParaphraseConsensus = false;
+  if (canEvalOovRelief) {
+    const top6SameSrc = effectiveCandidates.slice(0, 6).filter((c) => {
+      if (!c || c.superseded || isHopfieldWithoutVector(c)) return false;
+      const cSrc = c.echoSourceId ?? c.sourceId ?? null;
+      return !top1SrcId || !cSrc || cSrc === top1SrcId;
+    });
+    const activeTermList = calibratedTerms.length >= 2 ? calibratedTerms : domainTerms;
+    const unionMatched = new Set();
+    let groundedDocs = 0;
+    let strongVecDocs = 0;
+    let top1AnchorMatched = false;
+    for (let idx = 0; idx < top6SameSrc.length; idx += 1) {
+      const c = top6SameSrc[idx];
+      const ch = Array.isArray(c.channels) ? c.channels : [];
+      const hasFts = ch.includes('fts') || ch.includes('ledger');
+      const rawVec = Number(c.rawScore ?? c.vectorScore ?? 0);
+      const hasVec = ch.includes('vector') && Number.isFinite(rawVec) && rawVec >= 0.48;
+      if (hasVec && rawVec >= 0.56) strongVecDocs += 1;
+      if (!hasFts && !hasVec) continue;
+      const low = String(c.text || c.snippet || '').toLowerCase();
+      let docHits = 0;
+      for (const dt of activeTermList) {
+        if (matchesTermWithScopedAlias(dt, low, c)) {
+          unionMatched.add(dt.low);
+          docHits += 1;
+        }
+      }
+      if (docHits > 0 && !c.overlap?.onlyGenericHits) groundedDocs += 1;
+      if (idx === 0 && c === top1 && (docHits > 0 || (c.overlap?.exactSymbolCoverage ?? 0) > 0)) {
+        top1AnchorMatched = true;
+      }
+    }
+    const unionCov = activeTermList.length > 0 ? unionMatched.size / activeTermList.length : 0;
+    top6DistributedUnionSupport = top1AnchorMatched
+      && groundedDocs >= 2
+      && unionMatched.size >= 2
+      && unionCov >= 0.45;
+    const top1HasVec = nonHopfieldChannels.includes('vector');
+    const top1RawVec = Number(top1.rawScore ?? top1.vectorScore ?? 0);
+    const top1Z = rawVectorZ !== null ? rawVectorZ : (soft ? topZ : null);
+    semanticParaphraseConsensus = top1AnchorMatched
+      && top1HasVec
+      && !onlyGenericHits
+      && Number.isFinite(top1RawVec)
+      && top1RawVec >= 0.58
+      && (top1Z === null || top1Z >= Math.max(1.5, th.abstainZMin))
+      && strongVecDocs >= 2
+      && (nonHopfieldChannels.includes('fts') || unionCov >= 0.25 || top3DomainBestCov >= 0.20);
+  }
+
   const baseOovLock = domainTerms.length >= 2 && top3DomainBestCov < 0.35 && top3DomainMinMissing >= 2
     && !(rerankProb >= 0.85 && !isHopfieldWithoutVector(top1))
     && !strongSymbol && !verifiedQuotedBridge && !calibratedCrossChannelSupport
-    && !multiHopUnionDomainSupport && !densePoolDualEntitySupport;
+    && !multiHopUnionDomainSupport && !densePoolDualEntitySupport
+    && !top6DistributedUnionSupport && !semanticParaphraseConsensus;
   locks.oovLock = baseOovLock && !framingCalibratedRescue;
   locks.rerankLock = !strongSymbol && verifiedRerank && Number.isFinite(rerankScore) && rerankScore < 0.10;
   locks.geometryZLock = soft && !strongSymbol && (locks.topZScore ?? -Infinity) < th.abstainZMin

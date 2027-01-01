@@ -1,0 +1,273 @@
+{
+  "schema": "echo-decision/1",
+  "request": {
+    "op": "screen",
+    "input": {
+      "stamp": {
+        "scope": "demo.workspace",
+        "epoch": 7,
+        "policy": "offline.1"
+      },
+      "discovery": [
+        {
+          "unit": "u1",
+          "context": "block.v1",
+          "complete": true,
+          "exposure": "silent",
+          "changed": [
+            "a",
+            "b"
+          ]
+        },
+        {
+          "unit": "u2",
+          "context": "block.v1",
+          "complete": true,
+          "exposure": "silent",
+          "changed": []
+        },
+        {
+          "unit": "u3",
+          "context": "block.v1",
+          "complete": true,
+          "exposure": "exposed",
+          "changed": [
+            "a",
+            "b"
+          ]
+        }
+      ],
+      "holdout": [
+        [
+          {
+            "unit": "x.0",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": [
+              "a",
+              "b"
+            ]
+          },
+          {
+            "unit": "y.0",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": []
+          }
+        ],
+        [
+          {
+            "unit": "x.1",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": [
+              "a",
+              "b"
+            ]
+          },
+          {
+            "unit": "y.1",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": []
+          }
+        ],
+        [
+          {
+            "unit": "x.2",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": [
+              "a",
+              "b"
+            ]
+          },
+          {
+            "unit": "y.2",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": []
+          }
+        ],
+        [
+          {
+            "unit": "x.3",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": [
+              "a",
+              "b"
+            ]
+          },
+          {
+            "unit": "y.3",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": []
+          }
+        ],
+        [
+          {
+            "unit": "x.4",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": [
+              "a",
+              "b"
+            ]
+          },
+          {
+            "unit": "y.4",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": []
+          }
+        ],
+        [
+          {
+            "unit": "x.5",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": [
+              "a",
+              "b"
+            ]
+          },
+          {
+            "unit": "y.5",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": []
+          }
+        ],
+        [
+          {
+            "unit": "x.6",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": [
+              "a",
+              "b"
+            ]
+          },
+          {
+            "unit": "y.6",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": []
+          }
+        ],
+        [
+          {
+            "unit": "x.7",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": [
+              "a",
+              "b"
+            ]
+          },
+          {
+            "unit": "y.7",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": []
+          }
+        ],
+        [
+          {
+            "unit": "x.8",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": [
+              "a",
+              "b"
+            ]
+          },
+          {
+            "unit": "y.8",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": []
+          }
+        ],
+        [
+          {
+            "unit": "x.9",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": [
+              "a",
+              "b"
+            ]
+          },
+          {
+            "unit": "y.9",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": []
+          }
+        ],
+        [
+          {
+            "unit": "x.10",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": [
+              "a",
+              "b"
+            ]
+          },
+          {
+            "unit": "y.10",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": []
+          }
+        ],
+        [
+          {
+            "unit": "x.11",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": [
+              "a",
+              "b"
+            ]
+          },
+          {
+            "unit": "y.11",
+            "context": "block.v1",
+            "complete": true,
+            "exposure": "silent",
+            "changed": []
+          }
+        ]
+      ],
+      "swapJustified": true
+    }
+  }
+}

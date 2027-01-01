@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+echo-decision = { path = "../../../native/echo-decision", optional = true }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }   # 账本行用 RawValue 保住原始字节，CRC 按原字节算
 thiserror.workspace = true
@@ -31,6 +32,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt-multi-thread", "rt"] }
 
 [features]
+echo-decision = ["dep:echo-decision"]
 # 崩溃注入：在写入的每一步模拟「进程被杀」（DESIGN.md §7.3）
 failpoints = []
 # SANDBOX 判据测试里耗时较长的那部分（§7.2）
