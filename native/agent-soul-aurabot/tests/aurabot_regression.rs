@@ -2301,7 +2301,9 @@ async fn test_17_voice_sanitize_trilingual_breeze_fallback_and_asr() {
 /// 用例 18：`companion.rs`（旧 `stickers/index.json`、`mood.json`、`diary.json`、`memories.json`）+ `snowluma.rs` mock 注入
 #[tokio::test]
 async fn test_18_companion_disk_compat_and_snowluma_attach() {
-    use agent_soul_aurabot::companion::{DiaryStore, MemoryFileStore, MoodStore, StickerLibrary};
+    use agent_soul_aurabot::companion::{
+        DiaryStore, MemoryFileStore, StickerLibrary, UnifiedEmotionStore,
+    };
     use agent_soul_aurabot::snowluma::{attach_qq_processes_at, detect_install};
     use axum::http::HeaderMap;
     use axum::routing::{get, post};
@@ -2343,13 +2345,14 @@ async fn test_18_companion_disk_compat_and_snowluma_attach() {
     assert_eq!(reloaded.items()[0].uses, 5);
     assert!(reloaded.items()[0].extra.contains_key("market"));
 
-    // MoodStore 半衰期与 context_line
+    // UnifiedEmotionStore 半衰期与 context_line（收敛到 Core SSOT companion-mood.json）
     let cfg = AurabotConfig::default();
-    let mood_store = MoodStore::new(tmp.join("mood.json"));
+    let mood_store = UnifiedEmotionStore::new(tmp.join("companion-mood.json"));
     mood_store
         .nudge(25, "主人夸她聪明", 3.0, 1_000_000)
         .unwrap();
     let snap = mood_store.snapshot(&cfg, 1_000_000);
+    assert_eq!(snap.source, "agentsoul-core-emotion");
     assert!(snap.value >= 85);
     assert_eq!(snap.label, "超开心");
     assert!(snap.context_line.contains("超开心"));
@@ -3573,4 +3576,310 @@ async fn test_26_test_send_image_owner_private_only_and_magic_validation() {
     assert_eq!(bad_v.get("code").and_then(Value::as_str), Some("TURN_REF_NOT_FOUND"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_p3_emotion_tts_modules_imagegen_persona_memory() {
+    use agent_soul_aurabot::companion::{
+        resolve_unified_mood_path, ImageGenClient, ImageGenRequest, MemoryFileEntry,
+        MemoryFileStore, UnifiedEmotionStore,
+    };
+    use agent_soul_aurabot::persona::{render_rules_text_with_health, CapabilityHealth};
+    use agent_soul_aurabot::voice::{synthesize_speech, SUPPORTED_TTS_ENGINES};
+
+    let root = std::env::temp_dir().join(format!("as-p3-{}", uuid::Uuid::new_v4()));
+    let ab_dir = root.join("aurabot");
+    std::fs::create_dir_all(&ab_dir).unwrap();
+
+    // 1. UnifiedEmotionStore converges to parent companion-mood.json SSOT
+    let mood_path = resolve_unified_mood_path(&ab_dir);
+    assert_eq!(mood_path, root.join("companion-mood.json"));
+    let emotion = UnifiedEmotionStore::for_aurabot_dir(&ab_dir);
+    assert!(emotion.observe("你真棒，喜欢你", 3.0, 1_000_000).unwrap().is_some());
+    assert!(mood_path.exists());
+    let snap = emotion.snapshot(&AurabotConfig::default(), 1_000_000);
+    assert_eq!(snap.source, "agentsoul-core-emotion");
+    assert!(snap.value > 60);
+
+    // 2. All 10 TTS engines supported; unconfigured cloud engines return structured error codes (zero fake success)
+    assert_eq!(SUPPORTED_TTS_ENGINES.len(), 10);
+    let voice_out = ab_dir.join("voice-cache");
+    for engine in ["volcano", "minimax", "fish", "breeze", "http", "auto"] {
+        let mut cfg = AurabotConfig::default();
+        cfg.voice.engine = engine.to_string();
+        cfg.voice.breeze_voice_id.clear();
+        cfg.voice.http_url_template.clear();
+        cfg.voice.breeze_key_file.clear();
+        cfg.voice.breeze_mode = "cloud".to_string();
+        let err = synthesize_speech(&cfg, "你好测试", &voice_out)
+            .await
+            .expect_err(&format!("{engine} should fail honestly when unconfigured"));
+        assert!(err.code().starts_with("TTS_"), "engine={engine} code={}", err.code());
+    }
+
+    // 3. HTTP API: /mood + /mood/nudge, /modules/reload (empty vs single vs unknown), /capabilities, expanded /tts/test
+    let cfg_path = ab_dir.join("config.json");
+    let cfg = AurabotConfig::default();
+    cfg.save_to_path(&cfg_path).unwrap();
+    let storage = Arc::new(AurabotStorage::open_in_memory().unwrap());
+    let tf = Arc::new(TitleFilter::new(Arc::new(MockTitleLookup)));
+    let hub = Arc::new(ChatHub::new(50));
+    let personas = Arc::new(PersonaStore::new(ab_dir.join("personas")));
+    let state = AurabotApiState::with_config_path(cfg, Some(cfg_path), storage, tf, hub, personas);
+    let app = build_router(state);
+
+    let call = |method: Method, uri: &'static str, body: Option<Value>| {
+        let app = app.clone();
+        async move {
+            let req = match body {
+                Some(b) => Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(b.to_string()))
+                    .unwrap(),
+                None => Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            };
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, val)
+        }
+    };
+
+    let (st, mood_v) = call(Method::GET, "/aurabot/api/mood", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mood_v["source"].as_str(), Some("agentsoul-core-emotion"));
+
+    let (st, nudge_v) = call(
+        Method::POST,
+        "/aurabot/api/mood/nudge",
+        Some(json!({ "delta": 10, "reason": "unit-test" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(nudge_v["mood"]["value"].as_i64().unwrap() >= 70);
+
+    let (st, full_rel) = call(Method::POST, "/aurabot/api/modules/reload", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(full_rel["scope"].as_str(), Some("all"));
+
+    let (st, one_rel) = call(
+        Method::POST,
+        "/aurabot/api/modules/reload",
+        Some(json!({ "id": "title-filter" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(one_rel["scope"].as_str(), Some("single"));
+    assert_eq!(one_rel["moduleId"].as_str(), Some("title-filter"));
+
+    let (st, bad_rel) = call(
+        Method::POST,
+        "/aurabot/api/modules/reload",
+        Some(json!({ "id": "no-such-module" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(bad_rel["code"].as_str(), Some("MODULE_NOT_FOUND"));
+
+    let (st, caps) = call(Method::GET, "/aurabot/api/capabilities", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(caps["emotionSource"].as_str(), Some("agentsoul-core-emotion"));
+    assert!(caps["localSlots"]["image"].is_object());
+    assert!(caps["localSlots"]["song"].is_object());
+
+    let (st, tts_v) = call(
+        Method::POST,
+        "/aurabot/api/tts/test",
+        Some(json!({
+            "text": "预览测试",
+            "engine": "fish",
+            "voice": "test",
+            "rate": "+10%",
+            "pitch": "-5Hz",
+            "breezeMode": "cloud",
+            "breezeUrl": "https://api.breeze.blue",
+            "breezeVoiceId": "v1",
+            "breezeVoiceIdEn": "v2",
+            "breezeVoiceIdJa": "v3",
+            "httpUrlTemplate": "",
+            "breezeKeyFile": ""
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(tts_v["ok"].as_bool(), Some(false));
+    assert_eq!(tts_v["code"].as_str(), Some("TTS_FISH_NOT_CONFIGURED"));
+
+    // 4. Persona zero prompt hallucination when bridges are enabled in config but unhealthy
+    let mut p_cfg = AurabotConfig::default();
+    p_cfg.bili.enabled = true;
+    p_cfg.douyin.enabled = true;
+    p_cfg.song.enabled = true;
+    p_cfg.qzone_social.enabled = true;
+    let unhealthy = CapabilityHealth::default();
+    let rules = render_rules_text_with_health(RulesKind::Private, &p_cfg, &HashSet::new(), &unhealthy, &[]);
+    assert!(!rules.contains("B 站"));
+    assert!(!rules.contains("抖音"));
+    assert!(!rules.contains("会唱歌"));
+    assert!(!rules.contains("QQ 空间"));
+    assert!(!rules.contains("<voice>"));
+
+    // 4b. probe_from_config must NOT report ready when required URL/API key is missing
+    let mut unconf = AurabotConfig::default();
+    unconf.image_gen.enabled = true;
+    unconf.image_gen.provider = "openai".to_string();
+    unconf.image_gen.base_url.clear();
+    unconf.voice.enabled = true;
+    unconf.voice.engine = "fish".to_string();
+    let probed = CapabilityHealth::probe_from_config(&unconf);
+    assert!(!probed.imagegen_ready);
+    if std::env::var("FISH_AUDIO_API_KEY").unwrap_or_default().trim().is_empty()
+        && std::env::var("FISH_API_KEY").unwrap_or_default().trim().is_empty()
+    {
+        assert!(!probed.voice_ready);
+    }
+
+    // 5. ImageGen custom provider real HTTP dispatch (mock server)
+    use base64::Engine as _;
+    let png_1x1 = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+        .unwrap();
+    let png_resp = png_1x1.clone();
+    let mock_ig = axum::Router::new().route(
+        "/draw",
+        axum::routing::post(move || {
+            let b = png_resp.clone();
+            async move { ([(axum::http::header::CONTENT_TYPE, "image/png")], b) }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_ig).await;
+    });
+
+    let mut ig_cfg = AurabotConfig::default();
+    ig_cfg.image_gen.enabled = true;
+    ig_cfg.image_gen.provider = "custom".to_string();
+    ig_cfg.image_gen.custom.method = "POST".to_string();
+    ig_cfg.image_gen.custom.url = format!("http://{addr}/draw");
+    let client = ImageGenClient::new();
+    let out = client
+        .generate(
+            &ig_cfg,
+            &ImageGenRequest {
+                prompt: "蓝发少女".to_string(),
+                shape: Some("square".to_string()),
+                size: None,
+                as_gif: false,
+                reference_images: Vec::new(),
+            },
+        )
+        .await
+        .expect("custom imagegen should succeed");
+    assert_eq!(out.bytes, png_1x1);
+    assert!(out.model.starts_with("custom:"));
+
+    // 5b. Multi-byte Chinese HTTP error truncation must never panic on UTF-8 boundaries (QA #78/#79)
+    let mock_utf8_err = axum::Router::new().route(
+        "/v1/images/generations",
+        axum::routing::post(|| async {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "错误".repeat(200), // 1200 bytes; byte index 300/200 lands mid-char without chars().take()
+            )
+        }),
+    );
+    let err_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let err_addr = err_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(err_listener, mock_utf8_err).await;
+    });
+    let mut err_ig_cfg = AurabotConfig::default();
+    err_ig_cfg.image_gen.enabled = true;
+    err_ig_cfg.image_gen.provider = "openai".to_string();
+    err_ig_cfg.image_gen.base_url = format!("http://{err_addr}");
+    err_ig_cfg.image_gen.model = "test-model".to_string();
+    let err_msg = client
+        .generate(
+            &err_ig_cfg,
+            &ImageGenRequest {
+                prompt: "测试".to_string(),
+                shape: None,
+                size: None,
+                as_gif: false,
+                reference_images: Vec::new(),
+            },
+        )
+        .await
+        .expect_err("expected 500 error without UTF-8 panic");
+    assert!(err_msg.contains("HTTP 500") && err_msg.contains("错误"));
+
+    let mut codex_cfg = AurabotConfig::default();
+    codex_cfg.image_gen.enabled = true;
+    codex_cfg.image_gen.provider = "codex".to_string();
+    codex_cfg.image_gen.base_url = format!("http://{err_addr}");
+    codex_cfg.image_gen.api_key = "test-dummy-key-placeholder".to_string();
+    let codex_err = client
+        .generate(
+            &codex_cfg,
+            &ImageGenRequest {
+                prompt: "测试".to_string(),
+                shape: None,
+                size: None,
+                as_gif: false,
+                reference_images: Vec::new(),
+            },
+        )
+        .await
+        .expect_err("expected codex 500 error without UTF-8 panic");
+    assert!(codex_err.contains("IMAGEGEN_CODEX_HTTP_500") && codex_err.contains("错误"));
+
+    // 6. MemoryFileStore append_entry + consolidate dedup & expired pruning
+    let mem_store = MemoryFileStore::new(ab_dir.join("memories.json"));
+    let now = 40 * 24 * 60 * 60 * 1000u64;
+    mem_store
+        .append_entry(MemoryFileEntry {
+            id: "1".into(),
+            text: "喜欢喝拿铁".into(),
+            chat_id: "private:1".into(),
+            importance: 0.7,
+            at: 1000,
+            ..Default::default()
+        })
+        .unwrap();
+    mem_store
+        .append_entry(MemoryFileEntry {
+            id: "2".into(),
+            text: "喜欢喝拿铁".into(),
+            chat_id: "private:1".into(),
+            importance: 0.9,
+            at: 2000,
+            ..Default::default()
+        })
+        .unwrap();
+    mem_store
+        .append_entry(MemoryFileEntry {
+            id: "3".into(),
+            text: "过期旧记忆".into(),
+            chat_id: "private:1".into(),
+            invalid_at: Some(1000),
+            at: 1000,
+            ..Default::default()
+        })
+        .unwrap();
+    let rep = mem_store.consolidate(now, 100).unwrap();
+    assert_eq!(rep.before, 3);
+    assert_eq!(rep.deduped, 1);
+    assert_eq!(rep.pruned_expired, 1);
+    assert_eq!(rep.after, 1);
+
+    let _ = std::fs::remove_dir_all(&root);
 }

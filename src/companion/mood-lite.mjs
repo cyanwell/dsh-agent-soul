@@ -19,6 +19,7 @@ const DOWN_WORDS = [
 
 const DEFAULT_BASE = 60;
 const DEFAULT_HALF_LIFE_HOURS = 3;
+const MAX_HISTORY_ENTRIES = 20;
 
 export function moodLabel(v) {
   if (v >= 85) return '超开心';
@@ -54,20 +55,44 @@ function moodFilePath(dataDir) {
   return path.join(String(dataDir || 'data'), 'companion-mood.json');
 }
 
+function normalizeHistory(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((it) => it && typeof it === 'object')
+    .slice(0, MAX_HISTORY_ENTRIES)
+    .map((it) => ({
+      at: Number.isFinite(Number(it.at)) ? Number(it.at) : Date.now(),
+      from: Number.isFinite(Number(it.from)) ? Math.round(Number(it.from)) : DEFAULT_BASE,
+      to: Number.isFinite(Number(it.to)) ? Math.round(Number(it.to)) : DEFAULT_BASE,
+      reason: String(it.reason || '').trim().slice(0, 60),
+    }));
+}
+
 function readMoodState(file) {
   try {
     if (fs.existsSync(file)) {
-      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
       if (parsed && typeof parsed === 'object') {
+        const rawAt = Number(parsed.at);
+        const at = Number.isFinite(rawAt) ? rawAt : Date.now();
         return {
           value: Number.isFinite(Number(parsed.value)) ? Number(parsed.value) : DEFAULT_BASE,
-          at: Number.isFinite(Number(parsed.at)) ? Number(parsed.at) : Date.now(),
+          at,
           reason: String(parsed.reason || ''),
+          history: normalizeHistory(parsed.history),
         };
       }
     }
   } catch { /* ignore */ }
-  return { value: DEFAULT_BASE, at: Date.now(), reason: '' };
+  return { value: DEFAULT_BASE, at: Date.now(), reason: '', history: [] };
+}
+
+function readFileMtimeMs(file) {
+  try {
+    return fs.statSync(file).mtimeMs;
+  } catch {
+    return -1;
+  }
 }
 
 function writeMoodStateAtomic(file, state) {
@@ -80,60 +105,113 @@ function writeMoodStateAtomic(file, state) {
 export function createCompanionMood({ dataDir = 'data', halfLifeHours = DEFAULT_HALF_LIFE_HOURS } = {}) {
   const file = moodFilePath(dataDir);
   let memState = null;
+  let lastMtimeMs = -1;
+  let dirtyReadonly = false;
 
   function load() {
-    if (!memState) memState = readMoodState(file);
+    if (!dirtyReadonly) {
+      const mtime = readFileMtimeMs(file);
+      if (!memState || (mtime >= 0 && mtime !== lastMtimeMs)) {
+        memState = readMoodState(file);
+        lastMtimeMs = mtime;
+      }
+    }
+    if (!memState) memState = { value: DEFAULT_BASE, at: Date.now(), reason: '', history: [] };
     return memState;
   }
 
-  function current(now = Date.now()) {
+  function current(now = Date.now(), hlOverride = halfLifeHours) {
     const s = load();
-    return Math.round(decayedMoodValue(s.value, s.at, halfLifeHours, now, DEFAULT_BASE));
+    return Math.round(decayedMoodValue(s.value, s.at, hlOverride, now, DEFAULT_BASE));
   }
 
-  function snapshot(now = Date.now()) {
+  function buildContextLine(label, reason) {
+    const style = MOOD_STYLE[label];
+    if (!style) return '';
+    const r = String(reason || '').trim();
+    const reasonText = r ? `（因「${r}」）` : '';
+    return `你现在${label}${reasonText}。这会自然影响语气：${style}。不用刻意说出自己的心情分数。`;
+  }
+
+  function snapshot(now = Date.now(), hlOverride = halfLifeHours) {
     const s = load();
-    const v = current(now);
+    const hl = Number(hlOverride) > 0 ? Number(hlOverride) : DEFAULT_HALF_LIFE_HOURS;
+    const v = Math.max(10, Math.min(100, Math.round(decayedMoodValue(s.value, s.at, hl, now, DEFAULT_BASE))));
     const label = moodLabel(v);
+    const updatedAtMs = Number.isFinite(Number(s.at)) ? Number(s.at) : now;
     return {
+      source: 'agentsoul-core-emotion',
       value: v,
       label,
       reason: s.reason || '',
-      updatedAt: new Date(s.at || now).toISOString(),
+      at: updatedAtMs,
+      halfLifeHours: hl,
+      contextLine: buildContextLine(label, s.reason),
+      history: normalizeHistory(s.history),
+      updatedAt: new Date(updatedAtMs).toISOString(),
     };
   }
 
-  function observe(text, { readonly = false } = {}) {
-    const d = scoreMoodDelta(text);
-    if (!d) return snapshot();
-    const now = Date.now();
-    const before = current(now);
+  function nudge(delta, reason = '', { readonly = false, halfLifeHours: hlOverride = halfLifeHours, source = 'core', now = Date.now() } = {}) {
+    const rawDelta = Number(delta);
+    if (!Number.isFinite(rawDelta) || Math.round(rawDelta) === 0) return snapshot(now, hlOverride);
+    const d = Math.max(-40, Math.min(40, Math.round(rawDelta)));
+    const hl = Number(hlOverride) > 0 ? Number(hlOverride) : DEFAULT_HALF_LIFE_HOURS;
+    const s = load();
+    const before = Math.max(10, Math.min(100, Math.round(decayedMoodValue(s.value, s.at, hl, now, DEFAULT_BASE))));
+    const nextVal = Math.max(10, Math.min(100, before + d));
+    const safeReason = String(reason || '').trim().slice(0, 60);
+    const history = [
+      { at: now, from: before, to: nextVal, reason: safeReason || String(source || 'nudge') },
+      ...normalizeHistory(s.history),
+    ].slice(0, MAX_HISTORY_ENTRIES);
     const next = {
-      value: Math.max(10, Math.min(100, before + d)),
+      value: nextVal,
       at: now,
-      reason: String(text || '').trim().slice(0, 20),
+      reason: safeReason,
+      history,
     };
     memState = next;
-    if (!readonly) {
-      try { writeMoodStateAtomic(file, next); } catch { /* 写盘失败不影响对话 */ }
+    if (readonly) {
+      dirtyReadonly = true;
+    } else {
+      try {
+        writeMoodStateAtomic(file, next);
+        lastMtimeMs = readFileMtimeMs(file);
+        dirtyReadonly = false;
+      } catch { /* 写盘失败不影响对话 */ }
     }
-    return snapshot(now);
+    return snapshot(now, hl);
+  }
+
+  function observe(text, { readonly = false, source = 'core', now = Date.now() } = {}) {
+    const d = scoreMoodDelta(text);
+    if (!d) return snapshot(now);
+    return nudge(d, String(text || '').trim().slice(0, 20), { readonly, source, now });
+  }
+
+  function syncFromDisk() {
+    dirtyReadonly = false;
+    lastMtimeMs = -1;
+    memState = readMoodState(file);
+    lastMtimeMs = readFileMtimeMs(file);
+    return snapshot();
   }
 
   /** 仅在心情偏离平常（<50 或 >=70）时返回附注；平常返回空串（0 字节，不进包尾）。 */
   function tailSection(now = Date.now()) {
-    const s = load();
-    const v = current(now);
-    const label = moodLabel(v);
-    const style = MOOD_STYLE[label];
-    if (!style) return null;
-    const reasonText = s.reason ? `（因「${s.reason}」）` : '';
+    const snap = snapshot(now);
+    if (!snap.contextLine) return null;
     return {
       id: 'companion-mood',
       title: '当前桌宠心情',
-      text: `你现在${label}${reasonText}。这会自然影响语气：${style}。不用刻意说出自己的心情分数。`,
+      text: snap.contextLine,
     };
   }
 
-  return { current, snapshot, observe, tailSection };
+  return { file, current, snapshot, observe, nudge, syncFromDisk, tailSection };
+}
+
+export function readUnifiedEmotionState({ dataDir = 'data', halfLifeHours = DEFAULT_HALF_LIFE_HOURS, now = Date.now() } = {}) {
+  return createCompanionMood({ dataDir, halfLifeHours }).snapshot(now);
 }

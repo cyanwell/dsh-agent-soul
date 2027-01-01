@@ -280,7 +280,9 @@ pub fn parse_persona(id: &str, raw: &str) -> PersonaDoc {
             body = rest
                 .trim_start_matches("\r\n---")
                 .trim_start_matches("\n---")
-                .trim_start_matches(['\r', '\n']);
+                .trim_start_matches("\r\n")
+                .trim_start_matches('\r')
+                .trim_start_matches('\n');
         }
     }
 
@@ -386,8 +388,119 @@ impl PersonaStore {
     }
 }
 
+/// 能力执行器/桥接真实健康状态（零提示词幻觉：仅当启用且执行器/桥接健康时才注入对应能力说明）。
+#[derive(Debug, Clone, Default)]
+pub struct CapabilityHealth {
+    pub bili_ready: bool,
+    pub song_ready: bool,
+    pub douyin_ready: bool,
+    pub qzone_ready: bool,
+    pub local_image_ready: bool,
+    pub imagegen_ready: bool,
+    pub voice_ready: bool,
+}
+
+impl CapabilityHealth {
+    /// 从当前配置与环境变量严格推断健康状态（缺少必填 URL/API Key 时一律诚实返回 false，杜绝虚报就绪）。
+    pub fn probe_from_config(cfg: &AurabotConfig) -> Self {
+        let env_non_empty = |key: &str| {
+            std::env::var(key)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+        };
+        let local_image_url = cfg
+            .extra
+            .get("local")
+            .and_then(|v| v.get("imageUrl").or_else(|| v.get("image_url")))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| std::env::var("AURABOT_LOCAL_IMAGE_URL").ok())
+            .unwrap_or_default();
+        let local_tts_url = cfg
+            .extra
+            .get("local")
+            .and_then(|v| v.get("ttsUrl").or_else(|| v.get("tts_url")))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| std::env::var("AURABOT_LOCAL_TTS_URL").ok())
+            .unwrap_or_default();
+        let local_song_url = cfg
+            .extra
+            .get("local")
+            .and_then(|v| v.get("songUrl").or_else(|| v.get("song_url")))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| std::env::var("AURABOT_LOCAL_SONG_URL").ok())
+            .unwrap_or_default();
+        let douyin_bridge_url = cfg
+            .extra
+            .get("douyinBridgeUrl")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| std::env::var("AURABOT_DOUYIN_BRIDGE_URL").ok())
+            .unwrap_or_default();
+
+        let has_core_bili = cfg.bili.enabled;
+        let has_onebot = !cfg.effective_http_url().trim().is_empty()
+            || !cfg.effective_ws_url().trim().is_empty();
+        let local_image_ready = cfg.local.image && !local_image_url.trim().is_empty();
+
+        let ig = &cfg.image_gen;
+        let has_image_key = !ig.api_key.trim().is_empty()
+            || env_non_empty("AURABOT_IMAGE_API_KEY")
+            || env_non_empty("OPENAI_API_KEY");
+        let imagegen_ready = (ig.enabled
+            && match ig.provider.trim().to_ascii_lowercase().as_str() {
+                "custom" => !ig.custom.url.trim().is_empty(),
+                "codex" => has_image_key,
+                _ => {
+                    !ig.base_url.trim().is_empty()
+                        && (!ig.model.trim().is_empty()
+                            || ig.models.iter().any(|m| !m.trim().is_empty()))
+                }
+            })
+            || local_image_ready;
+
+        let breeze_key_ready = cfg.voice.breeze_mode.eq_ignore_ascii_case("local")
+            || env_non_empty("BREEZE_API_KEY")
+            || !cfg.voice.breeze_key_file.trim().is_empty();
+        let breeze_ready = !cfg.voice.breeze_voice_id.trim().is_empty() && breeze_key_ready;
+        let http_tts_ready = !cfg.voice.http_url_template.trim().is_empty();
+        let local_tts_ready = cfg.local.tts && !local_tts_url.trim().is_empty();
+        let voice_ready = cfg.voice.enabled
+            && match cfg.voice.engine.trim().to_ascii_lowercase().as_str() {
+                "breeze" | "breezeblue" => breeze_ready,
+                "http" => http_tts_ready,
+                "cosyvoice" => !cfg.voice.cosyvoice_url.trim().is_empty(),
+                "gptsovits" => !cfg.voice.gptsovits_url.trim().is_empty(),
+                "volcano" => {
+                    (env_non_empty("VOLCANO_TTS_APP_ID") || env_non_empty("VOLC_TTS_APP_ID"))
+                        && (env_non_empty("VOLCANO_TTS_TOKEN")
+                            || env_non_empty("VOLCANO_ACCESS_TOKEN"))
+                }
+                "minimax" => env_non_empty("MINIMAX_API_KEY"),
+                "fish" => {
+                    env_non_empty("FISH_AUDIO_API_KEY") || env_non_empty("FISH_API_KEY")
+                }
+                "windows" => cfg!(windows),
+                "edge" => true,
+                _ => local_tts_ready || breeze_ready || http_tts_ready,
+            };
+
+        Self {
+            bili_ready: has_core_bili,
+            song_ready: cfg.song.enabled && cfg.local.song && !local_song_url.trim().is_empty(),
+            douyin_ready: cfg.douyin.enabled && !douyin_bridge_url.trim().is_empty(),
+            qzone_ready: cfg.qzone_social.enabled && has_onebot,
+            local_image_ready,
+            imagegen_ready,
+            voice_ready,
+        }
+    }
+}
+
 /// 渲染 Aurabot 系统规则文本（无损移植 `personas.js` `rulesText`）：
-/// - 画图规则精确判断 `openai(baseUrl+model)` / `custom(url)` / `codex` / `local.image`；
+/// - 画图/B站/唱歌/抖音/空间等能力严格按「启用 + 执行器/桥接健康」注入，杜绝提示词幻觉；
 /// - 附带群聊非主人冷却期说明与「画自己前先用 ECHO 记忆工具确认外貌特征」；
 /// - 注入 ECHO 只读记忆工具使用指引；
 /// - 区分 `Private`（主人私聊）与 `Social`（群聊/非主人隔离）安全边界。
@@ -395,6 +508,18 @@ pub fn render_rules_text(
     kind: RulesKind,
     cfg: &AurabotConfig,
     disabled_modules: &HashSet<String>,
+    extra_lines: &[String],
+) -> String {
+    let health = CapabilityHealth::probe_from_config(cfg);
+    render_rules_text_with_health(kind, cfg, disabled_modules, &health, extra_lines)
+}
+
+/// 带显式 [`CapabilityHealth`] 健康状态门禁的系统规则渲染器。
+pub fn render_rules_text_with_health(
+    kind: RulesKind,
+    cfg: &AurabotConfig,
+    disabled_modules: &HashSet<String>,
+    health: &CapabilityHealth,
     extra_lines: &[String],
 ) -> String {
     let owner = if cfg.owner_name.trim().is_empty() {
@@ -411,8 +536,14 @@ pub fn render_rules_text(
         ),
         "- 你的整段回复会被直接发到 QQ。只写你要说的话本身，不要写「回复：」之类的前缀，不要用 Markdown。".to_string(),
         "- 像真人打字一样，一句一行，每一行会单独发成一条消息（也可以用 ||| 隔开）；一般两三条就够，别刷屏。".to_string(),
-        "- 对方明确让你发语音时，一定要把要说的话放进 <voice></voice>。平时想发语音也这样写。".to_string(),
     ];
+
+    if !disabled_modules.contains("voice") && cfg.voice.enabled && health.voice_ready {
+        lines.push(
+            "- 对方明确让你发语音时，一定要把要说的话放进 <voice></voice>。平时想发语音也这样写。"
+                .to_string(),
+        );
+    }
 
     if !disabled_modules.contains("stickers") && cfg.stickers.enabled {
         lines.push(
@@ -454,7 +585,7 @@ pub fn render_rules_text(
             .to_string(),
     );
 
-    // 画图能力可用性判定（精确覆盖 openai / custom / codex / local.image）
+    // 画图能力可用性判定（精确覆盖 openai / custom / codex / local.image，零幻觉）
     let ig = &cfg.image_gen;
     let draw_ready = !disabled_modules.contains("imagegen")
         && ((ig.enabled
@@ -463,7 +594,7 @@ pub fn render_rules_text(
                     || ig.models.iter().any(|m| !m.trim().is_empty())))
                 || (ig.provider == "custom" && !ig.custom.url.trim().is_empty())
                 || ig.provider == "codex"))
-            || cfg.local.image);
+            || health.local_image_ready);
 
     if draw_ready {
         let who = if ig.owner_only {
@@ -492,22 +623,39 @@ pub fn render_rules_text(
             .to_string(),
     );
 
-    if !disabled_modules.contains("bili") && cfg.bili.enabled {
+    if !disabled_modules.contains("bili") && cfg.bili.enabled && health.bili_ready {
         lines.push(
-            "- 你会刷 B 站：别人发来 B 站链接、BV 号或分享卡片时，可以用 bili_watch 先看看再聊；你自己刷过、评过的视频也记得。"
+            "- 你会查 B 站公开信息（纯文本只读）：别人发来 B 站链接、BV 号或分享卡片时，可以借助 bili 桥接看标题、简介、公开字幕与热评再聊；未登录时不承诺点赞、发评论或发弹幕。"
                 .to_string(),
         );
     }
 
-    if !disabled_modules.contains("song") && cfg.song.enabled {
+    if !disabled_modules.contains("douyin") && cfg.douyin.enabled && health.douyin_ready {
+        lines.push(
+            "- 你接通了只读抖音桥接：可以查看桥接返回的公开摘要并分享聊一聊，不冒充拥有账号登录态或私信写操作。"
+                .to_string(),
+        );
+    }
+
+    if !disabled_modules.contains("song") && cfg.song.enabled && health.song_ready {
         let who = if cfg.song.owner_only {
             format!("只给{owner}")
         } else {
             String::new()
         };
         lines.push(format!(
-            "- 你会唱歌：{who}唱，别人点歌时用 qq_song_cover 工具，用你自己的声音翻唱，做好会自动发语音条，别说自己不会唱。"
+            "- 你会唱歌：{who}唱，别人点歌时可通过 local.song 翻唱服务用你自己的声音生成语音条。"
         ));
+    }
+
+    if !disabled_modules.contains("qzone_social")
+        && cfg.qzone_social.enabled
+        && health.qzone_ready
+    {
+        lines.push(
+            "- 你接通了 QQ 空间受控桥接（经 OneBot/SnowLuma 白名单动作执行），仅在启用且非试运行模式下按配额互动。"
+                .to_string(),
+        );
     }
 
     for extra in extra_lines {

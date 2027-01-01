@@ -1,9 +1,10 @@
 //! 纯 Rust 陪伴与扩展能力存储层：
 //! - [`StickerLibrary`]：磁盘 100% 兼容旧 `stickers/index.json`（保留全部未知字段，支持 `<sticker:tag>` 匹配与使用计数）；
-//! - [`MoodStore`]：磁盘兼容 `mood.json`（标量 0..100 + 半衰期回归基线 60 + `context_line()`）；
+//! - [`UnifiedEmotionStore`]：收敛至 AgentSoul Core 内置情绪状态机 SSOT（`companion-mood.json` + Core HTTP 读写/轻推，
+//!   替代已退役的孤立零写入 `MoodStore`）；
 //! - [`DiaryStore`]：磁盘兼容 `diary.json`（计划与历史）；
-//! - [`MemoryFileStore`]：磁盘兼容 `memories.json`（轻量化召回与摘要）；
-//! - [`ImageGenClient`]：OpenAI 兼容生图客户端（支持 `gpt-image-2.6-sunburst`、2K/4K 宽高比缩放、`output_format: "gif"`），
+//! - [`MemoryFileStore`]：磁盘兼容 `memories.json`（轻量化召回、写入与定时去重整合）；
+//! - [`ImageGenClient`]：支持 `openai` / `custom` / `codex` 真实分发与 `local.image` 槽位调用，
 //!   无缝衔接 `PaintingStore` + `GroupDrawCooldownGuard` + `send_image_buffer`（`>1MB file:///` 防 ECONNRESET）。
 
 use std::collections::{BTreeMap, HashSet};
@@ -106,8 +107,7 @@ impl StickerLibrary {
 
     pub fn save(&self) -> Result<(), std::io::Error> {
         fs::create_dir_all(&self.dir)?;
-        let body = serde_json::to_string_pretty(&self.data)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let body = serde_json::to_string_pretty(&self.data).map_err(std::io::Error::other)?;
         let target = self.index_path();
         let tmp = target.with_extension("json.tmp");
         fs::write(&tmp, format!("{body}\n"))?;
@@ -202,7 +202,80 @@ impl StickerLibrary {
     }
 }
 
-// ────────────────────────── 2. MoodStore ──────────────────────────
+// ────────────────────────── 2. UnifiedEmotionStore (Core SSOT) ──────────────────────────
+
+pub const UNIFIED_MOOD_FILENAME: &str = "companion-mood.json";
+pub const UNIFIED_EMOTION_SOURCE: &str = "agentsoul-core-emotion";
+const MOOD_BASE_VALUE: f64 = 60.0;
+const MOOD_UP_WORDS: &[&str] = &[
+    "喜欢你",
+    "爱你",
+    "想你",
+    "可爱",
+    "好看",
+    "漂亮",
+    "聪明",
+    "真棒",
+    "厉害",
+    "谢谢",
+    "辛苦",
+    "晚安",
+    "早安",
+    "抱抱",
+    "摸摸",
+    "贴贴",
+    "乖",
+    "宝贝",
+    "哈哈哈",
+    "好耶",
+];
+const MOOD_DOWN_WORDS: &[&str] = &[
+    "讨厌",
+    "烦死",
+    "闭嘴",
+    "笨",
+    "蠢",
+    "无聊",
+    "走开",
+    "别理我",
+    "不理你",
+    "别说话",
+    "生气",
+    "难过",
+    "烦人",
+];
+
+/// 解析统一的 Core 情绪状态文件（`companion-mood.json`）。
+/// 若 `data_dir` 为 `<core_data_dir>/aurabot`，自动上移至 `<core_data_dir>/companion-mood.json` 与 Desktop/Web 共享单一真相源。
+pub fn resolve_unified_mood_path(data_dir: &Path) -> PathBuf {
+    let is_aurabot_subdir = data_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.eq_ignore_ascii_case("aurabot"))
+        .unwrap_or(false);
+    if is_aurabot_subdir {
+        if let Some(parent) = data_dir.parent() {
+            return parent.join(UNIFIED_MOOD_FILENAME);
+        }
+    }
+    data_dir.join(UNIFIED_MOOD_FILENAME)
+}
+
+/// 与 `src/companion/mood-lite.mjs` 完全对齐的零 LLM 关键词情绪微调评分（钳制 `-18..=18`）。
+pub fn score_mood_delta(text: &str) -> i32 {
+    let mut delta = 0_i32;
+    for w in MOOD_UP_WORDS {
+        if text.contains(w) {
+            delta += 6;
+        }
+    }
+    for w in MOOD_DOWN_WORDS {
+        if text.contains(w) {
+            delta -= 8;
+        }
+    }
+    delta.clamp(-18, 18)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -227,7 +300,7 @@ pub struct MoodState {
 impl Default for MoodState {
     fn default() -> Self {
         Self {
-            value: 65.0,
+            value: MOOD_BASE_VALUE,
             at: now_millis(),
             reason: String::new(),
             history: Vec::new(),
@@ -239,6 +312,7 @@ impl Default for MoodState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MoodSnapshot {
+    pub source: String,
     pub enabled: bool,
     pub value: i32,
     pub label: String,
@@ -246,6 +320,7 @@ pub struct MoodSnapshot {
     pub at: u64,
     pub half_life_hours: f64,
     pub context_line: String,
+    pub allow_proactive: bool,
     pub history: Vec<MoodHistoryEntry>,
 }
 
@@ -265,37 +340,41 @@ pub fn mood_label(value: i32) -> &'static str {
 
 pub fn mood_style_hint(label: &str) -> &'static str {
     match label {
-        "超开心" => {
-            "话多一点、语气活泼，爱用语气词和感叹，更愿意发表情包、发语音，会主动接话、开玩笑"
-        }
-        "心情不错" => "语气轻快，爱开点小玩笑，回得积极一些",
-        "有点低落" => "话少一点、句子短，回得有点懒，少发表情；有人关心你会慢慢好起来",
-        "不太开心" => {
-            "有点小脾气、带点委屈，回得简短，可能会怼一句（但别伤人）；被哄、被夸会消气"
-        }
+        "超开心" => "语气轻快活泼些，可以带点小雀跃或调皮",
+        "心情不错" => "语气柔和轻快，自然接话",
+        "有点低落" => "话稍微少一点、语气偏软偏懒",
+        "不太开心" => "带一点小委屈或小脾气，回得更简短",
         _ => "",
     }
 }
 
-/// 指数半衰期回归基线 60.0。
+/// 指数半衰期回归基线 60.0（与 `src/companion/mood-lite.mjs` 一致）。
 pub fn decayed_mood(value: f64, at_ms: u64, half_life_hours: f64, now_ms: u64) -> f64 {
-    let base = 60.0;
     let hl = if half_life_hours.is_finite() && half_life_hours > 0.05 {
         half_life_hours
     } else {
         3.0
     };
     let elapsed_hours = (now_ms.saturating_sub(at_ms) as f64) / 3_600_000.0;
-    base + (value - base) * 0.5_f64.powf(elapsed_hours / hl)
+    MOOD_BASE_VALUE + (value - MOOD_BASE_VALUE) * 0.5_f64.powf(elapsed_hours / hl)
 }
 
-pub struct MoodStore {
+/// 统一情绪存储桥接器（单一真相源：`companion-mood.json`，供 Desktop / Web / QQ 共享）。
+pub struct UnifiedEmotionStore {
     path: PathBuf,
 }
 
-impl MoodStore {
+impl UnifiedEmotionStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
+    }
+
+    pub fn for_aurabot_dir(aurabot_dir: &Path) -> Self {
+        Self::new(resolve_unified_mood_path(aurabot_dir))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn load(&self) -> MoodState {
@@ -311,9 +390,12 @@ impl MoodStore {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let body = serde_json::to_string_pretty(state)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        let tmp = self.path.with_extension("json.tmp");
+        let body = serde_json::to_string_pretty(state).map_err(std::io::Error::other)?;
+        let tmp = self.path.with_extension(format!(
+            "json.{}.{}.tmp",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
         fs::write(&tmp, format!("{body}\n"))?;
         fs::rename(&tmp, &self.path)?;
         Ok(())
@@ -323,7 +405,7 @@ impl MoodStore {
         let s = self.load();
         decayed_mood(s.value, s.at, half_life_hours, now_ms)
             .round()
-            .clamp(5.0, 100.0) as i32
+            .clamp(10.0, 100.0) as i32
     }
 
     pub fn nudge(
@@ -334,18 +416,26 @@ impl MoodStore {
         now_ms: u64,
     ) -> Result<MoodState, std::io::Error> {
         let mut s = self.load();
-        let before = decayed_mood(s.value, s.at, half_life_hours, now_ms).round() as i32;
-        let next_val = (before + delta).clamp(5, 100);
+        let before = decayed_mood(s.value, s.at, half_life_hours, now_ms)
+            .round()
+            .clamp(10.0, 100.0) as i32;
+        let bounded_delta = delta.clamp(-40, 40);
+        let next_val = (before + bounded_delta).clamp(10, 100);
+        let clean_reason: String = reason.trim().chars().take(60).collect();
         s.value = next_val as f64;
         s.at = now_ms;
-        s.reason = reason.to_string();
+        s.reason = clean_reason.clone();
         s.history.insert(
             0,
             MoodHistoryEntry {
                 at: now_ms,
                 from: before,
                 to: next_val,
-                reason: reason.to_string(),
+                reason: if clean_reason.is_empty() {
+                    "nudge".to_string()
+                } else {
+                    clean_reason
+                },
             },
         );
         s.history.truncate(20);
@@ -353,12 +443,29 @@ impl MoodStore {
         Ok(s)
     }
 
+    /// 观察用户文本并按统一关键词规则微调 `companion-mood.json`（delta=0 时零写盘）。
+    pub fn observe(
+        &self,
+        text: &str,
+        half_life_hours: f64,
+        now_ms: u64,
+    ) -> Result<Option<MoodState>, std::io::Error> {
+        let delta = score_mood_delta(text);
+        if delta == 0 {
+            return Ok(None);
+        }
+        let reason: String = text.trim().chars().take(20).collect();
+        self.nudge(delta, &reason, half_life_hours, now_ms).map(Some)
+    }
+
     pub fn context_line(&self, cfg: &AurabotConfig, now_ms: u64) -> String {
         if !cfg.mood.enabled {
             return String::new();
         }
         let s = self.load();
-        let val = decayed_mood(s.value, s.at, cfg.mood.half_life_hours, now_ms).round() as i32;
+        let val = decayed_mood(s.value, s.at, cfg.mood.half_life_hours, now_ms)
+            .round()
+            .clamp(10.0, 100.0) as i32;
         let label = mood_label(val);
         let style = mood_style_hint(label);
         if style.is_empty() {
@@ -367,19 +474,22 @@ impl MoodStore {
         let because = if s.reason.trim().is_empty() {
             String::new()
         } else {
-            format!("，因为{}", s.reason.trim())
+            format!("（因「{}」）", s.reason.trim())
         };
         format!(
-            "（你现在{label}{because}。这会自然地影响你说话：{style}。不用说出来自己心情如何。）"
+            "你现在{label}{because}。这会自然影响语气：{style}。不用刻意说出自己的心情分数。"
         )
     }
 
     pub fn snapshot(&self, cfg: &AurabotConfig, now_ms: u64) -> MoodSnapshot {
         let s = self.load();
-        let val = decayed_mood(s.value, s.at, cfg.mood.half_life_hours, now_ms).round() as i32;
+        let val = decayed_mood(s.value, s.at, cfg.mood.half_life_hours, now_ms)
+            .round()
+            .clamp(10.0, 100.0) as i32;
         let label = mood_label(val).to_string();
         let context_line = self.context_line(cfg, now_ms);
         MoodSnapshot {
+            source: UNIFIED_EMOTION_SOURCE.to_string(),
             enabled: cfg.mood.enabled,
             value: val,
             label,
@@ -387,6 +497,7 @@ impl MoodStore {
             at: s.at,
             half_life_hours: cfg.mood.half_life_hours,
             context_line,
+            allow_proactive: cfg.mood.enabled && val >= 35,
             history: s.history,
         }
     }
@@ -450,8 +561,7 @@ impl DiaryStore {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let body = serde_json::to_string_pretty(state)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let body = serde_json::to_string_pretty(state).map_err(std::io::Error::other)?;
         let tmp = self.path.with_extension("json.tmp");
         fs::write(&tmp, format!("{body}\n"))?;
         fs::rename(&tmp, &self.path)?;
@@ -500,9 +610,112 @@ pub struct MemoryFileStore {
     path: PathBuf,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MemoryConsolidateReport {
+    pub before: usize,
+    pub after: usize,
+    pub deduped: usize,
+    pub pruned_expired: usize,
+}
+
 impl MemoryFileStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn save_items(&self, items: &[MemoryFileEntry]) -> Result<(), std::io::Error> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let body = serde_json::to_string_pretty(items).map_err(std::io::Error::other)?;
+        let tmp = self.path.with_extension(format!(
+            "json.{}.{}.tmp",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::write(&tmp, format!("{body}\n"))?;
+        fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+
+    pub fn append_entry(&self, entry: MemoryFileEntry) -> Result<MemoryFileEntry, std::io::Error> {
+        let mut items = self.load_items();
+        items.push(entry.clone());
+        self.save_items(&items)?;
+        Ok(entry)
+    }
+
+    /// 定时记忆整合：按规范化文本去重、清理超 30 天已失效条目并按重要度与时间上限截断。
+    pub fn consolidate(
+        &self,
+        now_ms: u64,
+        max_active: usize,
+    ) -> Result<MemoryConsolidateReport, std::io::Error> {
+        let items = self.load_items();
+        let before = items.len();
+        let thirty_days_ms: u64 = 30 * 24 * 60 * 60 * 1000;
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut active: Vec<MemoryFileEntry> = Vec::new();
+        let mut archived_invalid: Vec<MemoryFileEntry> = Vec::new();
+        let mut deduped = 0usize;
+        let mut pruned_expired = 0usize;
+
+        // 按最新优先处理，确保去重时保留较新条目
+        let mut sorted = items;
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.at));
+
+        for entry in sorted {
+            if let Some(inv_at) = entry.invalid_at {
+                if now_ms.saturating_sub(inv_at) > thirty_days_ms {
+                    pruned_expired += 1;
+                } else {
+                    archived_invalid.push(entry);
+                }
+                continue;
+            }
+            let norm: String = entry
+                .text
+                .trim()
+                .to_ascii_lowercase()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let key = format!("{}::{}", entry.chat_id.trim(), norm);
+            if norm.is_empty() || !seen_keys.insert(key) {
+                deduped += 1;
+                continue;
+            }
+            active.push(entry);
+        }
+
+        let cap = max_active.clamp(20, 5000);
+        if active.len() > cap {
+            active.sort_by(|a, b| {
+                b.importance
+                    .total_cmp(&a.importance)
+                    .then_with(|| b.at.cmp(&a.at))
+            });
+            pruned_expired += active.len() - cap;
+            active.truncate(cap);
+        }
+
+        active.sort_by_key(|a| a.at);
+        active.extend(archived_invalid);
+        let after = active.len();
+        if before > 0 || self.path.exists() {
+            self.save_items(&active)?;
+        }
+        Ok(MemoryConsolidateReport {
+            before,
+            after,
+            deduped,
+            pruned_expired,
+        })
     }
 
     pub fn load_items(&self) -> Vec<MemoryFileEntry> {
@@ -1094,7 +1307,7 @@ impl ImageGenClient {
         self.generate_in_dir(cfg, req, None).await
     }
 
-    /// 调用 OpenAI 兼容 `/v1/images/generations` 生成图片字节流（支持从 `aurabot_dir/local/.ssll-api-key` 自动解析密钥）。
+    /// 统一生图分发（支持 `openai` / `custom` / `codex` 三大 provider 及 `local.image` 槽位，零假成功）。
     pub async fn generate_in_dir(
         &self,
         cfg: &AurabotConfig,
@@ -1102,9 +1315,420 @@ impl ImageGenClient {
         aurabot_dir: Option<&Path>,
     ) -> Result<ImageGenOutput, String> {
         let ig = &cfg.image_gen;
+        if !ig.enabled && cfg.local.image {
+            return self.generate_via_local_slot(cfg, req).await;
+        }
         if !ig.enabled {
             return Err("生图功能未启用".to_string());
         }
+        match ig.provider.trim().to_ascii_lowercase().as_str() {
+            "custom" => self.generate_custom(cfg, req, aurabot_dir).await,
+            "codex" => self.generate_codex(cfg, req, aurabot_dir).await,
+            _ => self.generate_openai(cfg, req, aurabot_dir).await,
+        }
+    }
+
+    async fn generate_via_local_slot(
+        &self,
+        cfg: &AurabotConfig,
+        req: &ImageGenRequest,
+    ) -> Result<ImageGenOutput, String> {
+        let local_url = cfg
+            .extra
+            .get("local")
+            .and_then(|v| v.get("imageUrl").or_else(|| v.get("image_url")))
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| std::env::var("AURABOT_LOCAL_IMAGE_URL").ok())
+            .unwrap_or_default();
+        let trimmed = local_url.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Err(
+                "LOCAL_IMAGE_NOT_CONFIGURED: 已启用 local.image 但未配置 AURABOT_LOCAL_IMAGE_URL"
+                    .to_string(),
+            );
+        }
+        let size = req
+            .size
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                resolve_image_size(
+                    &cfg.image_gen.size,
+                    req.shape.as_deref().or(Some(cfg.image_gen.shape.as_str())),
+                )
+            });
+        let resp = self
+            .http
+            .post(format!("{trimmed}/v1/images/generations"))
+            .json(&json!({
+                "prompt": req.prompt.trim(),
+                "size": size,
+                "n": 1,
+                "output_format": if req.as_gif { "gif" } else { "png" },
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("LOCAL_IMAGE_UNREACHABLE: {e}"))?;
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("LOCAL_IMAGE_READ_ERR: {e}"))?;
+        if !status.is_success() {
+            return Err(format!("LOCAL_IMAGE_HTTP_{}", status.as_u16()));
+        }
+        let bytes = if ct.starts_with("image/") {
+            body.to_vec()
+        } else {
+            let text = String::from_utf8_lossy(&body);
+            let json_body: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("LOCAL_IMAGE_BAD_JSON: {e}"))?;
+            self.extract_image_bytes_from_openai_json(&json_body, &[])
+                .await?
+        };
+        let fmt = detect_image_format(&bytes);
+        Ok(ImageGenOutput {
+            bytes,
+            ext: fmt.ext.to_string(),
+            size,
+            model: "local.image".to_string(),
+        })
+    }
+
+    async fn generate_codex(
+        &self,
+        cfg: &AurabotConfig,
+        req: &ImageGenRequest,
+        aurabot_dir: Option<&Path>,
+    ) -> Result<ImageGenOutput, String> {
+        let ig = &cfg.image_gen;
+        let api_key = Self::resolve_api_key_in_dir(cfg, aurabot_dir)
+            .ok_or_else(|| "IMAGEGEN_CODEX_KEY_MISSING: Codex 生图需要配置 API Key（imageGen.apiKey 或 OPENAI_API_KEY）".to_string())?;
+        let base = if ig.base_url.trim().is_empty() {
+            "https://api.openai.com"
+        } else {
+            ig.base_url.trim().trim_end_matches('/')
+        };
+        let endpoint = if base.ends_with("/images/generations") {
+            base.to_string()
+        } else if base.ends_with("/v1") {
+            format!("{base}/images/generations")
+        } else {
+            format!("{base}/v1/images/generations")
+        };
+        let model = if ig.codex.model.trim().is_empty() {
+            "gpt-image-1".to_string()
+        } else {
+            ig.codex.model.trim().to_string()
+        };
+        let size = req
+            .size
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                resolve_image_size(&ig.size, req.shape.as_deref().or(Some(ig.shape.as_str())))
+            });
+        let full_prompt = if ig.style_prompt.trim().is_empty() {
+            req.prompt.trim().to_string()
+        } else {
+            format!("{}，{}", ig.style_prompt.trim(), req.prompt.trim())
+        };
+        let mut payload = json!({
+            "model": model,
+            "prompt": full_prompt,
+            "size": size,
+            "n": 1,
+        });
+        if !ig.codex.quality.trim().is_empty() && ig.codex.quality.trim() != "auto" {
+            payload["quality"] = json!(ig.codex.quality.trim());
+        }
+        if !ig.codex.background.trim().is_empty() && ig.codex.background.trim() != "auto" {
+            payload["background"] = json!(ig.codex.background.trim());
+        }
+        if req.as_gif {
+            payload["output_format"] = json!("gif");
+        }
+        let key_slice = [api_key.as_str()];
+        let resp = self
+            .http
+            .post(&endpoint)
+            .header("Authorization", format!("Bearer {api_key}"))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| redact_secrets(&format!("IMAGEGEN_CODEX_ERR: {e}"), &key_slice))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| redact_secrets(&format!("IMAGEGEN_CODEX_READ_ERR: {e}"), &key_slice))?;
+        if !status.is_success() {
+            let preview: String = text.chars().take(300).collect();
+            return Err(redact_secrets(
+                &format!("IMAGEGEN_CODEX_HTTP_{}: {preview}", status.as_u16()),
+                &key_slice,
+            ));
+        }
+        let json_body: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("IMAGEGEN_CODEX_BAD_JSON: {e}"))?;
+        let bytes = self
+            .extract_image_bytes_from_openai_json(&json_body, &key_slice)
+            .await?;
+        let fmt = detect_image_format(&bytes);
+        Ok(ImageGenOutput {
+            bytes,
+            ext: fmt.ext.to_string(),
+            size,
+            model,
+        })
+    }
+
+    async fn generate_custom(
+        &self,
+        cfg: &AurabotConfig,
+        req: &ImageGenRequest,
+        aurabot_dir: Option<&Path>,
+    ) -> Result<ImageGenOutput, String> {
+        let ig = &cfg.image_gen;
+        let raw_url = ig.custom.url.trim();
+        if raw_url.is_empty() {
+            return Err("IMAGEGEN_CUSTOM_URL_MISSING: 未配置 imageGen.custom.url".to_string());
+        }
+        let size = req
+            .size
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                resolve_image_size(&ig.size, req.shape.as_deref().or(Some(ig.shape.as_str())))
+            });
+        let model = pick_image_model(ig);
+        let full_prompt = if ig.style_prompt.trim().is_empty() {
+            req.prompt.trim().to_string()
+        } else {
+            format!("{}，{}", ig.style_prompt.trim(), req.prompt.trim())
+        };
+        let shape = req
+            .shape
+            .as_deref()
+            .unwrap_or(ig.shape.as_str())
+            .trim();
+        let subst = |tpl: &str| -> String {
+            tpl.replace("{prompt}", &full_prompt)
+                .replace("{size}", &size)
+                .replace("{model}", &model)
+                .replace("{shape}", shape)
+                .replace("{style}", ig.style_prompt.trim())
+        };
+        let subst_encoded = |tpl: &str| -> String {
+            tpl.replace("{prompt}", &custom_percent_encode(&full_prompt))
+                .replace("{size}", &custom_percent_encode(&size))
+                .replace("{model}", &custom_percent_encode(&model))
+                .replace("{shape}", &custom_percent_encode(shape))
+                .replace("{style}", &custom_percent_encode(ig.style_prompt.trim()))
+        };
+
+        let api_key = Self::resolve_api_key_in_dir(cfg, aurabot_dir);
+        let key_slice: Vec<&str> = api_key.as_deref().into_iter().collect();
+        let method_is_post = ig.custom.method.eq_ignore_ascii_case("POST");
+        let target_url = if method_is_post {
+            subst(raw_url)
+        } else {
+            let mut u = subst_encoded(raw_url);
+            if !ig.custom.params.is_empty() {
+                let mut pairs = Vec::with_capacity(ig.custom.params.len());
+                for p in &ig.custom.params {
+                    let k = p.key.trim();
+                    if !k.is_empty() {
+                        pairs.push(format!(
+                            "{}={}",
+                            custom_percent_encode(k),
+                            custom_percent_encode(&subst(&p.value))
+                        ));
+                    }
+                }
+                if !pairs.is_empty() {
+                    let sep = if u.contains('?') { '&' } else { '?' };
+                    u = format!("{u}{sep}{}", pairs.join("&"));
+                }
+            }
+            u
+        };
+
+        let mut builder = if method_is_post {
+            if ig.custom.body_type.eq_ignore_ascii_case("form") {
+                let mut pairs = Vec::with_capacity(ig.custom.params.len());
+                for p in &ig.custom.params {
+                    let k = p.key.trim();
+                    if !k.is_empty() {
+                        pairs.push(format!(
+                            "{}={}",
+                            custom_percent_encode(k),
+                            custom_percent_encode(&subst(&p.value))
+                        ));
+                    }
+                }
+                self.http
+                    .post(&target_url)
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(pairs.join("&"))
+            } else {
+                let mut map = serde_json::Map::new();
+                if ig.custom.params.is_empty() {
+                    map.insert("prompt".to_string(), json!(full_prompt));
+                    map.insert("size".to_string(), json!(size));
+                    map.insert("model".to_string(), json!(model));
+                } else {
+                    for p in &ig.custom.params {
+                        let k = p.key.trim();
+                        if !k.is_empty() {
+                            map.insert(k.to_string(), json!(subst(&p.value)));
+                        }
+                    }
+                }
+                self.http.post(&target_url).json(&Value::Object(map))
+            }
+        } else {
+            self.http.get(&target_url)
+        };
+        if let Some(ref key) = api_key {
+            builder = builder.header("Authorization", format!("Bearer {key}"));
+        }
+
+        let resp = builder
+            .send()
+            .await
+            .map_err(|e| redact_secrets(&format!("IMAGEGEN_CUSTOM_ERR: {e}"), &key_slice))?;
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| redact_secrets(&format!("IMAGEGEN_CUSTOM_READ_ERR: {e}"), &key_slice))?;
+        if !status.is_success() {
+            let preview = String::from_utf8_lossy(&body[..body.len().min(300)]);
+            return Err(redact_secrets(
+                &format!("IMAGEGEN_CUSTOM_HTTP_{}: {}", status.as_u16(), preview),
+                &key_slice,
+            ));
+        }
+        if body.is_empty() {
+            return Err("IMAGEGEN_CUSTOM_EMPTY_RESPONSE".to_string());
+        }
+
+        let bytes = if ct.starts_with("image/") || detect_strict_image_format(&body).is_some() {
+            body.to_vec()
+        } else {
+            let text = String::from_utf8_lossy(&body);
+            let json_body: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("IMAGEGEN_CUSTOM_BAD_JSON: {e}"))?;
+            let path_expr = ig.custom.response_path.trim();
+            let extracted = if !path_expr.is_empty() {
+                lookup_json_path(&json_body, path_expr)
+            } else {
+                lookup_json_path(&json_body, "data.0.b64_json")
+                    .or_else(|| lookup_json_path(&json_body, "data.0.url"))
+                    .or_else(|| lookup_json_path(&json_body, "url"))
+                    .or_else(|| lookup_json_path(&json_body, "image"))
+            };
+            let Some(val) = extracted.and_then(Value::as_str) else {
+                return Err("IMAGEGEN_CUSTOM_RESPONSE_PATH_MISS".to_string());
+            };
+            let trimmed = val.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                let dl = self
+                    .http
+                    .get(trimmed)
+                    .send()
+                    .await
+                    .map_err(|e| redact_secrets(&format!("下载自定义生图 URL 失败: {e}"), &key_slice))?;
+                if !dl.status().is_success() {
+                    return Err(format!("下载自定义生图 URL 失败（HTTP {}）", dl.status().as_u16()));
+                }
+                dl.bytes()
+                    .await
+                    .map_err(|e| format!("读取自定义生图字节流失败: {e}"))?
+                    .to_vec()
+            } else {
+                let clean = trimmed
+                    .split_once("base64,")
+                    .map(|(_, rhs)| rhs)
+                    .unwrap_or(trimmed)
+                    .trim();
+                B64.decode(clean)
+                    .map_err(|e| format!("IMAGEGEN_CUSTOM_BAD_BASE64: {e}"))?
+            }
+        };
+
+        let fmt = detect_image_format(&bytes);
+        Ok(ImageGenOutput {
+            bytes,
+            ext: fmt.ext.to_string(),
+            size,
+            model: format!("custom:{model}"),
+        })
+    }
+
+    async fn extract_image_bytes_from_openai_json(
+        &self,
+        json_body: &Value,
+        key_slice: &[&str],
+    ) -> Result<Vec<u8>, String> {
+        let first = json_body
+            .get("data")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .ok_or_else(|| "生图接口响应缺少 data[0]".to_string())?;
+
+        if let Some(b64) = first.get("b64_json").and_then(Value::as_str) {
+            let clean = b64
+                .split_once("base64,")
+                .map(|(_, rhs)| rhs)
+                .unwrap_or(b64)
+                .trim();
+            B64.decode(clean)
+                .map_err(|e| format!("解码 b64_json 失败: {e}"))
+        } else if let Some(url) = first.get("url").and_then(Value::as_str) {
+            let dl = self
+                .http
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| redact_secrets(&format!("下载生图 URL 失败: {e}"), key_slice))?;
+            if !dl.status().is_success() {
+                return Err(format!("下载生图 URL 失败（HTTP {}）", dl.status().as_u16()));
+            }
+            dl.bytes()
+                .await
+                .map_err(|e| format!("读取生图字节流失败: {e}"))
+                .map(|b| b.to_vec())
+        } else {
+            Err("生图接口既未返回 b64_json 也未返回 url".to_string())
+        }
+    }
+
+    /// 调用 OpenAI 兼容 `/v1/images/generations` 或 `/v1/images/edits` 生成图片字节流。
+    async fn generate_openai(
+        &self,
+        cfg: &AurabotConfig,
+        req: &ImageGenRequest,
+        aurabot_dir: Option<&Path>,
+    ) -> Result<ImageGenOutput, String> {
+        let ig = &cfg.image_gen;
         let base = ig.base_url.trim().trim_end_matches('/');
         if base.is_empty() {
             return Err("未配置 imageGen.baseUrl".to_string());
@@ -1191,51 +1815,18 @@ impl ImageGenClient {
             .await
             .map_err(|e| redact_secrets(&format!("读取生图响应失败: {e}"), &key_slice))?;
         if !status.is_success() {
+            let preview: String = text.chars().take(300).collect();
             return Err(redact_secrets(
-                &format!(
-                    "生图接口返回 HTTP {}: {}",
-                    status.as_u16(),
-                    &text[..text.len().min(300)]
-                ),
+                &format!("生图接口返回 HTTP {}: {preview}", status.as_u16()),
                 &key_slice,
             ));
         }
 
         let json_body: Value =
             serde_json::from_str(&text).map_err(|e| format!("解析生图 JSON 失败: {e}"))?;
-        let first = json_body
-            .get("data")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .ok_or_else(|| "生图接口响应缺少 data[0]".to_string())?;
-
-        let bytes =
-            if let Some(b64) = first.get("b64_json").and_then(Value::as_str) {
-                let clean = b64
-                    .split_once("base64,")
-                    .map(|(_, rhs)| rhs)
-                    .unwrap_or(b64)
-                    .trim();
-                B64.decode(clean)
-                    .map_err(|e| format!("解码 b64_json 失败: {e}"))?
-            } else if let Some(url) = first.get("url").and_then(Value::as_str) {
-                let dl =
-                    self.http.get(url).send().await.map_err(|e| {
-                        redact_secrets(&format!("下载生图 URL 失败: {e}"), &key_slice)
-                    })?;
-                if !dl.status().is_success() {
-                    return Err(format!(
-                        "下载生图 URL 失败（HTTP {}）",
-                        dl.status().as_u16()
-                    ));
-                }
-                dl.bytes()
-                    .await
-                    .map_err(|e| format!("读取生图字节流失败: {e}"))?
-                    .to_vec()
-            } else {
-                return Err("生图接口既未返回 b64_json 也未返回 url".to_string());
-            };
+        let bytes = self
+            .extract_image_bytes_from_openai_json(&json_body, &key_slice)
+            .await?;
 
         let fmt = detect_image_format(&bytes);
         Ok(ImageGenOutput {
@@ -1289,4 +1880,32 @@ impl ImageGenClient {
         cooldown.record_non_owner_draw(chat, perm.is_owner_turn, now_ms);
         Ok(saved_path)
     }
+}
+
+fn custom_percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn lookup_json_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cur = root;
+    for raw_seg in path.split('.') {
+        let seg = raw_seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if let Ok(idx) = seg.parse::<usize>() {
+            cur = cur.get(idx)?;
+        } else {
+            cur = cur.get(seg)?;
+        }
+    }
+    Some(cur)
 }

@@ -37,7 +37,8 @@ use agent_soul_aurabot::chat::outbound_guard::{
 };
 use agent_soul_aurabot::chat::title_filter::{TitleFilter, TitleLookup};
 use agent_soul_aurabot::companion::{
-    turn_ref_image_exists, ImageGenClient, MemoryFileEntry, MoodStore, TurnRefImageInfo,
+    turn_ref_image_exists, ImageGenClient, MemoryFileEntry, MemoryFileStore, StickerItem,
+    StickerLibrary, TurnRefImageInfo, UnifiedEmotionStore,
 };
 use agent_soul_aurabot::config::AurabotConfig;
 use agent_soul_aurabot::http_api::AurabotApiState;
@@ -52,6 +53,9 @@ use agent_soul_aurabot::presence_bridge::{
     PublicPresenceConfig, PRESENCE_OWNER_RUST_CONNECTOR,
 };
 use agent_soul_aurabot::snowluma::{check_webui, check_webui_with_timeout, detect_install};
+use agent_soul_aurabot::voice::{
+    download_audio_bytes, transcribe_audio_http, DEFAULT_SENSEVOICE_ASR_URL,
+};
 use agent_soul_aurabot::storage::AurabotStorage;
 use agent_soul_aurabot::ws_rfc6455::{
     ReconnectPolicy, WsAuthMode, WsClient, WsClientOptions, WsMessage,
@@ -2459,9 +2463,135 @@ impl AurabotRuntimeState {
             }
         }
 
-        // 7. 若入站消息带有引用回复 `reply_id`，尝试短超时拉取被引用消息的图片与简短文本摘要
+        // 7b. P0-4 ASR: 入站 QQ 语音段（record）转写（SenseVoice HTTP + 可选 Core /api/companion/asr 回退，失败诚实降级）
         let mut merged_text = msg.text.clone();
         let mut merged_images = msg.images.clone();
+        if !msg.records.is_empty() && cfg.voice.asr {
+            let asr_notes = self.transcribe_inbound_records(cfg, &msg.records).await;
+            for note in asr_notes {
+                if merged_text.trim().is_empty() {
+                    merged_text = note;
+                } else {
+                    merged_text = format!("{merged_text}\n{note}");
+                }
+            }
+        } else if !msg.records.is_empty() {
+            let hint = "[语音消息：ASR 已关闭，未能转写]";
+            if merged_text.trim().is_empty() {
+                merged_text = hint.to_string();
+            } else {
+                merged_text = format!("{merged_text}\n{hint}");
+            }
+        }
+
+        // 7c. Tier 1: forward.expand_early 早期合并转发摘要展开
+        if cfg.forward.expand_early && !msg.forwards.is_empty() {
+            let client = self.onebot.current();
+            for fid in msg.forwards.iter().take(2) {
+                let expanded = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    client.call_action("get_forward_msg", json!({ "id": fid }), Some(Duration::from_secs(3))),
+                )
+                .await;
+                if let Ok(Ok(val)) = expanded {
+                    if let Some(messages) = val.get("messages").and_then(Value::as_array) {
+                        let preview: Vec<String> = messages
+                            .iter()
+                            .take(6)
+                            .filter_map(|m| {
+                                let sender = m
+                                    .get("sender")
+                                    .and_then(|s| s.get("nickname"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("成员");
+                                let content = m
+                                    .get("content")
+                                    .or_else(|| m.get("raw_message"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                (!content.is_empty()).then(|| format!("{sender}: {content}"))
+                            })
+                            .collect();
+                        if !preview.is_empty() {
+                            merged_text = format!(
+                                "{merged_text}\n[合并转发的聊天记录]\n{}",
+                                preview.join("\n")
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7d. Tier 1: stickers.collect 自动采集入库（尊重来源范围与上限）
+        if cfg.stickers.enabled && cfg.stickers.collect && !msg.stickers.is_empty() {
+            let scope_ok = match cfg.stickers.collect_from.as_str() {
+                "all" => true,
+                "whitelist" => access.allowed,
+                _ => access.is_owner,
+            };
+            let chat_ok = if msg.kind == ChatKind::Group {
+                cfg.stickers.from_groups
+            } else {
+                cfg.stickers.from_private
+            };
+            if scope_ok && chat_ok {
+                let stickers_dir = self.aurabot_dir.join("stickers");
+                let mut lib = StickerLibrary::load(&stickers_dir);
+                if lib.len() < cfg.stickers.max_library {
+                    let mut changed = false;
+                    for st in &msg.stickers {
+                        let key = st
+                            .emoji_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                let f = st.file.trim();
+                                (!f.is_empty()).then_some(f)
+                            });
+                        let Some(id_key) = key else { continue };
+                        let tag = st
+                            .summary
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && *s != "[表情包]")
+                            .unwrap_or("收藏");
+                        lib.upsert(StickerItem {
+                            md5: id_key.to_string(),
+                            file: st.file.clone(),
+                            name: tag.to_string(),
+                            tags: vec![tag.to_string()],
+                            uses: 0,
+                            at: now,
+                            from: Some(if access.is_owner {
+                                "owner".to_string()
+                            } else {
+                                "chat".to_string()
+                            }),
+                            summary: st.summary.clone(),
+                            ..Default::default()
+                        });
+                        changed = true;
+                        if lib.len() >= cfg.stickers.max_library {
+                            break;
+                        }
+                    }
+                    if changed {
+                        let _ = lib.save();
+                    }
+                }
+            }
+        }
+
+        // 7e. 统一情绪收敛：观察用户入站文本微调 Core 情绪 SSOT (companion-mood.json)
+        if cfg.mood.enabled && !merged_text.trim().is_empty() {
+            let emotion_store = UnifiedEmotionStore::for_aurabot_dir(&self.aurabot_dir);
+            let _ = emotion_store.observe(&merged_text, cfg.mood.half_life_hours, now);
+        }
+
+        // 7f. 若入站消息带有引用回复 `reply_id`，尝试短超时拉取被引用消息的图片与简短文本摘要
         if let Some(ref reply_id) = msg.reply_id {
             if let Some((quoted_summary, quoted_images)) = self.fetch_reply_context(reply_id).await
             {
@@ -2524,8 +2654,8 @@ impl AurabotRuntimeState {
             .map(|p| p.id)
             .collect();
         let mood_label_opt = if cfg.mood.enabled {
-            let mood_store = MoodStore::new(self.aurabot_dir.join("mood.json"));
-            Some(mood_store.snapshot(cfg, now_ms).label)
+            let emotion_store = UnifiedEmotionStore::for_aurabot_dir(&self.aurabot_dir);
+            Some(emotion_store.snapshot(cfg, now_ms).label)
         } else {
             None
         };
@@ -2669,6 +2799,191 @@ impl AurabotRuntimeState {
         }
     }
 
+    /// P0-4 ASR：将入站 QQ `record` 语音段转写为文本（SenseVoice HTTP + 可选 Core `/api/companion/asr` 回退；失败诚实降级）。
+    async fn transcribe_inbound_records(
+        &self,
+        cfg: &AurabotConfig,
+        records: &[InboundMediaSegment],
+    ) -> Vec<String> {
+        let mut out = Vec::with_capacity(records.len());
+        let sensevoice_url = std::env::var("AURABOT_SENSEVOICE_ASR_URL")
+            .or_else(|_| std::env::var("AURABOT_LOCAL_ASR_URL"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_SENSEVOICE_ASR_URL.to_string());
+        let prefer_cloud = cfg.voice.cloud_asr_prefer.eq_ignore_ascii_case("cloud");
+
+        for rec in records.iter().take(2) {
+            let bytes = match self.download_inbound_record_bytes(rec).await {
+                Ok(b) if !b.is_empty() => b,
+                Ok(_) => {
+                    out.push("[语音消息：音频数据为空，未能转写]".to_string());
+                    continue;
+                }
+                Err(err) => {
+                    self.api_state.log_event(
+                        "warn",
+                        "asr",
+                        "ASR_FETCH_ERR",
+                        &format!("拉取 QQ 语音字节失败: {err}"),
+                        None,
+                    );
+                    out.push(format!("[语音消息：拉取音频失败（{err}）]"));
+                    continue;
+                }
+            };
+
+            let primary = if prefer_cloud {
+                self.try_core_asr_fallback(&bytes).await
+            } else {
+                transcribe_audio_http(&sensevoice_url, &bytes)
+                    .await
+                    .map(|r| r.text)
+                    .map_err(|e| e.to_string())
+            };
+
+            match primary {
+                Ok(text) if !text.trim().is_empty() => {
+                    out.push(format!("[语音转写] {}", text.trim()));
+                }
+                primary_res => {
+                    let first_err = match primary_res {
+                        Ok(_) => "空转写结果".to_string(),
+                        Err(e) => e,
+                    };
+                    let secondary = if prefer_cloud {
+                        transcribe_audio_http(&sensevoice_url, &bytes)
+                            .await
+                            .map(|r| r.text)
+                            .map_err(|e| e.to_string())
+                    } else {
+                        self.try_core_asr_fallback(&bytes).await
+                    };
+                    match secondary {
+                        Ok(text) if !text.trim().is_empty() => {
+                            out.push(format!("[语音转写] {}", text.trim()));
+                        }
+                        secondary_res => {
+                            let second_err = match secondary_res {
+                                Ok(_) => "空转写结果".to_string(),
+                                Err(e) => e,
+                            };
+                            self.api_state.log_event(
+                                "warn",
+                                "asr",
+                                "ASR_DEGRADED",
+                                &format!(
+                                    "语音转写双通道均失败: primary={first_err}; fallback={second_err}"
+                                ),
+                                None,
+                            );
+                            out.push(format!(
+                                "[语音消息：转写失败（主通道: {first_err}；回退: {second_err}）]"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    async fn download_inbound_record_bytes(
+        &self,
+        rec: &InboundMediaSegment,
+    ) -> Result<Vec<u8>, String> {
+        const MAX_AUDIO_BYTES: usize = 10 * 1024 * 1024;
+        if let Some(ref url) = rec.url {
+            let trimmed = url.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                return download_audio_bytes(trimmed, MAX_AUDIO_BYTES)
+                    .await
+                    .map_err(|e| e.to_string());
+            }
+        }
+        let file = rec.file.trim();
+        if !file.is_empty() {
+            let client = self.onebot.current();
+            if let Ok(Ok(data)) = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.call_action("get_record", json!({ "file": file, "out_format": "wav" }), Some(Duration::from_secs(5))),
+            )
+            .await
+            {
+                if let Some(local_path) = data.get("file").and_then(Value::as_str) {
+                    if let Ok(b) = tokio::fs::read(local_path).await {
+                        if b.len() <= MAX_AUDIO_BYTES {
+                            return Ok(b);
+                        }
+                        return Err("audio_too_large".to_string());
+                    }
+                }
+            }
+        }
+        Err("no_accessible_record_source".to_string())
+    }
+
+    async fn try_core_asr_fallback(&self, wav_bytes: &[u8]) -> Result<String, String> {
+        let base = self.core_url.read().clone();
+        let trimmed = base.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Err("core_url_empty".to_string());
+        }
+        let endpoint = format!("{trimmed}/api/companion/asr");
+        let parsed = parse_loopback_http_url(&endpoint)?;
+        let mut req_builder = http::Request::builder()
+            .method(Method::POST)
+            .uri(&parsed.path_and_query)
+            .header("host", &parsed.host_header)
+            .header("content-type", "audio/wav")
+            .header("accept", "application/json")
+            .header("content-length", wav_bytes.len().to_string());
+        if let Some(tok) = self.read_core_auth_token() {
+            if !tok.is_empty() {
+                req_builder = req_builder.header("x-soul-token", tok);
+            }
+        }
+        let req = req_builder
+            .body(Full::new(Bytes::from(wav_bytes.to_vec())))
+            .map_err(|e| format!("build_req_err:{e}"))?;
+        let stream = connect_loopback(&parsed, Duration::from_secs(5)).await?;
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| format!("handshake_err:{e}"))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let resp = tokio::time::timeout(Duration::from_secs(20), sender.send_request(req))
+            .await
+            .map_err(|_| "core_asr_timeout".to_string())?
+            .map_err(|e| format!("core_asr_send_err:{e}"))?;
+        let status = resp.status();
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| format!("core_asr_body_err:{e}"))?
+            .to_bytes();
+        if !status.is_success() {
+            return Err(format!("core_asr_http_{}", status.as_u16()));
+        }
+        let v: Value =
+            serde_json::from_slice(&body).map_err(|e| format!("core_asr_bad_json:{e}"))?;
+        if v.get("ok").and_then(Value::as_bool) == Some(false) {
+            return Err(v
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("core_asr_rejected")
+                .to_string());
+        }
+        Ok(v.get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string())
+    }
+
     fn append_memory_note(
         &self,
         chat_id: &str,
@@ -2677,15 +2992,8 @@ impl AurabotRuntimeState {
         text: &str,
         now_ms: u64,
     ) {
-        let mem_path = self.aurabot_dir.join("memories.json");
-        let mut items: Vec<MemoryFileEntry> = fs::read_to_string(&mem_path)
-            .ok()
-            .and_then(|raw| {
-                let clean = raw.trim_start_matches('\u{FEFF}');
-                serde_json::from_str::<Vec<MemoryFileEntry>>(clean).ok()
-            })
-            .unwrap_or_default();
-        items.push(MemoryFileEntry {
+        let store = MemoryFileStore::new(self.aurabot_dir.join("memories.json"));
+        let _ = store.append_entry(MemoryFileEntry {
             id: format!("mem_{now_ms}"),
             text: text.trim().to_string(),
             tags: vec!["remember".to_string()],
@@ -2697,15 +3005,6 @@ impl AurabotRuntimeState {
             invalid_at: None,
             extra: Default::default(),
         });
-        if let Some(parent) = mem_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(body) = serde_json::to_string_pretty(&items) {
-            let tmp = mem_path.with_extension("json.tmp");
-            if fs::write(&tmp, format!("{body}\n")).is_ok() {
-                let _ = fs::rename(&tmp, &mem_path);
-            }
-        }
     }
 
     fn next_unit_rand(&self, now_ms: u64) -> f64 {

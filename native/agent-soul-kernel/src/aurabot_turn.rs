@@ -27,8 +27,8 @@ use agent_soul_aurabot::chat::outbound_guard::{
 use agent_soul_aurabot::chat::reply_parser::{parse_reply, ReplyAction, ReplyParseOptions};
 use agent_soul_aurabot::companion::{
     default_character_ref_prompt, load_character_ref_images, load_turn_ref_image_by_token,
-    persist_turn_ref_images, ImageGenRequest, MemoryFileStore, MoodStore, ReferenceImageInput,
-    StickerLibrary, TurnRefImageInfo,
+    persist_turn_ref_images, DiaryEntry, DiaryStore, ImageGenRequest, MemoryFileStore,
+    ReferenceImageInput, StickerLibrary, TurnRefImageInfo, UnifiedEmotionStore,
 };
 use agent_soul_aurabot::config::{redact_secrets, AurabotConfig};
 use agent_soul_aurabot::media::{
@@ -1442,18 +1442,57 @@ pub fn spawn_background_loops(
     });
 
     // 2. 10s Outbox 补发 + SnowLuma WebUI 状态轻探活循环
-    let rt_outbox = runtime;
+    let rt_outbox = runtime.clone();
+    let mut sd_outbox = shutdown_rx.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(OUTBOX_FLUSH_INTERVAL_SECS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    if *shutdown_rx.borrow() {
+                    if *sd_outbox.borrow() {
                         break;
                     }
                     let _ = flush_outbox(&rt_outbox).await;
                     rt_outbox.refresh_snowluma_probe_bg().await;
+                }
+                changed = sd_outbox.changed() => {
+                    if changed.is_err() || *sd_outbox.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    // 3. 60s Tier 1 定时调度循环：
+    //    - MemoryFileStore::consolidate（按 memory.consolidate_times 触发，尊重 cost.off_peak）
+    //    - DiaryStore::save（消费统一情绪状态 SSOT，遵守 window_start/end、times_per_day、min_gap_minutes）
+    //    - speak_up 主动搭话（遵守 awake_from/awake_to、idle_minutes、min_interval_minutes、max_per_day、情绪低落抑制）
+    let rt_sched = runtime;
+    tokio::spawn(async move {
+        let mut last_consolidate_slot: Option<String> = None;
+        let mut speak_up_day: String = String::new();
+        let mut speak_up_count_today: u32 = 0;
+        let mut last_speak_up_ms: u64 = 0;
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // 跳过启动瞬间首跳，避免冷启动抢 IO
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    run_tier1_scheduler_tick(
+                        &rt_sched,
+                        now_millis(),
+                        &mut last_consolidate_slot,
+                        &mut speak_up_day,
+                        &mut speak_up_count_today,
+                        &mut last_speak_up_ms,
+                    ).await;
                 }
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
@@ -1463,6 +1502,222 @@ pub fn spawn_background_loops(
             }
         }
     });
+}
+
+fn local_day_hhmm_hour(now_ms: u64) -> (String, String, u8, u32) {
+    // 简化 UTC+8 本地墙钟计算（零额外 crate 依赖，避免在 kernel 新增 chrono）
+    let cst_secs = (now_ms / 1000) + 8 * 3600;
+    let day_num = cst_secs / 86_400;
+    let sec_of_day = cst_secs % 86_400;
+    let hour = (sec_of_day / 3600) as u8;
+    let min = ((sec_of_day % 3600) / 60) as u8;
+    let mins_of_day = (hour as u32) * 60 + (min as u32);
+    (
+        format!("d{day_num}"),
+        format!("{hour:02}:{min:02}"),
+        hour,
+        mins_of_day,
+    )
+}
+
+fn parse_hhmm_minutes(hhmm: &str, default_mins: u32) -> u32 {
+    if let Some((h, m)) = hhmm.trim().split_once(':') {
+        if let (Ok(hh), Ok(mm)) = (h.parse::<u32>(), m.parse::<u32>()) {
+            if hh <= 23 && mm <= 59 {
+                return hh * 60 + mm;
+            }
+        }
+    }
+    default_mins
+}
+
+fn is_off_peak_hour(hour: u8) -> bool {
+    !(8..22).contains(&hour)
+}
+
+fn in_awake_window(hour: u8, from: u8, to: u8) -> bool {
+    if from == to {
+        return true;
+    }
+    if from < to {
+        hour >= from && hour < to
+    } else {
+        hour >= from || hour < to
+    }
+}
+
+async fn run_tier1_scheduler_tick(
+    runtime: &AurabotRuntimeState,
+    now_ms: u64,
+    last_consolidate_slot: &mut Option<String>,
+    speak_up_day: &mut String,
+    speak_up_count_today: &mut u32,
+    last_speak_up_ms: &mut u64,
+) {
+    let cfg = runtime.api_state.config.read().clone();
+    let (day_key, hhmm, hour, mins_of_day) = local_day_hhmm_hour(now_ms);
+    if *speak_up_day != day_key {
+        *speak_up_day = day_key.clone();
+        *speak_up_count_today = 0;
+    }
+
+    // (a) MemoryFileStore::consolidate 定时整合
+    if cfg.memory.enabled && cfg.memory.daily_consolidate {
+        let off_peak_ok = !cfg.cost.off_peak || is_off_peak_hour(hour);
+        if off_peak_ok
+            && cfg
+                .memory
+                .consolidate_times
+                .iter()
+                .any(|t| t.trim() == hhmm)
+        {
+            let slot_key = format!("{day_key}@{hhmm}");
+            if last_consolidate_slot.as_deref() != Some(slot_key.as_str()) {
+                *last_consolidate_slot = Some(slot_key);
+                let mem_store = MemoryFileStore::new(runtime.aurabot_dir.join("memories.json"));
+                if let Ok(report) = mem_store.consolidate(now_ms, 500) {
+                    runtime.api_state.log_event(
+                        "info",
+                        "memory",
+                        "MEMORY_CONSOLIDATED",
+                        &format!(
+                            "定时记忆整合完成（{} -> {}, deduped={}, pruned={}）",
+                            report.before, report.after, report.deduped, report.pruned_expired
+                        ),
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    // 读取统一情绪状态 SSOT（供 Diary 与 speak_up 共同消费）
+    let emotion_store = UnifiedEmotionStore::for_aurabot_dir(&runtime.aurabot_dir);
+    let emotion = emotion_store.snapshot(&cfg, now_ms);
+
+    // (b) DiaryStore::save 定时调度器（消费统一情绪状态）
+    if cfg.diary.enabled && cfg.diary.times_per_day > 0 {
+        let win_start = parse_hhmm_minutes(&cfg.diary.window_start, 10 * 60);
+        let win_end = parse_hhmm_minutes(&cfg.diary.window_end, 23 * 60 + 30);
+        let in_window = mins_of_day >= win_start && mins_of_day <= win_end;
+        if in_window {
+            let diary_store = DiaryStore::new(runtime.aurabot_dir.join("diary.json"));
+            let mut st = diary_store.load();
+            if st.plan.day != day_key {
+                st.plan.day = day_key.clone();
+                st.plan.done.clear();
+            }
+            let last_diary_at = st.history.first().map(|e| e.at).unwrap_or(0);
+            let gap_ok =
+                now_ms.saturating_sub(last_diary_at) >= u64::from(cfg.diary.min_gap_minutes) * 60_000;
+            if (st.plan.done.len() as u32) < cfg.diary.times_per_day && gap_ok {
+                let reason_note = if emotion.reason.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("（因为「{}」）", emotion.reason.trim())
+                };
+                let content = format!(
+                    "今天心情是「{}」（{}分）{}，记下一条陪伴小日记。",
+                    emotion.label, emotion.value, reason_note
+                );
+                let mut entry = DiaryEntry {
+                    at: now_ms,
+                    content: content.clone(),
+                    tid: None,
+                    ok: true,
+                    dry_run: cfg.dry_run,
+                    visibility: Some(cfg.diary.visibility.clone()),
+                    deleted_at: None,
+                    extra: Default::default(),
+                };
+                if !cfg.dry_run && cfg.qzone_social.enabled {
+                    let gw = OneBotOutboxGateway::new(runtime.clone(), OutboundCause::Background);
+                    if let Ok(res) = gw
+                        .act(
+                            "send_qzone_msg",
+                            json!({ "content": content, "visibility": cfg.diary.visibility }),
+                        )
+                        .await
+                    {
+                        entry.tid = res
+                            .get("tid")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                    }
+                }
+                st.plan.done.push(mins_of_day);
+                st.history.insert(0, entry);
+                st.history.truncate(200);
+                if diary_store.save(&st).is_ok() {
+                    runtime.api_state.log_event(
+                        "info",
+                        "diary",
+                        "DIARY_SCHEDULED_SAVED",
+                        &format!(
+                            "定时日记已保存（mood={} {}, dryRun={}）",
+                            emotion.label, emotion.value, cfg.dry_run
+                        ),
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    // (c) speak_up 主动搭话调度器（限流 + 清醒窗口 + 情绪低落抑制）
+    if cfg.enabled
+        && cfg.speak_up.enabled
+        && cfg.speak_up.max_per_day > 0
+        && !cfg.owner_qq.trim().is_empty()
+        && emotion.allow_proactive
+        && in_awake_window(hour, cfg.speak_up.awake_from, cfg.speak_up.awake_to)
+        && *speak_up_count_today < cfg.speak_up.max_per_day
+    {
+        let min_gap_ms = u64::from(cfg.speak_up.min_interval_minutes) * 60_000;
+        let idle_ms = u64::from(cfg.speak_up.idle_minutes) * 60_000;
+        let owner_chat_id = format!("private:{}", cfg.owner_qq.trim());
+        let last_owner_msg_ms = runtime
+            .api_state
+            .hub
+            .recent_history(&owner_chat_id)
+            .into_iter()
+            .rev()
+            .find(|m| !m.is_self)
+            .map(|m| m.timestamp_ms)
+            .unwrap_or(0);
+        let idle_ok =
+            last_owner_msg_ms > 0 && now_ms.saturating_sub(last_owner_msg_ms) >= idle_ms;
+        let interval_ok = now_ms.saturating_sub(*last_speak_up_ms) >= min_gap_ms;
+        if idle_ok && interval_ok {
+            let line = if emotion.value >= 75 {
+                "在忙吗？我刚才突然想到你，来打个招呼呀~"
+            } else {
+                "有一会儿没说话啦，休息一下喝口水吧。"
+            };
+            let gw = OneBotOutboxGateway::new(runtime.clone(), OutboundCause::Background);
+            let segs = [OneBotSegment::text(line)];
+            let outcome = gw
+                .dispatch_segments_honest(&owner_chat_id, &segs, "[主动搭话]")
+                .await;
+            if matches!(
+                outcome,
+                OutboundDeliveryResult::Sent { .. } | OutboundDeliveryResult::DryRun
+            ) {
+                *last_speak_up_ms = now_ms;
+                *speak_up_count_today = speak_up_count_today.saturating_add(1);
+                runtime.api_state.log_event(
+                    "info",
+                    "speak_up",
+                    "SPEAK_UP_TRIGGERED",
+                    &format!(
+                        "主动搭话触发（count={}/{}, dryRun={}）",
+                        *speak_up_count_today, cfg.speak_up.max_per_day, cfg.dry_run
+                    ),
+                    None,
+                );
+            }
+        }
+    }
 }
 
 /// 对同一 `chat_id` 串行执行、跨聊天受信号量有界并发执行的回合处理器。
@@ -1683,9 +1938,9 @@ fn build_dynamic_context_from_dir(
 ) -> String {
     let mut sections: Vec<String> = Vec::with_capacity(2);
 
-    // 心情行
-    let mood_store = MoodStore::new(aurabot_dir.join("mood.json"));
-    let mood_line = mood_store.context_line(cfg, now_ms);
+    // 统一情绪行（Core SSOT: companion-mood.json）
+    let emotion_store = UnifiedEmotionStore::for_aurabot_dir(aurabot_dir);
+    let mood_line = emotion_store.context_line(cfg, now_ms);
     if !mood_line.trim().is_empty() {
         sections.push(mood_line.trim().to_string());
     }
@@ -2297,6 +2552,21 @@ fn build_core_turn_payload(
         "img2imgEnabled": draw_ready && cfg.image_gen.img2img,
         "hasCharacterRef": has_character_ref,
         "turnRefImages": turn_ref_images,
+        "approvalViaQq": cfg.approval_via_qq,
+        "approvalNotify": cfg.approval_notify,
+        "approvalTimeoutSec": cfg.approval_timeout_sec,
+        "costOffPeak": cfg.cost.off_peak,
+        "forwardExpandEarly": cfg.forward.expand_early,
+        "forwardExpandHistory": cfg.forward.expand_history,
+        "profilePerms": cfg.profile_perms,
+        "subagentBackground": cfg.subagent_background,
+        "localSlots": {
+            "image": cfg.local.image,
+            "tts": cfg.local.tts,
+            "asr": cfg.local.asr,
+            "song": cfg.local.song,
+            "video": cfg.local.video,
+        },
     })
 }
 
@@ -2763,6 +3033,41 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
         }
     }
 
+    // Tier 1: stickers.react / react_chance / react_max_per_hour 概率表情回应（仅在未显式发过表情且本回合已成功送达文本时触发）
+    let sent_sticker_already = delivered_parts.iter().any(|p| p.starts_with("[表情:"));
+    if delivered_any
+        && !sent_sticker_already
+        && cfg.stickers.enabled
+        && cfg.stickers.react
+        && cfg.stickers.react_chance > 0.0
+        && cfg.stickers.react_max_per_hour > 0
+    {
+        let now_ms = now_millis();
+        let roll = ((now_ms % 10_000) as f64) / 10_000.0;
+        if roll < cfg.stickers.react_chance && allow_sticker_react_hourly(now_ms, cfg.stickers.react_max_per_hour) {
+            let mut lib = StickerLibrary::load(&stickers_dir);
+            if let Some(found) = lib.find_best(&resp.reply).cloned() {
+                let full_path = lib.resolve_file_path(&found);
+                if full_path.exists() {
+                    let segs = [OneBotSegment::image(path_to_file_url(&full_path))];
+                    if let OutboundDeliveryResult::Sent { message_id: mid, .. } = gateway
+                        .dispatch_segments_honest(
+                            &turn.chat.chat_id,
+                            &segs,
+                            &format!("[表情:{}]", found.name),
+                        )
+                        .await
+                    {
+                        last_mid = mid.or(last_mid);
+                        delivered_parts.push(format!("[表情:{}]", found.name));
+                        lib.record_use(&found.md5, now_ms);
+                        let _ = lib.save();
+                    }
+                }
+            }
+        }
+    }
+
     if delivered_any && !delivered_parts.is_empty() {
         let combined = delivered_parts.join("\n");
         let _ = runtime.api_state.storage.append_chat_log(
@@ -2777,6 +3082,21 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
     }
 
     delivered_any
+}
+
+fn allow_sticker_react_hourly(now_ms: u64, max_per_hour: u32) -> bool {
+    use std::sync::Mutex;
+    static TIMESTAMPS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    let Ok(mut guard) = TIMESTAMPS.lock() else {
+        return false;
+    };
+    let cutoff = now_ms.saturating_sub(3_600_000);
+    guard.retain(|&ts| ts >= cutoff);
+    if guard.len() >= max_per_hour as usize {
+        return false;
+    }
+    guard.push(now_ms);
+    true
 }
 
 fn strip_verbatim_disk_prefix(path: PathBuf) -> Result<PathBuf, String> {
@@ -3484,13 +3804,12 @@ mod tests {
         .expect("cfg");
 
         let now = now_millis();
-        // 写入动态心情与长期记忆
+        // 写入统一情绪状态与长期记忆（Core SSOT: companion-mood.json）
         std::fs::write(
-            tmp.join("mood.json"),
+            tmp.join("companion-mood.json"),
             json!({
-                "valence": 0.65,
-                "energy": 0.72,
-                "updatedAt": now,
+                "value": 82,
+                "at": now,
                 "reason": "今天阳光很好"
             })
             .to_string(),

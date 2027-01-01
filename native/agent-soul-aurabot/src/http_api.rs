@@ -40,10 +40,13 @@ use crate::chat::group_policy::{
 use crate::chat::hub::ChatHub;
 use crate::chat::outbound_guard::clean_outbound_text;
 use crate::chat::title_filter::TitleFilter;
-use crate::companion::{load_turn_ref_image_by_token, DiaryStore, MoodStore, StickerLibrary};
+use crate::companion::{
+    load_turn_ref_image_by_token, resolve_unified_mood_path, DiaryStore, StickerLibrary,
+    UnifiedEmotionStore,
+};
 use crate::config::{pre_normalize_config_json, redact_secrets, AurabotConfig, TitleFilterConfig};
 use crate::onebot::{now_millis, OneBotClient, OneBotEvent, OneBotSegment, OneBotSender};
-use crate::persona::{safe_persona_id, PersonaDoc, PersonaStore};
+use crate::persona::{safe_persona_id, CapabilityHealth, PersonaDoc, PersonaStore};
 use crate::runtime_log::RuntimeLogStore;
 use crate::snowluma::{check_webui, detect_install, probe_onebot_config, SnowLumaManager};
 use crate::storage::AurabotStorage;
@@ -243,8 +246,10 @@ pub fn api_subrouter(state: Arc<AurabotApiState>) -> Router {
         .route("/turn-ref", get(get_turn_ref_by_query))
         .route("/modules", get(get_modules))
         .route("/modules/reload", post(post_modules_reload))
-        .route("/mood", get(get_mood))
+        .route("/mood", get(get_mood).post(post_mood_nudge))
+        .route("/mood/nudge", post(post_mood_nudge))
         .route("/diary", get(get_diary))
+        .route("/capabilities", get(get_capabilities))
         .route("/tts/test", post(post_tts_test))
         .with_state(state)
 }
@@ -1687,60 +1692,219 @@ fn build_native_modules_list(cfg: &AurabotConfig) -> Vec<Value> {
     let module_enabled = |id: &str, default_on: bool| -> bool {
         cfg.modules.get(id).map(|m| m.enabled).unwrap_or(default_on)
     };
-    let defs: &[(&str, &str, &str, bool)] = &[
-        ("inbound", "入站事件解析器", "chat", true),
-        ("access", "白名单与四档权限控制", "chat", true),
-        ("commands", "QQ 斜杠命令引擎", "chat", true),
+    let health = CapabilityHealth::probe_from_config(cfg);
+    let slot_status = |enabled: bool, env_key: &str| -> (bool, &'static str) {
+        if !enabled {
+            return (false, "disabled");
+        }
+        let has_url = std::env::var(env_key)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        if has_url {
+            (true, "ready")
+        } else {
+            (true, "unconfigured")
+        }
+    };
+    let (li_on, li_st) = slot_status(cfg.local.image, "AURABOT_LOCAL_IMAGE_URL");
+    let (lt_on, lt_st) = slot_status(cfg.local.tts, "AURABOT_LOCAL_TTS_URL");
+    let (la_on, la_st) = slot_status(cfg.local.asr, "AURABOT_LOCAL_ASR_URL");
+    let (ls_on, ls_st) = slot_status(cfg.local.song, "AURABOT_LOCAL_SONG_URL");
+    let (lv_on, lv_st) = slot_status(cfg.local.video, "AURABOT_LOCAL_VIDEO_URL");
+
+    let defs: &[(&str, &str, &str, bool, &str)] = &[
+        ("inbound", "入站事件解析器", "chat", true, "ready"),
+        ("access", "白名单与四档权限控制", "chat", true, "ready"),
+        ("commands", "QQ 斜杠命令引擎", "chat", true, "ready"),
         (
             "title-filter",
             "鱼头衔双冷却防互刷",
             "chat",
             cfg.title_filter.enabled,
+            if cfg.title_filter.enabled {
+                "ready"
+            } else {
+                "disabled"
+            },
         ),
-        ("group-policy", "群聊策略与单群覆盖", "chat", true),
-        ("reply-parser", "回复气泡与多媒体拆分", "chat", true),
-        ("outbound-guard", "出站防泄露与乒乓链斩断", "chat", true),
+        ("group-policy", "群聊策略与单群覆盖", "chat", true, "ready"),
+        ("reply-parser", "回复气泡与多媒体拆分", "chat", true, "ready"),
+        ("outbound-guard", "出站防泄露与乒乓链斩断", "chat", true, "ready"),
         (
             "voice",
-            "语音合成与转写（BreezeBlue/HTTP/ASR）",
+            "语音合成与转写（10 引擎 TTS + SenseVoice/Core ASR）",
             "media",
             cfg.voice.enabled,
+            if !cfg.voice.enabled {
+                "disabled"
+            } else if health.voice_ready {
+                "ready"
+            } else {
+                "unconfigured"
+            },
         ),
         (
             "imagegen",
-            "生图与大图防 ECONNRESET 管线",
+            "生图（openai/custom/codex/local.image）",
             "media",
             cfg.image_gen.enabled || cfg.local.image,
+            if !(cfg.image_gen.enabled || cfg.local.image) {
+                "disabled"
+            } else if health.imagegen_ready {
+                "ready"
+            } else {
+                "unconfigured"
+            },
         ),
         (
             "stickers",
-            "本地表情库（stickers/index.json）",
+            "本地表情库（采集与概率回应）",
             "companion",
             cfg.stickers.enabled,
+            if cfg.stickers.enabled {
+                "ready"
+            } else {
+                "disabled"
+            },
         ),
-        ("mood", "心情半衰期衰减引擎", "companion", cfg.mood.enabled),
-        ("diary", "QQ 空间日记账本", "companion", cfg.diary.enabled),
-        ("memory", "轻量索引记忆库", "companion", cfg.memory.enabled),
+        (
+            "mood",
+            "统一情绪状态机桥接（Core SSOT）",
+            "companion",
+            cfg.mood.enabled,
+            if cfg.mood.enabled {
+                "ready"
+            } else {
+                "disabled"
+            },
+        ),
+        (
+            "diary",
+            "日记定时调度器（消费统一情绪状态）",
+            "companion",
+            cfg.diary.enabled,
+            if cfg.diary.enabled {
+                "ready"
+            } else {
+                "disabled"
+            },
+        ),
+        (
+            "memory",
+            "轻量索引记忆库与定时整合",
+            "companion",
+            cfg.memory.enabled,
+            if cfg.memory.enabled {
+                "ready"
+            } else {
+                "disabled"
+            },
+        ),
+        (
+            "speak-up",
+            "主动搭话调度器（限流与安静时段）",
+            "companion",
+            cfg.speak_up.enabled,
+            if cfg.speak_up.enabled {
+                "ready"
+            } else {
+                "disabled"
+            },
+        ),
+        (
+            "approval",
+            "QQ 审批与超时回退",
+            "core",
+            cfg.approval_via_qq,
+            if cfg.approval_via_qq {
+                "ready"
+            } else {
+                "disabled"
+            },
+        ),
+        (
+            "bili",
+            "B 站匿名只读桥接（bili-builtin.mjs）",
+            "bridge",
+            cfg.bili.enabled,
+            if !cfg.bili.enabled {
+                "disabled"
+            } else if health.bili_ready {
+                "ready"
+            } else {
+                "unconfigured"
+            },
+        ),
+        (
+            "douyin",
+            "抖音只读桥接适配器",
+            "bridge",
+            cfg.douyin.enabled,
+            if !cfg.douyin.enabled {
+                "disabled"
+            } else if health.douyin_ready {
+                "ready"
+            } else {
+                "unconfigured"
+            },
+        ),
+        (
+            "song",
+            "点歌翻唱（local.song 槽位）",
+            "bridge",
+            cfg.song.enabled,
+            if !cfg.song.enabled {
+                "disabled"
+            } else if health.song_ready {
+                "ready"
+            } else {
+                "unconfigured"
+            },
+        ),
+        (
+            "qzone_social",
+            "QQ 空间受控桥接（OneBot/SnowLuma）",
+            "bridge",
+            cfg.qzone_social.enabled,
+            if !cfg.qzone_social.enabled {
+                "disabled"
+            } else if health.qzone_ready {
+                "ready"
+            } else {
+                "disconnected"
+            },
+        ),
+        ("local-image", "本地槽位 local.image", "local", li_on, li_st),
+        ("local-tts", "本地槽位 local.tts", "local", lt_on, lt_st),
+        ("local-asr", "本地槽位 local.asr", "local", la_on, la_st),
+        ("local-song", "本地槽位 local.song", "local", ls_on, ls_st),
+        ("local-video", "本地槽位 local.video", "local", lv_on, lv_st),
         (
             "snowluma",
             "SnowLuma 进程与 QQ 注入管理",
             "gateway",
             cfg.gateway == "snowluma",
+            if cfg.gateway == "snowluma" {
+                "ready"
+            } else {
+                "disabled"
+            },
         ),
-        ("persona", "多节人设卡与社交隔离", "core", true),
-        ("storage", "SQLite 流水与用量账本", "core", true),
+        ("persona", "多节人设卡与社交隔离", "core", true, "ready"),
+        ("storage", "SQLite 流水与用量账本", "core", true, "ready"),
     ];
 
     defs.iter()
-        .map(|&(id, name, category, base_on)| {
+        .map(|&(id, name, category, base_on, base_status)| {
             let enabled = module_enabled(id, base_on);
+            let status = if !enabled { "disabled" } else { base_status };
             json!({
                 "id": id,
                 "name": name,
                 "category": category,
                 "engine": "rust-native",
                 "enabled": enabled,
-                "status": if enabled { "ready" } else { "disabled" },
+                "status": status,
             })
         })
         .collect()
@@ -1757,7 +1921,41 @@ async fn get_modules(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
     }))
 }
 
-async fn post_modules_reload(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ModulesReloadBody {
+    id: Option<String>,
+}
+
+async fn post_modules_reload(
+    State(state): State<Arc<AurabotApiState>>,
+    body: axum::body::Bytes,
+) -> (StatusCode, Json<Value>) {
+    let req: ModulesReloadBody = if body.is_empty() {
+        ModulesReloadBody::default()
+    } else {
+        match serde_json::from_slice::<ModulesReloadBody>(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "code": "INVALID_RELOAD_BODY",
+                        "error": format!("解析 /modules/reload 请求体失败: {err}"),
+                    })),
+                );
+            }
+        }
+    };
+
+    let target_id = req
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
     if let Some(ref path) = state.config_path {
         if path.exists() {
             if let Ok(loaded) = AurabotConfig::load_from_path(path) {
@@ -1765,6 +1963,48 @@ async fn post_modules_reload(State(state): State<Arc<AurabotApiState>>) -> Json<
             }
         }
     }
+
+    if let Some(ref mod_id) = target_id {
+        if mod_id == "title-filter" {
+            state.title_filter.clear();
+        }
+        let cfg = state.config.read();
+        let modules = build_native_modules_list(&cfg);
+        drop(cfg);
+        let found = modules
+            .into_iter()
+            .find(|m| m.get("id").and_then(Value::as_str) == Some(mod_id.as_str()));
+        let Some(module) = found else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "ok": false,
+                    "code": "MODULE_NOT_FOUND",
+                    "moduleId": mod_id,
+                    "error": format!("未找到能力模块: {mod_id}"),
+                })),
+            );
+        };
+        state.log_event(
+            "info",
+            "modules",
+            "MODULE_RELOADED",
+            &format!("已按需重载单个能力模块: {mod_id}"),
+            None,
+        );
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "reloaded": true,
+                "scope": "single",
+                "moduleId": mod_id,
+                "engine": "rust-native",
+                "module": module,
+            })),
+        );
+    }
+
     state.title_filter.clear();
     let cfg = state.config.read();
     let modules = build_native_modules_list(&cfg);
@@ -1773,29 +2013,127 @@ async fn post_modules_reload(State(state): State<Arc<AurabotApiState>>) -> Json<
         "info",
         "modules",
         "MODULES_RELOADED",
-        "已刷新 Rust 原生能力模块状态并清理头衔缓存",
+        "已刷新全部 Rust 原生能力模块状态并清理头衔缓存",
         None,
     );
-    Json(json!({
-        "ok": true,
-        "reloaded": true,
-        "engine": "rust-native",
-        "count": modules.len(),
-        "modules": modules,
-    }))
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "reloaded": true,
+            "scope": "all",
+            "engine": "rust-native",
+            "count": modules.len(),
+            "modules": modules,
+        })),
+    )
 }
 
 async fn get_mood(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
     let cfg = state.config.read().clone();
     let mood_path = state
         .data_dir()
-        .map(|d| d.join("mood.json"))
-        .unwrap_or_else(|| PathBuf::from("mood.json"));
-    let store = MoodStore::new(&mood_path);
+        .map(|d| resolve_unified_mood_path(&d))
+        .unwrap_or_else(|| PathBuf::from("companion-mood.json"));
+    let store = UnifiedEmotionStore::new(&mood_path);
     let snap = store.snapshot(&cfg, now_millis());
     Json(json!({
         "ok": true,
+        "source": snap.source,
         "mood": snap,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct MoodNudgeBody {
+    delta: Option<i32>,
+    reason: Option<String>,
+    text: Option<String>,
+}
+
+async fn post_mood_nudge(
+    State(state): State<Arc<AurabotApiState>>,
+    Json(req): Json<MoodNudgeBody>,
+) -> (StatusCode, Json<Value>) {
+    let cfg = state.config.read().clone();
+    let mood_path = state
+        .data_dir()
+        .map(|d| resolve_unified_mood_path(&d))
+        .unwrap_or_else(|| PathBuf::from("companion-mood.json"));
+    let store = UnifiedEmotionStore::new(&mood_path);
+    let now = now_millis();
+
+    let res = if let Some(delta) = req.delta {
+        let reason = req.reason.as_deref().unwrap_or("api-nudge");
+        store.nudge(delta, reason, cfg.mood.half_life_hours, now).map(Some)
+    } else if let Some(ref text) = req.text {
+        store.observe(text, cfg.mood.half_life_hours, now)
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "code": "MOOD_NUDGE_EMPTY",
+                "error": "需要提供 delta 或 text",
+            })),
+        );
+    };
+
+    match res {
+        Ok(_) => {
+            let snap = store.snapshot(&cfg, now);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "source": snap.source,
+                    "mood": snap,
+                })),
+            )
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "code": "MOOD_WRITE_ERROR",
+                "error": format!("写入统一情绪状态失败: {err}"),
+            })),
+        ),
+    }
+}
+
+async fn get_capabilities(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
+    let cfg = state.config.read().clone();
+    let health = CapabilityHealth::probe_from_config(&cfg);
+    let slot_env = |enabled: bool, key: &str| {
+        let configured = std::env::var(key)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        json!({
+            "enabled": enabled,
+            "configured": configured,
+            "ready": enabled && configured,
+            "envKey": key,
+            "state": if !enabled { "disabled" } else if configured { "ready" } else { "unconfigured" },
+        })
+    };
+    Json(json!({
+        "ok": true,
+        "emotionSource": "agentsoul-core-emotion",
+        "bridges": {
+            "bili": { "enabled": cfg.bili.enabled, "ready": health.bili_ready, "mode": "anonymous-readonly-builtin" },
+            "douyin": { "enabled": cfg.douyin.enabled, "ready": health.douyin_ready, "mode": "readonly-bridge" },
+            "song": { "enabled": cfg.song.enabled, "ready": health.song_ready, "slot": "local.song" },
+            "qzone_social": { "enabled": cfg.qzone_social.enabled, "ready": health.qzone_ready, "mode": "onebot-outbox" },
+        },
+        "localSlots": {
+            "image": slot_env(cfg.local.image, "AURABOT_LOCAL_IMAGE_URL"),
+            "tts": slot_env(cfg.local.tts, "AURABOT_LOCAL_TTS_URL"),
+            "asr": slot_env(cfg.local.asr, "AURABOT_LOCAL_ASR_URL"),
+            "song": slot_env(cfg.local.song, "AURABOT_LOCAL_SONG_URL"),
+            "video": slot_env(cfg.local.video, "AURABOT_LOCAL_VIDEO_URL"),
+        }
     }))
 }
 
@@ -1824,6 +2162,24 @@ struct TtsTestBody {
     engine: Option<String>,
     #[serde(default)]
     voice: Option<String>,
+    #[serde(default)]
+    rate: Option<String>,
+    #[serde(default)]
+    pitch: Option<String>,
+    #[serde(default)]
+    breeze_mode: Option<String>,
+    #[serde(default)]
+    breeze_url: Option<String>,
+    #[serde(default)]
+    breeze_voice_id: Option<String>,
+    #[serde(default)]
+    breeze_voice_id_en: Option<String>,
+    #[serde(default)]
+    breeze_voice_id_ja: Option<String>,
+    #[serde(default)]
+    http_url_template: Option<String>,
+    #[serde(default)]
+    breeze_key_file: Option<String>,
 }
 
 async fn post_tts_test(
@@ -1842,6 +2198,51 @@ async fn post_tts_test(
             if cfg.voice.breeze_voice_id.is_empty() {
                 cfg.voice.breeze_voice_id = v.trim().to_string();
             }
+        }
+    }
+    if let Some(ref r) = req.rate {
+        if !r.trim().is_empty() {
+            cfg.voice.rate = r.trim().to_string();
+        }
+    }
+    if let Some(ref p) = req.pitch {
+        if !p.trim().is_empty() {
+            cfg.voice.pitch = p.trim().to_string();
+        }
+    }
+    if let Some(ref bm) = req.breeze_mode {
+        if !bm.trim().is_empty() {
+            cfg.voice.breeze_mode = bm.trim().to_string();
+        }
+    }
+    if let Some(ref bu) = req.breeze_url {
+        if !bu.trim().is_empty() {
+            cfg.voice.breeze_url = bu.trim().to_string();
+        }
+    }
+    if let Some(ref vid) = req.breeze_voice_id {
+        if !vid.trim().is_empty() {
+            cfg.voice.breeze_voice_id = vid.trim().to_string();
+        }
+    }
+    if let Some(ref vid_en) = req.breeze_voice_id_en {
+        if !vid_en.trim().is_empty() {
+            cfg.voice.breeze_voice_id_en = vid_en.trim().to_string();
+        }
+    }
+    if let Some(ref vid_ja) = req.breeze_voice_id_ja {
+        if !vid_ja.trim().is_empty() {
+            cfg.voice.breeze_voice_id_ja = vid_ja.trim().to_string();
+        }
+    }
+    if let Some(ref tpl) = req.http_url_template {
+        if !tpl.trim().is_empty() {
+            cfg.voice.http_url_template = tpl.trim().to_string();
+        }
+    }
+    if let Some(ref kf) = req.breeze_key_file {
+        if !kf.trim().is_empty() {
+            cfg.voice.breeze_key_file = kf.trim().to_string();
         }
     }
     cfg.normalize();
@@ -1884,12 +2285,14 @@ async fn post_tts_test(
             )
         }
         Err(err) => {
+            let code = err.code();
             let safe_err = redact_secrets(&err.to_string(), &[&cfg.voice.breeze_key_file]);
-            state.log_event("error", "voice", "TTS_TEST_ERR", &safe_err, None);
+            state.log_event("error", "voice", "TTS_TEST_ERR", &safe_err, Some(code));
             (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
                     "ok": false,
+                    "code": code,
                     "error": safe_err,
                 })),
             )
