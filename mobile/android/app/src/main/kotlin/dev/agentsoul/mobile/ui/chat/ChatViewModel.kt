@@ -140,6 +140,35 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     internal val oneLease: StateFlow<TopicLease?> = _oneLease.asStateFlow()
     private val _oneSending = MutableStateFlow(false)
     internal val oneSending: StateFlow<Boolean> = _oneSending.asStateFlow()
+    private val _oneCoreState = MutableStateFlow(OneChatCoreSyncState.Unpaired)
+    internal val oneCoreState: StateFlow<OneChatCoreSyncState> = _oneCoreState.asStateFlow()
+    private val _oneCoreTopics = MutableStateFlow<List<OneChatCoreTopic>>(emptyList())
+    internal val oneCoreTopics: StateFlow<List<OneChatCoreTopic>> = _oneCoreTopics.asStateFlow()
+    private val _oneCoreError = MutableStateFlow<String?>(null)
+    internal val oneCoreError: StateFlow<String?> = _oneCoreError.asStateFlow()
+
+    /**
+     * Prefer paired Core `/api/onechat` snapshot over local-only topics when paired.
+     * Falls back gracefully to read-only local mode when offline or unreachable.
+     */
+    internal fun refreshOneChatCore(coreBaseUrl: String?, deviceToken: String?) {
+        val cleanUrl = coreBaseUrl?.trim().orEmpty()
+        if (cleanUrl.isEmpty()) {
+            _oneCoreState.value = OneChatCoreSyncState.Unpaired
+            _oneCoreTopics.value = emptyList()
+            _oneCoreError.value = null
+            return
+        }
+        _oneCoreState.value = OneChatCoreSyncState.Syncing
+        viewModelScope.launch {
+            val res = OneChatRemoteClient.fetchSnapshot(cleanUrl, deviceToken)
+            _oneCoreState.value = res.state
+            _oneCoreError.value = res.error
+            if (res.state == OneChatCoreSyncState.Synced) {
+                _oneCoreTopics.value = res.topics
+            }
+        }
+    }
     private fun readTopicLabels() = localTopics.all.mapNotNull { (k, v) ->
         (v as? String)?.takeIf { it.isNotBlank() && it.length <= 48 }?.let { k to it }
     }.toMap()

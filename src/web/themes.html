@@ -1625,10 +1625,28 @@
             <textarea class="as-textarea as-mono" id="importJsonText" style="margin-top:6px;min-height:130px;font-size:11.5px" placeholder='{"manifest":{"schema":"agentsoul.theme/v1","id":"my-theme",...}}'></textarea>
           </div>
           <div class="tc-import-preview" id="importPreviewBox"></div>
-          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;flex-wrap:wrap">
+            <button type="button" class="as-btn as-btn-ghost" id="btnAuditImport">三红线预审 (Audit)</button>
+            <button type="button" class="as-btn as-btn-ghost" id="btnCheckRuntimeTheme">检查运行期快照</button>
             <button type="button" class="as-btn as-btn-ghost" id="btnClearImport">清空</button>
             <button type="button" class="as-btn as-btn-primary" id="btnConfirmImport">校验并导入到本地</button>
           </div>
+          <div class="tc-pr-log" id="themeAuditRuntimeResult" style="margin-top:10px;display:none"></div>
+        </div>
+
+        <div class="as-card">
+          <div class="as-card-header">
+            <h2 class="as-card-title">校验 .microrig 活体包</h2>
+            <span class="as-pill info">POST /api/themes/validate-microrig</span>
+          </div>
+          <div class="as-field">
+            <label class="as-label" for="inpMicrorigPath">本机 .microrig 文件路径</label>
+            <input type="text" class="as-input as-mono" id="inpMicrorigPath" placeholder="例如：D:\assets\avatar.microrig">
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px">
+            <button type="button" class="as-btn as-btn-primary" id="btnValidateMicrorig">校验魔数 / CRC / 隐私红线</button>
+          </div>
+          <div class="tc-pr-log" id="microrigValidateResult" style="margin-top:10px;display:none"></div>
         </div>
 
         <div class="as-card">
@@ -3215,6 +3233,72 @@ $('btnExportJson').addEventListener('click', async () => {
 $('btnPrDryRun').addEventListener('click', () => submitThemePr(true));
 $('btnPrSubmit').addEventListener('click', () => submitThemePr(false));
 $('btnPrRefreshGh').addEventListener('click', () => loadGhStatus());
+
+// 三红线审核（POST /api/themes/audit）与运行期快照校验（GET /api/themes/runtime/:id）
+$('btnAuditImport')?.addEventListener('click', async () => {
+  const box = $('themeAuditRuntimeResult');
+  const raw = ($('importJsonText')?.value || '').trim();
+  let payload;
+  if (raw) {
+    try { payload = JSON.parse(raw); } catch {
+      toast('请先粘贴合法的主题 JSON 再执行三红线审核', 'warn', 2600);
+      return;
+    }
+  } else {
+    const active = themeEngine.getActive();
+    payload = { manifest: (active && active.theme && active.theme.manifest) || active };
+  }
+  if (box) { box.style.display = 'block'; box.textContent = '正在执行三红线审核…'; }
+  try {
+    const res = await apiPost('/api/themes/audit', { ...payload, profile: 'community' }, { timeoutMs: 12000 });
+    if (box) box.textContent = JSON.stringify(res, null, 2);
+    toast(res && res.ok ? '三红线审核通过' : '三红线审核未通过，请查看详情', res && res.ok ? 'ok' : 'warn', 2600);
+  } catch (err) {
+    const msg = (err && err.message) || String(err);
+    if (box) box.textContent = `审核请求异常：${msg}`;
+    toast(`审核请求异常：${msg}`, 'bad', 3000);
+  }
+});
+
+$('btnCheckRuntimeTheme')?.addEventListener('click', async () => {
+  const box = $('themeAuditRuntimeResult');
+  const active = themeEngine.getActive();
+  const id = ($('exportSelectTheme')?.value || (active && active.activeThemeId) || '').trim();
+  if (!id) {
+    toast('未找到可校验的主题 ID', 'warn', 2200);
+    return;
+  }
+  if (box) { box.style.display = 'block'; box.textContent = `正在获取运行期快照：${id}…`; }
+  try {
+    const res = await apiGet(`/api/themes/runtime/${encodeURIComponent(id)}`, { timeoutMs: 10000 });
+    if (box) box.textContent = JSON.stringify(res, null, 2);
+    toast(res && res.ok ? `运行期快照通过门禁：${id}` : ((res && res.error) || '运行期审核未通过'), res && res.ok ? 'ok' : 'bad', 2800);
+  } catch (err) {
+    const msg = (err && err.message) || String(err);
+    if (box) box.textContent = `运行期快照请求异常：${msg}`;
+    toast(`运行期快照异常：${msg}`, 'bad', 3000);
+  }
+});
+
+// 活体包校验（POST /api/themes/validate-microrig）
+$('btnValidateMicrorig')?.addEventListener('click', async () => {
+  const filePath = ($('inpMicrorigPath')?.value || '').trim();
+  const box = $('microrigValidateResult');
+  if (!filePath) {
+    toast('请先填写 .microrig 文件路径', 'warn', 2400);
+    return;
+  }
+  if (box) { box.style.display = 'block'; box.textContent = '正在校验 .microrig 魔数 / CRC32 / 隐私红线…'; }
+  try {
+    const res = await apiPost('/api/themes/validate-microrig', { filePath }, { timeoutMs: 12000 });
+    if (box) box.textContent = JSON.stringify(res, null, 2);
+    toast(res && res.ok ? '.microrig 校验通过' : ((res && res.error) || '.microrig 校验失败'), res && res.ok ? 'ok' : 'bad', 3000);
+  } catch (err) {
+    const msg = (err && err.message) || String(err);
+    if (box) box.textContent = `校验请求异常：${msg}`;
+    toast(`校验异常：${msg}`, 'bad', 3000);
+  }
+});
 
 // 底部试穿浮条
 $('btnDockCancel').addEventListener('click', () => {

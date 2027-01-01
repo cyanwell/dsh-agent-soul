@@ -10,6 +10,7 @@
 import {
   apiGet as defaultApiGet,
   apiPost as defaultApiPost,
+  apiFetch as defaultApiFetch,
   formatTime,
 } from './api.js';
 
@@ -1213,9 +1214,19 @@ export function mountPresenceCenter(container, options = {}) {
 
   const apiGet = typeof options.apiGet === 'function' ? options.apiGet : defaultApiGet;
   const apiPost = typeof options.apiPost === 'function' ? options.apiPost : defaultApiPost;
+  const apiPut = typeof options.apiPut === 'function'
+    ? options.apiPut
+    : (url, body = {}, opts = {}) => defaultApiFetch(url, { ...opts, method: 'PUT', body });
   const statusUrl = options.statusUrl || '/api/presence/status';
+  const configUrl = options.configUrl || '/api/presence/config';
+  const migrateUrl = options.migrateUrl || '/api/presence/migrate';
+  const leasesUrl = options.leasesUrl || '/api/presence/leases';
+  const leaseReleaseUrl = options.leaseReleaseUrl || '/api/presence/leases/release';
   const eventsUrl = options.eventsUrl || '/api/presence/events';
   const outboxUrl = options.outboxUrl || '/api/presence/outbox';
+  const outboxDispatchUrl = options.outboxDispatchUrl || '/api/presence/outbox/dispatch';
+  const proposalsUrl = options.proposalsUrl || '/api/presence/proposals';
+  const companionEvalUrl = options.companionEvalUrl || '/api/presence/companion/evaluate';
   const legacyStatusUrl = options.legacyStatusUrl || '/api/aurabot';
   const wakerUrl = options.wakerUrl || '/api/waker';
   const askUrl = options.askUrl || '/api/questions';
@@ -1228,6 +1239,16 @@ export function mountPresenceCenter(container, options = {}) {
   let currentModel = null;
   let feedbackText = '';
   let feedbackTone = 'info';
+  let configState = { status: 'unloaded', exists: false, data: null, draftText: '', error: '' };
+  let leasesDetail = { status: 'unloaded', items: [], error: '' };
+  let proposalsState = { status: 'unloaded', items: [], error: '' };
+  let migrateResult = null;
+  let dispatchForm = { channelId: 'onebot:default', chatId: '', action: 'send_message', content: '', runtime: 'core', instanceId: '', leaseEpoch: '', leaseHandle: '' };
+  let dispatchResult = null;
+  let companionForm = { channelId: 'onebot:default', targetId: '', moodValue: '0.5', intentHints: '' };
+  let companionResult = null;
+  let webhookDiagChannel = 'onebot:default';
+  let busyAction = '';
 
   const root = el(doc, 'section', {
     className: 'pr-root',
@@ -1674,6 +1695,442 @@ export function mountPresenceCenter(container, options = {}) {
       ]),
       el(doc, 'div', { className: 'pr-list' }, eventListChildren),
     ]));
+
+    // 5. 控制面进阶工具（覆盖其余全部 12 条 /api/presence/* 路由，零裸色值与纯 textContent 渲染）
+    const advGrid = el(doc, 'div', {
+      className: 'pr-grid',
+      dataset: { role: 'presence-control-plane' },
+    });
+
+    // 5A. 配置读写（GET/PUT /api/presence/config）+ 旧版迁移（POST /api/presence/migrate）
+    const cfgTone = configState.status === 'ready' ? 'ok' : (configState.status === 'error' ? 'err' : 'muted');
+    const cfgLabel = configState.status === 'ready' ? (configState.exists ? '已加载' : '默认未落盘')
+      : (configState.status === 'error' ? '读取失败' : '未加载');
+    const cfgTextarea = el(doc, 'textarea', {
+      className: 'as-textarea as-mono',
+      attrs: { rows: '5', 'aria-label': '灵犀配置 JSON', placeholder: '{"enabled": true}' },
+      dataset: { role: 'presence-config-editor' },
+    });
+    cfgTextarea.value = configState.draftText || '';
+    cfgTextarea.addEventListener('input', () => { configState.draftText = cfgTextarea.value; });
+
+    advGrid.appendChild(el(doc, 'div', {
+      className: 'pr-panel',
+      dataset: { panel: 'presence-config' },
+    }, [
+      el(doc, 'div', { className: 'pr-panel-head' }, [
+        el(doc, 'h3', { className: 'pr-panel-title', text: '灵犀配置与旧版迁移' }),
+        el(doc, 'span', { className: 'pr-badge', dataset: { tone: cfgTone }, text: cfgLabel }),
+      ]),
+      el(doc, 'div', { className: 'pr-item-meta', text: 'GET/PUT /api/presence/config · POST /api/presence/migrate' }),
+      cfgTextarea,
+      configState.error ? el(doc, 'div', { className: 'pr-item-note', text: `配置错误：${configState.error}` }) : null,
+      el(doc, 'div', { className: 'pr-item-actions' }, [
+        el(doc, 'button', {
+          className: 'pr-btn', type: 'button', disabled: busyAction === 'cfg-load',
+          dataset: { action: 'config-load' }, text: busyAction === 'cfg-load' ? '读取中…' : '读取配置',
+          on: { click: () => void loadPresenceConfig() },
+        }),
+        el(doc, 'button', {
+          className: 'pr-btn', type: 'button', disabled: busyAction === 'cfg-save',
+          dataset: { action: 'config-save' }, text: busyAction === 'cfg-save' ? '保存中…' : '保存配置 (PUT)',
+          on: { click: () => void savePresenceConfig() },
+        }),
+        el(doc, 'button', {
+          className: 'pr-btn', type: 'button', disabled: busyAction === 'migrate',
+          dataset: { action: 'migrate-legacy' }, text: '迁移旧版 AuraBot 配置',
+          on: { click: () => void runPresenceMigrate('migrate') },
+        }),
+        el(doc, 'button', {
+          className: 'pr-btn', type: 'button', disabled: busyAction === 'migrate-rollback',
+          dataset: { action: 'migrate-rollback' }, text: '回滚迁移',
+          on: { click: () => void runPresenceMigrate('rollback') },
+        }),
+      ]),
+      migrateResult ? el(doc, 'div', {
+        className: 'pr-item-note',
+        dataset: { role: 'migrate-result' },
+        text: `迁移回执：ok=${String(Boolean(migrateResult.ok))} · migrated=${String(Boolean(migrateResult.migrated))} · ${migrateResult.reason || migrateResult.error || migrateResult.code || 'done'}`,
+      }) : null,
+    ]));
+
+    // 5B. 租约列表与释放（GET /api/presence/leases · POST /api/presence/leases/release）
+    const leaseDetailChildren = leasesDetail.items.length > 0
+      ? leasesDetail.items.map((ls, idx) => {
+        const chId = String((ls && (ls.channelId || ls.channel_id)) || `ch-${idx + 1}`);
+        const rt = String((ls && ls.runtime) || 'unknown');
+        const inst = String((ls && ls.instanceId) || '');
+        const ep = Number((ls && ls.leaseEpoch) || 0);
+        return el(doc, 'div', {
+          className: 'pr-item',
+          dataset: { role: 'lease-detail-item', channelId: chId },
+        }, [
+          el(doc, 'div', { className: 'pr-item-top' }, [
+            el(doc, 'span', { className: 'pr-item-title', text: `${chId} · ${rt}` }),
+            el(doc, 'span', { className: 'pr-badge', dataset: { tone: ls && ls.expired ? 'warn' : 'ok' }, text: `epoch #${ep}` }),
+          ]),
+          el(doc, 'div', { className: 'pr-item-meta', text: `instance=${inst || '—'} · expiresAt=${formatSafeTimestamp(ls && ls.expiresAt)}` }),
+          el(doc, 'div', { className: 'pr-item-actions' }, [
+            el(doc, 'button', {
+              className: 'pr-btn', type: 'button',
+              dataset: { action: 'lease-release', channelId: chId },
+              text: '释放此租约 (release)',
+              on: { click: () => void releaseLease({ channelId: chId, runtime: rt, instanceId: inst, leaseEpoch: ep }) },
+            }),
+          ]),
+        ]);
+      })
+      : [el(doc, 'div', {
+        className: 'pr-empty',
+        dataset: { sourceState: leasesDetail.status === 'error' ? 'error' : 'empty' },
+        text: leasesDetail.status === 'error' ? `租约读取失败：${leasesDetail.error}`
+          : (leasesDetail.status === 'unloaded' ? '未加载租约明细（点击「读取租约」查询）' : '当前无活跃通道租约（TrueZero）'),
+      })];
+
+    advGrid.appendChild(el(doc, 'div', {
+      className: 'pr-panel',
+      dataset: { panel: 'presence-leases-admin' },
+    }, [
+      el(doc, 'div', { className: 'pr-panel-head' }, [
+        el(doc, 'h3', { className: 'pr-panel-title', text: '租约明细与手动释放' }),
+        el(doc, 'button', {
+          className: 'pr-btn', type: 'button', disabled: busyAction === 'leases-load',
+          dataset: { action: 'leases-load' }, text: busyAction === 'leases-load' ? '读取中…' : '读取租约',
+          on: { click: () => void loadLeasesDetail() },
+        }),
+      ]),
+      el(doc, 'div', { className: 'pr-item-meta', text: 'GET /api/presence/leases · POST /api/presence/leases/release' }),
+      el(doc, 'div', { className: 'pr-list' }, leaseDetailChildren),
+    ]));
+
+    // 5C. 提案队列与双闸审批（GET /api/presence/proposals · POST /api/presence/proposals/:id/approve）
+    const proposalChildren = proposalsState.items.length > 0
+      ? proposalsState.items.map((pr, idx) => {
+        const pid = String((pr && (pr.id || pr.proposalId)) || `prop-${idx + 1}`);
+        const statusTxt = String((pr && pr.status) || 'pending');
+        const approved = statusTxt === 'approved' || statusTxt === 'dispatched';
+        return el(doc, 'div', {
+          className: 'pr-item',
+          dataset: { role: 'proposal-item', proposalId: pid },
+        }, [
+          el(doc, 'div', { className: 'pr-item-top' }, [
+            el(doc, 'span', { className: 'pr-item-title', text: String((pr && (pr.summary || pr.title)) || pid) }),
+            el(doc, 'span', { className: 'pr-badge', dataset: { tone: approved ? 'ok' : 'warn' }, text: statusTxt }),
+          ]),
+          el(doc, 'div', { className: 'pr-item-meta', text: `id=${pid} · channel=${String((pr && pr.channelId) || '—')}` }),
+          !approved ? el(doc, 'div', { className: 'pr-item-actions' }, [
+            el(doc, 'button', {
+              className: 'pr-btn', type: 'button',
+              dataset: { action: 'proposal-approve', proposalId: pid },
+              text: '双闸审批并派发',
+              on: { click: () => void approveProposal(pid) },
+            }),
+          ]) : null,
+        ]);
+      })
+      : [el(doc, 'div', {
+        className: 'pr-empty',
+        dataset: { sourceState: proposalsState.status === 'error' ? 'error' : 'empty' },
+        text: proposalsState.status === 'error' ? `提案读取失败：${proposalsState.error}`
+          : (proposalsState.status === 'unloaded' ? '未加载提案列表（点击「读取提案」查询）' : '当前无待审提案（Empty）'),
+      })];
+
+    advGrid.appendChild(el(doc, 'div', {
+      className: 'pr-panel',
+      dataset: { panel: 'presence-proposals' },
+    }, [
+      el(doc, 'div', { className: 'pr-panel-head' }, [
+        el(doc, 'h3', { className: 'pr-panel-title', text: '外联提案双闸审批' }),
+        el(doc, 'button', {
+          className: 'pr-btn', type: 'button', disabled: busyAction === 'proposals-load',
+          dataset: { action: 'proposals-load' }, text: busyAction === 'proposals-load' ? '读取中…' : '读取提案',
+          on: { click: () => void loadProposals() },
+        }),
+      ]),
+      el(doc, 'div', { className: 'pr-item-meta', text: 'GET /api/presence/proposals · POST /api/presence/proposals/:id/approve' }),
+      el(doc, 'div', { className: 'pr-list' }, proposalChildren),
+    ]));
+
+    // 5D. Outbox 受控派发 · 陪伴意图评估 · Webhook 验签诊断
+    const mkInput = (labelText, value, onInput, placeholder = '') => {
+      const inp = el(doc, 'input', {
+        className: 'as-input as-mono',
+        attrs: { type: 'text', placeholder, 'aria-label': labelText },
+      });
+      inp.value = value;
+      inp.addEventListener('input', () => onInput(inp.value));
+      return el(doc, 'label', { className: 'pr-item-meta' }, [
+        el(doc, 'span', { text: labelText }),
+        inp,
+      ]);
+    };
+
+    advGrid.appendChild(el(doc, 'div', {
+      className: 'pr-panel',
+      dataset: { panel: 'presence-dispatch-diagnostics' },
+    }, [
+      el(doc, 'div', { className: 'pr-panel-head' }, [
+        el(doc, 'h3', { className: 'pr-panel-title', text: 'Outbox 派发 · 陪伴评估 · Webhook 诊断' }),
+        el(doc, 'span', { className: 'pr-badge', dataset: { tone: 'info' }, text: '受控诊断' }),
+      ]),
+      el(doc, 'div', { className: 'pr-item-meta', text: 'POST /api/presence/outbox/dispatch' }),
+      mkInput('通道 ID', dispatchForm.channelId, (v) => { dispatchForm.channelId = v; }, 'onebot:default'),
+      mkInput('目标 chatId', dispatchForm.chatId, (v) => { dispatchForm.chatId = v; }, 'private:10001'),
+      mkInput('内容 content', dispatchForm.content, (v) => { dispatchForm.content = v; }, '诊断测试消息'),
+      mkInput('租约 epoch / handle', dispatchForm.leaseEpoch, (v) => { dispatchForm.leaseEpoch = v; }, '可选正整数'),
+      el(doc, 'div', { className: 'pr-item-actions' }, [
+        el(doc, 'button', {
+          className: 'pr-btn', type: 'button', disabled: busyAction === 'dispatch',
+          dataset: { action: 'outbox-dispatch' }, text: busyAction === 'dispatch' ? '派发中…' : '受控派发 (dispatch)',
+          on: { click: () => void submitOutboxDispatch() },
+        }),
+        el(doc, 'button', {
+          className: 'pr-btn', type: 'button', disabled: busyAction === 'companion-eval',
+          dataset: { action: 'companion-evaluate' }, text: busyAction === 'companion-eval' ? '评估中…' : '只读陪伴评估 (evaluate)',
+          on: { click: () => void runCompanionEvaluate() },
+        }),
+      ]),
+      dispatchResult ? el(doc, 'div', {
+        className: 'pr-item-note',
+        dataset: { role: 'dispatch-result' },
+        text: `Outbox 回执：state=${String(dispatchResult.state || dispatchResult.code || 'unknown')} · delivered=${String(Boolean(dispatchResult.delivered))} · ${dispatchResult.error || dispatchResult.commandId || ''}`,
+      }) : null,
+      companionResult ? el(doc, 'div', {
+        className: 'pr-item-note',
+        dataset: { role: 'companion-result' },
+        text: `陪伴评估结果：${JSON.stringify(companionResult).slice(0, 320)}`,
+      }) : null,
+      el(doc, 'div', { className: 'pr-item', dataset: { role: 'webhook-diagnostics' } }, [
+        el(doc, 'div', { className: 'pr-item-top' }, [
+          el(doc, 'span', { className: 'pr-item-title', text: 'Webhook 入站验签契约诊断' }),
+          el(doc, 'span', { className: 'pr-badge', dataset: { tone: 'ok' }, text: 'HMAC-SHA256 + 防重放' }),
+        ]),
+        mkInput('Webhook 通道', webhookDiagChannel, (v) => { webhookDiagChannel = v; }, 'onebot:default'),
+        el(doc, 'div', {
+          className: 'pr-item-meta',
+          text: `端点：POST /api/presence/webhook/${encodeURIComponent(webhookDiagChannel || 'default')} · 强制校验 HMAC-SHA256 签名、时间窗与 nonce 去重（零明文密钥回显）`,
+        }),
+      ]),
+    ]));
+
+    root.appendChild(advGrid);
+  }
+
+  async function loadPresenceConfig() {
+    busyAction = 'cfg-load';
+    render();
+    try {
+      const res = await apiGet(configUrl);
+      if (res && res.ok !== false && isPlainObject(res.config)) {
+        configState = {
+          status: 'ready',
+          exists: Boolean(res.exists),
+          data: res.config,
+          draftText: JSON.stringify(res.config, null, 2),
+          error: '',
+        };
+        feedbackTone = 'info';
+        feedbackText = '已加载灵犀规范配置（脱敏视图）';
+      } else {
+        configState = { ...configState, status: 'error', error: String((res && (res.error || res.code)) || '读取失败') };
+      }
+    } catch (err) {
+      configState = { ...configState, status: 'error', error: String((err && err.message) || err) };
+    } finally {
+      busyAction = '';
+      render();
+    }
+  }
+
+  async function savePresenceConfig() {
+    let parsed;
+    try {
+      parsed = JSON.parse(configState.draftText || '{}');
+    } catch {
+      feedbackTone = 'err';
+      feedbackText = '配置 JSON 语法错误，未发送 PUT 请求';
+      render();
+      return;
+    }
+    busyAction = 'cfg-save';
+    render();
+    try {
+      const res = await apiPut(configUrl, parsed);
+      if (!res || res.ok === false) {
+        feedbackTone = 'err';
+        feedbackText = `保存灵犀配置失败：${String((res && (res.error || res.code)) || '未知错误')}`;
+      } else {
+        configState = {
+          status: 'ready',
+          exists: true,
+          data: res.config || parsed,
+          draftText: JSON.stringify(res.config || parsed, null, 2),
+          error: '',
+        };
+        feedbackTone = 'info';
+        feedbackText = '灵犀配置已保存（PUT /api/presence/config）';
+        await refresh();
+      }
+    } catch (err) {
+      feedbackTone = 'err';
+      feedbackText = `保存灵犀配置异常：${String((err && err.message) || err)}`;
+    } finally {
+      busyAction = '';
+      render();
+    }
+  }
+
+  async function runPresenceMigrate(action = 'migrate') {
+    busyAction = action === 'rollback' ? 'migrate-rollback' : 'migrate';
+    render();
+    try {
+      const res = await apiPost(migrateUrl, action === 'rollback' ? { action: 'rollback' } : { action: 'migrate' });
+      migrateResult = res || { ok: false, error: '无响应' };
+      feedbackTone = res && res.ok ? 'info' : 'err';
+      feedbackText = res && res.ok
+        ? (action === 'rollback' ? '迁移回滚完成' : '旧版 AuraBot 配置迁移已完成')
+        : `迁移操作失败：${String((res && (res.error || res.code)) || '未知错误')}`;
+      if (res && res.config) {
+        configState = {
+          status: 'ready', exists: true, data: res.config,
+          draftText: JSON.stringify(res.config, null, 2), error: '',
+        };
+      }
+    } catch (err) {
+      migrateResult = { ok: false, error: String((err && err.message) || err) };
+      feedbackTone = 'err';
+      feedbackText = `迁移请求异常：${migrateResult.error}`;
+    } finally {
+      busyAction = '';
+      render();
+    }
+  }
+
+  async function loadLeasesDetail() {
+    busyAction = 'leases-load';
+    render();
+    try {
+      const res = await apiGet(leasesUrl);
+      if (res && res.ok !== false && Array.isArray(res.items)) {
+        leasesDetail = { status: 'ready', items: res.items, error: '' };
+      } else {
+        leasesDetail = { status: 'error', items: [], error: String((res && (res.error || res.code)) || '读取失败') };
+      }
+    } catch (err) {
+      leasesDetail = { status: 'error', items: [], error: String((err && err.message) || err) };
+    } finally {
+      busyAction = '';
+      render();
+    }
+  }
+
+  async function releaseLease(payload) {
+    busyAction = 'lease-release';
+    render();
+    try {
+      const res = await apiPost(leaseReleaseUrl, payload);
+      feedbackTone = res && res.ok ? 'info' : 'err';
+      feedbackText = res && res.ok
+        ? `已释放租约 ${payload.channelId} #${payload.leaseEpoch}`
+        : `释放租约失败：${String((res && (res.error || res.code)) || '未知错误')}`;
+      await loadLeasesDetail();
+    } catch (err) {
+      feedbackTone = 'err';
+      feedbackText = `释放租约异常：${String((err && err.message) || err)}`;
+    } finally {
+      busyAction = '';
+      render();
+    }
+  }
+
+  async function loadProposals() {
+    busyAction = 'proposals-load';
+    render();
+    try {
+      const res = await apiGet(proposalsUrl);
+      if (res && res.ok !== false && Array.isArray(res.items)) {
+        proposalsState = { status: 'ready', items: res.items, error: '' };
+      } else {
+        proposalsState = { status: 'error', items: [], error: String((res && (res.error || res.code)) || '读取失败') };
+      }
+    } catch (err) {
+      proposalsState = { status: 'error', items: [], error: String((err && err.message) || err) };
+    } finally {
+      busyAction = '';
+      render();
+    }
+  }
+
+  async function approveProposal(proposalId) {
+    busyAction = 'proposal-approve';
+    render();
+    try {
+      const url = `${proposalsUrl}/${encodeURIComponent(proposalId)}/approve`;
+      const res = await apiPost(url, {});
+      feedbackTone = res && res.ok ? 'info' : 'err';
+      feedbackText = res && res.ok
+        ? `提案 ${proposalId} 已通过双闸审批（dispatched=${String(Boolean(res.dispatched))}）`
+        : `提案审批被拒：${String((res && (res.error || res.code)) || '未知错误')}`;
+      await loadProposals();
+    } catch (err) {
+      feedbackTone = 'err';
+      feedbackText = `提案审批异常：${String((err && err.message) || err)}`;
+    } finally {
+      busyAction = '';
+      render();
+    }
+  }
+
+  async function submitOutboxDispatch() {
+    busyAction = 'dispatch';
+    render();
+    try {
+      const body = {
+        channelId: dispatchForm.channelId.trim(),
+        chatId: dispatchForm.chatId.trim(),
+        action: dispatchForm.action.trim() || 'send_message',
+        content: dispatchForm.content,
+        runtime: dispatchForm.runtime.trim() || 'core',
+        ...(dispatchForm.instanceId.trim() ? { instanceId: dispatchForm.instanceId.trim() } : {}),
+        ...(dispatchForm.leaseEpoch.trim() ? { leaseEpoch: Number(dispatchForm.leaseEpoch.trim()) } : {}),
+        ...(dispatchForm.leaseHandle.trim() ? { leaseHandle: dispatchForm.leaseHandle.trim() } : {}),
+      };
+      const res = await apiPost(outboxDispatchUrl, body);
+      dispatchResult = res || { ok: false, state: 'failed', error: '无响应' };
+      feedbackTone = dispatchResult.delivered ? 'info' : (dispatchResult.state === 'queued' ? 'warn' : 'err');
+      feedbackText = `Outbox 派发回执：${String(dispatchResult.state || dispatchResult.code || 'failed')}（delivered=${String(Boolean(dispatchResult.delivered))}）`;
+    } catch (err) {
+      dispatchResult = { ok: false, state: 'failed', error: String((err && err.message) || err) };
+      feedbackTone = 'err';
+      feedbackText = `Outbox 派发异常：${dispatchResult.error}`;
+    } finally {
+      busyAction = '';
+      render();
+    }
+  }
+
+  async function runCompanionEvaluate() {
+    busyAction = 'companion-eval';
+    render();
+    try {
+      const res = await apiPost(companionEvalUrl, {
+        channelId: companionForm.channelId.trim() || 'default',
+        targetId: companionForm.targetId.trim(),
+        mood: { value: Number(companionForm.moodValue) || 0.5 },
+        intentHints: companionForm.intentHints.split(/[,，]+/).map((s) => s.trim()).filter(Boolean),
+        consumeBudget: false,
+      });
+      companionResult = res || { ok: false, error: '无响应' };
+      feedbackTone = res && res.ok !== false ? 'info' : 'err';
+      feedbackText = res && res.ok !== false ? '已完成只读陪伴意图评估（未消耗发送预算）' : `陪伴评估失败：${String((res && (res.error || res.code)) || '未知')}`;
+    } catch (err) {
+      companionResult = { ok: false, error: String((err && err.message) || err) };
+      feedbackTone = 'err';
+      feedbackText = `陪伴评估异常：${companionResult.error}`;
+    } finally {
+      busyAction = '';
+      render();
+    }
   }
 
   async function handleWakerAction(key, decision) {

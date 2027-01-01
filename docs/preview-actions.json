@@ -419,6 +419,45 @@
         "code": "if (method !== 'POST') {"
       },
       "check": "核对只读、缺少配置、握手失败与成功回执。本轮未操作真实账号。"
+    },
+    {
+      "id": "btnAuditImport",
+      "name": "三红线预审主题",
+      "page": "src/web/themes.html",
+      "effect": "本机审核",
+      "action": "POST /api/themes/audit",
+      "client": "const res = await apiPost('/api/themes/audit', { ...payload, profile: 'community' }, { timeoutMs: 12000 });",
+      "receiver": {
+        "file": "src/web/themes.mjs",
+        "code": "if (req.method === 'POST' && pathname === '/api/themes/audit') {"
+      },
+      "check": "核对社区三红线与无障碍对比度审核回执，非法 JSON 不发送请求。"
+    },
+    {
+      "id": "btnCheckRuntimeTheme",
+      "name": "检查运行期主题快照",
+      "page": "src/web/themes.html",
+      "effect": "本机读取",
+      "action": "GET /api/themes/runtime/:id",
+      "client": "const res = await apiGet(`/api/themes/runtime/${encodeURIComponent(id)}`, { timeoutMs: 10000 });",
+      "receiver": {
+        "file": "src/web/themes.mjs",
+        "code": "if (isGetOrHead && pathname.startsWith('/api/themes/runtime/')) {"
+      },
+      "check": "核对审核未过主题返回 422 且禁止加载，合法主题返回确定性 ThemeSnapshot。"
+    },
+    {
+      "id": "btnValidateMicrorig",
+      "name": "校验 .microrig 活体包",
+      "page": "src/web/themes.html",
+      "effect": "本机校验",
+      "action": "POST /api/themes/validate-microrig",
+      "client": "const res = await apiPost('/api/themes/validate-microrig', { filePath }, { timeoutMs: 12000 });",
+      "receiver": {
+        "file": "src/web/themes.mjs",
+        "code": "if (req.method === 'POST' && pathname === '/api/themes/validate-microrig') {"
+      },
+      "check": "核对魔数、CRC32、大小上限与隐私路径红线检查。"
     }
   ]
 }

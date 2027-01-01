@@ -40,8 +40,18 @@ function clampInt(v, dflt, min, max) {
   return Math.max(min, Math.min(max, Math.floor(n)));
 }
 
+function normalizeGroupIdList(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map((x) => String(x == null ? '' : x).trim()).filter(Boolean);
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw.split(/[\s,;，；]+/).map((x) => x.trim()).filter(Boolean);
+  }
+  return [];
+}
+
 /**
- * 运行期装配（两条客户端 + 状态缓存）。
+ * 运行期装配（两条客户端 + 状态缓存 + 群白名单/黑名单）。
  * ★ 为什么不直接用 process.env 在模块顶层建：自检要能把这些**整体换掉**
  *   （换成 mock 的地址与假 token）。装配点只有这一个，测试和生产走同一份代码。
  */
@@ -49,6 +59,16 @@ export function createQqRuntime(opts = {}) {
   const env = opts.env || process.env;
   const onebot = opts.onebot || {};
   const bridge = opts.bridge || {};
+  const allowGroups = normalizeGroupIdList(
+    opts.allowGroups !== undefined
+      ? opts.allowGroups
+      : (opts.allowedGroups !== undefined ? opts.allowedGroups : env.QQ_ALLOW_GROUPS)
+  );
+  const denyGroups = normalizeGroupIdList(
+    opts.denyGroups !== undefined
+      ? opts.denyGroups
+      : (opts.deniedGroups !== undefined ? opts.deniedGroups : env.QQ_DENY_GROUPS)
+  );
   const client = createQqClient({
     httpUrl: onebot.httpUrl != null ? onebot.httpUrl : String(env.QQ_ONEBOT_URL || ''),
     tokenEnv: onebot.tokenEnv != null ? onebot.tokenEnv : String(env.QQ_ONEBOT_TOKEN_ENV || 'QQ_ONEBOT_TOKEN'),
@@ -71,7 +91,15 @@ export function createQqRuntime(opts = {}) {
   // ★ 缓存只在内存里。写进磁盘就破了「这批工具 kind=read」这条登记 ——
   //   而 manifest 里的 why 是要能自证的，不能让一句注释替代码说谎。
   const stateCache = new Map();
-  return { client, bridge: consoleClient, stateCache, env };
+  return {
+    client,
+    bridge: consoleClient,
+    stateCache,
+    env,
+    allowGroups,
+    denyGroups,
+    enforceWhitelist: Boolean(opts.enforceWhitelist),
+  };
 }
 
 let _runtime = null;
@@ -116,14 +144,49 @@ async function runListGroups(args, rt) {
   const rows = Array.isArray(r.data)
     ? r.data
     : (r.data && Array.isArray(r.data.data) ? r.data.data : []);
+  const allowList = normalizeGroupIdList(
+    Array.isArray(rt && rt.allowGroups) ? rt.allowGroups
+      : (rt && rt.env ? rt.env.QQ_ALLOW_GROUPS : [])
+  );
+  const denyList = normalizeGroupIdList(
+    Array.isArray(rt && rt.denyGroups) ? rt.denyGroups
+      : (rt && rt.env ? rt.env.QQ_DENY_GROUPS : [])
+  );
+  const allowSet = new Set(allowList);
+  const denySet = new Set(denyList);
+  const enforceEmptyAllow = Boolean(rt && rt.enforceWhitelist);
+
+  let filteredRows = rows;
+  let filterMode = 'unrestricted';
+  if (allowSet.size > 0 || enforceEmptyAllow) {
+    filterMode = 'allowlist';
+    filteredRows = rows.filter((g) => {
+      const gid = g && g.group_id != null ? String(g.group_id).trim() : '';
+      return gid && allowSet.has(gid) && !denySet.has(gid);
+    });
+  } else if (denySet.size > 0) {
+    filterMode = 'denylist';
+    filteredRows = rows.filter((g) => {
+      const gid = g && g.group_id != null ? String(g.group_id).trim() : '';
+      return !denySet.has(gid);
+    });
+  }
+
   return {
     ok: true,
-    count: rows.length,
-    groups: rows.map((g) => ({
+    count: filteredRows.length,
+    totalBeforeFilter: rows.length,
+    filtered: filterMode !== 'unrestricted',
+    filterMode,
+    groups: filteredRows.map((g) => ({
       group_id: g && g.group_id != null ? g.group_id : null,
       group_name: g && g.group_name != null ? String(g.group_name) : '',
     })),
-    note: '★ 本机 v4 还没有 allow/deny 群白名单（参考实现有）—— 这里是「网关报了多少就看多少」，不做过滤。',
+    ...(filterMode === 'allowlist'
+      ? { note: `已按群白名单过滤（保留 ${filteredRows.length} / ${rows.length} 个群）。` }
+      : filterMode === 'denylist'
+        ? { note: `已按群黑名单过滤（保留 ${filteredRows.length} / ${rows.length} 个群）。` }
+        : { note: '当前未配置群白名单（allowGroups / QQ_ALLOW_GROUPS），返回网关全部群列表。' }),
   };
 }
 

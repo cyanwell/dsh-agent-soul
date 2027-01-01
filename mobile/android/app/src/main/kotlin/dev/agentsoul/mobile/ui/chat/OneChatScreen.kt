@@ -35,8 +35,14 @@ internal fun ColumnScope.OneChatScreen(
     val labels by vm.topics.collectAsStateWithLifecycle()
     val lease by vm.oneLease.collectAsStateWithLifecycle()
     val sending by vm.oneSending.collectAsStateWithLifecycle()
+    val coreState by vm.oneCoreState.collectAsStateWithLifecycle()
+    val coreTopics by vm.oneCoreTopics.collectAsStateWithLifecycle()
+    val coreError by vm.oneCoreError.collectAsStateWithLifecycle()
+    val linkStatus by dev.agentsoul.mobile.ui.desktop.DesktopLinkState.status.collectAsStateWithLifecycle()
+    val pairedOfflineReadOnly = linkStatus is dev.agentsoul.mobile.ui.desktop.LinkStatus.Paired &&
+        (coreState == OneChatCoreSyncState.OfflineFallback || coreState == OneChatCoreSyncState.AuthDenied)
     val running = turn?.let { it.finished == null } == true
-    val locked = sending || running || lease != null || ui.compacting
+    val locked = sending || running || lease != null || ui.compacting || pairedOfflineReadOnly
     val enrolled = remember(ui.sessions,labels) {
         ui.sessions.filterNot { it.archived }.mapNotNull { s ->
             val ref = s.topicRef("")
@@ -74,10 +80,34 @@ internal fun ColumnScope.OneChatScreen(
     Row(Modifier.fillMaxWidth().background(p.surface1).padding(horizontal = 10.dp),verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("OneChat",style = Soul.type.subtitle)
-            Text(enrolledHere?.label ?: "本机话题",style = Soul.type.caption,maxLines = 1,overflow = TextOverflow.Ellipsis)
+            val syncLabel = when (coreState) {
+                OneChatCoreSyncState.Synced -> "核心已同步（${coreTopics.size}）"
+                OneChatCoreSyncState.Syncing -> "正在同步 Core…"
+                OneChatCoreSyncState.OfflineFallback -> "离线只读回退"
+                OneChatCoreSyncState.AuthDenied -> "Core 鉴权被拒（只读）"
+                OneChatCoreSyncState.Error -> "Core 同步异常"
+                OneChatCoreSyncState.Unpaired -> enrolledHere?.label ?: "本机话题"
+            }
+            Text(syncLabel,style = Soul.type.caption,maxLines = 1,overflow = TextOverflow.Ellipsis)
         }
         if (enrolledHere != null && !locked) TextButton(onClick = { confirmRemove = enrolledHere }) { Text("移除") }
         TextButton(enabled = !sending,onClick = { goBack() },modifier = Modifier.testTag("onechat_back")) { Text("常规对话") }
+    }
+    if (pairedOfflineReadOnly && !coreError.isNullOrBlank()) {
+        Text(coreError.orEmpty(), style = Soul.type.caption, color = p.warn,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp))
+    }
+    if (coreState == OneChatCoreSyncState.Synced && coreTopics.isNotEmpty()) {
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            coreTopics.forEach { ct ->
+                SoulChip("Core · ${ct.title.take(10)}", selected = false, onClick = {
+                    ct.sessionId?.let { sid ->
+                        if (!locked && ui.sessions.any { it.sessionId == sid }) vm.select(sid)
+                    }
+                })
+            }
+        }
     }
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
