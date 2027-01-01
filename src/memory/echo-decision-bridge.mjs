@@ -231,27 +231,35 @@ function resolveCanonicalSourceRootId(item) {
   return stableHandle('root', `${sourceId}::${key}`);
 }
 
-function isDerivedFromRetiredRoot(item, retiredEpochsBySource, itemEpoch = null) {
+function isDerivedFromRetiredRoot(item, retiredEpochsBySource, itemEpoch = null, retiredDerivedEpochsBySource = null) {
   const sourceId = String(item?.echoSourceId ?? item?.sourceId ?? '').trim();
   if (!sourceId) return false;
   const retiredMap = retiredEpochsBySource.get(sourceId);
-  if (!retiredMap || retiredMap.size === 0) return false;
+  const derivedMap = retiredDerivedEpochsBySource?.get(sourceId);
+  if ((!retiredMap || retiredMap.size === 0) && (!derivedMap || derivedMap.size === 0)) return false;
   const effEpoch = itemEpoch !== null ? itemEpoch : (safePositiveEpoch(item) ?? 0);
 
   const isRetiredKey = (k, refEpoch = null) => {
-    if (!k || !retiredMap.has(k)) return false;
-    const retiredAt = retiredMap.get(k);
-    if (retiredAt === Infinity) return true;
-    // NEW-01: An unversioned parent/origin reference MUST NOT inherit the descendant's
-    // newer epoch (fail-closed: a newer summary cannot resurrect a retired ancestor
-    // unless it explicitly pins a strictly newer revision proof!).
-    if (refEpoch === null) return true;
-    return refEpoch <= retiredAt;
+    if (!k) return false;
+    const retiredAt = retiredMap?.get(k);
+    const derivedSet = derivedMap?.get(k);
+    if (retiredAt !== undefined) {
+      if (retiredAt === Infinity) return true;
+      // NEW-01: An unversioned parent/origin reference MUST NOT inherit the descendant's
+      // newer epoch (fail-closed: a newer summary cannot resurrect a retired ancestor
+      // unless it explicitly pins a strictly newer revision proof!).
+      if (refEpoch === null) return true;
+      if (refEpoch <= retiredAt) return true;
+    }
+    // Exact-epoch derived retirement: vetoes explicit references to a vetoed derived epoch
+    // (e.g. grandchild citing { key: 'shared.origin', epoch: 5 }) without raising primary max.
+    if (refEpoch !== null && derivedSet && derivedSet.has(refEpoch)) return true;
+    return false;
   };
 
   const key = extractStructuredKey(item);
   // Same-key revision-aware self check: newer revision of the SAME key supersedes older retired revision.
-  if (key && retiredMap.has(key)) {
+  if (key && retiredMap?.has(key)) {
     const retiredAt = retiredMap.get(key);
     if (retiredAt === Infinity || effEpoch <= retiredAt) return true;
   }
@@ -313,6 +321,7 @@ export function buildGuardedBookFromCandidates(candidates, { nowMs = Date.now(),
   const hardMeta = [];
   const softAdvisory = [];
   const retiredEpochsBySource = new Map();
+  const retiredDerivedEpochsBySource = new Map();
   const maxLiveEpochByRoot = new Map();
   const foldedSummaryCount = { total: 0, groups: new Map() };
 
@@ -322,6 +331,14 @@ export function buildGuardedBookFromCandidates(candidates, { nowMs = Date.now(),
     const m = retiredEpochsBySource.get(sourceId);
     const prev = m.get(idKey);
     if (prev === undefined || epochNum > prev) m.set(idKey, epochNum);
+  };
+
+  const recordDerivedRetiredExact = (sourceId, idKey, epochNum) => {
+    if (!sourceId || !idKey || !Number.isSafeInteger(epochNum) || epochNum <= 0) return;
+    if (!retiredDerivedEpochsBySource.has(sourceId)) retiredDerivedEpochsBySource.set(sourceId, new Map());
+    const m = retiredDerivedEpochsBySource.get(sourceId);
+    if (!m.has(idKey)) m.set(idKey, new Set());
+    m.get(idKey).add(epochNum);
   };
 
   // Seed externally known host-revoked roots (same-source scoped, revision-aware; missing epoch revokes all revisions)
@@ -362,9 +379,11 @@ export function buildGuardedBookFromCandidates(candidates, { nowMs = Date.now(),
     const lifecycle = classifyHardRootState(item, { nowMs, permit });
 
     // Record retired keys with their own revision only (NEW-01): NEVER propagate a vetoed
-    // descendant's higher epoch back onto its `originRootId` (even when `key === originRootId`).
+    // descendant's higher epoch back onto its `originRootId` (even when `key === originRootId`);
+    // instead track exact derived retired epochs separately so explicit grandchild refs stay vetoed.
     if (lifecycle.state === 'retired' || lifecycle.state === 'denied') {
-      if (!isKeyAliasingOrigin(item, key)) recordRetired(sourceId, key, epoch);
+      if (isKeyAliasingOrigin(item, key)) recordDerivedRetiredExact(sourceId, key, epoch);
+      else recordRetired(sourceId, key, epoch);
       if (typeof item.ptr === 'string' && item.ptr.trim()) recordRetired(sourceId, item.ptr.trim(), epoch);
     } else if (lifecycle.state === 'live') {
       const prevLive = maxLiveEpochByRoot.get(rootId) ?? 0;
@@ -422,11 +441,20 @@ export function buildGuardedBookFromCandidates(candidates, { nowMs = Date.now(),
     closureChanged = false;
     guard += 1;
     for (const meta of hardMeta) {
+      if (!isDerivedFromRetiredRoot(meta.item, retiredEpochsBySource, meta.epoch, retiredDerivedEpochsBySource)) continue;
+      const aliasing = isKeyAliasingOrigin(meta.item, meta.key);
+      if (aliasing) {
+        if (!retiredDerivedEpochsBySource.has(meta.sourceId)) retiredDerivedEpochsBySource.set(meta.sourceId, new Map());
+        const dm = retiredDerivedEpochsBySource.get(meta.sourceId);
+        if (!dm.has(meta.key)) dm.set(meta.key, new Set());
+        if (!dm.get(meta.key).has(meta.epoch)) {
+          dm.get(meta.key).add(meta.epoch);
+          closureChanged = true;
+        }
+      }
+      if (!retiredEpochsBySource.has(meta.sourceId)) retiredEpochsBySource.set(meta.sourceId, new Map());
       const retiredMap = retiredEpochsBySource.get(meta.sourceId);
-      if (!retiredMap || retiredMap.size === 0) continue;
-      if (!isDerivedFromRetiredRoot(meta.item, retiredEpochsBySource, meta.epoch)) continue;
-      // Record ONLY the derived item's own key/ptr — never poison a shared `originRootId` key.
-      const closureIds = isKeyAliasingOrigin(meta.item, meta.key) ? [meta.item?.ptr] : [meta.key, meta.item?.ptr];
+      const closureIds = aliasing ? [meta.item?.ptr] : [meta.key, meta.item?.ptr];
       for (const idCandidate of closureIds) {
         if (typeof idCandidate === 'string' && idCandidate.trim()) {
           const clean = idCandidate.trim();
@@ -447,7 +475,7 @@ export function buildGuardedBookFromCandidates(candidates, { nowMs = Date.now(),
     if (meta.lifecycle.state === 'retired' || meta.lifecycle.state === 'denied') continue;
     const root = rootsById.get(meta.rootId);
     if (root?.externalUnbounded) continue;
-    if (isDerivedFromRetiredRoot(meta.item, retiredEpochsBySource, meta.epoch)) continue;
+    if (isDerivedFromRetiredRoot(meta.item, retiredEpochsBySource, meta.epoch, retiredDerivedEpochsBySource)) continue;
     const curIdx = primaryIndexByRoot.get(meta.rootId);
     if (curIdx === undefined) {
       primaryIndexByRoot.set(meta.rootId, meta.index);
@@ -464,7 +492,7 @@ export function buildGuardedBookFromCandidates(candidates, { nowMs = Date.now(),
   // Pass 2: build claims for hard-lane items, checking revision-aware ancestor/root revocation within same source
   for (const meta of hardMeta) {
     const root = rootsById.get(meta.rootId);
-    const parentRevoked = isDerivedFromRetiredRoot(meta.item, retiredEpochsBySource, meta.epoch);
+    const parentRevoked = isDerivedFromRetiredRoot(meta.item, retiredEpochsBySource, meta.epoch, retiredDerivedEpochsBySource);
     const isSupersededOlderEpoch = Boolean(root && !root.externalUnbounded && meta.epoch < root.revision && (meta.lifecycle.state === 'retired' || meta.lifecycle.state === 'denied'));
     const claimId = stableHandle('claim', `${meta.sourceId}::${meta.index}::${meta.key}`);
     const ref = { id: meta.rootId, revision: root.revision };
@@ -561,6 +589,7 @@ export function enforceMandatoryExclusions(candidates, { nowMs = Date.now(), per
   const vetoIndices = new Set();
   const vetoed = [];
   const retiredEpochsBySource = new Map();
+  const retiredDerivedEpochsBySource = new Map();
 
   for (const rev of knownRevokedRoots || []) {
     if (!rev || typeof rev.echoSourceId !== 'string' || typeof rev.key !== 'string') continue;
@@ -580,8 +609,14 @@ export function enforceMandatoryExclusions(candidates, { nowMs = Date.now(), per
     const ep = safePositiveEpoch(item) ?? fallbackEpoch;
     if (!retiredEpochsBySource.has(s)) retiredEpochsBySource.set(s, new Map());
     const m = retiredEpochsBySource.get(s);
-    // Record ONLY the item's own key/ptr — never poison a shared `originRootId` key.
+    // Track exact derived retired epoch separately so grandchild refs stay vetoed without raising primary max.
     const itemKey = extractStructuredKey(item);
+    if (isKeyAliasingOrigin(item, itemKey) && Number.isSafeInteger(ep) && ep > 0) {
+      if (!retiredDerivedEpochsBySource.has(s)) retiredDerivedEpochsBySource.set(s, new Map());
+      const dm = retiredDerivedEpochsBySource.get(s);
+      if (!dm.has(itemKey)) dm.set(itemKey, new Set());
+      dm.get(itemKey).add(ep);
+    }
     const retiredIds = isKeyAliasingOrigin(item, itemKey) ? [item.ptr] : [itemKey, item.ptr];
     for (const k of retiredIds) {
       if (typeof k === 'string' && k.trim()) {
@@ -633,7 +668,7 @@ export function enforceMandatoryExclusions(candidates, { nowMs = Date.now(), per
       if (vetoIndices.has(i)) continue;
       const item = items[i];
       if (!isHardEvidenceFact(item, { permit })) continue;
-      if (!isDerivedFromRetiredRoot(item, retiredEpochsBySource)) continue;
+      if (!isDerivedFromRetiredRoot(item, retiredEpochsBySource, null, retiredDerivedEpochsBySource)) continue;
       vetoIndices.add(i);
       vetoed.push({ index: i, id: item.ptr ?? extractStructuredKey(item) ?? `idx:${i}`, reason: 'ancestor_revoked', lane: 'hard' });
       recordRetiredKeys(item);

@@ -356,9 +356,17 @@ test('1d. P2-01: revision-aware revocation and deterministic primary-evidence fo
       epoch: 5,
       text: 'rev-5 同键派生摘要不得污染 rev-2',
     },
+    {
+      kind: 'context_evidence',
+      ptr: 'log:s1#seq=53',
+      contextEvidence: { key: 'shared.grandchild', from: nowMs - 500, state: 'active', parents: [{ key: 'shared.origin', epoch: 5 }] },
+      echoSourceId: 'src-sk',
+      epoch: 6,
+      text: 'rev-6 显式引用被否决的 derived epoch 5 必须被拦截',
+    },
   ];
   const normalSameKey = await gate.apply(sameKeyOriginItems, { nowMs });
-  assert.deepEqual(normalSameKey.items.map((x) => x.ptr), ['log:s1#seq=51'], 'normal path must keep rev-2');
+  assert.deepEqual(normalSameKey.items.map((x) => x.ptr), ['log:s1#seq=51'], 'normal path must keep only rev-2 (veto rev-5 and rev-6)');
   const degradedGate = createDecisionGate({
     mode: 'live-guarded',
     nowFn: () => nowMs,
@@ -367,7 +375,7 @@ test('1d. P2-01: revision-aware revocation and deterministic primary-evidence fo
   });
   const degradedSameKey = await degradedGate.apply(sameKeyOriginItems, { nowMs });
   assert.equal(degradedSameKey.diagnostics.degraded, true);
-  assert.deepEqual(degradedSameKey.items.map((x) => x.ptr), ['log:s1#seq=51'], 'degraded path must keep rev-2');
+  assert.deepEqual(degradedSameKey.items.map((x) => x.ptr), ['log:s1#seq=51'], 'degraded path must keep only rev-2 (veto rev-5 and rev-6)');
 });
 
 test('1e. P2-02: crag OOV relief refuses unattributed fragments missing echoSourceId', () => {
