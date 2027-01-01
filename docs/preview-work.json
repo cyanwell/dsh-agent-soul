@@ -131,8 +131,8 @@
       "depends": [
         "APP-04"
       ],
-      "current": "按需读取最多 1,024 帧、2 MiB，无法覆盖的范围明确提示。",
-      "next": "对比追加式原话指针、变更日志和重建索引成本，包含低活跃话题、同义改写和结构化撤回。",
+      "current": "4.6.5-preview.3 已落地 SessionStore.readFrames 分页流式读取（覆盖 501+ 帧与工具密集会话）、v4-self-echo-sync 无内容覆盖区间侧车与跨进程 meta-lock 写锁、evidenceCache 增量缓存及 echo-decision 线上硬/软证据门禁。",
+      "next": "补测全量 10k S2 冻结向量基准与真机长会话回放，验证尾延迟与无证据误拒率。",
       "accept": "不能因时间窗变窄让旧值复活。扩窗后同时报告正常召回、无证据误送及尾延迟。",
       "rollback": "回到有限顺序读取，证据不完整则请用户复核。",
       "entry": "src/session/store.mjs"
@@ -199,15 +199,15 @@
     {
       "id": "SYS-01",
       "priority": "P2",
-      "phase": "下一轮",
+      "phase": "preview.3 集成",
       "owner": "工程架构",
       "title": "拆分超大文件",
       "depends": [
         "UI-03",
         "CTX-02"
       ],
-      "current": "已有分层界面、独立路由、上下文调度和源码清单。旧聚合文件还占主要容量。",
-      "next": "按 API 领域拆 models.rs、api.rs、server.mjs，再分离主题资源与混合检索。每次只改变一个职责。",
+      "current": "4.6.5-preview.3 已完成 4 个巨石拆分：echo-hybrid-search.mjs -> echo-hybrid/{fts,vector,fusion,continuation,crag,rerank,index}.mjs（保留薄兼容层）、server.mjs（7084L->5609L）-> routes/{echo,harness,storage-ark,config,llm,aurabot}-routes.mjs、models.rs -> models/*（9 文件）、api.rs -> api/*（9 文件，api_contract_gate.rs 同步升级）；并清零 src/ -> tools/ 反向依赖。",
+      "next": "在 Wave 5 全量门禁与 Codex 审计中复核兼容性、性能与后续主题资源细拆。",
       "accept": "旧导入继续可用，调用契约、跨语言测试和性能稳定。拆分有负责人、依赖和撤回路径。",
       "rollback": "保留适配层并逐模块回退。",
       "entry": "tools/workbench/inventory.mjs"
@@ -215,15 +215,15 @@
     {
       "id": "SYS-02",
       "priority": "P2",
-      "phase": "下一轮",
+      "phase": "preview.3 集成",
       "owner": "多端协议",
       "title": "移动与桌面协同",
       "depends": [
         "UI-02",
         "APP-04"
       ],
-      "current": "手机当前使用本机 FFI，未开放桌面管理端。",
-      "next": "为跨设备引文建立最小会话权限、到期撤回、回执同步和离线恢复，先用两台隔离设备试验。",
+      "current": "4.6.5-preview.3 已向已认证且已配对的局域网移动设备开放 /api/onechat（未认证/未配对非回环与 query token 仍硬拒 401/403），并在 Android 接入 OneChatRemoteClient 与 Keystore tokenProvider 钩子。",
+      "next": "在具备 JDK 17 与 Android SDK 的环境完成 Gradle 编译与两台隔离设备联测。",
       "accept": "一端撤回另一端不可再次提交。重试仅一次生效，断开配对即停止后续读取。",
       "rollback": "关闭跨端引文桥，仅保留手机本地模式。",
       "entry": "mobile/MEMSYNC-PROTOCOL.md"
@@ -237,8 +237,8 @@
       "depends": [
         "APP-01"
       ],
-      "current": "直接接续可核实唯一编号、同名条件和明确别称。BGE 对照中 D09 证据找齐从 486 到 703，改进 232 题，回退 15 题。",
-      "next": "重点复核三字段接续、英语省略和数字更正的保真度。分别保留本机句窗复验、检索与外部答卷。",
+      "current": "4.6.5-preview.3 已修复 echo-continuation.mjs 高 IDF 实体保护与语义 edit 判据（highIdfMaxDf=0.70）、解耦 CRAG 字面词锁并限制 D08 隐式关系重排；20 场景冻结样本 BGE 934->1203（D07 0 回退、D09 138->138）、Qwen3 1104->1269（D07 0 回退、D09 149->153），P95 分别 -64.6% / -21.8%。",
+      "next": "完成全量 100 场景（10,000 题）冻结向量 S2 基准与 24 题手工 field-check 复验。",
       "accept": "相同预算逐题记录收益与损失。来源不能跨越授权，撤回不得复活，普通单题与首条结果保持一致。",
       "rollback": "关闭 AGENT_SOUL_ECHO_CONTINUATION 后重启检索进程，使用已有顺序。",
       "entry": "src/memory/echo-continuation.mjs"

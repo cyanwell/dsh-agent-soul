@@ -229,7 +229,7 @@
       "action": "POST /api/llm/provider-models",
       "client": "modelOverrides: { [mid]: overrideObj },",
       "receiver": {
-        "file": "src/web/server.mjs",
+        "file": "src/web/routes/llm-routes.mjs",
         "code": "if (p === '/api/llm/provider-models' && req.method === 'POST') {"
       },
       "check": "只改变选定模型。上下文、最大输出、多模态等字段需做边界和回读检查。"
@@ -242,7 +242,7 @@
       "action": "POST /api/config",
       "client": "const r = await apiPost('/api/config', { patch });",
       "receiver": {
-        "file": "src/web/server.mjs",
+        "file": "src/web/routes/config-routes.mjs",
         "code": "if (p === '/api/config' && req.method === 'POST') {"
       },
       "check": "逐项切换模型预测和提示增强。关闭远程功能后，本地建议仍应独立。"
@@ -255,7 +255,7 @@
       "action": "POST /api/config",
       "client": "const r = await apiPost('/api/config', { patch: st.patch });",
       "receiver": {
-        "file": "src/web/server.mjs",
+        "file": "src/web/routes/config-routes.mjs",
         "code": "if (p === '/api/config' && req.method === 'POST') {"
       },
       "check": "账本存储后端为只读。混入非法字段时不得部分保存其他字段。"
