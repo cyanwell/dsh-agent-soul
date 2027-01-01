@@ -350,6 +350,25 @@ export function buildGuardedBookFromCandidates(candidates, { nowMs = Date.now(),
     });
   }
 
+  // Fixpoint multi-hop revocation closure per sourceId (catches A retired -> B -> C chains)
+  let closureChanged = true;
+  let guard = 0;
+  while (closureChanged && guard < hardMeta.length + 1) {
+    closureChanged = false;
+    guard += 1;
+    for (const meta of hardMeta) {
+      const retiredSet = retiredKeysBySource.get(meta.sourceId);
+      if (!retiredSet || retiredSet.size === 0) continue;
+      if (!isDerivedFromRetiredRoot(meta.item, retiredKeysBySource)) continue;
+      for (const idCandidate of [meta.key, meta.item?.ptr, meta.item?.originRootId]) {
+        if (typeof idCandidate === 'string' && idCandidate.trim() && !retiredSet.has(idCandidate.trim())) {
+          retiredSet.add(idCandidate.trim());
+          closureChanged = true;
+        }
+      }
+    }
+  }
+
   // Pass 2: build claims for hard-lane items, checking ancestor/root revocation within same source
   const seenPrimaryRoots = new Set();
   for (const meta of hardMeta) {
@@ -544,7 +563,10 @@ export function createDecisionGate(config = {}) {
         knownRevokedRoots: context.knownRevokedRoots,
       });
 
-      // Optional native kernel impact verification (bounded by timeoutMs; falls back cleanly on error/REBUILD_REQUIRED)
+      // Optional native kernel impact verification (bounded by timeoutMs; falls back cleanly on error/REBUILD_REQUIRED).
+      // Role: `kernelEvaluate` verifies the sealed Book snapshot integrity against the native Rust
+      // `echo-decision` kernel; pure JS `evaluateDecisionBook` drives deterministic local claim evaluation
+      // with identical semantics so in-process recalls stay <1ms without spawning per-request subprocesses.
       let kernelReport = null;
       if (kernelEvaluate) {
         kernelReport = await runWithTimeout(
@@ -561,6 +583,29 @@ export function createDecisionGate(config = {}) {
       const vetoIndices = new Set();
       const vetoed = [];
       const foldedDropIndices = new Set();
+
+      // If caller supplies an explicit host `permit`, honor explicit denial on soft-lane items too
+      // (unannotated prose passing permit stays strictly Fail-Open).
+      if (typeof context.permit === 'function') {
+        for (const adv of built.softAdvisory) {
+          const softItem = items[adv.index];
+          let allowed = false;
+          try { allowed = context.permit(softItem) === true; } catch { allowed = false; }
+          if (!allowed) {
+            vetoIndices.add(adv.index);
+            vetoed.push({
+              index: adv.index,
+              id: adv.id,
+              rootId: null,
+              claimState: 'unknown',
+              rootState: 'denied',
+              reason: 'permit_denied',
+              lane: 'soft',
+              closed: false,
+            });
+          }
+        }
+      }
 
       for (const meta of built.hardMeta) {
         const state = evalResult.states.get(meta.claimId);

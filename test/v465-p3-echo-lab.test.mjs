@@ -118,6 +118,15 @@ test('1b. echo-decision-bridge: hard-evidence lane vetoes revoked/superseded & b
   assert.ok(!keptPtrs.includes('log:s1#seq=11'), 'folded same-source duplicate summary must not double-vote');
   assert.ok(keptPtrs.includes('log:s1#seq=20'), 'soft unannotated prose must Fail-Open (zero false-reject)');
   assert.equal(liveRes.foldedDuplicatesDropped, 1);
+
+  // Multi-hop transitive revocation closure (A retired -> B -> C)
+  const chainRes = await liveGate.apply([
+    { kind: 'mo_ledger', ptr: '墨:100', factKey: 'hop.a', echoSourceId: 'src-c', epoch: 1, revoked: true, text: 'A revoked' },
+    { kind: 'mo_ledger', ptr: '墨:101', factKey: 'hop.b', echoSourceId: 'src-c', epoch: 1, parents: ['hop.a'], validFrom: nowMs - 1000, text: 'B derived from A' },
+    { kind: 'mo_ledger', ptr: '墨:102', factKey: 'hop.c', echoSourceId: 'src-c', epoch: 1, parents: ['hop.b'], validFrom: nowMs - 500, text: 'C derived from B' },
+  ], { nowMs });
+  assert.equal(chainRes.items.length, 0, 'all hops in A->B->C retired chain must be vetoed');
+  assert.equal(chainRes.vetoed.length, 3);
 });
 
 test('1c. echo-decision-bridge: circuit-breaker trips on timeoutMs, REBUILD_REQUIRED & invalid snapshot', async () => {
@@ -245,10 +254,13 @@ test('2c. evidenceCue rejects interrogative sentences while preserving affirmati
   assert.equal(evidenceCue('Was the reservation cancelled?').transition, 'none');
   assert.equal(evidenceCue('Is it revoked?').transition, 'none');
 
-  // Affirmative transitions unchanged
+  // Affirmative transitions unchanged (including English declarative!)
   assert.deepEqual(evidenceCue('门禁停用是因为水泵检修。'), { attribution: 'attributed', transition: 'none' });
   assert.equal(evidenceCue('我撤回门禁停用的安排。').transition, 'withdraw');
   assert.equal(evidenceCue('门禁停用时间改为周三。').transition, 'revise');
+  assert.equal(evidenceCue('The order is cancelled.').transition, 'withdraw');
+  assert.equal(evidenceCue('The grant was revoked.').transition, 'withdraw');
+  assert.equal(evidenceCue('The plan changed to Wednesday.').transition, 'revise');
 });
 
 test('3. planContinuation: blocks generic/ticket-ID hijacking and protects slot0 & slot12', () => {

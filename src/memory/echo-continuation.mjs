@@ -150,9 +150,9 @@ export function planContinuation(query,items,{limit=6,verify,protectedPtr=null}=
   const peerKeys=new Set(proposals.filter(p=>p!==winner).flatMap(p=>[...p.keys]));
   const unique=[...winner.keys].filter(k=>!peerKeys.has(k));
   const defining=rival?unique:[];
-  // Entity-slot victim protection: lock slot0 AND slot12 (preventing D09 regressions),
-  // plus authoritative / deontic / defining-key slots.
-  const fixed=r=>r.i===0||r.i===12||r.item.ptr===protectedPtr||r.item.l0Boost>0||r.item.authorityLocked||
+  // Entity-slot victim protection: lock primary slot (0), rows carrying explicit
+  // semantic revision/withdrawal cues (r.edit), authoritative / deontic / defining-key slots.
+  const fixed=r=>r.i===0||r.edit||r.item.ptr===protectedPtr||r.item.l0Boost>0||r.item.authorityLocked||
      r.item.deonticGuard||r.item.temporalRole==='locked'||winner.members.includes(r)||
      r.common.some(k=>defining.includes(k)||exact.test(k));
   const outside=winner.members.filter(r=>r.i>=limit&&(r.common.length||r.edit))
@@ -169,7 +169,7 @@ export function planContinuation(query,items,{limit=6,verify,protectedPtr=null}=
     }
    }
    const victims=active.filter(r=>r.i<limit&&!fixed(r)&&
-     r.common.every(k=>protectedCues.has(k)||(isHighIdfTerm(k)?(entitySlotCount.get(k)||0)>1:(entitySlotCount.get(k)||0)>1)));
+     r.common.every(k=>protectedCues.has(k)||(entitySlotCount.get(k)||0)>1));
    // Further guard: never evict a row that uniquely holds a high-IDF subject entity slot
    const safeVictims=victims.filter(r=>!r.common.some(k=>isHighIdfTerm(k)&&!protectedCues.has(k)&&(entitySlotCount.get(k)||0)<=1));
    if(!safeVictims.length)continue;

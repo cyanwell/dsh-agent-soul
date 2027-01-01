@@ -15,7 +15,7 @@ const validOrigin=/^(log|v4log):([^#\r\n]{1,255})#seq=(\d+)$/u;
 // An event can mention a disabled device without withdrawing a claim.
 // Interrogative sentences (e.g. "取消了吗？", "is it cancelled?") are queries, never transitions.
 // Describe textual cues, never a new authorization or an inferred cause.
-const INTERROGATIVE_CUE_RE = /(?:[?？]\s*$|(?:吗|呢|么|否)\s*[。.!！?？]*$|(?:是否|是不是|会不会|有没有|到底|究竟)(?=.*(?:撤回|撤销|废止|取消|废弃|停用|改为|改成|调整为|变更为|替换为|更新为|改到|withdrawn|revoked|cancelled|changed))|\b(?:is|was|were|are|did|does|has|have|can|could|should|would)\b[^.!。\n]{0,48}\b(?:withdraw\w*|revok\w*|cancell?ed|chang\w*|revis\w*))/iu;
+const INTERROGATIVE_CUE_RE = /(?:[?？]\s*$|(?:吗|呢|么|否)\s*[。.!！?？]*$|(?:是否|是不是|会不会|有没有|到底|究竟)(?=.*(?:撤回|撤销|废止|取消|废弃|停用|改为|改成|调整为|变更为|替换为|更新为|改到|withdrawn|revoked|cancelled|changed))|^\s*(?:is|was|were|are|did|does|has|have|can|could|should|would)\b[^.!。\n]{0,48}\b(?:withdraw\w*|revok\w*|cancell?ed|chang\w*|revis\w*))/iu;
 
 export function evidenceCue(text) {
   const raw = String(text ?? '');

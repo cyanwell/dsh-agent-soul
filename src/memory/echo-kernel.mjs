@@ -2823,6 +2823,14 @@ export function createEchoMemoryKernel(options = {}) {
         }
       }
       const finalAbstained = Boolean(abstained || (decisionGate.mode === 'live-guarded' && filtered.length === 0 && decisionGateResult?.diagnostics?.applied));
+      if (decisionGateResult?.diagnostics?.applied) {
+        trace.verdict = finalAbstained ? 'abstain' : verdict;
+        trace.abstained = finalAbstained;
+        trace.returnedCount = finalAbstained ? 0 : filtered.length;
+        if (finalAbstained && !trace.abstainReason && decisionGateResult.vetoed?.length) {
+          trace.abstainReason = 'ECHO_DECISION_HARD_VETO';
+        }
+      }
 
       // Do not emit or credit a stale result when a correction arrives
       // during model warmup, retrieval or reranking.
