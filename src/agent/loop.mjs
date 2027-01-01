@@ -3241,7 +3241,7 @@ export class AgentLoop {
                 });
             turnEchoAsideSelected = useNaturalAsideGate
               ? Boolean(sec)
-              : Boolean(selectNaturalAside(kRes, { query: latestUserText, excludeStagedColdPageIns: true }));
+              : Boolean(sec && kRes.naturalAside === true);
             if (sec) frozenEchoKernelSection = sec;
           }
         } catch { /* ECHO 神经反射异常绝不阻断主对话 */ }
@@ -5337,7 +5337,14 @@ export class AgentLoop {
           ? (this.config?.echoLive?.dbPath || indexDbPath(this.config))
           : '';
         setImmediate(() => {
-          syncSessionThreads({ store: stRef, sessionId, persist: true, readonly: false, opts: ckOpts }).catch(() => {});
+          syncSessionThreads({ store: stRef, sessionId, persist: true, readonly: false, opts: ckOpts }).catch((err) => {
+            console.warn(JSON.stringify({
+              event: 'session_threads_sync_error',
+              sessionId,
+              code: err?.code || 'SYNC_ERROR',
+              error: String(err?.message || err).slice(0, 300),
+            }));
+          });
           if (selfSyncEnabled && selfDbPath) {
             syncNativeSessionToEcho({
               dbPath: selfDbPath,
@@ -5345,7 +5352,27 @@ export class AgentLoop {
               sessionId,
               store: stRef,
               readonly: false,
-            }).catch(() => {});
+            }).then((syncRes) => {
+              if (syncRes && syncRes.ok === false) {
+                const payload = {
+                  event: 'v4_self_echo_sync_error',
+                  sessionId,
+                  code: syncRes.code || 'SYNC_FAILED',
+                  error: String(syncRes.error || 'unknown sync failure').slice(0, 300),
+                };
+                console.warn(JSON.stringify(payload));
+                try { emit({ kind: 'echo_sync_error', type: 'echo_sync_error', ...payload }); } catch { /* stream may be closed */ }
+              }
+            }).catch((err) => {
+              const payload = {
+                event: 'v4_self_echo_sync_error',
+                sessionId,
+                code: err?.code || 'SYNC_EXCEPTION',
+                error: String(err?.message || err).slice(0, 300),
+              };
+              console.warn(JSON.stringify(payload));
+              try { emit({ kind: 'echo_sync_error', type: 'echo_sync_error', ...payload }); } catch { /* stream may be closed */ }
+            });
           }
         });
       }

@@ -19,7 +19,7 @@ import {
   validateAndClampGenome,
   computeObjectiveFitness,
   serializeGenomeKey,
-} from '../db/echo-evolution.mjs';
+} from '../../db/echo-evolution.mjs';
 
 export const MAX_SLOW_VAR_DIMENSIONS = 8;
 export const MIN_QUTRIT_PROB_FLOOR = 0.02;

@@ -339,6 +339,18 @@ export function classifyMcpCall(name, args) {
     return { tool, action: null, write: true, verdict: 'unknown', why: 'manifest 里没有这个工具 —— 默认拒绝' };
   }
   const action = mcpAction(tool, args);
+  if (tool === 'soul_echo_graph') {
+    const tracks = Boolean(args && typeof args === 'object' && args.track === true);
+    return {
+      tool,
+      action: tracks ? 'track' : 'read',
+      write: tracks,
+      verdict: tracks ? 'write' : 'read',
+      why: tracks
+        ? 'soul_echo_graph 显式传入 track=true 会更新独立图库 echo-graph.db 的 gn.calls 计数'
+        : 'soul_echo_graph 默认只读（track!=true），仅对主库与图库执行 SELECT',
+    };
+  }
   if (tool === 'soul_federation_inbox' && args && typeof args === 'object' && (args.markRead === true || Boolean(args.ackMessageId))) {
     return {
       tool, action: args.ackMessageId ? 'ack' : 'markRead',

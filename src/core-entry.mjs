@@ -2092,8 +2092,8 @@ server.on('request', (req, res) => {
     if (!wantSessionSearch && handleSearchEndpoint(req, res, { dbPath: indexDbPath(config) })) return;
     // ★ 换气：只判断不动手。执行清理走 cleanup.mjs 的 targeted-cleanup。
     if (handleHuanqiAnalyze(req, res, { llm, dataDir: config.dataDir, log: (m) => { if (!config.quiet) console.log(m) } })) return;
-    // ★ aurabot 的 57 个接口（整个插件搬过来之后，面板要的都在这）
-    // ★ aurabot 面板的静态资源（client.js / vendor/react / 面板页）
+    // ★ V5 contract: Aurabot HTTP routes unified under /api/aurabot/rust/api/* + /api/aurabot/*.
+    //   Legacy /aurabot/api/* passthrough stubs retired in 4.6.5-preview.3.
     // ★ echo 体检（只读）—— 放在 aurabot 前面。
     //   ★ 为什么这么写：这个 request 回调是**同步**的，不能 await。
     //     所以先**同步**判断路径（isEchoPath），命中再把异步处理丢出去。
@@ -2134,73 +2134,8 @@ server.on('request', (req, res) => {
         .catch((e) => { try { res.destroy() } catch (e2) {} });
       return;
     }
-    // ★ 向后兼容透传：任何遗留对 /aurabot/api/* 的调用统一转发到 Rust Kernel /kernel/aurabot/api/*；
-    //   写盘成功后同步刷新 Core 传输层（eventsIngress / outbox / qqRuntime）。
-    if (p0.startsWith('/aurabot/api/')) {
-      const subPathRaw = p0.slice('/aurabot/api/'.length);
-      if (subPathRaw === 'qq-probe' || subPathRaw === 'qq-connect') {
-        const mapped = '/api/aurabot/' + subPathRaw;
-        Promise.resolve(handleAurabotQqConnectApi(req, res, mapped, {
-          config,
-          configPath: path.join(appRoot(), 'config.json'),
-          aurabotDataDir: canonicalAurabotDir,
-          kernel,
-          getEventsIngress: () => eventsIngress,
-          getOutbox: () => outbox,
-          onReloadOutbox: reloadOutboxForQqConnect,
-          onReloadIngress: reloadEventsIngressForQqConnect,
-          onSyncAurabotConfig: syncAurabotConfigForQqConnect,
-        })).catch(() => { try { res.destroy(); } catch {} });
-        return;
-      }
-      const sendOut = (code, obj) => {
-        if (res.writableEnded || res.headersSent) return;
-        const rawOut = JSON.stringify(obj);
-        try {
-          res.writeHead(code, {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Content-Length': Buffer.byteLength(rawOut),
-            'Cache-Control': 'no-store',
-          });
-          res.end(rawOut);
-        } catch {}
-      };
-      if (!kernel || typeof kernel.isReady !== 'function' || !kernel.isReady() || typeof kernel.aurabotApiWithStatus !== 'function') {
-        sendOut(503, { ok: false, available: false, error: 'Rust 微内核尚未就绪' });
-        return;
-      }
-      const sub = subPathRaw + (u0 && u0.search ? u0.search : '');
-      const m = String(req.method || 'GET').toUpperCase();
-      const chunks = [];
-      let total = 0;
-      req.on('data', (c) => {
-        total += c.length;
-        if (total <= 2 * 1024 * 1024) chunks.push(c);
-      });
-      req.on('end', () => {
-        let parsedBody = null;
-        if (m === 'POST' || m === 'PUT' || m === 'PATCH') {
-          const rawStr = Buffer.concat(chunks).toString('utf8');
-          if (rawStr.trim()) {
-            try { parsedBody = JSON.parse(rawStr); } catch { return sendOut(400, { ok: false, error: '请求体 JSON 解析失败' }); }
-          } else {
-            parsedBody = {};
-          }
-        }
-        kernel.aurabotApiWithStatus(m, sub, parsedBody, resolveRustAurabotProxyTimeoutMs(subPathRaw))
-          .then((r) => {
-            if (!r || !r.statusCode) {
-              return sendOut(502, { ok: false, error: (r && r.error) || 'Rust AuraBot 路由无响应' });
-            }
-            if ((m === 'POST' || m === 'PUT' || m === 'PATCH') && r.statusCode >= 200 && r.statusCode < 300 && r.body && r.body.ok !== false) {
-              reloadNodeAurabotConfigFromDisk(subPathRaw);
-            }
-            sendOut(r.statusCode, r.body != null ? r.body : { ok: r.statusCode < 400 });
-          })
-          .catch((e) => sendOut(502, { ok: false, error: String((e && e.message) || e) }));
-      });
-      return;
-    }
+    // Legacy /aurabot/api/* passthrough stubs retired in 4.6.5-preview.3;
+    // callers must use /api/aurabot/rust/api/* or /api/aurabot/*.
     if (handleAurabotStatus(req, res, { dir: canonicalAurabotDir, runtimeStatus: getAurabotStatusSnapshot })) return;
   } catch {
     // 端点自己出错不许把正常路由带下去；落到下面照常处理（会被当未知路由 404）

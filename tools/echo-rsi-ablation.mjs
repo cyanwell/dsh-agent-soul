@@ -25,7 +25,7 @@ import {
 import {
   PROPOSER_METHODS,
   runOfflineProposer,
-} from '../src/memory/darwin-search.mjs';
+} from '../src/memory/research/darwin-search.mjs';
 import { auditSplits } from './echo-rsi-audit-splits.mjs';
 import { evaluateReplayQueryOffline } from './echo-rsi-shadow.mjs';
 import { computeOneSidedLowerBound } from './echo-rsi-merge-gate.mjs';

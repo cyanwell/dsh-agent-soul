@@ -36,7 +36,7 @@ import {
   reviewRound,
   forecastPayoff,
   replayCompetition,
-} from '../src/memory/echo-competition.mjs';
+} from '../src/memory/research/echo-competition.mjs';
 import {
   applyHuanqiCompactionFidelityGate,
   compactNativeSession,

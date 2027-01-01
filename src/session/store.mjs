@@ -298,6 +298,9 @@ export class SessionStore {
     this.tailSeqCache = new Map();
     this.maxTailSeqCache = 256;
     this.frameCountByStamp = new Map();
+    /** Incremental cache for #readEvidence & evidenceRevision keyed by (mtimeMs, ctimeMs, size, ino, dev, tailOffset). */
+    this.evidenceCache = new Map();
+    this.maxEvidenceCache = 128;
   }
 
   attachKernel(kernel) {
@@ -2038,6 +2041,113 @@ export class SessionStore {
     return this.#readEvidence(id,'revision',prior);
   }
 
+  /**
+   * Paginated, bounded-memory frame reader over `frames.jsonl`.
+   * Streams in 256KB chunks starting at `startOffset` (default 0) so even
+   * 501+ frame / tool-heavy sessions are covered without full-file `readFileSync`.
+   */
+  readFrames(id, opts = {}) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const limit = Number.isFinite(Number(o.limit)) && Number(o.limit) > 0
+      ? Math.max(1, Math.min(5000, Math.trunc(Number(o.limit))))
+      : 500;
+    const afterSeq = Number.isInteger(Number(o.afterSeq)) ? Number(o.afterSeq) : -1;
+    const startOffset = Number.isFinite(Number(o.startOffset)) && Number(o.startOffset) >= 0
+      ? Math.trunc(Number(o.startOffset))
+      : 0;
+    const includeHeader = o.includeHeader === true;
+    const chunkSize = 256 * 1024;
+    let fd;
+    try {
+      const { rootAbs, targetAbs } = this.#resolveSafeSessionDir(this.root, id);
+      this.#assertNotSymlink(rootAbs);
+      this.#assertNotSymlink(targetAbs);
+      const file = path.join(targetAbs, 'frames.jsonl');
+      const st = this.#assertNotSymlink(file);
+      if (!st.isFile()) return null;
+      const totalBytes = st.size;
+      if (startOffset >= totalBytes) {
+        return { frames: [], nextOffset: totalBytes, hasMore: false, totalBytes, minSeqSeen: null, maxSeqSeen: null, skippedLines: 0 };
+      }
+      fd = fs.openSync(file, 'r');
+      const frames = [];
+      let cursor = startOffset;
+      let nextOffset = startOffset;
+      let carry = Buffer.alloc(0);
+      let carryStart = startOffset;
+      let minSeqSeen = null;
+      let maxSeqSeen = null;
+      let skippedLines = 0;
+      const buf = Buffer.allocUnsafe(chunkSize);
+      let done = false;
+
+      const processLine = (lineBuf, lineEndOffset) => {
+        nextOffset = lineEndOffset;
+        if (lineBuf.length === 0) return;
+        const text = lineBuf.toString('utf8').trim();
+        if (!text) return;
+        let frame;
+        try { frame = JSON.parse(text); } catch { skippedLines += 1; return; }
+        if (!frame || typeof frame !== 'object') return;
+        if (frame.type === FRAME.SESSION && !includeHeader) return;
+        const seq = Number(frame.seq);
+        if (Number.isInteger(seq) && seq >= 0) {
+          if (minSeqSeen === null || seq < minSeqSeen) minSeqSeen = seq;
+          if (maxSeqSeen === null || seq > maxSeqSeen) maxSeqSeen = seq;
+          if (seq <= afterSeq && frame.type !== FRAME.SESSION) return;
+        }
+        frames.push(frame);
+        if (frames.length >= limit) done = true;
+      };
+
+      while (cursor < totalBytes && !done) {
+        const toRead = Math.min(chunkSize, totalBytes - cursor);
+        const bytesRead = fs.readSync(fd, buf, 0, toRead, cursor);
+        if (bytesRead <= 0) break;
+        const slice = buf.subarray(0, bytesRead);
+        let searchFrom = 0;
+        while (!done) {
+          const nlIdx = slice.indexOf(10, searchFrom);
+          if (nlIdx === -1) {
+            const tail = slice.subarray(searchFrom);
+            if (carry.length === 0) carryStart = cursor + searchFrom;
+            carry = carry.length === 0 ? Buffer.from(tail) : Buffer.concat([carry, tail]);
+            break;
+          }
+          const segment = slice.subarray(searchFrom, nlIdx);
+          const lineBuf = carry.length === 0 ? segment : Buffer.concat([carry, segment]);
+          carry = Buffer.alloc(0);
+          const lineEndOffset = cursor + nlIdx + 1;
+          processLine(lineBuf, lineEndOffset);
+          searchFrom = nlIdx + 1;
+          carryStart = cursor + searchFrom;
+        }
+        cursor += bytesRead;
+      }
+
+      if (!done && cursor >= totalBytes && carry.length > 0) {
+        processLine(carry, totalBytes);
+      }
+
+      const hasMore = done ? (nextOffset < totalBytes) : false;
+      return {
+        frames,
+        nextOffset: hasMore ? nextOffset : totalBytes,
+        hasMore,
+        totalBytes,
+        minSeqSeen,
+        maxSeqSeen,
+        skippedLines,
+      };
+    } catch {
+      return null;
+    } finally {
+      if (fd !== undefined) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+      }
+    }
+  }
+
   #readEvidence(id, mode, prior=null) {
     let fd;
     try {
@@ -2050,13 +2160,32 @@ export class SessionStore {
       // A length change can only invalidate the receipt. Matching length
       // alone never authorizes reuse of a selected proof.
       if(mode==='revision'&&prior&&!prior.startsWith(origin.size+':'))return null;
+      const size=Math.min(origin.size,2*1024*1024);
+      const offset=origin.size-size;
+      const check=mode==='revision';
+      const cacheKey = `${id}\0${origin.dev}:${origin.ino}:${origin.mtimeMs}:${origin.ctimeMs}:${origin.size}:${offset}`;
+      const cached = this.evidenceCache.get(cacheKey);
+      if (cached && ((check && cached.revision) || (!check && cached.full))) {
+        const afterCheck = fs.lstatSync(file);
+        const stillSame = afterCheck.isFile() && afterCheck.ino === origin.ino && afterCheck.dev === origin.dev
+          && afterCheck.size === origin.size && afterCheck.mtimeMs === origin.mtimeMs && afterCheck.ctimeMs === origin.ctimeMs;
+        if (stillSame) {
+          this.evidenceCache.delete(cacheKey);
+          this.evidenceCache.set(cacheKey, cached);
+          if (check) return cached.revision;
+          return {
+            frames: cached.frames,
+            truncated: cached.truncated,
+            bytes: cached.bytes,
+            ...(mode !== 'read' && cached.revision ? { revision: cached.revision } : {}),
+          };
+        }
+        this.evidenceCache.delete(cacheKey);
+      }
       fd=fs.openSync(file,'r');
       const same=st=>st.isFile()&&st.ino===origin.ino&&st.dev===origin.dev&&st.size===origin.size&&
         st.mtimeMs===origin.mtimeMs&&st.ctimeMs===origin.ctimeMs;
       if(!same(fs.fstatSync(fd)))return null;
-      const size=Math.min(origin.size,2*1024*1024);
-      const offset=origin.size-size;
-      const check=mode==='revision';
       const hash=mode==='read'?null:crypto.createHash('sha256').update(id+'\0'+origin.size+'\0');
       const buffer=Buffer.allocUnsafe(check?Math.min(size,128*1024):size);
       let cursor=0,last;
@@ -2070,7 +2199,19 @@ export class SessionStore {
       }
       if(!same(fs.fstatSync(fd))||!same(fs.lstatSync(file))||last!==10)return null;
       const revision=hash?origin.size+':'+hash.digest('hex'):null;
-      if(check)return revision;
+      const setEvCache = (entry) => {
+        this.evidenceCache.delete(cacheKey);
+        this.evidenceCache.set(cacheKey, entry);
+        while (this.evidenceCache.size > (this.maxEvidenceCache || 128)) {
+          const oldest = this.evidenceCache.keys().next().value;
+          if (oldest === undefined) break;
+          this.evidenceCache.delete(oldest);
+        }
+      };
+      if(check){
+        setEvCache({ revision, full: cached?.full || false, frames: cached?.frames, truncated: cached?.truncated, bytes: cached?.bytes });
+        return revision;
+      }
       const frames=[];
       let end=size-1, previous=null;
       const decoder=new TextDecoder('utf-8',{fatal:true});
@@ -2090,7 +2231,16 @@ export class SessionStore {
         previous=frame.seq;
         frames.push(frame);
       }
-      return {frames:frames.reverse(),truncated:offset>0||end>0,bytes:size,...(revision?{revision}:{})};
+      const resultFrames = frames.reverse();
+      const truncated = offset>0||end>0;
+      setEvCache({
+        revision: revision || cached?.revision || null,
+        full: true,
+        frames: resultFrames,
+        truncated,
+        bytes: size,
+      });
+      return {frames:resultFrames,truncated,bytes:size,...(revision?{revision}:{})};
     } catch {return null;}
     finally {if(fd!==undefined)fs.closeSync(fd);}
   }
@@ -2099,6 +2249,12 @@ export class SessionStore {
     this.frameCountByStamp.delete(sid);
     this.cache.delete(sid);
     this.tailSeqCache.delete(sid);
+    if (this.evidenceCache) {
+      const prefix = sid + '\0';
+      for (const k of this.evidenceCache.keys()) {
+        if (k.startsWith(prefix)) this.evidenceCache.delete(k);
+      }
+    }
     this._metaByName.delete(sid);
     this.ix.delete(sid);
     this.dirtySessions.delete(sid);

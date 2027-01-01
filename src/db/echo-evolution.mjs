@@ -1294,7 +1294,7 @@ export function fingerprintDarwinDataset(fixture) {
 
 // This loader attests to the exact object backed by locally instantiated ONNX.
 export async function loadDarwinOnnxEmbedder({ tier, modelDir } = {}) {
-  const { createEchoEmbedder } = await import('../../tools/echo-embed.mjs');
+  const { createEchoEmbedder } = await import('../memory/echo-embed-core.mjs');
   const model = await createEchoEmbedder({ tier, modelDir, useFingerprintCache: false });
   const digest = model.fingerprint?.modelSha256;
   if (!isDigest(digest) || digest !== model.modelSpec?.modelSha256) throw new Error('ONNX model fingerprint is unavailable');

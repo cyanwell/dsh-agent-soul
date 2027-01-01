@@ -29,7 +29,7 @@ import {
   qutritApplyFloorProbabilities,
   applyQutritGivensRotationSO3,
   runOfflineProposer,
-} from '../src/memory/darwin-search.mjs';
+} from '../src/memory/research/darwin-search.mjs';
 import { createEchoMemoryKernel } from '../src/memory/echo-kernel.mjs';
 import { handleEchoQueryHttp, isEchoQueryPath } from '../src/web/echo-query-http.mjs';
 import { issueReleaseTicket } from '../tools/echo-rsi-merge-gate.mjs';

@@ -59,7 +59,7 @@ import {
   getDefaultEmbedderManager,
   hasWindowVectorsForTier,
 } from '../memory/echo-embedder-manager.mjs';
-import { createEchoEmbedder } from '../../tools/echo-embed.mjs';
+import { createEchoEmbedder } from '../memory/echo-embed-core.mjs';
 import { createHmmActiveDispatcher } from '../organs/hmm-active-dispatcher.mjs';
 import { createLedgerService, SYSTEM_SEED_SESSION_ID } from '../organs/ledger-service.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';

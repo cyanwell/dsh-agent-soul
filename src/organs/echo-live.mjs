@@ -35,7 +35,7 @@ import {
   recoverPendingIngestReceipts,
 } from '../db/ingest.mjs';
 import { readEmbedderPreference } from '../memory/echo-embedder-manager.mjs';
-import { resolveEmbedderModelDir } from '../../tools/echo-embed.mjs';
+import { resolveEmbedderModelDir } from '../memory/echo-embed-core.mjs';
 
 const SQLITE_HEADER_PREFIX = 'SQLite format 3\0';
 const DEFAULT_EMPTY_BACKOFF_SEC = Object.freeze([120, 300, 900, 1800]); // 2m → 5m → 15m → 30m

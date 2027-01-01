@@ -19,7 +19,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
-import { DEFAULT_MODEL_DIR } from '../../tools/echo-embed.mjs';
+import { DEFAULT_MODEL_DIR } from '../memory/echo-embed-core.mjs';
 import {
   ALLOWED_MODEL_HOSTS,
   DEFAULT_MAX_SINGLE_MODEL_FILE_BYTES,

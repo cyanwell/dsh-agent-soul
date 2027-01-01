@@ -49,7 +49,7 @@ import {
   echoIndexInfoFor,
   verifyEchoIntegrity,
   listEchoSources,
-} from '../../tools/echo-index-import.mjs';
+} from './echo-index-import-core.mjs';
 import { ECHO_PTR_NAMESPACES, ECHO_SUMMARY_PTR_PREFIX } from './schema.mjs';
 import { buildQueryPlan, buildSearchText, containsNeedle } from './search.mjs';
 import { expandChineseLexical, extractChineseExpansionGrams, lexicalExpandEnabled } from './echo-lexical-expansion.mjs';

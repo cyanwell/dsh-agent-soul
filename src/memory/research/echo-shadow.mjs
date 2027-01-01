@@ -2,7 +2,7 @@
 // data, settings or learned parameters are mutated, and no judge is called.
 import {allocateContribution, attributionBounds, compareAssignments, predictionGain,
   observedRange, preparationBound, replayCompetition} from './echo-competition.mjs';
-import {minimumProof, separation} from './echo-proof.mjs';
+import {minimumProof, separation} from '../echo-proof.mjs';
 
 function latest(rows,field) {
   const events=new Map();

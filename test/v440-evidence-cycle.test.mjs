@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {readFileSync} from 'node:fs';
-import {auditOpportunities} from '../src/memory/echo-shadow.mjs';
+import {auditOpportunities} from '../src/memory/research/echo-shadow.mjs';
 import {createTurnRecheck} from '../src/memory/echo-recheck.mjs';
 import {applyHuanqiCompactionFidelityGate as gate} from '../src/agent/context-manager.mjs';
 import {inspectExcerpt} from '../src/memory/echo-answer-chain.mjs';

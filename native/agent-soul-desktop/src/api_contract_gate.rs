@@ -767,7 +767,7 @@ fn api_contract_gate_aurabot_rust_v25_routes() {
     assert_eq!(usage.total_tokens, 2500);
 
     // 5. 纯 Rust 路由守门：严禁 src/api.rs 残留任何遗留 "/aurabot/api/" URL
-    let api_src = include_str!("api.rs");
+    let api_src = load_all_api_sources();
     assert!(
         !api_src.contains("\"/aurabot/api/"),
         "src/api.rs must contain ZERO legacy /aurabot/api/* URLs"
@@ -1191,7 +1191,7 @@ fn api_contract_gate_codex_deck_v3_and_null_resilience() {
     assert_eq!(act_res.pipeline.as_ref().map(|p| p.id.as_str()), Some("pipe-9"));
 
     // 5. src/api.rs Codex 专家台路由完备性守门
-    let api_src = include_str!("api.rs");
+    let api_src = load_all_api_sources();
     for required in [
         "/api/team/codex/overview",
         "/api/team/codex/pool",
@@ -1443,7 +1443,7 @@ fn api_contract_gate_v428_codex_messages_and_soul_team_spawn() {
     );
 
     // 5. 路由守门：确保 src/api.rs 已接通 POST /api/team/soul/spawn、POST /api/team/dual-spawn 与 targetCodexId
-    let api_src = include_str!("api.rs");
+    let api_src = load_all_api_sources();
     for required in ["/api/team/soul/spawn", "/api/team/dual-spawn", "targetCodexId"] {
         assert!(
             api_src.contains(required),
@@ -1593,4 +1593,19 @@ fn v450_swarm_v2_real_backend_contracts_parse_cleanly() {
     assert_eq!(stall_ok.effective_idle_ms(), 4200);
     assert!(!stall_ok.is_alerted());
     assert_eq!(stall_ok.effective_message(), Some("no_active_members"));
+}
+
+fn load_all_api_sources() -> String {
+    [
+        include_str!("api/mod.rs"),
+        include_str!("api/client.rs"),
+        include_str!("api/echo.rs"),
+        include_str!("api/aurabot.rs"),
+        include_str!("api/presence.rs"),
+        include_str!("api/theme.rs"),
+        include_str!("api/team.rs"),
+        include_str!("api/onechat.rs"),
+        include_str!("api/live2d.rs"),
+    ]
+    .join("\n")
 }

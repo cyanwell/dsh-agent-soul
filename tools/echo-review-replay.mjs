@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Input is a consented, deidentified outcome file, never an auto-discovered library.
 import {readFileSync} from 'node:fs';
-import {auditOpportunities} from '../src/memory/echo-shadow.mjs';
+import {auditOpportunities} from '../src/memory/research/echo-shadow.mjs';
 
 if(process.argv.length!==3){
   console.error('Usage: node tools/echo-review-replay.mjs observations.json');

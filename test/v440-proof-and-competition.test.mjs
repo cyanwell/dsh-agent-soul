@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {decisionAt,minimumProof,bindApprovedEntry,separation} from '../src/memory/echo-proof.mjs';
-import {progress,preparationBound,allocateContribution,attributionBounds,observedRange,predictionGain,compareAssignments,replayCompetition} from '../src/memory/echo-competition.mjs';
+import {progress,preparationBound,allocateContribution,attributionBounds,observedRange,predictionGain,compareAssignments,replayCompetition} from '../src/memory/research/echo-competition.mjs';
 
 const clock={scope:'release/intro',owner:'editor',recorded:1,effective:1,authorized:true};
 const query={...clock,knownAt:9,validAt:9};

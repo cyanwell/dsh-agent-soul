@@ -78,7 +78,7 @@ import {
   getDefaultEmbedderManager,
   hasWindowVectorsForTier,
 } from './echo-embedder-manager.mjs';
-import { createEchoEmbedder, getEmbedderProfile } from '../../tools/echo-embed.mjs';
+import { createEchoEmbedder, getEmbedderProfile } from './echo-embed-core.mjs';
 import { compileEvidenceQuery, compileAnswerRequirement, answerRequirement, compileDeliveryRequirement, missingDeliveryEvidence, focusedVectorBudget, REFLEX_EXCERPT_CHARS } from './echo-evidence-policy.mjs';
 import { matchesRegisteredSpace } from '../db/echo-vector-space.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';

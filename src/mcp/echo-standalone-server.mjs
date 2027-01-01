@@ -16,6 +16,7 @@ import { migrate, readSchemaState } from '../db/migrate.mjs';
 import { buildSearchText } from '../db/search.mjs';
 import { makePtr, parsePtr } from '../db/ptr.mjs';
 import { echoHybridSearch } from '../db/echo-hybrid-search.mjs';
+import { queryHybridInWorker } from '../db/echo-query-worker.mjs';
 import {
   ensureGraphSchema,
   ensureHistoricalBridgeSchema,
@@ -810,17 +811,28 @@ export class EchoStandaloneEngine {
       };
     }
 
-    const searchOpts = {
+    const workerOpts = {
       limit: hasBitemporalCut ? Math.min(50, Math.max(topK * 3, 20)) : topK,
       preferMetaOnly: true,
       relationalMode: enableRelational ? 'on' : 'off',
       enableDerivedClueLayer: enableDerivedClues,
       ...(sourceId ? { echoSourceId: sourceId } : {}),
-      ...(this._graphDb ? { graphDb: this._graphDb } : {}),
       ...(bitemporalCut ? { bitemporalCut } : {}),
     };
+    const searchOpts = {
+      ...workerOpts,
+      ...(this._graphDb ? { graphDb: this._graphDb } : {}),
+    };
 
-    const raw = await echoHybridSearch(this._metaDbForHybridSearch(), query, searchOpts);
+    // Offload file-backed hybrid/FTS/vector scans to the worker thread so stdio
+    // and concurrent requests never block the main event loop.
+    let raw = null;
+    if (!this._graphDb && this._metaDb && typeof this._metaDb.location === 'function' && this._metaDb.location()) {
+      raw = await queryHybridInWorker(this._metaDb, query, workerOpts);
+    }
+    if (!raw) {
+      raw = await echoHybridSearch(this._metaDbForHybridSearch(), query, searchOpts);
+    }
 
     let items = Array.isArray(raw.results) ? raw.results : [];
     const temporalMap = this._loadTemporalMap(

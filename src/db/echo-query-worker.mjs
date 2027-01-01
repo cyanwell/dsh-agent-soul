@@ -9,7 +9,7 @@ import { statSync } from 'node:fs';
 import { openDatabase } from './engine.mjs';
 import { resolveTernaryKernelEndpoint } from './echo-ternary-client.mjs';
 
-const ECHO_BUSY_TIMEOUT_MS = 20;
+const ECHO_BUSY_TIMEOUT_MS = 300;
 const HYBRID_DEADLINE_MS = 15_000;
 const MIN_CONCURRENT_WRITE_RETRY_BUDGET_MS = 500;
 export const FTS_DEFAULT_TIMEOUT_MS = 10_000;
@@ -18,19 +18,47 @@ const FTS_BUDGET_HEADROOM_MS = 500;
 const MAX_FTS_CONCURRENCY = 4;
 const DEFAULT_SNIPPET_CHARS = 280;
 const DEFAULT_ECHO_WORKER_IDLE_MS = 60_000;
+// Match echo-vector-cache.mjs DEFAULT_VECTOR_CACHE_IDLE_MS (10 min) so killing
+// an idle hybrid worker never prematurely wipes its in-memory vector matrices.
+const DEFAULT_HYBRID_WORKER_IDLE_MS = 10 * 60 * 1000;
 let hybridWorker;
 let idleFtsWorker = null;
 let idleFtsTimer = null;
 let activeFtsWorkers = 0;
 let ftsWorkerGeneration = 0;
 
-function echoWorkerIdleTimeoutMs() {
+// Per-connection cache for hot prepared statements in worker & observer paths.
+const stmtCacheByDb = new WeakMap();
+function getCachedStmt(db, sql) {
+  let cache = stmtCacheByDb.get(db);
+  if (!cache) {
+    cache = new Map();
+    stmtCacheByDb.set(db, cache);
+  }
+  let stmt = cache.get(sql);
+  if (!stmt) {
+    stmt = db.prepare(sql);
+    cache.set(sql, stmt);
+  }
+  return stmt;
+}
+
+function echoWorkerIdleTimeoutMs(defaultMs = DEFAULT_ECHO_WORKER_IDLE_MS) {
   const raw = process.env.AGENT_SOUL_ECHO_WORKER_IDLE_MS;
   if (raw !== undefined && raw !== '') {
     const n = Number(raw);
     if (Number.isFinite(n) && n >= 0) return Math.trunc(n);
   }
-  return DEFAULT_ECHO_WORKER_IDLE_MS;
+  return defaultMs;
+}
+
+function hybridWorkerIdleTimeoutMs() {
+  const raw = process.env.AGENT_SOUL_HYBRID_WORKER_IDLE_MS;
+  if (raw !== undefined && raw !== '') {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 0) return Math.trunc(n);
+  }
+  return echoWorkerIdleTimeoutMs(DEFAULT_HYBRID_WORKER_IDLE_MS);
 }
 
 function clearHybridIdleTimer(state) {
@@ -151,7 +179,7 @@ function updateWorkerLifetime(state) {
   } else if (state.pending.size === 0) {
     state.worker.unref();
     clearHybridIdleTimer(state);
-    const idleMs = echoWorkerIdleTimeoutMs();
+    const idleMs = hybridWorkerIdleTimeoutMs();
     if (idleMs > 0) {
       state.idleTimer = setTimeout(() => {
         state.idleTimer = null;
@@ -248,8 +276,8 @@ function readWindowObserver(db, dbPath) {
     }
     if (observer.identity !== identity) return null;
     const versions = withShortEchoReadTimeout(db, () => [
-      db.prepare('PRAGMA data_version').get().data_version,
-      db.prepare('SELECT total_changes() AS n').get().n,
+      getCachedStmt(db, 'PRAGMA data_version').get().data_version,
+      getCachedStmt(db, 'SELECT total_changes() AS n').get().n,
     ]);
     return [observer.id, identity, file.mtimeNs, file.ctimeNs, file.size, ...versions].join(':');
   } catch {
@@ -522,13 +550,13 @@ function serveHybridQueries() {
       db = openDatabase(dbPath, { readOnly: true });
       db.exec('PRAGMA busy_timeout = ' + ECHO_BUSY_TIMEOUT_MS);
       // Check for an exclusive lock before channel helpers can absorb SQLite errors.
-      db.prepare('SELECT name FROM sqlite_schema LIMIT 1').get();
+      getCachedStmt(db, 'SELECT name FROM sqlite_schema LIMIT 1').get();
       if (buildL0) {
         const { createReflexArcEngine } = await import('./echo-reflex.mjs');
         checkCancelled();
         db.exec('BEGIN DEFERRED');
         try {
-          db.prepare('SELECT name FROM sqlite_schema LIMIT 1').get();
+          getCachedStmt(db, 'SELECT name FROM sqlite_schema LIMIT 1').get();
           const engine = createReflexArcEngine({ db, autoSyncFitness: false });
           checkCancelled();
           const l0Index = engine.getL0IndexSnapshot();
@@ -704,7 +732,7 @@ export function getHybridWorkerStats() {
     alive: Boolean(hybridWorker && !hybridWorker.stopped),
     pendingCount: hybridWorker ? hybridWorker.pending.size : 0,
     retiring: Boolean(hybridWorker?.retiring),
-    idleTimeoutMs: echoWorkerIdleTimeoutMs(),
+    idleTimeoutMs: hybridWorkerIdleTimeoutMs(),
   };
 }
 
@@ -1027,7 +1055,7 @@ function hasRequiredEchoTables(db) {
     'echo_summary_src_seqs',
   ];
   const present = new Set(
-    db.prepare("SELECT name FROM sqlite_master WHERE type IN ('table','view')").all().map((r) => r.name),
+    getCachedStmt(db, "SELECT name FROM sqlite_master WHERE type IN ('table','view')").all().map((r) => r.name),
   );
   return required.filter((name) => !present.has(name));
 }

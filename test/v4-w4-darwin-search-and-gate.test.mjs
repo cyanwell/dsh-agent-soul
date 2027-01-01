@@ -16,7 +16,7 @@ import {
   qutritProbabilities,
   applyQutritGivensRotationSO3,
   runOfflineProposer,
-} from '../src/memory/darwin-search.mjs';
+} from '../src/memory/research/darwin-search.mjs';
 import {
   openGeneVault,
   computeGenomeSha256,

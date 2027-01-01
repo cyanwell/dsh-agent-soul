@@ -13,7 +13,7 @@ import { readonlyEnabled, classifyMcpCall } from '../security/write-manifest.mjs
 //   它读的是**另一个进程**（QQ 网关 / OneBot 桥接），与 soul_* 那套「读灵魂自己」的依赖不同。
 import { QQ_READ_TOOLS, qqJsonSchema } from './qq/tools.mjs';
 import { FEDERATION_MCP_TOOL_DEFS, isFederationMcpTool, handleFederationMcpTool } from '../federation/mcp-tools.mjs';
-import { createBgeEmbedder, createEchoEmbedder, resolveEmbedderModelDir, isEmbedderDirReady } from '../../tools/echo-embed.mjs';
+import { createBgeEmbedder, createEchoEmbedder, resolveEmbedderModelDir, isEmbedderDirReady } from '../memory/echo-embed-core.mjs';
 import { embeddingIdentity, matchesRegisteredSpace, tierForWindowModel } from '../db/echo-vector-space.mjs';
 import { getDefaultEmbedderManager } from '../memory/echo-embedder-manager.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';

@@ -34,7 +34,7 @@ import {
   isEmbedderDirReady,
   resolveEmbedderModelDir,
   resolveEmbedderInstallDir,
-} from '../../tools/echo-embed.mjs';
+} from './echo-embed-core.mjs';
 import {
   detectHardwareProfile,
   formatHardwareSummary,
