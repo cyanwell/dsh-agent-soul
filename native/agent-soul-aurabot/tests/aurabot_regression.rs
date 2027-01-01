@@ -3729,6 +3729,22 @@ async fn test_p3_emotion_tts_modules_imagegen_persona_memory() {
     assert!(!rules.contains("抖音"));
     assert!(!rules.contains("会唱歌"));
     assert!(!rules.contains("QQ 空间"));
+    assert!(!rules.contains("<voice>"));
+
+    // 4b. probe_from_config must NOT report ready when required URL/API key is missing
+    let mut unconf = AurabotConfig::default();
+    unconf.image_gen.enabled = true;
+    unconf.image_gen.provider = "openai".to_string();
+    unconf.image_gen.base_url.clear();
+    unconf.voice.enabled = true;
+    unconf.voice.engine = "fish".to_string();
+    let probed = CapabilityHealth::probe_from_config(&unconf);
+    assert!(!probed.imagegen_ready);
+    if std::env::var("FISH_AUDIO_API_KEY").unwrap_or_default().trim().is_empty()
+        && std::env::var("FISH_API_KEY").unwrap_or_default().trim().is_empty()
+    {
+        assert!(!probed.voice_ready);
+    }
 
     // 5. ImageGen custom provider real HTTP dispatch (mock server)
     use base64::Engine as _;
@@ -3770,6 +3786,61 @@ async fn test_p3_emotion_tts_modules_imagegen_persona_memory() {
         .expect("custom imagegen should succeed");
     assert_eq!(out.bytes, png_1x1);
     assert!(out.model.starts_with("custom:"));
+
+    // 5b. Multi-byte Chinese HTTP error truncation must never panic on UTF-8 boundaries (QA #78/#79)
+    let mock_utf8_err = axum::Router::new().route(
+        "/v1/images/generations",
+        axum::routing::post(|| async {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "错误".repeat(200), // 1200 bytes; byte index 300/200 lands mid-char without chars().take()
+            )
+        }),
+    );
+    let err_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let err_addr = err_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(err_listener, mock_utf8_err).await;
+    });
+    let mut err_ig_cfg = AurabotConfig::default();
+    err_ig_cfg.image_gen.enabled = true;
+    err_ig_cfg.image_gen.provider = "openai".to_string();
+    err_ig_cfg.image_gen.base_url = format!("http://{err_addr}");
+    err_ig_cfg.image_gen.model = "test-model".to_string();
+    let err_msg = client
+        .generate(
+            &err_ig_cfg,
+            &ImageGenRequest {
+                prompt: "测试".to_string(),
+                shape: None,
+                size: None,
+                as_gif: false,
+                reference_images: Vec::new(),
+            },
+        )
+        .await
+        .expect_err("expected 500 error without UTF-8 panic");
+    assert!(err_msg.contains("HTTP 500") && err_msg.contains("错误"));
+
+    let mut codex_cfg = AurabotConfig::default();
+    codex_cfg.image_gen.enabled = true;
+    codex_cfg.image_gen.provider = "codex".to_string();
+    codex_cfg.image_gen.base_url = format!("http://{err_addr}");
+    codex_cfg.image_gen.api_key = "test-dummy-key-placeholder".to_string();
+    let codex_err = client
+        .generate(
+            &codex_cfg,
+            &ImageGenRequest {
+                prompt: "测试".to_string(),
+                shape: None,
+                size: None,
+                as_gif: false,
+                reference_images: Vec::new(),
+            },
+        )
+        .await
+        .expect_err("expected codex 500 error without UTF-8 panic");
+    assert!(codex_err.contains("IMAGEGEN_CODEX_HTTP_500") && codex_err.contains("错误"));
 
     // 6. MemoryFileStore append_entry + consolidate dedup & expired pruning
     let mem_store = MemoryFileStore::new(ab_dir.join("memories.json"));

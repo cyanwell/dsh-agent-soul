@@ -626,8 +626,7 @@ async fn synthesize_edge(
     let out_file = output_dir.join(format!("{stem}.mp3"));
     let out_str = out_file.to_string_lossy().to_string();
     let args = [
-        "--voice".to_string(),
-        voice.to_string(),
+        format!("--voice={voice}"),
         format!("--rate={rate}"),
         format!("--pitch={pitch}"),
         "--text".to_string(),
@@ -981,9 +980,10 @@ async fn synthesize_volcano(
         .await
         .map_err(|e| VoiceError::request_failed("TTS_VOLCANO_READ_ERR", redact_secrets(&e.to_string(), &[token])))?;
     if !status.is_success() {
+        let preview: String = body_text.chars().take(200).collect();
         return Err(VoiceError::request_failed(
             "TTS_VOLCANO_HTTP_ERROR",
-            redact_secrets(&format!("HTTP {}: {}", status.as_u16(), &body_text[..body_text.len().min(200)]), &[token]),
+            redact_secrets(&format!("HTTP {}: {preview}", status.as_u16()), &[token]),
         ));
     }
     let v: Value = serde_json::from_str(&body_text)
@@ -1062,9 +1062,10 @@ async fn synthesize_minimax(
         .await
         .map_err(|e| VoiceError::request_failed("TTS_MINIMAX_READ_ERR", redact_secrets(&e.to_string(), &[api_key])))?;
     if !status.is_success() {
+        let preview: String = body_text.chars().take(200).collect();
         return Err(VoiceError::request_failed(
             "TTS_MINIMAX_HTTP_ERROR",
-            redact_secrets(&format!("HTTP {}: {}", status.as_u16(), &body_text[..body_text.len().min(200)]), &[api_key]),
+            redact_secrets(&format!("HTTP {}: {preview}", status.as_u16()), &[api_key]),
         ));
     }
     let v: Value = serde_json::from_str(&body_text)

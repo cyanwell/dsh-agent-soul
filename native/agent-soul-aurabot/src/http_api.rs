@@ -1748,10 +1748,12 @@ fn build_native_modules_list(cfg: &AurabotConfig) -> Vec<Value> {
             "生图（openai/custom/codex/local.image）",
             "media",
             cfg.image_gen.enabled || cfg.local.image,
-            if cfg.image_gen.enabled || health.local_image_ready {
+            if !(cfg.image_gen.enabled || cfg.local.image) {
+                "disabled"
+            } else if health.imagegen_ready {
                 "ready"
             } else {
-                "disabled"
+                "unconfigured"
             },
         ),
         (

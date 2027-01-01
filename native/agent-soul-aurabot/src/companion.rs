@@ -391,7 +391,11 @@ impl UnifiedEmotionStore {
             fs::create_dir_all(parent)?;
         }
         let body = serde_json::to_string_pretty(state).map_err(std::io::Error::other)?;
-        let tmp = self.path.with_extension(format!("json.{}.tmp", now_millis()));
+        let tmp = self.path.with_extension(format!(
+            "json.{}.{}.tmp",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
         fs::write(&tmp, format!("{body}\n"))?;
         fs::rename(&tmp, &self.path)?;
         Ok(())
@@ -629,7 +633,11 @@ impl MemoryFileStore {
             fs::create_dir_all(parent)?;
         }
         let body = serde_json::to_string_pretty(items).map_err(std::io::Error::other)?;
-        let tmp = self.path.with_extension(format!("json.{}.tmp", now_millis()));
+        let tmp = self.path.with_extension(format!(
+            "json.{}.{}.tmp",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
         fs::write(&tmp, format!("{body}\n"))?;
         fs::rename(&tmp, &self.path)?;
         Ok(())
@@ -1464,12 +1472,9 @@ impl ImageGenClient {
             .await
             .map_err(|e| redact_secrets(&format!("IMAGEGEN_CODEX_READ_ERR: {e}"), &key_slice))?;
         if !status.is_success() {
+            let preview: String = text.chars().take(300).collect();
             return Err(redact_secrets(
-                &format!(
-                    "IMAGEGEN_CODEX_HTTP_{}: {}",
-                    status.as_u16(),
-                    &text[..text.len().min(300)]
-                ),
+                &format!("IMAGEGEN_CODEX_HTTP_{}: {preview}", status.as_u16()),
                 &key_slice,
             ));
         }
@@ -1810,12 +1815,9 @@ impl ImageGenClient {
             .await
             .map_err(|e| redact_secrets(&format!("读取生图响应失败: {e}"), &key_slice))?;
         if !status.is_success() {
+            let preview: String = text.chars().take(300).collect();
             return Err(redact_secrets(
-                &format!(
-                    "生图接口返回 HTTP {}: {}",
-                    status.as_u16(),
-                    &text[..text.len().min(300)]
-                ),
+                &format!("生图接口返回 HTTP {}: {preview}", status.as_u16()),
                 &key_slice,
             ));
         }

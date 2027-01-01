@@ -396,12 +396,18 @@ pub struct CapabilityHealth {
     pub douyin_ready: bool,
     pub qzone_ready: bool,
     pub local_image_ready: bool,
+    pub imagegen_ready: bool,
     pub voice_ready: bool,
 }
 
 impl CapabilityHealth {
-    /// 从当前配置与环境变量保守推断健康状态（严禁在缺少地址/密钥/桥接时谎报就绪）。
+    /// 从当前配置与环境变量严格推断健康状态（缺少必填 URL/API Key 时一律诚实返回 false，杜绝虚报就绪）。
     pub fn probe_from_config(cfg: &AurabotConfig) -> Self {
+        let env_non_empty = |key: &str| {
+            std::env::var(key)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+        };
         let local_image_url = cfg
             .extra
             .get("local")
@@ -409,6 +415,14 @@ impl CapabilityHealth {
             .and_then(Value::as_str)
             .map(str::to_string)
             .or_else(|| std::env::var("AURABOT_LOCAL_IMAGE_URL").ok())
+            .unwrap_or_default();
+        let local_tts_url = cfg
+            .extra
+            .get("local")
+            .and_then(|v| v.get("ttsUrl").or_else(|| v.get("tts_url")))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| std::env::var("AURABOT_LOCAL_TTS_URL").ok())
             .unwrap_or_default();
         let local_song_url = cfg
             .extra
@@ -425,24 +439,61 @@ impl CapabilityHealth {
             .map(str::to_string)
             .or_else(|| std::env::var("AURABOT_DOUYIN_BRIDGE_URL").ok())
             .unwrap_or_default();
+
         let has_core_bili = cfg.bili.enabled;
         let has_onebot = !cfg.effective_http_url().trim().is_empty()
             || !cfg.effective_ws_url().trim().is_empty();
+        let local_image_ready = cfg.local.image && !local_image_url.trim().is_empty();
+
+        let ig = &cfg.image_gen;
+        let has_image_key = !ig.api_key.trim().is_empty()
+            || env_non_empty("AURABOT_IMAGE_API_KEY")
+            || env_non_empty("OPENAI_API_KEY");
+        let imagegen_ready = (ig.enabled
+            && match ig.provider.trim().to_ascii_lowercase().as_str() {
+                "custom" => !ig.custom.url.trim().is_empty(),
+                "codex" => has_image_key,
+                _ => {
+                    !ig.base_url.trim().is_empty()
+                        && (!ig.model.trim().is_empty()
+                            || ig.models.iter().any(|m| !m.trim().is_empty()))
+                }
+            })
+            || local_image_ready;
+
+        let breeze_key_ready = cfg.voice.breeze_mode.eq_ignore_ascii_case("local")
+            || env_non_empty("BREEZE_API_KEY")
+            || !cfg.voice.breeze_key_file.trim().is_empty();
+        let breeze_ready = !cfg.voice.breeze_voice_id.trim().is_empty() && breeze_key_ready;
+        let http_tts_ready = !cfg.voice.http_url_template.trim().is_empty();
+        let local_tts_ready = cfg.local.tts && !local_tts_url.trim().is_empty();
         let voice_ready = cfg.voice.enabled
-            && (!cfg.voice.http_url_template.trim().is_empty()
-                || !cfg.voice.breeze_voice_id.trim().is_empty()
-                || matches!(
-                    cfg.voice.engine.trim().to_ascii_lowercase().as_str(),
-                    "edge" | "windows" | "cosyvoice" | "gptsovits" | "volcano" | "minimax" | "fish"
-                )
-                || cfg.local.tts);
+            && match cfg.voice.engine.trim().to_ascii_lowercase().as_str() {
+                "breeze" | "breezeblue" => breeze_ready,
+                "http" => http_tts_ready,
+                "cosyvoice" => !cfg.voice.cosyvoice_url.trim().is_empty(),
+                "gptsovits" => !cfg.voice.gptsovits_url.trim().is_empty(),
+                "volcano" => {
+                    (env_non_empty("VOLCANO_TTS_APP_ID") || env_non_empty("VOLC_TTS_APP_ID"))
+                        && (env_non_empty("VOLCANO_TTS_TOKEN")
+                            || env_non_empty("VOLCANO_ACCESS_TOKEN"))
+                }
+                "minimax" => env_non_empty("MINIMAX_API_KEY"),
+                "fish" => {
+                    env_non_empty("FISH_AUDIO_API_KEY") || env_non_empty("FISH_API_KEY")
+                }
+                "windows" => cfg!(windows),
+                "edge" => true,
+                _ => local_tts_ready || breeze_ready || http_tts_ready,
+            };
 
         Self {
             bili_ready: has_core_bili,
             song_ready: cfg.song.enabled && cfg.local.song && !local_song_url.trim().is_empty(),
             douyin_ready: cfg.douyin.enabled && !douyin_bridge_url.trim().is_empty(),
             qzone_ready: cfg.qzone_social.enabled && has_onebot,
-            local_image_ready: cfg.local.image && !local_image_url.trim().is_empty(),
+            local_image_ready,
+            imagegen_ready,
             voice_ready,
         }
     }
@@ -485,8 +536,14 @@ pub fn render_rules_text_with_health(
         ),
         "- 你的整段回复会被直接发到 QQ。只写你要说的话本身，不要写「回复：」之类的前缀，不要用 Markdown。".to_string(),
         "- 像真人打字一样，一句一行，每一行会单独发成一条消息（也可以用 ||| 隔开）；一般两三条就够，别刷屏。".to_string(),
-        "- 对方明确让你发语音时，一定要把要说的话放进 <voice></voice>。平时想发语音也这样写。".to_string(),
     ];
+
+    if !disabled_modules.contains("voice") && cfg.voice.enabled && health.voice_ready {
+        lines.push(
+            "- 对方明确让你发语音时，一定要把要说的话放进 <voice></voice>。平时想发语音也这样写。"
+                .to_string(),
+        );
+    }
 
     if !disabled_modules.contains("stickers") && cfg.stickers.enabled {
         lines.push(
