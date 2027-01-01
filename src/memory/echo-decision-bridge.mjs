@@ -256,7 +256,7 @@ function isDerivedFromRetiredRoot(item, retiredEpochsBySource, itemEpoch = null)
     if (retiredAt === Infinity || effEpoch <= retiredAt) return true;
   }
 
-  // Origin reference: if it names a different root key, never let descendant epoch override a retired origin
+  // Origin reference: never let a derived summary's descendant epoch override a retired origin
   // unless an explicit originEpoch/originRevision strictly exceeds retiredAt.
   const selfOrigin = item.originRootId ?? item.contextEvidence?.originRootId ?? item.derivedFrom;
   if (typeof selfOrigin === 'string' && selfOrigin.trim()) {
@@ -264,7 +264,7 @@ function isDerivedFromRetiredRoot(item, retiredEpochsBySource, itemEpoch = null)
     const rawOriginEp = item.originEpoch ?? item.originRevision ?? item.contextEvidence?.originEpoch ?? item.contextEvidence?.originRevision;
     const originEpoch = (rawOriginEp !== undefined && rawOriginEp !== null && Number.isSafeInteger(Number(rawOriginEp)) && Number(rawOriginEp) > 0)
       ? Number(rawOriginEp)
-      : (originKey === key ? effEpoch : null);
+      : null;
     if (isRetiredKey(originKey, originEpoch)) return true;
   }
 
@@ -355,11 +355,11 @@ export function buildGuardedBookFromCandidates(candidates, { nowMs = Date.now(),
     const rootId = resolveCanonicalSourceRootId(item);
     const lifecycle = classifyHardRootState(item, { nowMs, permit });
 
-    // Record retired keys with their revision (P2-01) so an older retired revision never kills a newer correction
+    // Record retired keys with their own revision only (NEW-01): NEVER propagate a vetoed
+    // descendant's higher epoch back onto its `originRootId` (which could poison a newer live correction).
     if (lifecycle.state === 'retired' || lifecycle.state === 'denied') {
       recordRetired(sourceId, key, epoch);
       if (typeof item.ptr === 'string' && item.ptr.trim()) recordRetired(sourceId, item.ptr.trim(), epoch);
-      if (typeof item.originRootId === 'string' && item.originRootId.trim()) recordRetired(sourceId, item.originRootId.trim(), epoch);
     } else if (lifecycle.state === 'live') {
       const prevLive = maxLiveEpochByRoot.get(rootId) ?? 0;
       if (epoch > prevLive) maxLiveEpochByRoot.set(rootId, epoch);
@@ -419,7 +419,8 @@ export function buildGuardedBookFromCandidates(candidates, { nowMs = Date.now(),
       const retiredMap = retiredEpochsBySource.get(meta.sourceId);
       if (!retiredMap || retiredMap.size === 0) continue;
       if (!isDerivedFromRetiredRoot(meta.item, retiredEpochsBySource, meta.epoch)) continue;
-      for (const idCandidate of [meta.key, meta.item?.ptr, meta.item?.originRootId]) {
+      // Record ONLY the derived item's own key/ptr — never propagate its epoch back onto `originRootId`.
+      for (const idCandidate of [meta.key, meta.item?.ptr]) {
         if (typeof idCandidate === 'string' && idCandidate.trim()) {
           const clean = idCandidate.trim();
           const prev = retiredMap.get(clean);
@@ -572,7 +573,8 @@ export function enforceMandatoryExclusions(candidates, { nowMs = Date.now(), per
     const ep = safePositiveEpoch(item) ?? fallbackEpoch;
     if (!retiredEpochsBySource.has(s)) retiredEpochsBySource.set(s, new Map());
     const m = retiredEpochsBySource.get(s);
-    for (const k of [extractStructuredKey(item), item.ptr, item.originRootId]) {
+    // Record ONLY the item's own key/ptr — never propagate a descendant's epoch back onto `originRootId`.
+    for (const k of [extractStructuredKey(item), item.ptr]) {
       if (typeof k === 'string' && k.trim()) {
         const clean = k.trim();
         const prev = m.get(clean);

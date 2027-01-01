@@ -1966,6 +1966,10 @@ export function createLive2dPetController(options = {}) {
             ...(isStagedBridgeOnly ? { activationState: 'staged_bridge_required' } : {}),
             provenance: stagedResult && stagedResult.provenance ? stagedResult.provenance : null,
           });
+          const hadPrevEntry = models.has(entry.id);
+          const prevEntry = hadPrevEntry ? models.get(entry.id) : undefined;
+          const hadPrevBytes = inMemoryAssetBytes.has(entry.id);
+          const prevBytes = hadPrevBytes ? inMemoryAssetBytes.get(entry.id) : undefined;
           models.set(entry.id, entry);
           if (committed.bytes) {
             inMemoryAssetBytes.set(entry.id, committed.bytes);
@@ -1977,8 +1981,10 @@ export function createLive2dPetController(options = {}) {
               await stagedResult.finalizeCommit();
             }
           } catch {
-            models.delete(entry.id);
-            inMemoryAssetBytes.delete(entry.id);
+            if (hadPrevEntry) models.set(entry.id, prevEntry);
+            else models.delete(entry.id);
+            if (hadPrevBytes) inMemoryAssetBytes.set(entry.id, prevBytes);
+            else inMemoryAssetBytes.delete(entry.id);
             if (stagedResult && typeof stagedResult.restoreBackup === 'function') {
               const restored = await stagedResult.restoreBackup();
               if (!restored && modelsRootDir && committed.persistedAsset) {

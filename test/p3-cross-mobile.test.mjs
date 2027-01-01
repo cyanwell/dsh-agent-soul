@@ -259,6 +259,54 @@ test('live2d-import-executor: end-to-end atomic stage, commit, and rollback with
     await stagedForFinalize.finalizeCommit();
     assert.equal(fs.existsSync(commitInfo2.backupDir), false);
 
+    // NEW-03 controller-level rollback: catalog write failure restores BOTH on-disk bundle AND in-memory models map
+    const existingId = snap.job.resultModelId;
+    const origModelPath = path.join(dir, 'live2d-models', existingId, 'avatar.microrig');
+    const origBytes = fs.readFileSync(origModelPath);
+    const origCatalogEntry = ctrl.listModels().models.find((m) => m.id === existingId);
+    assert.ok(origCatalogEntry);
+
+    const catalogPath = path.join(dir, 'live2d-models', 'catalog.json');
+    const savedCatalogJson = fs.readFileSync(catalogPath, 'utf8');
+    // Force persistCatalogIfEnabled() to fail on atomic rename onto a directory
+    fs.unlinkSync(catalogPath);
+    fs.mkdirSync(catalogPath, { recursive: true });
+    try {
+      const ctrlFail = createLive2dPetController({
+        configPath: path.join(dir, 'live2d-pet-config.json'),
+        dataDir: dir,
+        models: [origCatalogEntry],
+        validateActivator: createLive2dRuntimeValidator(),
+        importExecutor: async (req, ctx) => {
+          const out = await importer.importExecutor(req, ctx);
+          return { ...out, modelId: existingId };
+        },
+        rollbackStagedImport: importer.rollbackStagedImport,
+      });
+      const failStarted = ctrlFail.startImport({
+        assetHandle: 'demo-rig',
+        modelName: 'Should Rollback Name',
+        targetCarrier: 'microrig_v4',
+      }, { ownerScope: 'owner-rb' });
+      let failSnap = null;
+      for (let i = 0; i < 40; i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+        failSnap = ctrlFail.getImportJob(failStarted.jobId, { ownerScope: 'owner-rb' });
+        if (failSnap.job && (failSnap.job.status === 'completed' || failSnap.job.status === 'failed')) break;
+      }
+      assert.equal(failSnap.job.status, 'failed');
+      assert.equal(failSnap.job.errorCode, 'IMPORT_COMMIT_FAILED');
+      const afterEntry = ctrlFail.listModels().models.find((m) => m.id === existingId);
+      assert.ok(afterEntry, 'previous model entry must remain in memory after catalog write failure');
+      assert.equal(afterEntry.name, origCatalogEntry.name);
+      assert.equal(afterEntry.assetDigest, origCatalogEntry.assetDigest);
+      assert.ok(fs.readFileSync(origModelPath).equals(origBytes), 'previous bundle bytes must be restored on disk');
+      ctrlFail.dispose();
+    } finally {
+      fs.rmdirSync(catalogPath);
+      fs.writeFileSync(catalogPath, savedCatalogJson, 'utf8');
+    }
+
     ctrl.dispose();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

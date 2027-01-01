@@ -294,6 +294,38 @@ test('1d. P2-01: revision-aware revocation and deterministic primary-evidence fo
     },
   ], { nowMs });
   assert.deepEqual(mixedRes.items.map((x) => x.ptr), ['log:s1#seq=31', 'log:s1#seq=33']);
+
+  // NEW-01 originRootId isolation: rev-1 retired, rev-2 valid correction survives,
+  // rev-5 unversioned derived summary pointing at originRootId is vetoed WITHOUT poisoning rev-2!
+  const originRes = await gate.apply([
+    {
+      kind: 'context_evidence',
+      ptr: 'log:s1#seq=40',
+      contextEvidence: { key: 'origin.target', from: nowMs - 10_000, state: 'revoked' },
+      echoSourceId: 'src-o',
+      epoch: 1,
+      text: 'target@1 已撤回',
+    },
+    {
+      kind: 'context_evidence',
+      ptr: 'log:s1#seq=41',
+      contextEvidence: { key: 'origin.target', from: nowMs - 5_000, state: 'active' },
+      echoSourceId: 'src-o',
+      epoch: 2,
+      text: 'target@2 有效更正必须存活',
+    },
+    {
+      kind: 'context_evidence',
+      ptr: 'log:s1#seq=42',
+      originRootId: 'origin.target',
+      isDerivedSummary: true,
+      contextEvidence: { key: 'origin.target.summary', from: nowMs - 1_000, state: 'active' },
+      echoSourceId: 'src-o',
+      epoch: 5,
+      text: 'rev-5 未绑定版本的摘要不得回写污染 rev-2',
+    },
+  ], { nowMs });
+  assert.deepEqual(originRes.items.map((x) => x.ptr), ['log:s1#seq=41']);
 });
 
 test('1e. P2-02: crag OOV relief refuses unattributed fragments missing echoSourceId', () => {
@@ -463,8 +495,8 @@ test('4. echo-kernel exposes decisionGate diagnostics and default ERB1=false', a
   assert.equal(st.circuitOpen, false);
 });
 
-test('5. P1-03: runtime kernel.recall filters stagedPageIns by evidenceIdentity and bypasses dedup cache in live-guarded mode', async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'echo-p103-rt-'));
+test('5a. P1-03: cache-eligible live-guarded recall bypasses dedup cache on permit toggle', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'echo-p103-cache-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
@@ -501,27 +533,83 @@ test('5. P1-03: runtime kernel.recall filters stagedPageIns by evidenceIdentity 
   });
   t.after(() => kernel.close());
 
-  const r1 = await kernel.recall({
-    sessionId: 's1',
-    query: '星海数据库迁移 7310 端口',
-    enableVector: false,
-    pagedOutPtrs: ['log:s1#seq=1'],
-    limit: 6,
-  });
+  // No pagedOutPtrs: cache-eligible recall in normal mode!
+  const r1 = await kernel.recall({ sessionId: 's1', query: '星海数据库迁移 7310 端口', enableVector: false, limit: 6 });
   assert.equal(r1.ok, true);
+  assert.equal(r1.cacheHit ?? false, false);
   assert.ok(r1.results.some((x) => x.ptr === moPtr), 'first recall allows permitted mo_ledger item');
   assert.equal(r1.results.find((x) => x.ptr === moPtr)?.structuredEvidence, true, 'fusion.mjs must tag mo_ledger with hard-lane structuredEvidence');
 
-  // Toggle permit to deny moPtr; dedup cache MUST NOT serve stale r1 hit!
   allowMo = false;
-  const r2 = await kernel.recall({
+  const r2 = await kernel.recall({ sessionId: 's1', query: '星海数据库迁移 7310 端口', enableVector: false, limit: 6 });
+  assert.equal(r2.cacheHit ?? false, false, 'live-guarded recall must bypass dedup cache even without pagedOutPtrs');
+  assert.ok(!r2.results.some((x) => x.ptr === moPtr), 'newly denied mo_ledger item must be excluded immediately');
+});
+
+test('5b. P1-03: stagedPageIns exclusion is source-qualified (same ptr across two sources) and logs ECHO_DECISION_VETOED', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'echo-p103-stage-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  migrate(db);
+  const now = '2027-01-01T00:00:00.000Z';
+  const insSrc = db.prepare(`
+    INSERT INTO echo_index_sources
+    (echo_source_id, source_path, source_version, namespace, generation, state, cursor_seq, cursor_json,
+     words_count, summaries_count, src_seq_count, source_sha256, source_bytes, built_at, imported_at, importer)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  `);
+  const insWord = db.prepare(`
+    INSERT INTO echo_words (echo_source_id, word_ord, src_line, t, session, ws, seq, turn, log, role, kind, len, truncated, text, content_hash, content_class)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  `);
+  const insFts = db.prepare(`
+    INSERT INTO echo_words_fts (search_text, raw_text, echo_source_id, word_ord, session, seq)
+    VALUES (?,?,?,?,?,?)
+  `);
+  for (const [srcId, body] of [
+    ['src-a', '星海集群切换端口 7310 主站记录'],
+    ['src-b', '星海集群切换端口 7310 备站记录'],
+  ]) {
+    insSrc.run(srcId, `/synthetic/${srcId}`, 'echo-index/1', 'log', 1, 'committed', 1, '{}', 1, 0, 0, 'c'.repeat(64), 100, now, now, 'test');
+    insWord.run(srcId, 0, 1, now, 's1', 'default', 1, 1, 'log', 'user', 'say', body.length, 0, body, 'd'.repeat(64), 'dialogue');
+    insFts.run(buildSearchText(body).searchText, body, srcId, 0, 's1', 1);
+  }
+
+  let denySrcA = false;
+  const kernel = createEchoMemoryKernel({
+    dataDir: dir,
+    db,
+    enableVector: false,
+    config: { echo: { decisionGate: { mode: 'live-guarded' } } },
+    decisionGate: {
+      mode: 'live-guarded',
+      permit: (item) => !(denySrcA && (item.echoSourceId === 'src-a' || item.sourceId === 'src-a')),
+    },
+  });
+  t.after(() => kernel.close());
+
+  // Positive pre-denial staging: BOTH src-a and src-b share log:s1#seq=1 and are staged!
+  const r1 = await kernel.recall({
     sessionId: 's1',
-    query: '星海数据库迁移 7310 端口',
+    query: '星海集群切换端口 7310',
     enableVector: false,
     pagedOutPtrs: ['log:s1#seq=1'],
     limit: 6,
   });
-  assert.equal(r2.cacheHit ?? false, false, 'live-guarded recall must bypass dedup cache');
-  assert.ok(!r2.results.some((x) => x.ptr === moPtr), 'newly denied mo_ledger item must be excluded immediately');
-  assert.ok(r2.stagedPageIns.every((sp) => sp.ptr !== moPtr), 'stagedPageIns must not contain vetoed item');
+  assert.ok(r1.stagedPageIns.some((sp) => sp.ptr === 'log:s1#seq=1' && sp.sourceId === 'src-a'), 'src-a must be staged before denial');
+  assert.ok(r1.stagedPageIns.some((sp) => sp.ptr === 'log:s1#seq=1' && sp.sourceId === 'src-b'), 'src-b must be staged before denial');
+
+  // Deny ONLY src-a: src-a MUST be dropped with ECHO_DECISION_VETOED while src-b survives!
+  denySrcA = true;
+  const r2 = await kernel.recall({
+    sessionId: 's1',
+    query: '星海集群切换端口 7310',
+    enableVector: false,
+    pagedOutPtrs: ['log:s1#seq=1'],
+    limit: 6,
+  });
+  assert.ok(!r2.stagedPageIns.some((sp) => sp.ptr === 'log:s1#seq=1' && sp.sourceId === 'src-a'), 'denied src-a staged page must be removed');
+  assert.ok(r2.stagedPageIns.some((sp) => sp.ptr === 'log:s1#seq=1' && sp.sourceId === 'src-b'), 'permitted src-b with identical ptr must survive');
+  assert.ok(r2.rejectedColdPageIns.some((r) => r.ptr === 'log:s1#seq=1' && r.sourceId === 'src-a' && r.code === 'ECHO_DECISION_VETOED'), 'src-a drop must record ECHO_DECISION_VETOED');
 });

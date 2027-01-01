@@ -3945,6 +3945,70 @@ async fn test_p3_emotion_tts_modules_imagegen_persona_memory() {
         Some("TTS_PREVIEW_ORIGIN_OVERRIDE_FORBIDDEN")
     );
 
+    // Invalid breezeMode must be rejected before origin authorization (never silently coerced to cloud)
+    let (st, bad_mode) = call(
+        Method::POST,
+        "/aurabot/api/tts/test",
+        Some(json!({
+            "text": "invalid mode check",
+            "engine": "breeze",
+            "breezeMode": "staging",
+            "breezeUrl": "http://127.0.0.1:19999",
+            "breezeVoiceId": "v1"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_mode["code"].as_str(),
+        Some("TTS_PREVIEW_INVALID_BREEZE_MODE")
+    );
+
+    // Uppercase "LOCAL" must canonicalize to "local" in config::normalize() and never forward Authorization header
+    let mut local_case_cfg = AurabotConfig::default();
+    local_case_cfg.voice.breeze_mode = " LOCAL ".to_string();
+    local_case_cfg.normalize();
+    assert_eq!(local_case_cfg.voice.breeze_mode, "local");
+
+    let breeze_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let breeze_addr = breeze_listener.local_addr().unwrap();
+    let seen_req = tokio::spawn(async move {
+        let (mut sock, _) = breeze_listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap_or(0);
+        let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+        let body = b"OK";
+        let resp = format!(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+        let _ = sock.write_all(body).await;
+        raw
+    });
+    let (st, local_upper_res) = call(
+        Method::POST,
+        "/aurabot/api/tts/test",
+        Some(json!({
+            "text": "local upper check",
+            "engine": "breeze",
+            "breezeMode": "LOCAL",
+            "breezeUrl": format!("http://{}", breeze_addr),
+            "breezeVoiceId": "v1"
+        })),
+    )
+    .await;
+    assert_ne!(
+        local_upper_res["code"].as_str(),
+        Some("TTS_PREVIEW_ORIGIN_OVERRIDE_FORBIDDEN"),
+        "uppercase LOCAL should canonicalize to local and pass loopback origin check (status={st})"
+    );
+    let captured_raw = seen_req.await.unwrap().to_ascii_lowercase();
+    assert!(
+        !captured_raw.contains("\nauthorization:") && !captured_raw.contains("\r\nauthorization:"),
+        "local breeze preview must never send Authorization header: {captured_raw}"
+    );
+
     let (st, bad_kf) = call(
         Method::POST,
         "/aurabot/api/tts/test",

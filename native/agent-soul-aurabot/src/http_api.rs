@@ -2236,14 +2236,30 @@ async fn post_tts_test(
         }
     }
     if let Some(ref bm) = req.breeze_mode {
-        if !bm.trim().is_empty() {
-            cfg.voice.breeze_mode = bm.trim().to_string();
+        let trimmed = bm.trim();
+        if !trimmed.is_empty() {
+            let norm = trimmed.to_ascii_lowercase();
+            if !matches!(norm.as_str(), "cloud" | "local") {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "code": "TTS_PREVIEW_INVALID_BREEZE_MODE",
+                        "error": "预览试听 breezeMode 仅支持 cloud 或 local",
+                    })),
+                );
+            }
+            cfg.voice.breeze_mode = norm;
         }
+    }
+    cfg.voice.breeze_mode = cfg.voice.breeze_mode.trim().to_ascii_lowercase();
+    if !matches!(cfg.voice.breeze_mode.as_str(), "cloud" | "local") {
+        cfg.voice.breeze_mode = "cloud".to_string();
     }
     if let Some(ref bu) = req.breeze_url {
         let cand = bu.trim();
         if !cand.is_empty() && cand != cfg.voice.breeze_url.trim() {
-            let is_local_mode = cfg.voice.breeze_mode.trim().eq_ignore_ascii_case("local");
+            let is_local_mode = cfg.voice.breeze_mode == "local";
             let is_loopback = url_is_loopback_origin(cand);
             let same_origin = url_same_origin(cand, cfg.voice.breeze_url.trim());
             if !same_origin && !(is_local_mode && is_loopback) {

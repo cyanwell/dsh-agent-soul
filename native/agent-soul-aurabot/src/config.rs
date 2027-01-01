@@ -1329,6 +1329,7 @@ impl AurabotConfig {
         if !matches!(self.voice.cloud_asr_prefer.as_str(), "qq" | "cloud") {
             self.voice.cloud_asr_prefer = "qq".to_string();
         }
+        self.voice.breeze_mode = self.voice.breeze_mode.trim().to_ascii_lowercase();
         if !matches!(self.voice.breeze_mode.as_str(), "cloud" | "local") {
             self.voice.breeze_mode = "cloud".to_string();
         }
