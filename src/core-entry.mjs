@@ -79,6 +79,7 @@ import { createServer, RESTART_EXIT_CODE, resolveRustAurabotProxyTimeoutMs } fro
 // ★ 2026-11-22：外层鉴权闸要用 createAuth + needsAuth（见 :1106 那一段的长注释）
 import { createAuth, needsAuth, isHeaderOnlyAuthPath } from './web/auth.mjs';
 import { disposeAllVmManagers } from './vm/http.mjs';
+import { diagnostics as webDiagnostics } from './aurabot/adapter/web-panel.mjs';
 import { hostAllowed, rejectHost } from './web/host-guard.mjs';
 import { resourceView } from './web/resources.mjs';
 import { capabilityView } from './web/capabilities.mjs';
@@ -1949,6 +1950,7 @@ server.on('request', (req, res) => {
     let p0 = '';
     try { u0 = new URL(req.url, 'http://localhost'); p0 = u0.pathname; } catch { p0 = ''; }
     // ★ v4.3.1 /api/health 极速快车道：通过 hostAllowed 校验后，跳过外层 30+ 路由与鉴权开销直通内层健康检查
+    if (p0 === '/web-diagnostics') return webDiagnostics(req,res,isLoopbackRequest(req));
     if (p0 === '/api/health' && (req.method === 'GET' || req.method === 'HEAD')) {
       for (const fn of baseRouteListeners) {
         try { fn.call(server, req, res); } catch { /* ignore */ }
