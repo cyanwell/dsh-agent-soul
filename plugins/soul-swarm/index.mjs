@@ -1090,9 +1090,25 @@ export async function activate(ctx) {
       return sendJson(res, 404, { ok: false, code: 'ROOM_NOT_FOUND', error: '找不到群聊室: ' + id });
     }
     const room = manager.chatRoomStore.getRoom(id);
+    if (!room) return sendJson(res,404,{ok:false,code:'ROOM_NOT_FOUND'});
     const members = manager.chatRoomStore.listMembers(id);
-    const messages = manager.chatRoomStore.readMessages(id, { sinceSeq: 0, limit: 200 });
     const activeTurn = manager.chatRoomStore.getActiveTurn(id);
+    const listener = req.headers?.['x-soul-listener'] ?? req.headers?.['X-Soul-Listener'];
+    if (listener !== undefined && !manager.acknowledgeRoomListener(id, listener, activeTurn)) {
+      return sendJson(res, 409, { ok: false, code: 'LISTENER_EXPIRED' });
+    }
+    const rawSinceSeq = req.query?.sinceSeq ?? routeCtx?.query?.sinceSeq;
+    const rawLimit = req.query?.limit ?? routeCtx?.query?.limit;
+    const parsedSince = rawSinceSeq !== undefined && rawSinceSeq !== '' ? Number(rawSinceSeq) : NaN;
+    const parsedLimit = rawLimit !== undefined && rawLimit !== '' ? Number(rawLimit) : NaN;
+    const hasIncremental = Number.isFinite(parsedSince) && parsedSince >= 0;
+    const limit = Number.isFinite(parsedLimit) && parsedLimit > 0
+      ? Math.min(200, Math.floor(parsedLimit))
+      : (hasIncremental ? 50 : 200);
+    const sinceSeq = hasIncremental
+      ? Math.floor(parsedSince)
+      : Math.max(0, room.lastSeq - limit);
+    const messages = manager.chatRoomStore.readMessages(id, { sinceSeq, limit });
     const reviewSummary = manager.chatRoomStore.evaluateReviewStatus(id);
     return { ok: true, room, members, messages, activeTurn, reviewSummary };
   });

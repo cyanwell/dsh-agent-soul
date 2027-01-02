@@ -174,6 +174,11 @@ export class ChatRoomStore {
         FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
       );
 
+      CREATE TABLE IF NOT EXISTS room_checkpoints (
+        room_id TEXT PRIMARY KEY REFERENCES rooms(room_id) ON DELETE CASCADE,
+        through_seq INTEGER NOT NULL, interrupted_turn TEXT, saved_at TEXT NOT NULL
+      );
+
       CREATE UNIQUE INDEX IF NOT EXISTS idx_room_messages_turn_dedup
         ON room_messages (room_id, turn_id, generation)
         WHERE turn_id IS NOT NULL;
@@ -1062,6 +1067,8 @@ export class ChatRoomStore {
           `)
           .run(ts, t.room_id);
 
+        this.db.prepare(`INSERT OR REPLACE INTO room_checkpoints
+          SELECT room_id,last_seq,?,? FROM rooms WHERE room_id=?`).run(t.turn_id,ts,t.room_id);
         pausedRooms.push({
           roomId: t.room_id,
           turnId: t.turn_id,
@@ -1117,6 +1124,32 @@ export class ChatRoomStore {
       }
 
       let result = { ok: true, action };
+      const cancelActive = () => {
+        const activeRow = this.db
+          .prepare(`
+            SELECT * FROM room_turns
+            WHERE room_id = ? AND status IN ('pending_dispatch', 'delivered', 'model_started', 'stop_unconfirmed')
+            ORDER BY created_at DESC LIMIT 1
+          `)
+          .get(roomId);
+        if (activeRow) {
+          this.db
+            .prepare(`
+              UPDATE room_turns
+              SET status = 'cancelled',
+                  budget_state = CASE WHEN budget_state = 'reserved' THEN 'released' ELSE budget_state END,
+                  updated_at = ?
+              WHERE room_id = ? AND turn_id = ? AND generation = ?
+            `)
+            .run(ts, roomId, activeRow.turn_id, activeRow.generation);
+          if (activeRow.budget_state === 'reserved') {
+            this.db
+              .prepare('UPDATE rooms SET turns_reserved = MAX(0, turns_reserved - 1), updated_at = ? WHERE room_id = ?')
+              .run(ts, roomId);
+          }
+          result.cancelledTurnId = activeRow.turn_id;
+        }
+      };
       if (action === 'pause') {
         this.db
           .prepare(`
@@ -1127,6 +1160,14 @@ export class ChatRoomStore {
       } else if (action === 'resume') {
         if (room.roomState === 'closed') {
           return { ok: false, code: 'ROOM_CLOSED', error: '已关闭房间禁止恢复' };
+        }
+        // Only explicit owner resume can fence a turn left behind by a crash.
+        const old = this.getActiveTurn(roomId);
+        if (old?.status === 'stop_unconfirmed' &&
+            (this.db.prepare('SELECT interrupted_turn FROM room_checkpoints WHERE room_id=?').get(roomId)?.interrupted_turn === old.turnId || room.pauseReason === 'crash_recovery_reconciliation')) {
+          cancelActive();
+          this.db.prepare(`UPDATE rooms SET burst_used=MAX(0,burst_used-1),
+            next_speaker_member_id=COALESCE(next_speaker_member_id,?) WHERE room_id=?`).run(old.memberId,roomId);
         }
         this.db
           .prepare(`
@@ -1165,30 +1206,7 @@ export class ChatRoomStore {
           `)
           .run(delta, ts, roomId);
       } else if (action === 'cancel_turn') {
-        const activeRow = this.db
-          .prepare(`
-            SELECT * FROM room_turns
-            WHERE room_id = ? AND status IN ('pending_dispatch', 'delivered', 'model_started', 'stop_unconfirmed')
-            ORDER BY created_at DESC LIMIT 1
-          `)
-          .get(roomId);
-        if (activeRow) {
-          this.db
-            .prepare(`
-              UPDATE room_turns
-              SET status = 'cancelled',
-                  budget_state = CASE WHEN budget_state = 'reserved' THEN 'released' ELSE budget_state END,
-                  updated_at = ?
-              WHERE room_id = ? AND turn_id = ? AND generation = ?
-            `)
-            .run(ts, roomId, activeRow.turn_id, activeRow.generation);
-          if (activeRow.budget_state === 'reserved') {
-            this.db
-              .prepare('UPDATE rooms SET turns_reserved = MAX(0, turns_reserved - 1), updated_at = ? WHERE room_id = ?')
-              .run(ts, roomId);
-          }
-          result.cancelledTurnId = activeRow.turn_id;
-        }
+        cancelActive();
         this.db
           .prepare('UPDATE rooms SET room_revision = room_revision + 1, updated_at = ? WHERE room_id = ?')
           .run(ts, roomId);
@@ -1203,6 +1221,11 @@ export class ChatRoomStore {
         return { ok: false, code: 'UNSUPPORTED_ACTION', error: `不支持的控制操作: ${action}` };
       }
 
+      if (action === 'pause' || action === 'close') {
+        this.db.prepare(`INSERT INTO room_checkpoints(room_id,through_seq,saved_at)
+          VALUES (?,?,?) ON CONFLICT(room_id) DO UPDATE SET through_seq=excluded.through_seq,
+          saved_at=excluded.saved_at`).run(roomId,room.lastSeq,ts);
+      }
       result.room = this.getRoom(roomId);
       if (ownerRequestId) {
         this.db
